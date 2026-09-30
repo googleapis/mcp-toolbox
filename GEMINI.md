@@ -20,9 +20,6 @@ This file (symlinked as `CLAUDE.md`, `AGENTS.md`, and `.gemini/styleguide.md`) p
 -   `cmd/`: Application entry points.
 -   `internal/sources/`: Implementations of database sources (e.g., Postgres, BigQuery).
 -   `internal/tools/`: Implementations of specific tools for each source.
--   `internal/prompts/`: Implementations of MCP prompts.
--   `internal/resources/`: Implementations of MCP resources and resource templates (e.g., text, file).
--   `internal/group/`: Implementations of groups scoping tools, prompts, resources, and resource templates.
 -   `tests/`: Integration tests.
 -   `evals/`: Evalsets and harness configs for evaluating the prebuilt tool configs with [EvalBench](https://github.com/googlecloudplatform/evalbench); run by `.ci/evals.cloudbuild.yaml`.
 -   `docs/en`: Project documentation. Separated logically into:
@@ -163,7 +160,6 @@ Before proposing or making a change, check it for the vulnerability classes most
 -   **Auth bypass:** The server enforces each tool's `authRequired`/`scopesRequired` (read via `GetAuthRequired`/`GetScopesRequired`) for every invocation. Do not override these getters or add a code path that skips the checks.
 
 If a change touches a `source` or `tool` implementation, call out the relevant point(s) above explicitly in the PR description rather than leaving them implicit.
-
 ## Adding New Features
 
 ### Adding a New Data Source
@@ -174,7 +170,6 @@ If a change touches a `source` or `tool` implementation, call out the relevant p
 4.  Implement `Source` interface (`SourceType`, `ToConfig`).
 5.  Implement `init()` to register the source.
 6.  Add unit tests in `internal/sources/<newdb>/<newdb>_test.go`.
-7.  **Google Cloud Databases:** For every Google Cloud database, ensure a corresponding `product: <database>` label is added to `.github/labels.yaml`, routing is configured in `.github/blunderbuss.yml` (under both `assign_issues_by` and `assign_prs_by`), and the GitHub team is team-synced from an MDB group with write access to the repo.
 
 ### Adding a New Tool
 
@@ -192,7 +187,6 @@ Refer to `internal/tools/postgres/postgressql/postgressql.go` for the canonical 
 
 -   **For a new source:** Add source documentation to `docs/en/integrations/<source_name>/source.md`. Ensure the root `_index.md` file contains **strictly only frontmatter** and no markdown body text.
 -   **For a new native tool:** Add tool documentation to `docs/en/integrations/<source_name>/tools/<tool_name>.md`. Ensure the `tools/_index.md` file contains **strictly only frontmatter**.
--   **For a new resource:** Add resource documentation to `docs/en/documentation/configuration/resources/<resource_type>.md`.
 -   **Adding Integration Samples:** Add integration-specific samples to `docs/en/integrations/<source_name>/samples/`. Ensure the `samples/_index.md` file contains **strictly only frontmatter**.
 -   **Tool Inheritance (Shared Tools):** Managed databases (e.g., Cloud SQL Postgres) that use the tools of their underlying engine (e.g., Postgres) map their inherited tools by utilizing the `shared_tools` frontmatter parameter inside their `tools/_index.md` file. This file must contain only frontmatter.
 -   **New Top-Level Directories:** If adding a completely new top-level section to the documentation site, you must update the "Diátaxis Narrative Framework" section inside both `.hugo/layouts/index.llms.txt` and `.hugo/layouts/index.llms-full.txt` to keep the AI context synced with the site structure.
@@ -260,3 +254,37 @@ Sample code is aggregated visually in the UI via the Samples section, but the ph
 ##### Asset Constraints (`docs/`)
 
 1.  **File Size Limits:** Never add files larger than 24MB to the `docs/` directory.
+
+## Security Review
+
+Before opening a PR, review the change against the security surfaces below.
+Flag anything you cannot verify instead of assuming it is safe.
+
+-   **Bind, don't format:** User-supplied values must flow through
+    `parameters.GetParams` and reach the driver as bound arguments (see
+    `internal/tools/postgres/postgressql/postgressql.go`). Never `fmt.Sprintf`
+    a parameter value into a statement.
+-   **Template parameters are not bound:** `parameters.ResolveTemplateParams`
+    substitutes `templateParameters` straight into the statement. Constrain
+    them with `allowedValues` (or `minValue`/`maxValue`) and validate
+    identifiers (e.g. `bigquerycommon.ValidTableID`, `ValidColumnName`).
+    `escape` alone does *not* make a template parameter safe.
+-   **Honor resource allow-lists:** Tools that accept a resource identifier must
+    check the source's allow-list (e.g. `BigQueryAllowedDatasets()`) before
+    issuing a request, and return an access-denied error otherwise.
+-   **BigQuery write modes:** New BigQuery query paths must respect the source's
+    write mode (`WriteModeBlocked`, `WriteModeProtected`) instead of bypassing it.
+-   **Auth-bound parameters:** Values declared with `authServices` must be
+    resolved from verified claims (`parseFromAuthService`) and must never be
+    overridable by a client-supplied parameter value.
+-   **Credentials and tokens:** Never log, persist, or include source credentials, client
+    OAuth tokens (`useClientOAuth`, the `Authorization` header), or auth claims in trace attributes.
+    Keep them out of manifests, tool results, and error strings - errors are
+    returned to the model.
+-   **Outbound requests:** New outbound HTTP paths must use the SSRF-guarded
+    client in `internal/sources/http/http.go` (`SSRFGuard.IsIPBlocked` plus the
+    redirect re-validation in `CheckRedirect`), not a bare `http.Client`.
+    Preserve the `getURL` checks in `internal/tools/http/http.go`: relative
+    paths only, no `..` segments, no host override.
+-   **Reporting:** Do *not* open a public issue or PR for an exploitable
+    vulnerability. Follow `SECURITY.md` instead.
