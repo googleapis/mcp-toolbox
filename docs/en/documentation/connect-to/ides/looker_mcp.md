@@ -520,6 +520,7 @@ instance and create new saved content.
    description
 1. **run_dashboard**: Run the queries associated with a dashboard and return the
    data
+1. **render_dashboard**: Retrieve a dashboard and render an interactive dashboard UI via MCP Apps
 1. **make_dashboard**: Create a saved dashboard in Looker and return the URL
 1. **update_dashboard**: Update a dashboard container and appearance settings
 1. **update_dashboard_layout**: Update a dashboard layout (tab)

@@ -39,6 +39,7 @@ description: "Details of the Looker prebuilt configuration."
     *   `make_look`: Creates a new look.
     *   `get_dashboards`: Searches for saved dashboards.
     *   `run_dashboard`: Runs the queries associated with a dashboard.
+    *   `render_dashboard`: Retrieves a dashboard and renders an interactive dashboard UI via MCP Apps.
     *   `make_dashboard`: Creates a new dashboard.
     *   `update_dashboard`: Updates a dashboard container and appearance settings.
     *   `update_dashboard_layout`: Updates a dashboard layout (tab).
