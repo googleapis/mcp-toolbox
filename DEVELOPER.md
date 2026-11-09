@@ -603,6 +603,10 @@ variables for each source.
 * Spanner - setup in the test project
   * The Cloud Build service account is a user
 * SQL Server - setup in the test project using a Cloud SQL instance
+  * Kerberos tests (`TestMSSQLKerberosE2E`) use ephemeral `krb5-ad-dc` and
+    `krb5-mssql` containers via testcontainers (override with
+    `MSSQL_KRB5_AD_IMAGE` and `MSSQL_KRB5_MSSQL_IMAGE`; rebuild via
+    `.ci/mssql_kerberos/build_images.sh` or `build_images.cloudbuild.yaml`)
 * SQLite -  setup in the integration test, where we create a temporary database
   file
 

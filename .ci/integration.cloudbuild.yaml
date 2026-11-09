@@ -797,15 +797,40 @@ steps:
           exit 0
         fi
 
+  - id: "pull-mssql-krb5-images"
+    name: "gcr.io/cloud-builders/docker"
+    waitFor: ["detect-changes"]
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      PATTERN="(^|/)mssql/|$(cat .ci/core_pattern.txt)"
+
+      if grep -qE "$PATTERN" /workspace/changed_files.txt; then
+        echo "Changes detected. Pre-pulling MSSQL Kerberos testcontainer images..."
+        docker pull "$_MSSQL_KRB5_AD_IMAGE" &
+        PID1=$!
+        docker pull "$_MSSQL_KRB5_MSSQL_IMAGE" &
+        PID2=$!
+        STATUS=0
+        wait "$PID1" || STATUS=$?
+        wait "$PID2" || STATUS=$?
+        exit "$STATUS"
+      else
+        echo "No relevant changes for MSSQL. Skipping Kerberos image pre-pull."
+        exit 0
+      fi
+
   - id: "mssql"
     name: golang:1
-    waitFor: ["compile-test-binary", "detect-changes"]
+    waitFor: ["compile-test-binary", "detect-changes", "pull-mssql-krb5-images"]
     entrypoint: /bin/bash
     env:
       - "GOPATH=/gopath"
       - "MSSQL_DATABASE=$_DATABASE_NAME"
       - "MSSQL_HOST=$_MSSQL_HOST"
       - "MSSQL_PORT=$_MSSQL_PORT"
+      - "MSSQL_KRB5_AD_IMAGE=$_MSSQL_KRB5_AD_IMAGE"
+      - "MSSQL_KRB5_MSSQL_IMAGE=$_MSSQL_KRB5_MSSQL_IMAGE"
       - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
     secretEnv: ["MSSQL_USER", "MSSQL_PASS", "CLIENT_ID"]
     volumes:
@@ -1811,6 +1836,8 @@ substitutions:
   _CLOUD_SQL_MYSQL_INSTANCE: "cloud-sql-mysql-testing"
   _MSSQL_HOST: 127.0.0.1
   _MSSQL_PORT: "1433"
+  _MSSQL_KRB5_AD_IMAGE: "${_REGION}-docker.pkg.dev/${PROJECT_ID}/testcontainers/krb5-ad-dc:v1"
+  _MSSQL_KRB5_MSSQL_IMAGE: "${_REGION}-docker.pkg.dev/${PROJECT_ID}/testcontainers/krb5-mssql:v1"
   _LOOKER_LOCATION: "us"
   _LOOKER_PROJECT: "149671255749"
   _LOOKER_VERIFY_SSL: "true"
