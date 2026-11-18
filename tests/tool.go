@@ -2460,7 +2460,8 @@ func RunPostgresListIndexesTest(t *testing.T, ctx context.Context, pool *pgxpool
 		},
 		{
 			name:           "list_indexes for a materialized view",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"schema_name": "%s", "table_name": "%s"}`, schemaName, mviewName)),
+			toolName:       "list_indexes",
+			args:           map[string]any{"schema_name": schemaName, "table_name": mviewName},
 			wantStatusCode: http.StatusOK,
 			want:           []map[string]any{wantIndexMView},
 		},
@@ -5152,7 +5153,8 @@ func RunPostgresGetColumnCardinalityTest(t *testing.T, ctx context.Context, pool
 		},
 		{
 			name:           "get cardinality for an inheritance parent returns one row per column",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"schema_name": "%s", "table_name": "%s"}`, schemaName, parentTableName)),
+			toolName:       "get_column_cardinality",
+			args:           map[string]any{"schema_name": schemaName, "table_name": parentTableName},
 			wantStatusCode: http.StatusOK,
 			shouldHaveData: true,
 			wantColumns:    []string{"category", "id"},
