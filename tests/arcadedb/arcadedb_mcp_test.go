@@ -38,7 +38,6 @@ func startArcadeDBMCPServer(t *testing.T, ctx context.Context) {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
 	t.Cleanup(cleanup)
-	t.Cleanup(cmd.Close)
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 30*time.Second)
 	defer cancelWait()
