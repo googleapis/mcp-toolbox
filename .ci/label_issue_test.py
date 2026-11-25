@@ -90,9 +90,9 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(add, ["type: bug", "priority: p1", "product: postgres"])
         self.assertEqual((remove, skipped), ([], []))
 
-    def test_replaces_a_type_the_template_set(self):
+    def test_replaces_the_type_when_allowed(self):
         add, remove, skipped = label_issue.plan(
-            ["type: feature request"], ["type: cleanup", "priority: p2"], {"type: feature request"}
+            ["type: feature request"], ["type: cleanup", "priority: p2"], replace_type=True
         )
         self.assertEqual(add, ["type: cleanup", "priority: p2"])
         self.assertEqual(remove, ["type: feature request"])
@@ -100,12 +100,12 @@ class PlanTest(unittest.TestCase):
 
     def test_priority_follows_the_replaced_type(self):
         add, remove, _ = label_issue.plan(
-            ["type: bug"], ["type: feature request", "priority: p3"], {"type: bug"}
+            ["type: bug"], ["type: feature request", "priority: p3"], replace_type=True
         )
         self.assertEqual(add, ["type: feature request", "priority: p3"])
         self.assertEqual(remove, ["type: bug"])
 
-    def test_keeps_a_type_a_maintainer_set_and_skips_the_mismatched_priority(self):
+    def test_keeps_the_type_by_default_and_skips_the_mismatched_priority(self):
         add, remove, skipped = label_issue.plan(
             ["type: feature request"], ["type: bug", "priority: p0", "product: postgres"]
         )
@@ -114,7 +114,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([label for label, _ in skipped], ["type: bug", "priority: p0"])
 
     def test_same_type_is_left_alone(self):
-        add, remove, skipped = label_issue.plan(["type: bug"], ["type: bug", "priority: p1"], {"type: bug"})
+        add, remove, skipped = label_issue.plan(["type: bug"], ["type: bug", "priority: p1"], replace_type=True)
         self.assertEqual((add, remove), (["priority: p1"], []))
         self.assertEqual([label for label, _ in skipped], ["type: bug"])
 
@@ -122,7 +122,7 @@ class PlanTest(unittest.TestCase):
         add, remove, skipped = label_issue.plan(
             ["type: bug", "priority: p0", "product: postgres"],
             ["type: bug", "priority: p1", "product: postgres"],
-            {"type: bug"},
+            replace_type=True,
         )
         self.assertEqual((add, remove), ([], []))
         self.assertEqual(len(skipped), 3)
@@ -135,24 +135,29 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual([label for label, _ in skipped], [priority])
 
 
-class TemplateTypesTest(unittest.TestCase):
-    def test_only_types_the_author_applied(self):
-        def labeled(name, actor):
-            return {"event": "labeled", "label": {"name": name}, "actor": {"login": actor}}
-
-        replies = {
-            "issues/7": {"user": {"login": "reporter"}},
-            "issues/7/events?per_page=100": [
-                labeled("type: bug", "reporter"),
-                labeled("type: docs", "maintainer"),
-                labeled("product: postgres", "reporter"),
-                {"event": "assigned", "actor": {"login": "maintainer"}},
-                labeled("type: cleanup", "reporter"),
-                labeled("type: cleanup", "maintainer"),
-            ],
-        }
-        with mock.patch.object(label_issue, "github", lambda method, path: replies[path]):
-            self.assertEqual(label_issue.template_types(7), {"type: bug"})
+class ApplyTest(unittest.TestCase):
+    def test_only_the_first_run_for_a_new_issue_may_replace_the_type(self):
+        runs = [
+            ({"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1"}, True),
+            ({"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "2"}, False),  # a re-run
+            ({"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"}, False),
+            ({}, False),  # outside GitHub Actions
+        ]
+        args = mock.Mock(issue=7, labels='["type: cleanup"]')
+        existing = [{"name": "type: feature request"}]
+        for env, replace_type in runs:
+            with (
+                self.subTest(env),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(label_issue, "github", return_value=existing) as github,
+                mock.patch.object(label_issue, "plan", return_value=([], [], [])) as plan,
+                mock.patch.object(label_issue, "report"),
+            ):
+                label_issue.apply(args)
+                plan.assert_called_once_with(
+                    ["type: feature request"], ["type: cleanup"], replace_type=replace_type
+                )
+                github.assert_called_once()  # DRY_RUN is unset, so only the read happens.
 
 
 if __name__ == "__main__":

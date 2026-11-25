@@ -15,8 +15,8 @@
 """Proposes and applies priority, type and product labels for a GitHub issue.
 
   classify --issue N                 one Gemini call; proposed labels go to $GITHUB_OUTPUT
-  apply --issue N --labels '[...]'   adds the proposed labels the rules allow, and
-                                     replaces a type label the issue template set
+  apply --issue N --labels '[...]'   adds the proposed labels the rules allow; the first
+                                     run for a new issue also replaces its type label
 
 apply only logs unless DRY_RUN is exactly "false". Both commands read the issue
 from the GitHub API, with GH_TOKEN when it is set and anonymously otherwise.
@@ -136,26 +136,10 @@ def checked_labels(allowed, text):
     return labels
 
 
-def template_types(issue_number):
-    """Returns the type labels on the issue that its author applied.
-
-    An author without triage access can only label through an issue template, so
-    these are the template's default and not a maintainer's decision.
-    """
-    author = github("GET", f"issues/{issue_number}")["user"]["login"]
-    applied_by = {}
-    for event in github("GET", f"issues/{issue_number}/events?per_page=100"):
-        if event.get("event") == "labeled":
-            applied_by[event["label"]["name"]] = (event.get("actor") or {}).get("login")
-    return {
-        name for name, actor in applied_by.items() if name.startswith("type: ") and actor == author
-    }
-
-
-def plan(existing, proposed, replaceable=()):
+def plan(existing, proposed, replace_type=False):
     """Returns (add, remove, skipped) for the proposed labels. The only copy of the rules.
 
-    replaceable holds the existing type labels the proposed type may replace.
+    replace_type lets the proposed type replace the type labels already on the issue.
     """
     on_issue, add, remove, skipped = list(existing), [], [], []
     proposed_type = next((label for label in proposed if label.startswith("type: ")), None)
@@ -165,12 +149,10 @@ def plan(existing, proposed, replaceable=()):
         current = [name for name in on_issue if name.startswith(f"{group}: ")]
         if label in current:
             skipped.append((label, "the issue already has it"))
-        elif group == "type" and current and all(name in replaceable for name in current):
+        elif group == "type" and current and replace_type:
             remove.extend(current)
             add.append(label)
             on_issue = [name for name in on_issue if name not in current] + [label]
-        elif group == "type" and current:
-            skipped.append((label, f"`{current[0]}` was not set by the issue template"))
         elif current:
             skipped.append((label, f"the issue already has a `{group}` label"))
         elif group == "priority" and proposed_type and proposed_type not in on_issue:
@@ -205,7 +187,7 @@ def classify(args):
         labels = checked_labels(allowed, reply["candidates"][0]["content"]["parts"][0]["text"])
     except (KeyError, IndexError, TypeError, ValueError) as error:
         # json.dumps keeps whatever the model wrote on one escaped line.
-        print("Rejected model reply:", json.dumps(reply)[:2000])
+        print("Rejected model reply:", json.dumps(reply))
         sys.exit(f"No labels proposed: {error}")
     print(json.dumps({"issue": args.issue, "model": MODEL, "usage": reply.get("usageMetadata")}))
     shown = ", ".join(f"`{label}`" for label in labels)
@@ -223,9 +205,10 @@ def apply(args):
     ):
         sys.exit("A proposed label is not on the allowed list. Nothing was applied.")
     existing = [label["name"] for label in github("GET", f"issues/{args.issue}/labels?per_page=100")]
-    # Only look up who set the type when the proposal disagrees with it.
-    disputed = any(name.startswith("type: ") and name not in proposed for name in existing)
-    add, remove, skipped = plan(existing, proposed, template_types(args.issue) if disputed else ())
+    # Only the first run for a new issue replaces its type, which is then still the issue
+    # template's default. By the time of a re-run or a manual run, a maintainer may have set it.
+    first_run = os.environ.get("GITHUB_EVENT_NAME") == "issues" and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
+    add, remove, skipped = plan(existing, proposed, replace_type=first_run)
     dry_run = os.environ.get("DRY_RUN", "true") != "false"
     if not dry_run:
         # Add before removing, so a failure never leaves the issue without a type.
@@ -238,7 +221,7 @@ def apply(args):
     lines.append(f"- {'[dry-run] would add' if dry_run else 'added'}: {shown}")
     if remove:
         shown = ", ".join(f"`{label}`" for label in remove)
-        lines.append(f"- {'[dry-run] would remove' if dry_run else 'removed'}: {shown} (set by the issue template)")
+        lines.append(f"- {'[dry-run] would remove' if dry_run else 'removed'}: {shown}")
     report(lines)
 
 
@@ -256,7 +239,7 @@ def main():
         args.run(args)
     except urllib.error.HTTPError as error:
         # json.dumps keeps the response body on one escaped line.
-        print("Error response:", json.dumps(error.read().decode("utf-8", errors="replace")[:1000]))
+        print("Error response:", json.dumps(error.read().decode("utf-8", errors="replace")))
         sys.exit(f"{args.command} failed: {error}")
     except (OSError, ValueError) as error:  # URLError is an OSError.
         sys.exit(f"{args.command} failed: {error}")
