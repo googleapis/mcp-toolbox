@@ -493,6 +493,31 @@ func TestListTablesInNamedDatabase(t *testing.T) {
 	}
 }
 
+func TestListTablesDropsOtherDatabases(t *testing.T) {
+	// A controller that ignores the database header lists every database's
+	// tables; only the configured database's are returned.
+	tables := map[string]string{"baseballStats": baseballSchema, "analytics.events": legacyTimeSchema}
+	tcs := []struct {
+		database string
+		want     []any
+	}{
+		{"", []any{map[string]any{"name": "baseballStats", "database": "default"}}},
+		{"analytics", []any{map[string]any{"name": "events", "database": "analytics"}}},
+	}
+	for _, tc := range tcs {
+		t.Run("database "+tc.database, func(t *testing.T) {
+			s := newTestSource(t, Config{Database: tc.database}, &fakePinot{t: t, tables: tables})
+			got, err := s.ListTables(context.Background(), nil, true)
+			if err != nil {
+				t.Fatalf("unexpected error: %s", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Fatalf("incorrect tables: diff %v", diff)
+			}
+		})
+	}
+}
+
 func TestListTablesByName(t *testing.T) {
 	fake := &fakePinot{t: t, tables: map[string]string{"baseballStats": baseballSchema}}
 	s := newTestSource(t, Config{}, fake)

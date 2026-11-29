@@ -422,8 +422,16 @@ func (s *Source) ListTables(ctx context.Context, tableNames []string, namesOnly 
 		}
 		prefix := s.database() + "."
 		for _, name := range listing.Tables {
-			// Tables in a named database are listed as "<database>.<table>".
-			names = append(names, strings.TrimPrefix(name, prefix))
+			// Tables in a named database are listed as "<database>.<table>",
+			// and tables in the default database by their bare name. The
+			// controller already scopes the listing by the database header;
+			// names from any other database are dropped in case it does not.
+			switch {
+			case strings.HasPrefix(name, prefix):
+				names = append(names, strings.TrimPrefix(name, prefix))
+			case s.database() == defaultDatabase && !strings.Contains(name, "."):
+				names = append(names, name)
+			}
 		}
 		sort.Strings(names)
 	}
