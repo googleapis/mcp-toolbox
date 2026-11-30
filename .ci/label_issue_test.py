@@ -159,6 +159,67 @@ class ApplyTest(unittest.TestCase):
                 )
                 github.assert_called_once()  # DRY_RUN is unset, so only the read happens.
 
+    def test_adds_before_removing_when_dry_run_is_false(self):
+        env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"}
+        args = mock.Mock(issue=7, labels='["type: cleanup", "priority: p2"]')
+        existing = [{"name": "type: feature request"}]
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(label_issue, "github", side_effect=[existing, [], []]) as github,
+            mock.patch.object(label_issue, "report") as report,
+        ):
+            label_issue.apply(args)
+            self.assertEqual(
+                github.call_args_list,
+                [
+                    mock.call("GET", "issues/7/labels?per_page=100"),
+                    mock.call("POST", "issues/7/labels", {"labels": ["type: cleanup", "priority: p2"]}),
+                    mock.call("DELETE", "issues/7/labels/type%3A%20feature%20request"),
+                ],
+            )
+            report.assert_called_once_with(
+                [
+                    "- added: `type: cleanup`, `priority: p2`",
+                    "- removed: `type: feature request`",
+                ]
+            )
+
+    def test_dry_run_skips_writes_and_reports_planned_add_and_remove(self):
+        env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "true"}
+        args = mock.Mock(issue=7, labels='["type: cleanup", "priority: p2"]')
+        existing = [{"name": "type: feature request"}]
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(label_issue, "github", return_value=existing) as github,
+            mock.patch.object(label_issue, "report") as report,
+        ):
+            label_issue.apply(args)
+            github.assert_called_once_with("GET", "issues/7/labels?per_page=100")
+            report.assert_called_once_with(
+                [
+                    "- [dry-run] would add: `type: cleanup`, `priority: p2`",
+                    "- [dry-run] would remove: `type: feature request`",
+                ]
+            )
+
+    def test_skips_post_and_delete_when_nothing_changes(self):
+        env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"}
+        args = mock.Mock(issue=7, labels='["type: bug"]')
+        existing = [{"name": "type: bug"}]
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(label_issue, "github", return_value=existing) as github,
+            mock.patch.object(label_issue, "report") as report,
+        ):
+            label_issue.apply(args)
+            github.assert_called_once_with("GET", "issues/7/labels?per_page=100")
+            report.assert_called_once_with(
+                [
+                    "- `type: bug` not added: the issue already has it",
+                    "- added: (none)",
+                ]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
