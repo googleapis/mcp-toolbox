@@ -158,7 +158,13 @@ func dropTable(session *gocql.Session, tableName string) {
 	}
 }
 
-func setupScyllaDBTest(t *testing.T) string {
+func TestScyllaDB(t *testing.T) {
+	tableName := setupScyllaDBTest(t, "--enable-api")
+	tests.RunToolGetTest(t)
+	runScyllaDBCallTests(t, tableName, nil, nil)
+}
+
+func setupScyllaDBTest(t *testing.T, args ...string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
@@ -205,20 +211,11 @@ func setupScyllaDBTest(t *testing.T) string {
 
 	toolsFile = tests.AddTemplateParamConfig(t, toolsFile, ScyllaDBToolType, tmplSelectCombined, tmplSelectFilterCombined, tmpSelectAll)
 
-	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	t.Cleanup(func() {
-		cmd.Stop()
-		waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := cmd.Wait(waitCtx); err != nil {
-			t.Errorf("toolbox shutdown: %v", err)
-		}
-		cmd.Close()
-		cleanup()
-	})
+	t.Cleanup(cleanup)
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
