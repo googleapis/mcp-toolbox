@@ -139,6 +139,12 @@ func (m *mockSource) ToConfig() sources.SourceConfig {
 func TestTool_Invoke(t *testing.T) {
 	mock := &mockSource{
 		runQuery: func(projectID, query string) (any, error) {
+			if projectID != "test-project" {
+				return nil, fmt.Errorf("unexpected projectID: got %q, want %q", projectID, "test-project")
+			}
+			if query != "up" {
+				return nil, fmt.Errorf("unexpected query: got %q, want %q", query, "up")
+			}
 			return map[string]any{
 				"status": "success",
 				"data": map[string]any{
@@ -218,8 +224,8 @@ func TestTool_Invoke_Error(t *testing.T) {
 	if toolErr == nil {
 		t.Fatalf("expected tool.Invoke() to fail, got nil")
 	}
-	if strings.Contains(toolErr.Error(), "source used is not compatible") {
-		t.Fatalf("tool failed prematurely due to source incompatibility rather than query error: %v", toolErr)
+	if !strings.Contains(toolErr.Error(), "query failed with status 400: bad promql syntax") {
+		t.Fatalf("unexpected error: got %v, want error containing %q", toolErr, "query failed with status 400: bad promql syntax")
 	}
 }
 
