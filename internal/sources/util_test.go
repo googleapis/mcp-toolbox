@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -630,4 +631,31 @@ func TestNewReloadingTokenSource_DiskIntegration(t *testing.T) {
 			t.Errorf("token endpoint called %d times, want 1 (cached by ReuseTokenSource)", got)
 		}
 	})
+}
+
+func TestNormalizeValueTime(t *testing.T) {
+	// Time OID (1083) with pgtype.Time
+	result := NormalizeValue(pgtype.Time{Microseconds: 45296789000, Valid: true}, 1083)
+	if str, ok := result.(string); !ok || str != "12:34:56.789000" {
+		t.Errorf("Expected time string %q, got %v", "12:34:56.789000", result)
+	}
+
+	// Time OID (1083) with an invalid (NULL) pgtype.Time
+	result = NormalizeValue(pgtype.Time{}, 1083)
+	if result != nil {
+		t.Errorf("Expected nil for an invalid time, got %v", result)
+	}
+
+	// Time OID (1083) with other type
+	result = NormalizeValue("08:00:00", 1083)
+	if str, ok := result.(string); !ok || str != "08:00:00" {
+		t.Errorf("Expected original string '08:00:00', got %v", result)
+	}
+
+	// Time Array OID (1183) with []any
+	timeAnyArray := []any{pgtype.Time{Microseconds: 28800000000, Valid: true}, nil}
+	result = NormalizeValue(timeAnyArray, 1183)
+	if arr, ok := result.([]any); !ok || len(arr) != 2 || arr[0] != "08:00:00.000000" || arr[1] != nil {
+		t.Errorf("Expected []any with normalized time, got %v", result)
+	}
 }
