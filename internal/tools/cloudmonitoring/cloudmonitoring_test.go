@@ -16,12 +16,8 @@ package cloudmonitoring_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 
@@ -114,8 +110,6 @@ func TestInitialize(t *testing.T) {
 }
 
 type mockSource struct {
-	sources.Source
-	client   *http.Client
 	runQuery func(projectID, query string) (any, error)
 }
 
@@ -128,7 +122,7 @@ func (m *mockSource) IsReadOnly() bool {
 }
 
 func (m *mockSource) Client() *http.Client {
-	return m.client
+	return nil
 }
 
 func (m *mockSource) RunQuery(projectID, query string) (any, error) {
@@ -143,30 +137,15 @@ func (m *mockSource) ToConfig() sources.SourceConfig {
 }
 
 func TestTool_Invoke(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
-	}))
-	defer ts.Close()
-
 	mock := &mockSource{
-		client: ts.Client(),
 		runQuery: func(projectID, query string) (any, error) {
-			resp, err := ts.Client().Get(ts.URL + "?query=" + url.QueryEscape(query))
-			if err != nil {
-				return nil, err
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				body, _ := io.ReadAll(resp.Body)
-				return nil, fmt.Errorf("query failed with status %d: %s", resp.StatusCode, string(body))
-			}
-			var res any
-			if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-				return nil, err
-			}
-			return res, nil
+			return map[string]any{
+				"status": "success",
+				"data": map[string]any{
+					"resultType": "vector",
+					"result":     []any{},
+				},
+			}, nil
 		},
 	}
 
@@ -199,25 +178,9 @@ func TestTool_Invoke(t *testing.T) {
 }
 
 func TestTool_Invoke_Error(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"status":"error","error":"bad promql syntax"}`))
-	}))
-	defer ts.Close()
-
 	mock := &mockSource{
-		client: ts.Client(),
 		runQuery: func(projectID, query string) (any, error) {
-			resp, err := ts.Client().Get(ts.URL + "?query=" + url.QueryEscape(query))
-			if err != nil {
-				return nil, err
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				body, _ := io.ReadAll(resp.Body)
-				return nil, fmt.Errorf("query failed with status %d: %s", resp.StatusCode, string(body))
-			}
-			return nil, nil
+			return nil, fmt.Errorf("query failed with status 400: bad promql syntax")
 		},
 	}
 
