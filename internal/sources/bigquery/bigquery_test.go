@@ -16,10 +16,12 @@ package bigquery_test
 
 import (
 	"context"
+	"encoding/json"
 	"math/big"
 	"reflect"
 	"testing"
 
+	bigqueryapi "cloud.google.com/go/bigquery"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
@@ -810,5 +812,119 @@ func TestBigQueryAllowedDatasets_Sorted(t *testing.T) {
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Fatalf("iteration %d: BigQueryAllowedDatasets() mismatch (-want +got):\n%s", i, diff)
 		}
+	}
+}
+
+func TestNormalizeFieldValue(t *testing.T) {
+	structAB := &bigqueryapi.FieldSchema{
+		Name: "s",
+		Type: bigqueryapi.RecordFieldType,
+		Schema: bigqueryapi.Schema{
+			{Name: "a", Type: bigqueryapi.IntegerFieldType},
+			{Name: "b", Type: bigqueryapi.StringFieldType},
+		},
+	}
+	tests := []struct {
+		name  string
+		field *bigqueryapi.FieldSchema
+		input any
+		want  string
+	}{
+		{
+			name:  "plain value is unchanged",
+			field: &bigqueryapi.FieldSchema{Name: "n", Type: bigqueryapi.IntegerFieldType},
+			input: int64(7),
+			want:  `7`,
+		},
+		{
+			name:  "NUMERIC outside a struct still becomes a decimal string",
+			field: &bigqueryapi.FieldSchema{Name: "n", Type: bigqueryapi.NumericFieldType},
+			input: new(big.Rat).SetFrac64(3, 2),
+			want:  `"1.5"`,
+		},
+		{
+			name:  "STRUCT keeps field names in schema order",
+			field: structAB,
+			input: []bigqueryapi.Value{int64(1), "x"},
+			want:  `{"a":1,"b":"x"}`,
+		},
+		{
+			name: "STRUCT reported with type name STRUCT",
+			field: &bigqueryapi.FieldSchema{
+				Name: "s",
+				Type: bigqueryapi.FieldType("STRUCT"),
+				Schema: bigqueryapi.Schema{
+					{Name: "a", Type: bigqueryapi.FieldType("INT64")},
+					{Name: "b", Type: bigqueryapi.FieldType("STRING")},
+				},
+			},
+			input: []bigqueryapi.Value{int64(1), "x"},
+			want:  `{"a":1,"b":"x"}`,
+		},
+		{
+			name:  "NULL STRUCT",
+			field: structAB,
+			input: nil,
+			want:  `null`,
+		},
+		{
+			name: "nested STRUCT",
+			field: &bigqueryapi.FieldSchema{
+				Name: "s",
+				Type: bigqueryapi.RecordFieldType,
+				Schema: bigqueryapi.Schema{
+					{
+						Name:   "inner_s",
+						Type:   bigqueryapi.RecordFieldType,
+						Schema: bigqueryapi.Schema{{Name: "inner_val", Type: bigqueryapi.IntegerFieldType}},
+					},
+					{Name: "b", Type: bigqueryapi.StringFieldType},
+				},
+			},
+			input: []bigqueryapi.Value{[]bigqueryapi.Value{int64(1)}, "x"},
+			want:  `{"inner_s":{"inner_val":1},"b":"x"}`,
+		},
+		{
+			name: "ARRAY of STRUCT",
+			field: &bigqueryapi.FieldSchema{
+				Name:     "arr",
+				Type:     bigqueryapi.RecordFieldType,
+				Repeated: true,
+				Schema: bigqueryapi.Schema{
+					{Name: "id", Type: bigqueryapi.IntegerFieldType},
+					{Name: "name", Type: bigqueryapi.StringFieldType},
+				},
+			},
+			input: []bigqueryapi.Value{
+				[]bigqueryapi.Value{int64(1), "x"},
+				[]bigqueryapi.Value{int64(2), "y"},
+			},
+			want: `[{"id":1,"name":"x"},{"id":2,"name":"y"}]`,
+		},
+		{
+			name: "STRUCT containing an ARRAY and a NUMERIC",
+			field: &bigqueryapi.FieldSchema{
+				Name: "s",
+				Type: bigqueryapi.RecordFieldType,
+				Schema: bigqueryapi.Schema{
+					{Name: "tags", Type: bigqueryapi.StringFieldType, Repeated: true},
+					{Name: "price", Type: bigqueryapi.NumericFieldType},
+				},
+			},
+			input: []bigqueryapi.Value{[]bigqueryapi.Value{"a", "b"}, new(big.Rat).SetFrac64(19, 2)},
+			want:  `{"tags":["a","b"],"price":"9.5"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := json.Marshal(bigquery.NormalizeFieldValue(tt.field, tt.input))
+			if err != nil {
+				t.Fatalf("json.Marshal() error: %v", err)
+			}
+			if string(got) != tt.want {
+				t.Errorf("NormalizeFieldValue() = %s, want %s", got, tt.want)
+			}
+		})
 	}
 }
