@@ -175,6 +175,17 @@ func TestTool_Invoke(t *testing.T) {
 	if resp == nil {
 		t.Fatalf("expected non-nil response from tool.Invoke()")
 	}
+
+	wantResp := map[string]any{
+		"status": "success",
+		"data": map[string]any{
+			"resultType": "vector",
+			"result":     []any{},
+		},
+	}
+	if diff := cmp.Diff(wantResp, resp); diff != "" {
+		t.Errorf("tool.Invoke() response mismatch (-want +got):\n%s", diff)
+	}
 }
 
 func TestTool_Invoke_Error(t *testing.T) {
