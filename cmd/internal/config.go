@@ -133,8 +133,7 @@ func (p *ConfigParser) parseEnv(input string) (string, error) {
 		// A required ${VAR} (no default) must resolve to a non-empty value; a
 		// set-but-empty value is treated the same as unset. Use ${VAR:} to allow
 		// an empty value.
-		emptyRequired := found && value == "" && !defaultProvided
-		if found && !emptyRequired {
+		if found && (value != "" || defaultProvided) {
 			p.EnvVars[variableName] = value
 			output.WriteString(value)
 		} else if defaultProvided {
@@ -146,7 +145,7 @@ func (p *ConfigParser) parseEnv(input string) (string, error) {
 				output.WriteString(variableName)
 			} else if !seenMissing[variableName] {
 				seenMissing[variableName] = true
-				if emptyRequired {
+				if found {
 					missing = append(missing, fmt.Sprintf("%q (set but empty, line %d, column %d)", variableName, line, column))
 				} else {
 					missing = append(missing, fmt.Sprintf("%q (line %d, column %d)", variableName, line, column))
