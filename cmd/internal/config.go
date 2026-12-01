@@ -61,7 +61,9 @@ type ConfigParser struct {
 }
 
 // parseEnv replaces environment variables ${ENV_NAME} with their values.
-// also support ${ENV_NAME:default_value}.
+// A set-but-empty value ("") is treated the same as unset: ${ENV_NAME} errors,
+// ${ENV_NAME:default_value} falls back to default_value, and ${ENV_NAME:}
+// resolves to "".
 func (p *ConfigParser) parseEnv(input string) (string, error) {
 	re := regexp.MustCompile(`\$\{(\w+)(:([^}]*))?\}`)
 
@@ -127,7 +129,10 @@ func (p *ConfigParser) parseEnv(input string) (string, error) {
 			p.requiredEnvVars = append(p.requiredEnvVars, variableName)
 		}
 
-		if value, found := os.LookupEnv(variableName); found {
+		value, found := os.LookupEnv(variableName)
+		// Treat set-but-empty env vars the same as unset: fall back to the default
+		// if provided (${VAR:default} or ${VAR:}), otherwise error for required ${VAR}.
+		if found && value != "" {
 			p.EnvVars[variableName] = value
 			output.WriteString(value)
 		} else if defaultProvided {
@@ -139,7 +144,11 @@ func (p *ConfigParser) parseEnv(input string) (string, error) {
 				output.WriteString(variableName)
 			} else if !seenMissing[variableName] {
 				seenMissing[variableName] = true
-				missing = append(missing, fmt.Sprintf("%q (line %d, column %d)", variableName, line, column))
+				if found {
+					missing = append(missing, fmt.Sprintf("%q (set but empty, line %d, column %d)", variableName, line, column))
+				} else {
+					missing = append(missing, fmt.Sprintf("%q (line %d, column %d)", variableName, line, column))
+				}
 			}
 		}
 
