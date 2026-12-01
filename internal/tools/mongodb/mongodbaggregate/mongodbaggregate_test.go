@@ -124,7 +124,7 @@ func TestAnnotations(t *testing.T) {
 				Collection: "test_coll",
 				ReadOnly:   true,
 			},
-			want: &tools.ToolAnnotations{ReadOnlyHint: &boolFalse, DestructiveHint: &boolTrue},
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolTrue},
 		},
 		{
 			desc: "custom annotations override default",
