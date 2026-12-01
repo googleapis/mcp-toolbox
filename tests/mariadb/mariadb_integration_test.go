@@ -85,7 +85,27 @@ type mariaDBTestFixture struct {
 	paramTable, authTable, templateTable string
 }
 
-func setupMariaDBTest(t *testing.T) mariaDBTestFixture {
+func TestMySQLToolEndpoints(t *testing.T) {
+	fixture := setupMariaDBTest(t, "--enable-api")
+
+	// Get configs for tests
+	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := GetMariaDBWants()
+
+	// Run tests
+	tests.RunToolGetTest(t)
+	tests.RunToolInvokeTest(t, select1Want, tests.DisableArrayTest())
+	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
+	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want)
+	tests.RunToolInvokeWithTemplateParameters(t, fixture.templateTable)
+
+	// Run specific MySQL tool tests
+	RunMariDBListTablesTest(t, MariaDBDatabase, fixture.paramTable, fixture.authTable, false)
+	tests.RunMySQLListActiveQueriesTest(t, t.Context(), fixture.pool)
+	tests.RunMySQLListTablesMissingUniqueIndexes(t, t.Context(), fixture.pool, MariaDBDatabase)
+	tests.RunMySQLListTableFragmentationTest(t, MariaDBDatabase, fixture.paramTable, fixture.authTable)
+}
+
+func setupMariaDBTest(t *testing.T, args ...string) mariaDBTestFixture {
 	t.Helper()
 
 	sourceConfig := getMariaDBVars(t)
@@ -125,20 +145,11 @@ func setupMariaDBTest(t *testing.T) mariaDBTestFixture {
 
 	toolsFile = tests.AddMySQLPrebuiltToolConfig(t, toolsFile)
 
-	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	t.Cleanup(func() {
-		cmd.Stop()
-		waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := cmd.Wait(waitCtx); err != nil {
-			t.Errorf("toolbox shutdown: %v", err)
-		}
-		cmd.Close()
-		cleanup()
-	})
+	t.Cleanup(cleanup)
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -152,11 +163,7 @@ func setupMariaDBTest(t *testing.T) mariaDBTestFixture {
 }
 
 // RunMariDBListTablesTest run tests against the mysql-list-tables tool
-func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNameAuth string, opts ...tests.ToolExecOption) {
-	config := &tests.ToolExecConfig{}
-	for _, opt := range opts {
-		opt(config)
-	}
+func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNameAuth string, useMCP bool) {
 	type tableInfo struct {
 		ObjectName    string `json:"object_name"`
 		SchemaName    string `json:"schema_name"`
@@ -261,7 +268,7 @@ func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNa
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
 			var tables []tableInfo
-			if config.IsMCP() {
+			if useMCP {
 				status, response, err := tests.InvokeMCPTool(t, "list_tables", tc.arguments, nil)
 				if err != nil {
 					t.Fatalf("list_tables request failed: %v", err)
