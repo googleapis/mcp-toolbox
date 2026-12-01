@@ -13,10 +13,12 @@
 # limitations under the License.
 """Unit tests for label_issue.py. Run: python3 -m unittest discover -s .ci -p 'label_issue_test.py'"""
 
+import io
 import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 
 import label_issue
@@ -219,6 +221,70 @@ class ApplyTest(unittest.TestCase):
                     "- added: (none)",
                 ]
             )
+
+
+class SendTest(unittest.TestCase):
+    def fake_response(self, payload):
+        body = io.BytesIO(json.dumps(payload).encode("utf-8"))
+        response = mock.MagicMock()
+        response.__enter__.return_value = body
+        return response
+
+    def test_retries_once_on_timeout_and_succeeds(self):
+        opener = mock.Mock()
+        opener.open.side_effect = [TimeoutError("The read operation timed out"), self.fake_response({"ok": True})]
+        with (
+            mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
+            mock.patch.object(label_issue.time, "sleep") as sleep,
+        ):
+            result = label_issue.send("POST", "https://example.test/api", {}, {"a": 1})
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(opener.open.call_count, 2)
+        for call in opener.open.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], label_issue.REQUEST_TIMEOUT_SECONDS)
+        sleep.assert_called_once_with(label_issue.RETRY_DELAY_SECONDS)
+
+    def test_retries_once_on_transient_http_error(self):
+        for code in (429, 503):
+            with self.subTest(code):
+                err = urllib.error.HTTPError("https://example.test/api", code, "transient", {}, io.BytesIO(b"busy"))
+                opener = mock.Mock()
+                opener.open.side_effect = [err, self.fake_response({"ok": True})]
+                with (
+                    mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
+                    mock.patch.object(label_issue.time, "sleep") as sleep,
+                ):
+                    self.assertEqual(label_issue.send("POST", "https://example.test/api", {}), {"ok": True})
+                self.assertEqual(opener.open.call_count, 2)
+                sleep.assert_called_once_with(label_issue.RETRY_DELAY_SECONDS)
+
+    def test_does_not_retry_non_retryable_http_error(self):
+        for code in (400, 403, 404):
+            with self.subTest(code):
+                err = urllib.error.HTTPError("https://example.test/api", code, "client error", {}, io.BytesIO(b"bad"))
+                self.addCleanup(err.close)
+                opener = mock.Mock()
+                opener.open.side_effect = err
+                with (
+                    mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
+                    mock.patch.object(label_issue.time, "sleep") as sleep,
+                    self.assertRaises(urllib.error.HTTPError),
+                ):
+                    label_issue.send("POST", "https://example.test/api", {})
+                self.assertEqual(opener.open.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_raises_after_exhausting_retry(self):
+        opener = mock.Mock()
+        opener.open.side_effect = [TimeoutError("first"), TimeoutError("second")]
+        with (
+            mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
+            mock.patch.object(label_issue.time, "sleep") as sleep,
+            self.assertRaises(TimeoutError),
+        ):
+            label_issue.send("POST", "https://example.test/api", {})
+        self.assertEqual(opener.open.call_count, 2)
+        sleep.assert_called_once_with(label_issue.RETRY_DELAY_SECONDS)
 
 
 if __name__ == "__main__":
