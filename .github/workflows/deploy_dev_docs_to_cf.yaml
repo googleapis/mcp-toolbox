@@ -50,7 +50,7 @@ jobs:
       - name: Setup Hugo
         uses: peaceiris/actions-hugo@d1c81a15d4e6dca7086a17b9c2565cb70fd576bf # v3.3.0
         with:
-          hugo-version: "0.170.0"
+          hugo-version: "0.169.0"
           extended: true
 
       - name: Setup Node
@@ -86,7 +86,7 @@ jobs:
         with:
           ref: cloudflare-pages
           path: cf-pages-temp
-          persist-credentials: false
+          persist-credentials: true
 
       - name: Push to Cloudflare Branch
         env:
