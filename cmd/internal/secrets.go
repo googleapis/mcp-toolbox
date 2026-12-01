@@ -129,7 +129,7 @@ func ParseInlineSecretRef(rawInner string) (SecretRef, error) {
 	}
 
 	if m := regionalSecretResourceURIRegex.FindStringSubmatch(uri); m != nil {
-		if m[2] == "global" {
+		if strings.EqualFold(m[2], "global") {
 			return SecretRef{}, fmt.Errorf(
 				"invalid secret reference %q in __REF__(...): global secrets must omit '/locations/global' and use \"//secretmanager.googleapis.com/projects/<project>/secrets/<secret>/versions/<version>\"",
 				uri,
