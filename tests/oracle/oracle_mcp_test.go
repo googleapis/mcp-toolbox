@@ -37,12 +37,16 @@ func getOracleWants() (string, string, string, string) {
 	return select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want
 }
 
-// setupOracleMCPServer sets up the test tables and starts a Toolbox server
-// serving the Oracle tools over the MCP endpoint. Every teardown step is
-// registered with t.Cleanup, so nothing leaks if setup fails partway through.
-// Cleanups run LIFO, so the server stops before the tables it queries are
-// dropped, and the connection is closed last.
+// setupOracleMCPServer starts an Oracle testcontainer (unless ORACLE_HOST is set),
+// seeds the test tables, and starts a Toolbox server serving the Oracle tools
+// over the MCP endpoint. Every teardown step is registered with t.Cleanup so
+// nothing leaks if setup fails partway through; cleanups run LIFO so the server
+// stops before the tables are dropped, the connection closes next, and the
+// container terminates last.
 func setupOracleMCPServer(t *testing.T, ctx context.Context) string {
+	t.Helper()
+
+	useOracle(ctx, t)
 	sourceConfig := getOracleVars(t)
 
 	db, err := initOracleConnection(ctx, OracleUser, OraclePass, OracleConnStr)
@@ -50,8 +54,6 @@ func setupOracleMCPServer(t *testing.T, ctx context.Context) string {
 		t.Fatalf("unable to create Oracle connection pool: %s", err)
 	}
 	t.Cleanup(func() { db.Close() })
-
-	dropAllUserTables(t, ctx, db)
 
 	// create table name with UUID
 	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -106,13 +108,9 @@ func setupOracleMCPServer(t *testing.T, ctx context.Context) string {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	// Registered last so it runs first. StartCmd's cleanup only removes the
-	// temporary config file, so Close is what stops the server and closes its
-	// pipes, before the tables it queries are dropped.
-	t.Cleanup(func() {
-		cmd.Close()
-		cleanup()
-	})
+	// Registered last so it runs first, stopping the server before the tables
+	// it queries are dropped.
+	t.Cleanup(cleanup)
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelWait()
@@ -126,7 +124,7 @@ func setupOracleMCPServer(t *testing.T, ctx context.Context) string {
 }
 
 func TestOracleMCPListTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
 	t.Cleanup(cancel)
 
 	setupOracleMCPServer(t, ctx)
@@ -167,7 +165,7 @@ func TestOracleMCPListTools(t *testing.T) {
 }
 
 func TestOracleMCPCallTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
 	t.Cleanup(cancel)
 
 	tableNameTemplateParam := setupOracleMCPServer(t, ctx)
