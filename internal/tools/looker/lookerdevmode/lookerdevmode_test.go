@@ -116,6 +116,7 @@ func TestAnnotations(t *testing.T) {
 		t.Fatalf("unexpected error: %s", err)
 	}
 
+	boolFalse := false
 	cfg := lkr.Config{
 		ConfigBase: tools.ConfigBase{Name: "example_tool", Description: "some description"},
 		Type:       "looker-dev-mode",
@@ -126,17 +127,12 @@ func TestAnnotations(t *testing.T) {
 		t.Fatalf("failed to initialize tool: %s", err)
 	}
 
-	annotations := tl.GetAnnotations(nil)
-	if annotations == nil {
-		t.Fatal("expected non-nil annotations")
+	want := &tools.ToolAnnotations{
+		ReadOnlyHint:    &boolFalse,
+		DestructiveHint: &boolFalse,
+		OpenWorldHint:   &boolFalse,
 	}
-	if annotations.ReadOnlyHint == nil || *annotations.ReadOnlyHint != false {
-		t.Errorf("expected readOnlyHint=false, got %v", annotations.ReadOnlyHint)
-	}
-	if annotations.DestructiveHint == nil || *annotations.DestructiveHint != false {
-		t.Errorf("expected destructiveHint=false, got %v", annotations.DestructiveHint)
-	}
-	if annotations.OpenWorldHint == nil || *annotations.OpenWorldHint != false {
-		t.Errorf("expected openWorldHint=false, got %v", annotations.OpenWorldHint)
+	if diff := cmp.Diff(want, tl.GetAnnotations(nil)); diff != "" {
+		t.Fatalf("unexpected annotations (-want +got):\n%s", diff)
 	}
 }
