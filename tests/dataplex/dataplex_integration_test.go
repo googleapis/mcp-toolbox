@@ -302,7 +302,8 @@ func cleanupOldDataScans(t *testing.T, ctx context.Context, client *dataplex.Dat
 			t.Logf("Warning: Failed to list data scans during cleanup: %v", err)
 			return
 		}
-		if scan.CreateTime != nil && strings.HasPrefix(path.Base(scan.GetName()), "param-data-scan-") {
+		scanID := path.Base(scan.GetName())
+		if scan.CreateTime != nil && (strings.HasPrefix(scanID, "param-data-scan-") || strings.HasPrefix(scanID, "nq-")) {
 			createTime := scan.CreateTime.AsTime()
 			if createTime.Before(olderThanTime) {
 				dataScansToDelete = append(dataScansToDelete, scan.GetName())
@@ -315,7 +316,7 @@ func cleanupOldDataScans(t *testing.T, ctx context.Context, client *dataplex.Dat
 	}
 
 	for _, scanName := range dataScansToDelete {
-		deleteReq := &dataplexpb.DeleteDataScanRequest{Name: scanName}
+		deleteReq := &dataplexpb.DeleteDataScanRequest{Name: scanName, Force: true}
 		op, err := client.DeleteDataScan(ctx, deleteReq)
 		if err != nil {
 			t.Logf("Warning: Failed to delete data scan %s: %v", scanName, err)
@@ -2785,6 +2786,26 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 
 			var scanID string
 			var opDone bool
+			defer func() {
+				if scanID == "" {
+					return
+				}
+				cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 2*time.Minute)
+				defer cleanupCancel()
+				parent := fmt.Sprintf("projects/%s/locations/us-central1", DataplexProject)
+				deleteReq := &dataplexpb.DeleteDataScanRequest{
+					Name: fmt.Sprintf("%s/dataScans/%s", parent, scanID),
+				}
+				op, err := client.DeleteDataScan(cleanupCtx, deleteReq)
+				if err != nil {
+					t.Logf("cleanup: failed to delete scan template %s: %v", scanID, err)
+					return
+				}
+				if err := op.Wait(cleanupCtx); err != nil {
+					t.Logf("cleanup: wait for delete scan template %s failed: %v", scanID, err)
+				}
+				t.Logf("cleanup: successfully deleted scan template %s", scanID)
+			}()
 			for i := 0; i < 90; i++ {
 				opResp, err := http.Post(getOpURL, "application/json", bytes.NewBuffer(opReqBytes))
 				if err != nil {
@@ -2811,6 +2832,13 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 					t.Fatalf("failed to unmarshal inner operation details: %v", err)
 				}
 
+				if scanID == "" {
+					if metadata, ok := innerOp["metadata"].(map[string]any); ok {
+						if target, ok := metadata["target"].(string); ok && strings.Contains(target, "/dataScans/") {
+							scanID = path.Base(target)
+						}
+					}
+				}
 				if done, _ := innerOp["done"].(bool); done {
 					opDone = true
 					responseMap, ok := innerOp["response"].(map[string]any)
@@ -2834,23 +2862,6 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 			if scanID == "" {
 				t.Fatalf("scanID was empty after operation completed")
 			}
-
-			// Ensure DataScan is cleaned up from Dataplex
-			defer func() {
-				parent := fmt.Sprintf("projects/%s/locations/us-central1", DataplexProject)
-				deleteReq := &dataplexpb.DeleteDataScanRequest{
-					Name: fmt.Sprintf("%s/dataScans/%s", parent, scanID),
-				}
-				op, err := client.DeleteDataScan(ctx, deleteReq)
-				if err != nil {
-					t.Logf("cleanup: failed to delete scan template %s: %v", scanID, err)
-					return
-				}
-				if err := op.Wait(ctx); err != nil {
-					t.Logf("cleanup: wait for delete scan template %s failed: %v", scanID, err)
-				}
-				t.Logf("cleanup: successfully deleted scan template %s", scanID)
-			}()
 
 			// Step 3: Get Run Status
 			runReqBody := map[string]any{"scanId": scanID, "location": "us-central1"}
