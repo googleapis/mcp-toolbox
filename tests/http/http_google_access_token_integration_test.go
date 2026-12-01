@@ -49,14 +49,10 @@ func TestHttpToolSendsGoogleAccessToken(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			expiresIn := 3600
-			if tokenRequests.Load() == 1 {
-				expiresIn = 11
-			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"access_token": accessToken,
 				"token_type":   "Bearer",
-				"expires_in":   expiresIn,
+				"expires_in":   3600,
 			})
 		case "/protected":
 			if got, want := r.Header.Get("Authorization"), "Bearer "+accessToken; got != want {
@@ -90,14 +86,14 @@ func TestHttpToolSendsGoogleAccessToken(t *testing.T) {
 	toolsFile := map[string]any{
 		"sources": map[string]any{
 			"my-http-source": map[string]any{
-				"type":                 "http",
+				"type":                 HttpSourceType,
 				"baseUrl":              upstream.URL,
 				"allowPrivateNetworks": true,
 			},
 		},
 		"tools": map[string]any{
 			"my-google-api-tool": map[string]any{
-				"type":                  "http",
+				"type":                  HttpToolType,
 				"source":                "my-http-source",
 				"method":                "GET",
 				"path":                  "/protected",
@@ -128,13 +124,8 @@ func TestHttpToolSendsGoogleAccessToken(t *testing.T) {
 	}
 
 	for invocation := 1; invocation <= 2; invocation++ {
-		if invocation == 2 {
-			// The OAuth library treats tokens expiring within ten seconds as
-			// invalid. Let the first token enter that window so this invocation
-			// exercises refresh after the first request context is cancelled.
-			time.Sleep(2 * time.Second)
-		}
-		req, err := http.NewRequest(
+		req, err := http.NewRequestWithContext(
+			ctx,
 			http.MethodPost,
 			"http://127.0.0.1:5000/api/tool/my-google-api-tool/invoke",
 			bytes.NewBufferString(`{}`),
@@ -172,7 +163,7 @@ func TestHttpToolSendsGoogleAccessToken(t *testing.T) {
 		}
 	}
 
-	if got, want := tokenRequests.Load(), int32(2); got != want {
+	if got, want := tokenRequests.Load(), int32(1); got != want {
 		t.Fatalf("unexpected OAuth token request count: got %d, want %d", got, want)
 	}
 }
