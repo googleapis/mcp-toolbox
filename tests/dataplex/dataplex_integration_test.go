@@ -619,14 +619,14 @@ func TestDataplexToolEndpoints(t *testing.T) {
 		teardownDataProduct4,
 		// Sequence asset deletion before its parent data product to avoid API precondition failure
 		func(t *testing.T) {
-			runTeardown(t, teardownTable1)
 			runTeardown(t, teardownDataAsset1)
 			runTeardown(t, teardownDataProduct1)
 			runTeardown(t, teardownAspectType)
-			runTeardown(t, teardownTable2)
 			teardownDataAsset(t, dataplexDataProductClient, dataProductId2, dataAssetId2)
 			teardownDataAsset(t, dataplexDataProductClient, dataProductId2, dataAssetId3)
 			runTeardown(t, teardownDataProduct2)
+			runTeardown(t, teardownTable1)
+			runTeardown(t, teardownTable2)
 		},
 		func(t *testing.T) { runTeardown(t, teardownBucket) },
 	}
@@ -728,6 +728,13 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 	return func(t *testing.T) {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
 		defer cleanupCancel()
+
+		if createdDataset {
+			if err := dataset.DeleteWithContents(cleanupCtx); err != nil {
+				t.Errorf("Failed to delete dataset %s: %v", datasetName, err)
+			}
+			return
+		}
 
 		// tear down table
 		dropSQL := fmt.Sprintf("drop table %s.%s", datasetName, tableName)
