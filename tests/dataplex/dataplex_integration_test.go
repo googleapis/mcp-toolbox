@@ -482,15 +482,22 @@ func setupDataplexSearchDataQualityScan(t *testing.T, ctx context.Context, clien
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
 		defer cleanupCancel()
 		deleteDataScanReq := &dataplexpb.DeleteDataScanRequest{
-			Name: fmt.Sprintf("%s/dataScans/%s", parent, dataScanId),
+			Name:  fmt.Sprintf("%s/dataScans/%s", parent, dataScanId),
+			Force: true,
 		}
 		op, err := client.DeleteDataScan(cleanupCtx, deleteDataScanReq)
 		if err != nil {
-			t.Errorf("Failed to delete data scan %s: %v", dataScanId, err)
+			if grpcstatus.Code(err) != grpccodes.NotFound {
+				t.Errorf("Failed to delete data scan %s: %v", dataScanId, err)
+			}
 			return
 		}
 		if err := op.Wait(cleanupCtx); err != nil {
-			t.Logf("Warning: Failed to wait for delete data scan %s: %v", dataScanId, err)
+			if op.Done() {
+				t.Errorf("Failed to delete data scan %s: %v", dataScanId, err)
+			} else {
+				t.Logf("Warning: Failed to wait for delete data scan %s: %v", dataScanId, err)
+			}
 		}
 	}
 
@@ -774,7 +781,11 @@ func teardownDataProduct(t *testing.T, client *dataplex.DataProductClient, dataP
 			t.Logf("Data Product %s was not found during wait, skipping deletion", dataProductId)
 			return
 		}
-		t.Logf("Warning: Failed to wait for DeleteDataProduct for %s: %v", dataProductId, err)
+		if op.Done() {
+			t.Errorf("Failed to delete data product %s: %v", dataProductId, err)
+		} else {
+			t.Logf("Warning: Failed to wait for DeleteDataProduct for %s: %v", dataProductId, err)
+		}
 	}
 }
 
@@ -843,7 +854,11 @@ func teardownDataAsset(t *testing.T, client *dataplex.DataProductClient, dataPro
 			t.Logf("Data Asset %s was not found during wait, skipping deletion", dataAssetId)
 			return
 		}
-		t.Logf("Warning: Failed to wait for DeleteDataAsset for %s: %v", dataAssetId, err)
+		if op.Done() {
+			t.Errorf("Failed to delete data asset %s: %v", dataAssetId, err)
+		} else {
+			t.Logf("Warning: Failed to wait for DeleteDataAsset for %s: %v", dataAssetId, err)
+		}
 	}
 }
 
@@ -895,8 +910,10 @@ func setupGcsBucket(t *testing.T, ctx context.Context, project string, bucketNam
 	}
 
 	return func(t *testing.T) {
-		if err := bucket.Delete(context.WithoutCancel(ctx)); err != nil {
-			t.Logf("cleanup: failed to delete bucket %s: %v", bucketName, err)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 1*time.Minute)
+		defer cleanupCancel()
+		if err := bucket.Delete(cleanupCtx); err != nil {
+			t.Errorf("Failed to delete bucket %s: %v", bucketName, err)
 		}
 	}
 }
@@ -927,8 +944,19 @@ func setupDataplexThirdPartyAspectType(t *testing.T, ctx context.Context, client
 		deleteAspectTypeReq := &dataplexpb.DeleteAspectTypeRequest{
 			Name: fmt.Sprintf("%s/aspectTypes/%s", parent, aspectTypeId),
 		}
-		if _, err := client.DeleteAspectType(cleanupCtx, deleteAspectTypeReq); err != nil {
-			t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
+		op, err := client.DeleteAspectType(cleanupCtx, deleteAspectTypeReq)
+		if err != nil {
+			if grpcstatus.Code(err) != grpccodes.NotFound {
+				t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
+			}
+			return
+		}
+		if err := waitSlowlyForDeletion(cleanupCtx, op); err != nil {
+			if op.Done() {
+				t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
+			} else {
+				t.Logf("Warning: Failed to wait for delete aspect type %s: %v", aspectTypeId, err)
+			}
 		}
 	}
 
@@ -2923,15 +2951,23 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 				defer cleanupCancel()
 				parent := fmt.Sprintf("projects/%s/locations/us-central1", DataplexProject)
 				deleteReq := &dataplexpb.DeleteDataScanRequest{
-					Name: fmt.Sprintf("%s/dataScans/%s", parent, scanID),
+					Name:  fmt.Sprintf("%s/dataScans/%s", parent, scanID),
+					Force: true,
 				}
 				op, err := client.DeleteDataScan(cleanupCtx, deleteReq)
 				if err != nil {
-					t.Logf("cleanup: failed to delete scan template %s: %v", scanID, err)
+					if grpcstatus.Code(err) != grpccodes.NotFound {
+						t.Errorf("Failed to delete scan template %s: %v", scanID, err)
+					}
 					return
 				}
 				if err := op.Wait(cleanupCtx); err != nil {
-					t.Logf("cleanup: wait for delete scan template %s failed: %v", scanID, err)
+					if op.Done() {
+						t.Errorf("Failed to delete scan template %s: %v", scanID, err)
+					} else {
+						t.Logf("Warning: Failed to wait for delete scan template %s: %v", scanID, err)
+					}
+					return
 				}
 				t.Logf("cleanup: successfully deleted scan template %s", scanID)
 			}()
