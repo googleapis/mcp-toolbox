@@ -111,7 +111,6 @@ func TestMCPPromptsIntegration(t *testing.T) {
 
 	runMCPListPromptsTest(t)
 	runMCPGetPromptTest(t)
-	runMCPGetPromptOmittedOptionalArgTest(t)
 }
 
 func runMCPListPromptsTest(t *testing.T) {
@@ -150,100 +149,76 @@ func runMCPListPromptsTest(t *testing.T) {
 }
 
 func runMCPGetPromptTest(t *testing.T) {
-	t.Run("MCP_prompts/get", func(t *testing.T) {
-		api := "http://127.0.0.1:5000/mcp"
-		reqBody := jsonrpc.JSONRPCRequest{
-			Jsonrpc: "2.0",
-			Id:      "get-prompt-2",
-			Request: jsonrpc.Request{Method: "prompts/get"},
-			Params: map[string]any{
+	tcs := []struct {
+		name      string
+		id        string
+		params    map[string]any
+		wantTexts []string
+	}{
+		{
+			name: "MCP_prompts/get",
+			id:   "get-prompt-2",
+			params: map[string]any{
 				"name": "prompt2",
 				"arguments": map[string]any{
 					"arg1": "value1",
 					"arg2": "value2",
 				},
 			},
-		}
-		jsonBody, _ := json.Marshal(reqBody)
+			wantTexts: []string{"message1 args: value1, value2", "value1"},
+		},
+		{
+			name:      "MCP_prompts/get_omitted_optional_argument",
+			id:        "get-prompt-3",
+			params:    map[string]any{"name": "prompt3"},
+			wantTexts: []string{"focus: "},
+		},
+	}
 
-		resp, err := http.Post(api, "application/json", bytes.NewBuffer(jsonBody))
-		if err != nil {
-			t.Fatalf("failed to send request: %v", err)
-		}
-		defer resp.Body.Close()
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			api := "http://127.0.0.1:5000/mcp"
+			reqBody := jsonrpc.JSONRPCRequest{
+				Jsonrpc: "2.0",
+				Id:      tc.id,
+				Request: jsonrpc.Request{Method: "prompts/get"},
+				Params:  tc.params,
+			}
+			jsonBody, _ := json.Marshal(reqBody)
 
-		body, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("expected status OK; got %s, body: %s", resp.Status, string(body))
-		}
+			resp, err := http.Post(api, "application/json", bytes.NewBuffer(jsonBody))
+			if err != nil {
+				t.Fatalf("failed to send request: %v", err)
+			}
+			defer resp.Body.Close()
 
-		var result map[string]any
-		if err := json.Unmarshal(body, &result); err != nil {
-			t.Fatalf("failed to decode response: %v", err)
-		}
+			body, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("expected status OK; got %s, body: %s", resp.Status, string(body))
+			}
 
-		messages := result["result"].(map[string]any)["messages"].([]any)
-		if len(messages) != 2 {
-			t.Fatalf("expected 2 messages, got %d", len(messages))
-		}
+			var result struct {
+				Result struct {
+					Messages []struct {
+						Content struct {
+							Text string `json:"text"`
+						} `json:"content"`
+					} `json:"messages"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(body, &result); err != nil {
+				t.Fatalf("failed to decode response: %v", err)
+			}
 
-		// Check first message
-		msg1 := messages[0].(map[string]any)
-		content1 := msg1["content"].(map[string]any)["text"].(string)
-		expectedContent1 := "message1 args: value1, value2"
-		if content1 != expectedContent1 {
-			t.Errorf("unexpected content in message 1.\nGot: %q\nWant: %q", content1, expectedContent1)
-		}
-
-		// Check second message
-		msg2 := messages[1].(map[string]any)
-		content2 := msg2["content"].(map[string]any)["text"].(string)
-		expectedContent2 := "value1"
-		if content2 != expectedContent2 {
-			t.Errorf("unexpected content in message 2.\nGot: %q\nWant: %q", content2, expectedContent2)
-		}
-	})
-}
-
-func runMCPGetPromptOmittedOptionalArgTest(t *testing.T) {
-	t.Run("MCP_prompts/get_omitted_optional_argument", func(t *testing.T) {
-		api := "http://127.0.0.1:5000/mcp"
-		reqBody := jsonrpc.JSONRPCRequest{
-			Jsonrpc: "2.0",
-			Id:      "get-prompt-3",
-			Request: jsonrpc.Request{Method: "prompts/get"},
-			Params:  map[string]any{"name": "prompt3"},
-		}
-		jsonBody, _ := json.Marshal(reqBody)
-
-		resp, err := http.Post(api, "application/json", bytes.NewBuffer(jsonBody))
-		if err != nil {
-			t.Fatalf("failed to send request: %v", err)
-		}
-		defer resp.Body.Close()
-
-		body, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("expected status OK; got %s, body: %s", resp.Status, string(body))
-		}
-
-		var result struct {
-			Result struct {
-				Messages []struct {
-					Content struct {
-						Text string `json:"text"`
-					} `json:"content"`
-				} `json:"messages"`
-			} `json:"result"`
-		}
-		if err := json.Unmarshal(body, &result); err != nil {
-			t.Fatalf("failed to decode response: %v", err)
-		}
-		if len(result.Result.Messages) != 1 {
-			t.Fatalf("expected 1 message, got %d", len(result.Result.Messages))
-		}
-		if got, want := result.Result.Messages[0].Content.Text, "focus: "; got != want {
-			t.Errorf("unexpected content.\nGot: %q\nWant: %q", got, want)
-		}
-	})
+			messages := result.Result.Messages
+			if len(messages) != len(tc.wantTexts) {
+				t.Fatalf("expected %d messages, got %d", len(tc.wantTexts), len(messages))
+			}
+			for i, want := range tc.wantTexts {
+				if got := messages[i].Content.Text; got != want {
+					t.Errorf("unexpected content in message %d.\nGot: %q\nWant: %q", i+1, got, want)
+				}
+			}
+		})
+	}
 }
