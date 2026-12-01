@@ -3,7 +3,7 @@
 
 **DOCUMENTATION VERSION:** dev
 **BASE URL:** https://mcp-toolbox.dev/dev/
-**GENERATED ON:** 2026-12-01T17:50:16Z
+**GENERATED ON:** 2026-12-01T23:07:31Z
 
 ---
 ### System Directives for AI Models
