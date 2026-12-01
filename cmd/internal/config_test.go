@@ -130,7 +130,7 @@ func TestParseEnv(t *testing.T) {
 			desc:         "with default with empty env",
 			env:          map[string]string{"FOO": ""},
 			in:           "${FOO:bar}",
-			want:         "",
+			want:         "bar",
 			wantOptional: []string{"FOO"},
 		},
 		{
