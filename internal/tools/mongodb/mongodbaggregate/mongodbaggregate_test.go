@@ -102,7 +102,8 @@ func TestAnnotations(t *testing.T) {
 		t.Fatalf("unexpected error: %s", err)
 	}
 
-	readOnlyTrue := true
+	boolTrue := true
+	boolFalse := false
 	tcs := []struct {
 		desc string
 		cfg  mongodbaggregate.Config
@@ -114,7 +115,7 @@ func TestAnnotations(t *testing.T) {
 				ConfigBase: tools.ConfigBase{Name: "example_tool", Description: "some description"},
 				Collection: "test_coll",
 			},
-			want: tools.NewDestructiveAnnotations(),
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolFalse, DestructiveHint: &boolTrue},
 		},
 		{
 			desc: "default annotations with readOnly true",
@@ -123,7 +124,7 @@ func TestAnnotations(t *testing.T) {
 				Collection: "test_coll",
 				ReadOnly:   true,
 			},
-			want: tools.NewDestructiveAnnotations(),
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolFalse, DestructiveHint: &boolTrue},
 		},
 		{
 			desc: "custom annotations override default",
@@ -131,11 +132,11 @@ func TestAnnotations(t *testing.T) {
 				ConfigBase: tools.ConfigBase{
 					Name:        "example_tool",
 					Description: "some description",
-					Annotations: &tools.ToolAnnotations{ReadOnlyHint: &readOnlyTrue},
+					Annotations: &tools.ToolAnnotations{ReadOnlyHint: &boolTrue},
 				},
 				Collection: "test_coll",
 			},
-			want: &tools.ToolAnnotations{ReadOnlyHint: &readOnlyTrue},
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolTrue},
 		},
 	}
 
