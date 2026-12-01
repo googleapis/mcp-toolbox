@@ -67,7 +67,13 @@ func initValkeyClient(ctx context.Context, addr []string) (valkey.Client, error)
 	return client, nil
 }
 
-func setupValkeyTest(t *testing.T) {
+func TestValkeyToolEndpoints(t *testing.T) {
+	setupValkeyTest(t, "--enable-api")
+	tests.RunToolGetTest(t)
+	runValkeyCallTests(t)
+}
+
+func setupValkeyTest(t *testing.T, args ...string) {
 	t.Helper()
 
 	sourceConfig := getValkeyVars(t)
@@ -88,20 +94,11 @@ func setupValkeyTest(t *testing.T) {
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetRedisValkeyToolsConfig(sourceConfig, ValkeyToolType)
 
-	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	t.Cleanup(func() {
-		cmd.Stop()
-		waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := cmd.Wait(waitCtx); err != nil {
-			t.Errorf("toolbox shutdown: %v", err)
-		}
-		cmd.Close()
-		cleanup()
-	})
+	t.Cleanup(cleanup)
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
