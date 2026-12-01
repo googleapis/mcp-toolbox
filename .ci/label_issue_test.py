@@ -230,19 +230,21 @@ class SendTest(unittest.TestCase):
         response.__enter__.return_value = body
         return response
 
-    def test_retries_once_on_timeout_and_succeeds(self):
-        opener = mock.Mock()
-        opener.open.side_effect = [TimeoutError("The read operation timed out"), self.fake_response({"ok": True})]
-        with (
-            mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
-            mock.patch.object(label_issue.time, "sleep") as sleep,
-        ):
-            result = label_issue.send("POST", "https://example.test/api", {}, {"a": 1})
-        self.assertEqual(result, {"ok": True})
-        self.assertEqual(opener.open.call_count, 2)
-        for call in opener.open.call_args_list:
-            self.assertEqual(call.kwargs["timeout"], label_issue.REQUEST_TIMEOUT_SECONDS)
-        sleep.assert_called_once_with(label_issue.RETRY_DELAY_SECONDS)
+    def test_retries_once_on_transient_transport_error(self):
+        for err in (TimeoutError("The read operation timed out"), ConnectionResetError("reset by peer")):
+            with self.subTest(type(err).__name__):
+                opener = mock.Mock()
+                opener.open.side_effect = [err, self.fake_response({"ok": True})]
+                with (
+                    mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
+                    mock.patch.object(label_issue.time, "sleep") as sleep,
+                ):
+                    result = label_issue.send("POST", "https://example.test/api", {}, {"a": 1})
+                self.assertEqual(result, {"ok": True})
+                self.assertEqual(opener.open.call_count, 2)
+                for call in opener.open.call_args_list:
+                    self.assertEqual(call.kwargs["timeout"], label_issue.REQUEST_TIMEOUT_SECONDS)
+                sleep.assert_called_once_with(label_issue.RETRY_DELAY_SECONDS)
 
     def test_retries_once_on_transient_http_error(self):
         for code in (429, 503):

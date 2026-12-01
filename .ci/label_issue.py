@@ -83,11 +83,14 @@ class NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
+RETRYABLE_ERRORS = (TimeoutError, socket.timeout, urllib.error.URLError, ConnectionError)
+
+
 def is_retryable(error):
     """Returns True for transient transport or HTTP errors worth retrying once."""
     if isinstance(error, urllib.error.HTTPError):
         return error.code == 429 or error.code >= 500
-    return isinstance(error, (TimeoutError, socket.timeout, urllib.error.URLError))
+    return isinstance(error, RETRYABLE_ERRORS)
 
 
 def send(method, url, headers, body=None, retries=1):
@@ -100,7 +103,7 @@ def send(method, url, headers, body=None, retries=1):
         try:
             with opener.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
                 return json.load(response)
-        except (TimeoutError, socket.timeout, urllib.error.URLError) as error:
+        except RETRYABLE_ERRORS as error:
             if attempt >= retries or not is_retryable(error):
                 raise
             if isinstance(error, urllib.error.HTTPError):
