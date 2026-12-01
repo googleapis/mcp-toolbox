@@ -106,7 +106,8 @@ func TestAnnotations(t *testing.T) {
 		t.Fatalf("unexpected error: %s", err)
 	}
 
-	readOnlyTrue := true
+	boolTrue := true
+	boolFalse := false
 	tcs := []struct {
 		desc string
 		cfg  dgraph.Config
@@ -120,7 +121,7 @@ func TestAnnotations(t *testing.T) {
 				Source:     "my-dgraph-instance",
 				Statement:  "mutation { set { _:a <name> \"a\" . } }",
 			},
-			want: tools.NewDestructiveAnnotations(),
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolFalse, DestructiveHint: &boolTrue},
 		},
 		{
 			desc: "default annotations for query",
@@ -131,7 +132,7 @@ func TestAnnotations(t *testing.T) {
 				IsQuery:    true,
 				Statement:  "query { q(func: has(name)) { name } }",
 			},
-			want: tools.NewDestructiveAnnotations(),
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolTrue},
 		},
 		{
 			desc: "custom annotations override default",
@@ -139,14 +140,14 @@ func TestAnnotations(t *testing.T) {
 				ConfigBase: tools.ConfigBase{
 					Name:        "example_tool",
 					Description: "some tool description",
-					Annotations: &tools.ToolAnnotations{ReadOnlyHint: &readOnlyTrue},
+					Annotations: &tools.ToolAnnotations{ReadOnlyHint: &boolFalse},
 				},
 				Type:      "dgraph-dql",
 				Source:    "my-dgraph-instance",
 				IsQuery:   true,
 				Statement: "query { q(func: has(name)) { name } }",
 			},
-			want: &tools.ToolAnnotations{ReadOnlyHint: &readOnlyTrue},
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolFalse},
 		},
 	}
 
