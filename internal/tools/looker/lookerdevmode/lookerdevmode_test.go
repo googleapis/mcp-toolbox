@@ -108,5 +108,35 @@ func TestFailParseFromYamlLookerDevMode(t *testing.T) {
 			}
 		})
 	}
+}
 
+func TestAnnotations(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	cfg := lkr.Config{
+		ConfigBase: tools.ConfigBase{Name: "example_tool", Description: "some description"},
+		Type:       "looker-dev-mode",
+		Source:     "my-instance",
+	}
+	tl, err := cfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("failed to initialize tool: %s", err)
+	}
+
+	annotations := tl.GetAnnotations(nil)
+	if annotations == nil {
+		t.Fatal("expected non-nil annotations")
+	}
+	if annotations.ReadOnlyHint == nil || *annotations.ReadOnlyHint != false {
+		t.Errorf("expected readOnlyHint=false, got %v", annotations.ReadOnlyHint)
+	}
+	if annotations.DestructiveHint == nil || *annotations.DestructiveHint != false {
+		t.Errorf("expected destructiveHint=false, got %v", annotations.DestructiveHint)
+	}
+	if annotations.OpenWorldHint == nil || *annotations.OpenWorldHint != false {
+		t.Errorf("expected openWorldHint=false, got %v", annotations.OpenWorldHint)
+	}
 }
