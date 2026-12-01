@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -66,6 +67,47 @@ func TestNormalizeValue(t *testing.T) {
 	result = NormalizeValue(uuidAnyArray, 2951)
 	if arr, ok := result.([]any); !ok || len(arr) != 2 || arr[0] != expectedUUIDStr || arr[1] != "not-a-uuid" {
 		t.Errorf("Expected []any with normalized UUID, got %v", result)
+	}
+}
+
+func TestNormalizeValueMacaddrAndXML(t *testing.T) {
+	mac := net.HardwareAddr{0x08, 0x00, 0x2b, 0x01, 0x02, 0x03}
+	mac8 := net.HardwareAddr{0x08, 0x00, 0x2b, 0x01, 0x02, 0x03, 0x04, 0x05}
+
+	// macaddr OID (829) with net.HardwareAddr
+	result := NormalizeValue(mac, 829)
+	if str, ok := result.(string); !ok || str != "08:00:2b:01:02:03" {
+		t.Errorf("Expected macaddr string %q, got %v", "08:00:2b:01:02:03", result)
+	}
+
+	// macaddr8 OID (774) with net.HardwareAddr
+	result = NormalizeValue(mac8, 774)
+	if str, ok := result.(string); !ok || str != "08:00:2b:01:02:03:04:05" {
+		t.Errorf("Expected macaddr8 string %q, got %v", "08:00:2b:01:02:03:04:05", result)
+	}
+
+	// macaddr array OID (1040) with []any
+	result = NormalizeValue([]any{mac, nil}, 1040)
+	if arr, ok := result.([]any); !ok || len(arr) != 2 || arr[0] != "08:00:2b:01:02:03" || arr[1] != nil {
+		t.Errorf("Expected []any with normalized macaddr, got %v", result)
+	}
+
+	// xml OID (142) with []byte
+	result = NormalizeValue([]byte("<a>1</a>"), 142)
+	if str, ok := result.(string); !ok || str != "<a>1</a>" {
+		t.Errorf("Expected xml string %q, got %v", "<a>1</a>", result)
+	}
+
+	// xml array OID (143) with []any
+	result = NormalizeValue([]any{[]byte("<a/>"), nil}, 143)
+	if arr, ok := result.([]any); !ok || len(arr) != 2 || arr[0] != "<a/>" || arr[1] != nil {
+		t.Errorf("Expected []any with normalized xml, got %v", result)
+	}
+
+	// bytea OID (17) is left as []byte
+	result = NormalizeValue([]byte{1, 2}, 17)
+	if b, ok := result.([]byte); !ok || len(b) != 2 {
+		t.Errorf("Expected original []byte for bytea, got %v", result)
 	}
 }
 
