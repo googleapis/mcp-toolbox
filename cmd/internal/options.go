@@ -47,8 +47,9 @@ type ToolboxOptions struct {
 	Cfg             server.ServerConfig
 	Config          string
 	Configs         []string
-	ConfigFolder    string
-	PrebuiltConfigs []string
+	ConfigFolder          string
+	RecursiveConfigFolder string
+	PrebuiltConfigs       []string
 	VersionNum      string
 }
 
@@ -149,7 +150,7 @@ func (opts *ToolboxOptions) Setup(ctx context.Context) (context.Context, func(co
 func (opts *ToolboxOptions) GetCustomConfigFiles(ctx context.Context) ([]string, bool, error) {
 	// Determine if Custom Files should be loaded
 	// Check for explicit custom flags
-	isCustomConfigured := opts.Config != "" || len(opts.Configs) > 0 || opts.ConfigFolder != ""
+	isCustomConfigured := opts.Config != "" || len(opts.Configs) > 0 || opts.ConfigFolder != "" || opts.RecursiveConfigFolder != ""
 
 	logger, err := util.LoggerFromContext(ctx)
 	if err != nil {
@@ -162,8 +163,12 @@ func (opts *ToolboxOptions) GetCustomConfigFiles(ctx context.Context) ([]string,
 			// Use tools-files
 			logger.InfoContext(ctx, fmt.Sprintf("retrieving %d tool configuration files", len(opts.Configs)))
 			return opts.Configs, isCustomConfigured, nil
+		} else if opts.RecursiveConfigFolder != "" {
+			// Use recursive-config-folder
+			allFiles, err := GetPathsFromRecursiveConfigFolder(ctx, opts.RecursiveConfigFolder)
+			return allFiles, isCustomConfigured, err
 		} else if opts.ConfigFolder != "" {
-			// Use tools-folder
+			// Use config-folder (flat directory only)
 			allFiles, err := GetPathsFromConfigFolder(ctx, opts.ConfigFolder)
 			return allFiles, isCustomConfigured, err
 		} else {

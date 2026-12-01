@@ -441,6 +441,16 @@ func TestConfigFolderFlag(t *testing.T) {
 	}
 }
 
+func TestRecursiveConfigFolderFlag(t *testing.T) {
+	_, opts, _, err := invokeCommand([]string{"--recursive-config-folder", "test-folder"})
+	if err != nil {
+		t.Fatalf("unexpected error invoking command: %s", err)
+	}
+	if opts.RecursiveConfigFolder != "test-folder" {
+		t.Fatalf("got %v, want %v", opts.RecursiveConfigFolder, "test-folder")
+	}
+}
+
 func TestPrebuiltFlag(t *testing.T) {
 	tcs := []struct {
 		desc string
@@ -748,12 +758,17 @@ func TestMutuallyExclusiveFlags(t *testing.T) {
 		{
 			desc:      "--config and --configs",
 			args:      []string{"--config", "my.yaml", "--configs", "a.yaml,b.yaml"},
-			errString: "if any flags in the group [config configs config-folder tools-file tools-files tools-folder] are set none of the others can be; [config configs] were all set",
+			errString: "if any flags in the group [config configs config-folder recursive-config-folder tools-file tools-files tools-folder] are set none of the others can be; [config configs] were all set",
 		},
 		{
 			desc:      "--config-folder and --configs",
 			args:      []string{"--config-folder", "./", "--configs", "a.yaml,b.yaml"},
-			errString: "if any flags in the group [config configs config-folder tools-file tools-files tools-folder] are set none of the others can be; [config-folder configs] were all set",
+			errString: "if any flags in the group [config configs config-folder recursive-config-folder tools-file tools-files tools-folder] are set none of the others can be; [config-folder configs] were all set",
+		},
+		{
+			desc:      "--config-folder and --recursive-config-folder",
+			args:      []string{"--config-folder", "./", "--recursive-config-folder", "./"},
+			errString: "if any flags in the group [config configs config-folder recursive-config-folder tools-file tools-files tools-folder] are set none of the others can be; [config-folder recursive-config-folder] were all set",
 		},
 	}
 
@@ -1281,6 +1296,28 @@ func TestBigtablePrebuiltCLI(t *testing.T) {
 	}
 }
 
+func TestScanWatchedFilesFlatIgnoresSubdirectories(t *testing.T) {
+	folder := t.TempDir()
+	rootFile := filepath.Join(folder, "root.yaml")
+	nestedFile := filepath.Join(folder, "nested", "nested.yaml")
+	if err := os.MkdirAll(filepath.Dir(nestedFile), 0755); err != nil {
+		t.Fatalf("failed to create nested directory: %v", err)
+	}
+	for _, file := range []string{rootFile, nestedFile} {
+		if err := os.WriteFile(file, []byte("config"), 0644); err != nil {
+			t.Fatalf("failed to create config file %q: %v", file, err)
+		}
+	}
+	got, _, err := scanWatchedFiles(true, false, folder, nil, make(map[string]time.Time))
+	if err != nil {
+		t.Fatalf("scanWatchedFiles() returned error: %v", err)
+	}
+	want := map[string]bool{rootFile: true}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("scanWatchedFiles() mismatch (-want +got): %s", diff)
+	}
+}
+
 func TestScanWatchedFilesRecursively(t *testing.T) {
 	folder := t.TempDir()
 	relativeFiles := []string{
@@ -1302,7 +1339,7 @@ func TestScanWatchedFilesRecursively(t *testing.T) {
 	}
 
 	lastSeen := make(map[string]time.Time)
-	got, changed, err := scanWatchedFiles(true, folder, nil, lastSeen)
+	got, changed, err := scanWatchedFiles(true, true, folder, nil, lastSeen)
 	if err != nil {
 		t.Fatalf("scanWatchedFiles() returned error: %v", err)
 	}
@@ -1318,7 +1355,7 @@ func TestScanWatchedFilesRecursively(t *testing.T) {
 		t.Errorf("scanWatchedFiles() mismatch (-want +got): %s", diff)
 	}
 
-	_, changed, err = scanWatchedFiles(true, folder, nil, lastSeen)
+	_, changed, err = scanWatchedFiles(true, true, folder, nil, lastSeen)
 	if err != nil {
 		t.Fatalf("second scanWatchedFiles() returned error: %v", err)
 	}
@@ -1354,7 +1391,8 @@ func TestNestedDirectoryEdit(t *testing.T) {
 	ctx = util.WithInstrumentation(ctx, instrumentation)
 
 	mockServer := &server.Server{}
-	go watchChanges(ctx, map[string]bool{root: true}, map[string]bool{}, mockServer, &internal.ToolboxOptions{})
+	watchOpts := &internal.ToolboxOptions{RecursiveConfigFolder: root}
+	go watchChanges(ctx, map[string]bool{root: true}, map[string]bool{}, mockServer, watchOpts)
 
 	escapedPath := func(filePath string) string {
 		escaped := strings.ReplaceAll(filepath.Clean(filePath), `\`, `\\\\*\\`)

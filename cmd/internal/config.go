@@ -560,9 +560,19 @@ func (p *ConfigParser) LoadAndMergeConfigs(ctx context.Context, filePaths []stri
 	return mergedFile, nil
 }
 
-// GetPathsFromConfigFolder loads all YAML files from a directory and merges them
+// GetPathsFromConfigFolder returns YAML files directly inside a directory.
+// Subdirectories are intentionally ignored to preserve the behavior of --config-folder.
 func GetPathsFromConfigFolder(ctx context.Context, folderPath string) ([]string, error) {
-	// Check if directory exists
+	return getPathsFromConfigFolder(folderPath, false)
+}
+
+// GetPathsFromRecursiveConfigFolder returns YAML files from a directory and all
+// of its subdirectories. It is used by --recursive-config-folder.
+func GetPathsFromRecursiveConfigFolder(ctx context.Context, folderPath string) ([]string, error) {
+	return getPathsFromConfigFolder(folderPath, true)
+}
+
+func getPathsFromConfigFolder(folderPath string, recursive bool) ([]string, error) {
 	info, err := os.Stat(folderPath)
 	if err != nil {
 		return nil, fmt.Errorf("unable to access config folder at %q: %w", folderPath, err)
@@ -571,22 +581,34 @@ func GetPathsFromConfigFolder(ctx context.Context, folderPath string) ([]string,
 		return nil, fmt.Errorf("path %q is not a directory", folderPath)
 	}
 
-	// Walk the directory tree and collect YAML files at every depth.
 	var allFiles []string
-	err = filepath.WalkDir(folderPath, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
+	addFile := func(path string, entry os.DirEntry) {
 		if entry.IsDir() {
-			return nil
+			return
 		}
-
 		ext := strings.ToLower(filepath.Ext(entry.Name()))
 		if ext == ".yaml" || ext == ".yml" {
 			allFiles = append(allFiles, path)
 		}
-		return nil
-	})
+	}
+
+	if recursive {
+		err = filepath.WalkDir(folderPath, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			addFile(path, entry)
+			return nil
+		})
+	} else {
+		var entries []os.DirEntry
+		entries, err = os.ReadDir(folderPath)
+		if err == nil {
+			for _, entry := range entries {
+				addFile(filepath.Join(folderPath, entry.Name()), entry)
+			}
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("error finding YAML files in %q: %w", folderPath, err)
 	}

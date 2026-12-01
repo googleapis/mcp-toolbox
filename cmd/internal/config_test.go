@@ -3221,10 +3221,12 @@ authServices:
 	}
 }
 
-func TestGetPathsFromConfigFolderRecursively(t *testing.T) {
+func createConfigFolderTestFiles(t *testing.T) string {
+	t.Helper()
 	folder := t.TempDir()
 	relativeFiles := []string{
-		"sources.yaml",
+		"root.yaml",
+		"root.YML",
 		"tools-a/tool-a.yml",
 		"tools-a/nested/tool-b.yaml",
 		"tools-b/tool-c.yaml",
@@ -3241,14 +3243,33 @@ func TestGetPathsFromConfigFolderRecursively(t *testing.T) {
 			t.Fatalf("failed to create config file %q: %v", path, err)
 		}
 	}
+	return folder
+}
 
+func TestGetPathsFromConfigFolder(t *testing.T) {
+	folder := createConfigFolderTestFiles(t)
 	got, err := GetPathsFromConfigFolder(context.Background(), folder)
 	if err != nil {
 		t.Fatalf("GetPathsFromConfigFolder() returned error: %v", err)
 	}
-
 	want := []string{
-		filepath.Join(folder, "sources.yaml"),
+		filepath.Join(folder, "root.YML"),
+		filepath.Join(folder, "root.yaml"),
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("GetPathsFromConfigFolder() mismatch (-want +got): %s", diff)
+	}
+}
+
+func TestGetPathsFromRecursiveConfigFolder(t *testing.T) {
+	folder := createConfigFolderTestFiles(t)
+	got, err := GetPathsFromRecursiveConfigFolder(context.Background(), folder)
+	if err != nil {
+		t.Fatalf("GetPathsFromRecursiveConfigFolder() returned error: %v", err)
+	}
+	want := []string{
+		filepath.Join(folder, "root.YML"),
+		filepath.Join(folder, "root.yaml"),
 		filepath.Join(folder, "tools-a/nested/tool-b.yaml"),
 		filepath.Join(folder, "tools-a/tool-a.yml"),
 		filepath.Join(folder, "tools-b/tool-c.yaml"),
@@ -3256,6 +3277,6 @@ func TestGetPathsFromConfigFolderRecursively(t *testing.T) {
 		filepath.Join(folder, "tools-d/tool-e.YML"),
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("GetPathsFromConfigFolder() mismatch (-want +got): %s", diff)
+		t.Errorf("GetPathsFromRecursiveConfigFolder() mismatch (-want +got): %s", diff)
 	}
 }

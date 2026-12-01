@@ -34,7 +34,8 @@ description: >
 |              | `--sql-commenter`          | Prepend SQLCommenter-format comments (traceparent, server, tool.name, db.system.name, client metadata from `_meta["dev.mcp-toolbox/telemetry"]`) to executed SQL.         |             |
 |              | `--config`                 | File path specifying the tool configuration. Cannot be used with --configs or --config-folder.                                                                            |             |
 |              | `--configs`                | Multiple file paths specifying tool configurations. Files will be merged. Cannot be used with --config or --config-folder.                                                |             |
-|              | `--config-folder`          | Directory path containing YAML tool configuration files. All .yaml and .yml files in the directory will be loaded and merged. Cannot be used with --config or --configs.  |             |
+|              | `--config-folder`          | Directory containing YAML configuration files. Only files directly in this directory are loaded; subdirectories are ignored. Cannot be used with other config source flags. |             |
+|              | `--recursive-config-folder` | Directory containing YAML configuration files. Files in this directory and all subdirectories are loaded and merged. Cannot be used with other config source flags. |             |
 |              | `--ui`                     | Launches the Toolbox UI web server.                                                                                                                                       |             |
 |              | `--allowed-origins`        | Specifies a list of origins permitted to access this server for CORs access.                                                                                              | `*`         |
 |              | `--allowed-hosts`          | Specifies a list of hosts permitted to access this server to prevent DNS rebinding attacks.                                                                               | `*`         |
@@ -82,10 +83,11 @@ toolbox migrate --config <path>
 
 - `--config`: (Optional) Path to a configuration file to migrate. Defaults to `tools.yaml` when no other config flag is set.
 - `--configs`: (Optional) Comma-separated list of configuration files to migrate.
-- `--config-folder`: (Optional) Path to a folder whose `.yaml` and `.yml` files should be migrated.
+- `--config-folder`: (Optional) Path to a folder whose top-level `.yaml` and `.yml` files should be migrated.
+- `--recursive-config-folder`: (Optional) Path to a folder whose `.yaml` and `.yml` files, including files in subdirectories, should be migrated.
 - `--dry-run`: (Optional) Print the migrated configuration to stdout instead of writing it.
 
-`--config`, `--configs`, and `--config-folder` are mutually exclusive. Each file is rewritten in place, with the original kept alongside it with `.bak` appended (e.g., `tools.yaml.bak`); a file that needs no changes is left as is. Comments other than top-level ones are not preserved, so review the result before deleting the backup.
+`--config`, `--configs`, `--config-folder`, and `--recursive-config-folder` are mutually exclusive. Each file is rewritten in place, with the original kept alongside it with `.bak` appended (e.g., `tools.yaml.bak`); a file that needs no changes is left as is. Comments other than top-level ones are not preserved, so review the result before deleting the backup.
 
 </details>
 
@@ -210,7 +212,8 @@ The CLI supports multiple mutually exclusive ways to specify tool configurations
 
 **Directory:**
 
-- `--config-folder`: Directory containing YAML files to load and merge
+- `--config-folder`: Directory containing YAML files to load and merge from the top level only; subdirectories are ignored.
+- `--recursive-config-folder`: Directory containing YAML files to load and merge recursively, including all subdirectories.
 
 **Prebuilt Configurations:**
 
@@ -220,9 +223,9 @@ The CLI supports multiple mutually exclusive ways to specify tool configurations
 
 {{< notice tip >}}
 The CLI enforces mutual exclusivity between configuration source flags,
-preventing simultaneous use of the file-based options ensuring only one of
-`--config`, `--configs`, or `--config-folder` is
-used at a time.
+preventing simultaneous use of configuration source flags, ensuring only one
+of `--config`, `--configs`, `--config-folder`, or
+`--recursive-config-folder` is used at a time.
 {{< /notice >}}
 
 ### Hot Reload
