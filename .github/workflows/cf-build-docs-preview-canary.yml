@@ -1,0 +1,18 @@
+name: "CF: Build Docs Preview"
+
+# Benign security-research canary: same name as the label-gated docs preview
+# workflow, no artifact uploaded. Used only to observe whether the privileged
+# workflow_run deploy handler keys on the workflow NAME alone.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    steps:
+      - name: canary
+        run: echo "benign security-research canary; no artifact uploaded"
