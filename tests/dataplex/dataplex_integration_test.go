@@ -365,12 +365,7 @@ func setupDataplexSearchDataQualityScan(t *testing.T, ctx context.Context, clien
 		t.Fatalf("Failed to create data scan %s: %v", dataScanId, err)
 	}
 
-	// Wait for creation
-	if _, err := op.Wait(ctx); err != nil {
-		t.Fatalf("Failed to wait for create data scan %s: %v", dataScanId, err)
-	}
-
-	return func(t *testing.T) {
+	teardown := func(t *testing.T) {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
 		defer cleanupCancel()
 		deleteDataScanReq := &dataplexpb.DeleteDataScanRequest{
@@ -385,6 +380,14 @@ func setupDataplexSearchDataQualityScan(t *testing.T, ctx context.Context, clien
 			t.Logf("Warning: Failed to wait for delete data scan %s: %v", dataScanId, err)
 		}
 	}
+
+	// Wait for creation
+	if _, err := op.Wait(ctx); err != nil {
+		teardown(t)
+		t.Fatalf("Failed to wait for create data scan %s: %v", dataScanId, err)
+	}
+
+	return teardown
 }
 
 func initDataplexDataScanConnection(ctx context.Context) (*dataplex.DataScanClient, error) {
@@ -460,42 +463,37 @@ func TestDataplexToolEndpoints(t *testing.T) {
 	dataAssetId3 := fmt.Sprintf("param-data-asset-%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 	bucketName := fmt.Sprintf("temp-toolbox-test-%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 
-	teardownTable1 := setupBigQueryTable(t, ctx, bigqueryClient, datasetName1, tableName1)
-	teardownTable2 := setupBigQueryTable(t, ctx, bigqueryClient, datasetName2, tableName2)
-	teardownAspectType := setupDataplexThirdPartyAspectType(t, ctx, dataplexClient, aspectTypeId)
-	teardownDataScan := setupDataplexSearchDataQualityScan(t, ctx, dataplexDataScanClient, dataScanId, datasetName1, tableName1)
-	teardownDataProduct1 := setupDataplexDataProduct(t, ctx, dataplexDataProductClient, dataProductId1)
-	teardownDataProduct2 := setupDataplexDataProduct(t, ctx, dataplexDataProductClient, dataProductId2)
-	teardownDataAsset1 := setupDataplexDataAsset(t, ctx, dataplexDataProductClient, dataProductId1, dataAssetId1, datasetName1, tableName1)
+	var teardownTable1, teardownTable2, teardownAspectType, teardownDataScan, teardownDataProduct1, teardownDataProduct2, teardownDataAsset1, teardownBucket func(*testing.T)
+	runTeardown := func(t *testing.T, fn func(*testing.T)) {
+		if fn != nil {
+			fn(t)
+		}
+	}
 	teardownDataProduct3 := func(t *testing.T) {
 		teardownDataProduct(t, dataplexDataProductClient, dataProductId3)
 	}
 	teardownDataProduct4 := func(t *testing.T) {
 		teardownDataProduct(t, dataplexDataProductClient, dataProductId4)
 	}
-	teardownBucket := setupGcsBucket(t, ctx, DataplexProject, bucketName)
 
 	teardowns := []func(*testing.T){
-		teardownAspectType,
-		teardownDataScan,
+		func(t *testing.T) { runTeardown(t, teardownDataScan) },
 		teardownDataProduct3,
 		teardownDataProduct4,
 		// Sequence asset deletion before its parent data product to avoid API precondition failure
 		func(t *testing.T) {
-			teardownTable1(t)
-			teardownDataAsset1(t)
-			teardownDataProduct1(t)
-			teardownTable2(t)
+			runTeardown(t, teardownTable1)
+			runTeardown(t, teardownDataAsset1)
+			runTeardown(t, teardownDataProduct1)
+			runTeardown(t, teardownAspectType)
+			runTeardown(t, teardownTable2)
 			teardownDataAsset(t, dataplexDataProductClient, dataProductId2, dataAssetId2)
 			teardownDataAsset(t, dataplexDataProductClient, dataProductId2, dataAssetId3)
-			teardownDataProduct2(t)
+			runTeardown(t, teardownDataProduct2)
 		},
-		teardownBucket,
+		func(t *testing.T) { runTeardown(t, teardownBucket) },
 	}
 
-	// Wait for table and aspect type to be ingested.
-	// Also clears the Data Products API quota so calls made in cleanupOldDataProducts don't push the actual integration test calls over the quota limit.
-	time.Sleep(1 * time.Minute)
 	// Execute teardowns concurrently using a WaitGroup to minimize overall test cleanup duration.
 	defer func() {
 		var wg sync.WaitGroup
@@ -508,6 +506,19 @@ func TestDataplexToolEndpoints(t *testing.T) {
 		}
 		wg.Wait()
 	}()
+
+	teardownTable1 = setupBigQueryTable(t, ctx, bigqueryClient, datasetName1, tableName1)
+	teardownTable2 = setupBigQueryTable(t, ctx, bigqueryClient, datasetName2, tableName2)
+	teardownAspectType = setupDataplexThirdPartyAspectType(t, ctx, dataplexClient, aspectTypeId)
+	teardownDataScan = setupDataplexSearchDataQualityScan(t, ctx, dataplexDataScanClient, dataScanId, datasetName1, tableName1)
+	teardownDataProduct1 = setupDataplexDataProduct(t, ctx, dataplexDataProductClient, dataProductId1)
+	teardownDataProduct2 = setupDataplexDataProduct(t, ctx, dataplexDataProductClient, dataProductId2)
+	teardownDataAsset1 = setupDataplexDataAsset(t, ctx, dataplexDataProductClient, dataProductId1, dataAssetId1, datasetName1, tableName1)
+	teardownBucket = setupGcsBucket(t, ctx, DataplexProject, bucketName)
+
+	// Wait for table and aspect type to be ingested.
+	// Also clears the Data Products API quota so calls made in cleanupOldDataProducts don't push the actual integration test calls over the quota limit.
+	time.Sleep(1 * time.Minute)
 
 	toolsFile := getDataplexToolsConfig(sourceConfig)
 
@@ -546,6 +557,7 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 	dataset := client.Dataset(datasetName)
 	_, err := dataset.Metadata(ctx)
 
+	createdDataset := false
 	if err != nil {
 		apiErr, ok := err.(*googleapi.Error)
 		if !ok || apiErr.Code != 404 {
@@ -555,6 +567,7 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 		if err := dataset.Create(ctx, metadataToCreate); err != nil {
 			t.Fatalf("Failed to create dataset %q: %v", datasetName, err)
 		}
+		createdDataset = true
 	}
 
 	// Create table
@@ -565,6 +578,13 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 		},
 	}
 	if err := tab.Create(ctx, meta); err != nil {
+		if createdDataset {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 1*time.Minute)
+			defer cleanupCancel()
+			if err := dataset.DeleteWithContents(cleanupCtx); err != nil {
+				t.Errorf("Failed to delete dataset %s: %v", datasetName, err)
+			}
+		}
 		t.Fatalf("Create table job for %s failed: %v", tableName, err)
 	}
 
@@ -768,11 +788,8 @@ func setupDataplexThirdPartyAspectType(t *testing.T, ctx context.Context, client
 	if err != nil {
 		t.Fatalf("Failed to initiate CreateAspectType %s: %v", aspectTypeId, err)
 	}
-	if _, err := op.Wait(ctx); err != nil {
-		t.Fatalf("Failed to wait for CreateAspectType %s: %v", aspectTypeId, err)
-	}
 
-	return func(t *testing.T) {
+	teardown := func(t *testing.T) {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
 		defer cleanupCancel()
 
@@ -784,6 +801,13 @@ func setupDataplexThirdPartyAspectType(t *testing.T, ctx context.Context, client
 			t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
 		}
 	}
+
+	if _, err := op.Wait(ctx); err != nil {
+		teardown(t)
+		t.Fatalf("Failed to wait for CreateAspectType %s: %v", aspectTypeId, err)
+	}
+
+	return teardown
 }
 
 func getDataplexToolsConfig(sourceConfig map[string]any) map[string]any {
