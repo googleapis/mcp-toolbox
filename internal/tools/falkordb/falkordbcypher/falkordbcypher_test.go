@@ -89,7 +89,8 @@ func TestAnnotations(t *testing.T) {
 		t.Fatalf("unexpected error: %s", err)
 	}
 
-	readOnlyTrue := true
+	boolTrue := true
+	boolFalse := false
 	tcs := []struct {
 		desc string
 		cfg  Config
@@ -103,7 +104,7 @@ func TestAnnotations(t *testing.T) {
 				Source:     "my-falkordb-instance",
 				Statement:  "MATCH (n) RETURN n;",
 			},
-			want: tools.NewDestructiveAnnotations(),
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolFalse, DestructiveHint: &boolTrue},
 		},
 		{
 			desc: "custom annotations override default",
@@ -111,13 +112,13 @@ func TestAnnotations(t *testing.T) {
 				ConfigBase: tools.ConfigBase{
 					Name:        "example_tool",
 					Description: "some tool description",
-					Annotations: &tools.ToolAnnotations{ReadOnlyHint: &readOnlyTrue},
+					Annotations: &tools.ToolAnnotations{ReadOnlyHint: &boolTrue},
 				},
 				Type:      "falkordb-cypher",
 				Source:    "my-falkordb-instance",
 				Statement: "MATCH (n) RETURN n;",
 			},
-			want: &tools.ToolAnnotations{ReadOnlyHint: &readOnlyTrue},
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolTrue},
 		},
 	}
 
