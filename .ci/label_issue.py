@@ -232,11 +232,11 @@ def apply(args):
     add, remove, skipped = plan(existing, proposed, replace_type=first_run)
     dry_run = os.environ.get("DRY_RUN", "true") != "false"
     if not dry_run:
-        # Add before removing, so a failure never leaves the issue without a type.
-        if add:
-            github("POST", f"issues/{args.issue}/labels", {"labels": add})
+        # Remove before adding, so a partial failure never leaves conflicting types and a retry self-heals.
         for label in remove:
             github("DELETE", f"issues/{args.issue}/labels/{urllib.parse.quote(label, safe='')}")
+        if add:
+            github("POST", f"issues/{args.issue}/labels", {"labels": add})
     lines = [f"- `{label}` not added: {reason}" for label, reason in skipped]
     shown = ", ".join(f"`{label}`" for label in add) or "(none)"
     lines.append(f"- {'[dry-run] would add' if dry_run else 'added'}: {shown}")

@@ -161,7 +161,7 @@ class ApplyTest(unittest.TestCase):
                 )
                 github.assert_called_once()  # DRY_RUN is unset, so only the read happens.
 
-    def test_adds_before_removing_when_dry_run_is_false(self):
+    def test_removes_before_adding_when_dry_run_is_false(self):
         env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"}
         args = mock.Mock(issue=7, labels='["type: cleanup", "priority: p2"]')
         existing = [{"name": "type: feature request"}]
@@ -175,8 +175,8 @@ class ApplyTest(unittest.TestCase):
                 github.call_args_list,
                 [
                     mock.call("GET", "issues/7/labels?per_page=100"),
-                    mock.call("POST", "issues/7/labels", {"labels": ["type: cleanup", "priority: p2"]}),
                     mock.call("DELETE", "issues/7/labels/type%3A%20feature%20request"),
+                    mock.call("POST", "issues/7/labels", {"labels": ["type: cleanup", "priority: p2"]}),
                 ],
             )
             report.assert_called_once_with(
@@ -185,6 +185,37 @@ class ApplyTest(unittest.TestCase):
                     "- removed: `type: feature request`",
                 ]
             )
+
+    def test_retry_recovers_after_post_failure_following_delete(self):
+        args = mock.Mock(issue=7, labels='["type: feature request", "priority: p3"]')
+        labels = ["type: bug"]
+
+        def fake_github(method, path, body=None):
+            if method == "GET":
+                return [{"name": name} for name in labels]
+            if method == "DELETE":
+                labels.remove("type: bug")
+                return []
+            if method == "POST":
+                if os.environ.get("GITHUB_RUN_ATTEMPT") == "1":
+                    raise OSError("transient error")
+                labels.extend(body["labels"])
+                return []
+            raise AssertionError(f"unexpected call: {method} {path}")
+
+        with (
+            mock.patch.object(label_issue, "github", side_effect=fake_github),
+            mock.patch.object(label_issue, "report"),
+        ):
+            env1 = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"}
+            with mock.patch.dict(os.environ, env1, clear=True), self.assertRaises(OSError):
+                label_issue.apply(args)
+            self.assertEqual(labels, [])
+
+            env2 = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "2", "DRY_RUN": "false"}
+            with mock.patch.dict(os.environ, env2, clear=True):
+                label_issue.apply(args)
+            self.assertEqual(labels, ["type: feature request", "priority: p3"])
 
     def test_dry_run_skips_writes_and_reports_planned_add_and_remove(self):
         env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "true"}
