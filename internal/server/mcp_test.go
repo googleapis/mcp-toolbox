@@ -2840,3 +2840,82 @@ func TestMcpSkillsMethods(t *testing.T) {
 		}
 	})
 }
+
+func TestMcpToolsCallOutputFormat(t *testing.T) {
+	newTabularTool := func(name string, format tools.OutputFormat) tabularTestTool {
+		cfg := testutils.MockToolConfig{
+			ConfigBase: tools.ConfigBase{
+				Name:         name,
+				Description:  "tabular test tool",
+				OutputFormat: format,
+			},
+			Type: "mock-tool",
+		}
+		base, _ := cfg.Initialize(context.Background())
+		return tabularTestTool{MockTool: base.(testutils.MockTool)}
+	}
+
+	csvTool := newTabularTool("csv_tool", tools.OutputFormatCSV)
+	mdTool := newTabularTool("md_tool", tools.OutputFormatMarkdown)
+	toolsMap, _, _, _, groups := testutils.SetUpPrimitives(t, []testutils.MockTool{csvTool.MockTool, mdTool.MockTool}, nil, nil, nil)
+	toolsMap["csv_tool"] = csvTool
+	toolsMap["md_tool"] = mdTool
+
+	r, shutdown := setUpServer(t, "mcp", toolsMap, nil, nil, nil, groups)
+	defer shutdown()
+	ts := runServer(r, false)
+	defer ts.Close()
+
+	for _, tc := range []struct {
+		toolName string
+		wantText string
+	}{
+		{
+			toolName: "csv_tool",
+			wantText: "id,route\n1,SFO-JFK\n2,LAX-NYC",
+		},
+		{
+			toolName: "md_tool",
+			wantText: "| id | route |\n| --- | --- |\n| 1 | SFO-JFK |\n| 2 | LAX-NYC |",
+		},
+	} {
+		t.Run(tc.toolName, func(t *testing.T) {
+			reqBody := map[string]any{
+				"jsonrpc": jsonrpcVersion,
+				"id":      "format-req",
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name":      tc.toolName,
+					"arguments": map[string]any{},
+				},
+			}
+			reqBytes, err := json.Marshal(reqBody)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			headers := map[string]string{
+				"MCP-Protocol-Version": protocolVersion20251125,
+			}
+			resp, respBody, err := runRequest(ts, http.MethodPost, "/", bytes.NewBuffer(reqBytes), headers)
+			if err != nil {
+				t.Fatalf("unexpected error during request: %v", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, body: %s", resp.StatusCode, respBody)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(respBody, &got); err != nil {
+				t.Fatalf("json.Unmarshal() error = %v", err)
+			}
+			result := got["result"].(map[string]any)
+			content := result["content"].([]any)
+			if len(content) != 1 {
+				t.Fatalf("len(content) = %d, want 1 (%v)", len(content), content)
+			}
+			entry := content[0].(map[string]any)
+			if entry["text"] != tc.wantText {
+				t.Errorf("text = %q, want %q", entry["text"], tc.wantText)
+			}
+		})
+	}
+}

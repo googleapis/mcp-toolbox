@@ -617,6 +617,37 @@ ui:
 
 UI resources are strictly global across all groups and cannot be declared in group resources. For details on defining UI resources, Content Security Policy, and device permissions, see the [MCP Apps](../mcp-apps/) documentation.
 
+## Output Format
+
+By default (`json`), tabular tool results are serialized as JSON objects per row. For query-heavy tools, repeating column names on every row adds unnecessary token overhead for LLM clients.
+
+You can set `outputFormat` on any tool configuration to return tabular results in a more compact format:
+
+| **value**  | **description**                                                                 |
+|------------|---------------------------------------------------------------------------------|
+| `json`     | Default. Serializes each row as a JSON object.                                  |
+| `csv`      | Formats tabular rows as RFC 4180 CSV with a header row.                         |
+| `markdown` | Formats tabular rows as a Markdown pipe table.                                  |
+
+```yaml
+kind: tool
+name: search_flights
+type: postgres-sql
+source: my-pg-instance
+outputFormat: csv
+statement: |
+  SELECT id, airline, flight_number
+  FROM flights
+  WHERE origin = $1
+description: Search flights departing from an origin airport.
+parameters:
+  - name: origin
+    type: string
+    description: Three-letter origin airport code.
+```
+
+Non-tabular results (such as scalars or single JSON objects) automatically fall back to `json`.
+
 ## Using tools with MCP Toolbox Client SDKs
 
 Once your tools are defined in your configuration, you can retrieve them directly from your application code.
