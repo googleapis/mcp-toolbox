@@ -389,10 +389,68 @@ func TestRenderHTMLStripsSingleAndDoubleQuotedNonces(t *testing.T) {
 	rawHTML := `<!DOCTYPE html><html><head><base href="https://evil.example.com/"><script nonce='single-nonce-123'>window.__LOOKER_BASE_URL__="https://looker.example.com";const literal=" keep nonce=\"inside-js\"";</script></head><body><script type="text/javascript" nonce="double-nonce-456" src="/webpack/en/mcp-render-visualization.webpack.js"></script><script nonce=unquoted789 src='/webpack/en/chunk.js'></script></body></html>`
 	rendered := mgr.RenderHTML(rawHTML, "https://looker.example.com")
 
-	want := `<!DOCTYPE html><html><head><script>window.__LOOKER_BASE_URL__="https://looker.example.com";const literal=" keep nonce=\"inside-js\"";</script></head><body><script type="text/javascript" src="https://looker.example.com/webpack/en/mcp-render-visualization.webpack.js"></script><script src='https://looker.example.com/webpack/en/chunk.js'></script></body></html>`
-	if got := rendered; got != want {
-		t.Errorf("RenderHTML() = %q, want %q", got, want)
+	if strings.Contains(rendered, "<base") {
+		t.Errorf("RenderHTML() should strip <base> tags, got: %q", rendered)
 	}
+	if strings.Contains(rendered, "nonce='single-nonce-123'") || strings.Contains(rendered, `nonce="double-nonce-456"`) || strings.Contains(rendered, "nonce=unquoted789") {
+		t.Errorf("RenderHTML() should strip nonce attributes from opening tags, got: %q", rendered)
+	}
+	if !strings.Contains(rendered, `const literal=" keep nonce=\"inside-js\"";`) {
+		t.Errorf("RenderHTML() should preserve nonce text inside JS string literals, got: %q", rendered)
+	}
+	if !strings.Contains(rendered, `src="https://looker.example.com/webpack/en/mcp-render-visualization.webpack.js"`) {
+		t.Errorf("RenderHTML() should rewrite double-quoted /webpack/ src, got: %q", rendered)
+	}
+	if !strings.Contains(rendered, `src='https://looker.example.com/webpack/en/chunk.js'`) {
+		t.Errorf("RenderHTML() should rewrite single-quoted /webpack/ src, got: %q", rendered)
+	}
+	wantShimPrefix := `<head><script>(function(){if(typeof document==="undefined"||typeof document.baseURI!=="string"||document.baseURI.indexOf("about:")!==0)return;var b="https://looker.example.com/";`
+	if !strings.Contains(rendered, wantShimPrefix) {
+		t.Errorf("RenderHTML() should inject about:srcdoc baseURI shim right after <head>, got: %q", rendered)
+	}
+}
+
+func TestRenderHTMLSrcdocBaseURIShim(t *testing.T) {
+	mgr := lookercommon.NewLookerUIResourceManager(lookercommon.LookerUIResourceConfig{
+		ResourceName: "looker_dash",
+		ResourceURI:  "ui://looker/render_dashboard.html",
+		Description:  "desc",
+		SceneName:    "render_dashboard",
+		UILabel:      "Looker Dashboard",
+	})
+
+	t.Run("injects shim into head with attributes and sanitizes origin", func(t *testing.T) {
+		rawHTML := `<!DOCTYPE html><html><HEAD lang="en"><script src="/webpack/en/mcp-render-dashboard.webpack.js"></script></HEAD></html>`
+		rendered := mgr.RenderHTML(rawHTML, "https://looker.example.com/some/path?x=1")
+		if !strings.Contains(rendered, `<HEAD lang="en"><script>(function(){`) {
+			t.Errorf("expected shim immediately after <HEAD lang=\"en\">, got: %q", rendered)
+		}
+		if !strings.Contains(rendered, `var b="https://looker.example.com/";`) {
+			t.Errorf("expected shim base URL to be sanitized origin with trailing slash, got: %q", rendered)
+		}
+		shimEnd := strings.Index(rendered, "</script>")
+		if shimEnd < 0 || strings.Contains(rendered[:shimEnd], "/some/path") {
+			t.Errorf("expected shim to strip path/query from origin, got: %q", rendered)
+		}
+	})
+
+	t.Run("prepends shim when no head tag exists", func(t *testing.T) {
+		rawHTML := `<script src="/webpack/en/mcp-render-dashboard.webpack.js"></script>`
+		rendered := mgr.RenderHTML(rawHTML, "https://looker.example.com")
+		if !strings.HasPrefix(rendered, `<script>(function(){`) {
+			t.Errorf("expected shim to be prepended when <head> is absent, got: %q", rendered)
+		}
+	})
+
+	t.Run("omits shim when assetBaseURL is empty", func(t *testing.T) {
+		t.Setenv("LOOKER_UI_URL", "")
+		t.Setenv("LOOKER_BASE_URL", "")
+		rawHTML := `<html><head><title>Test</title></head></html>`
+		rendered := mgr.RenderHTML(rawHTML, "")
+		if rendered != rawHTML {
+			t.Errorf("expected no shim when assetBaseURL is empty, got: %q", rendered)
+		}
+	})
 }
 
 func TestFetchMapApiKeyDoesNotLeakTokenToCrossHostLookerUIURL(t *testing.T) {
