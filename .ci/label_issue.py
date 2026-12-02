@@ -26,7 +26,9 @@ import argparse
 import json
 import os
 import re
+import socket
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,6 +41,8 @@ LABELS_FILE = os.path.join(REPO_ROOT, ".github", "labels.yaml")
 GROUPS = ("type", "priority", "product")
 NO_PRODUCT = "none"  # Not a label. The model picks it when no product applies.
 MAX_BODY_CHARS = 20000
+REQUEST_TIMEOUT_SECONDS = 120
+RETRY_DELAY_SECONDS = 10
 
 # Wording follows the Labels section of maintainer-playbook.md and
 # skills/maintainer/triage-issues/SKILL.md.
@@ -79,16 +83,33 @@ class NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def send(method, url, headers, body=None):
+RETRYABLE_ERRORS = (TimeoutError, socket.timeout, urllib.error.URLError, ConnectionError)
+
+
+def is_retryable(error):
+    """Returns True for transient transport or HTTP errors worth retrying once."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code == 429 or error.code >= 500
+    return isinstance(error, RETRYABLE_ERRORS)
+
+
+def send(method, url, headers, body=None, retries=1):
     """Sends one JSON request and returns the decoded JSON response."""
-    request = urllib.request.Request(
-        url,
-        data=None if body is None else json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", **headers},
-        method=method,
-    )
-    with urllib.request.build_opener(NoRedirects).open(request, timeout=60) as response:
-        return json.load(response)
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    all_headers = {"Content-Type": "application/json", **headers}
+    opener = urllib.request.build_opener(NoRedirects)
+    for attempt in range(retries + 1):
+        request = urllib.request.Request(url, data=data, headers=all_headers, method=method)
+        try:
+            with opener.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                return json.load(response)
+        except RETRYABLE_ERRORS as error:
+            if attempt >= retries or not is_retryable(error):
+                raise
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            print(f"Retrying {method} request after transient error: {error}")
+            time.sleep(RETRY_DELAY_SECONDS)
 
 
 def github(method, path, body=None):
@@ -211,11 +232,11 @@ def apply(args):
     add, remove, skipped = plan(existing, proposed, replace_type=first_run)
     dry_run = os.environ.get("DRY_RUN", "true") != "false"
     if not dry_run:
-        # Add before removing, so a failure never leaves the issue without a type.
-        if add:
-            github("POST", f"issues/{args.issue}/labels", {"labels": add})
+        # Remove before adding, so a partial failure never leaves conflicting types and a retry self-heals.
         for label in remove:
             github("DELETE", f"issues/{args.issue}/labels/{urllib.parse.quote(label, safe='')}")
+        if add:
+            github("POST", f"issues/{args.issue}/labels", {"labels": add})
     lines = [f"- `{label}` not added: {reason}" for label, reason in skipped]
     shown = ", ".join(f"`{label}`" for label in add) or "(none)"
     lines.append(f"- {'[dry-run] would add' if dry_run else 'added'}: {shown}")
