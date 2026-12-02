@@ -1418,6 +1418,11 @@ func TestNestedDirectoryEdit(t *testing.T) {
 		t.Fatalf("nested file event was not detected: %s\noutput:\n%s", err, out)
 	}
 
+	reloadPattern := regexp.MustCompile(`File change detected, attempting to reload server`)
+	if out, err := testutils.WaitForString(ctx, reloadPattern, pr); err != nil {
+		t.Fatalf("nested file change did not trigger a reload: %s\noutput:\n%s", err, out)
+	}
+
 	newDir := filepath.Join(root, "created-after-start")
 	if err := os.Mkdir(newDir, 0755); err != nil {
 		t.Fatalf("failed to create new nested directory: %v", err)
@@ -1434,5 +1439,32 @@ func TestNestedDirectoryEdit(t *testing.T) {
 	newFileEvent := regexp.MustCompile(fmt.Sprintf(`event detected in %s"`, escapedPath(newFile)))
 	if out, err := testutils.WaitForString(ctx, newFileEvent, pr); err != nil {
 		t.Fatalf("config file in newly created directory was not detected: %s\noutput:\n%s", err, out)
+	}
+	if out, err := testutils.WaitForString(ctx, reloadPattern, pr); err != nil {
+		t.Fatalf("config file in newly created directory did not trigger a reload: %s\noutput:\n%s", err, out)
+	}
+
+	// Moving a directory that already contains YAML files into the watched
+	// folder must trigger a reload even though the files predate the watcher.
+	stagedRoot := t.TempDir()
+	stagedDir := filepath.Join(stagedRoot, "prepopulated")
+	if err := os.Mkdir(stagedDir, 0755); err != nil {
+		t.Fatalf("failed to create staged directory: %v", err)
+	}
+	preexistingConfig := filepath.Join(stagedDir, "already-there.yaml")
+	if err := os.WriteFile(preexistingConfig, []byte("config"), 0644); err != nil {
+		t.Fatalf("failed to write staged config file: %v", err)
+	}
+	populatedDir := filepath.Join(root, "moved-with-existing-config")
+	if err := os.Rename(stagedDir, populatedDir); err != nil {
+		t.Fatalf("failed to move populated directory into watched folder: %v", err)
+	}
+	populatedDirPattern := regexp.MustCompile(fmt.Sprintf(`DEBUG "Added directory %s to watcher."`, escapedPath(populatedDir)))
+	if out, err := testutils.WaitForString(ctx, populatedDirPattern, pr); err != nil {
+		t.Fatalf("populated directory was not added to watcher: %s\noutput:\n%s", err, out)
+	}
+	configLoadPattern := regexp.MustCompile(regexp.QuoteMeta(filepath.Base(preexistingConfig)))
+	if out, err := testutils.WaitForString(ctx, configLoadPattern, pr); err != nil {
+		t.Fatalf("pre-existing YAML file in moved directory was not loaded: %s\noutput:\n%s", err, out)
 	}
 }

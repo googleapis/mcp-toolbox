@@ -387,16 +387,19 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 			cleanedFilename := filepath.Clean(e.Name)
 			logger.DebugContext(ctx, fmt.Sprintf("%s event detected in %s", e.Op, cleanedFilename))
 
+			ext := strings.ToLower(filepath.Ext(cleanedFilename))
+			folderChanged := watchingFolder && (ext == ".yaml" || ext == ".yml")
+
 			// fsnotify watches directories non-recursively. Add a newly created
 			// directory tree so config files created below it are observed too.
+			// Reload immediately because a moved directory may already contain YAML
+			// files, which won't emit file events after the new watches are added.
 			if watchingFolder && opts.RecursiveConfigFolder != "" && (e.Has(fsnotify.Create) || e.Has(fsnotify.Rename)) {
 				if info, err := os.Stat(cleanedFilename); err == nil && info.IsDir() {
 					addDirectoryTree(cleanedFilename)
+					folderChanged = true
 				}
 			}
-
-			ext := strings.ToLower(filepath.Ext(cleanedFilename))
-			folderChanged := watchingFolder && (ext == ".yaml" || ext == ".yml")
 
 			if folderChanged || watchedFiles[cleanedFilename] {
 				// indicates the write event is on a relevant file
