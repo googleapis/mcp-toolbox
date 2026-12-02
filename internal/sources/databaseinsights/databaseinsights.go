@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/goccy/go-yaml"
@@ -32,8 +33,6 @@ import (
 )
 
 const SourceKind string = "databaseinsights"
-
-const defaultEndpoint string = "https://databaseinsights.googleapis.com"
 
 // validate interface
 var _ sources.SourceConfig = Config{}
@@ -63,22 +62,16 @@ func (cfg Config) SourceConfigType() string {
 	return SourceKind
 }
 
-func (cfg Config) Initialize(ctx context.Context, tracer trace.Tracer, deferConnect bool) (sources.Source, error) {
-	// Derived from config alone so it resolves on an unconnected source.
-	endpoint := cfg.Endpoint
-	if endpoint == "" {
-		endpoint = defaultEndpoint
-	}
-	s := &Source{
-		Config:   cfg,
-		endpoint: endpoint,
-		conn:     sources.NewConnectOnce[*http.Client](ctx, cfg.Name, SourceKind, tracer),
-	}
-	if deferConnect {
-		return s, nil
-	}
-	if _, err := s.client(ctx); err != nil {
+func (cfg Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.Source, error) {
+	httpClient, endpoint, err := initConnection(ctx, tracer, cfg.Name, cfg.Project, cfg.Endpoint)
+	if err != nil {
 		return nil, err
+	}
+
+	s := &Source{
+		Config:     cfg,
+		httpClient: httpClient,
+		endpoint:   endpoint,
 	}
 	return s, nil
 }
@@ -87,15 +80,8 @@ var _ sources.Source = &Source{}
 
 type Source struct {
 	Config
-	endpoint string
-	conn     *sources.ConnectOnce[*http.Client]
-}
-
-func (s *Source) client(ctx context.Context) (*http.Client, error) {
-	return s.conn.Do(ctx, func(ctx context.Context) (*http.Client, error) {
-		r := s.Config
-		return initConnection(ctx, r.Project)
-	})
+	httpClient *http.Client
+	endpoint   string
 }
 
 func (s *Source) IsReadOnly() bool {
@@ -110,22 +96,36 @@ func (s *Source) ToConfig() sources.SourceConfig {
 	return s.Config
 }
 
+func (s *Source) HTTPClient() *http.Client {
+	return s.httpClient
+}
+
+func (s *Source) APIEndpoint() string {
+	return s.endpoint
+}
+
 func (s *Source) ProjectID() string {
 	return s.Project
 }
 
 func initConnection(
 	ctx context.Context,
+	tracer trace.Tracer,
+	name string,
 	project string,
-) (*http.Client, error) {
+	endpoint string,
+) (*http.Client, string, error) {
+	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceKind, name)
+	defer span.End()
+
 	cred, err := google.FindDefaultCredentials(ctx, sources.CloudPlatformScope)
 	if err != nil {
-		return nil, fmt.Errorf("failed to find default Google Cloud credentials with scope %q: %w", sources.CloudPlatformScope, err)
+		return nil, "", fmt.Errorf("failed to find default Google Cloud credentials with scope %q: %w", sources.CloudPlatformScope, err)
 	}
 
 	userAgent, err := util.UserAgentFromContext(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	// Create authenticated HTTP client using the credentials token source
@@ -137,7 +137,11 @@ func initConnection(
 		next:          httpClient.Transport,
 	}
 
-	return httpClient, nil
+	if endpoint == "" {
+		endpoint = "https://databaseinsights.googleapis.com"
+	}
+
+	return httpClient, endpoint, nil
 }
 
 type authHeadersRoundTripper struct {
@@ -189,25 +193,20 @@ func extractProjectFromPath(path string) string {
 	return ""
 }
 
-func extractLocationFromParent(parent string) string {
-	parts := strings.Split(strings.TrimPrefix(parent, "/"), "/")
-	for i := 0; i < len(parts)-1; i++ {
-		if parts[i] == "locations" {
-			return parts[i+1]
-		}
-	}
-	return ""
-}
+var parentPattern = regexp.MustCompile(`\Aprojects/[a-zA-Z0-9][a-zA-Z0-9.:-]*[a-zA-Z0-9]/locations/([a-z0-9][a-z0-9-]*[a-z0-9])\z`)
 
-func (s *Source) getEndpointForParent(parent string) string {
-	if s.endpoint != "" && s.endpoint != defaultEndpoint {
-		return s.endpoint
+func (s *Source) getEndpointForParent(parent string) (string, error) {
+	matches := parentPattern.FindStringSubmatch(parent)
+	if matches == nil || strings.Contains(parent, "..") {
+		return "", fmt.Errorf("invalid parent %q: expected format projects/{project}/locations/{location}", parent)
 	}
-	location := extractLocationFromParent(parent)
-	if location != "" && location != "global" {
-		return fmt.Sprintf("https://%s-databaseinsights.googleapis.com", location)
+	if s.endpoint != "" && s.endpoint != "https://databaseinsights.googleapis.com" {
+		return s.endpoint, nil
 	}
-	return defaultEndpoint
+	if location := matches[1]; location != "global" {
+		return fmt.Sprintf("https://%s-databaseinsights.googleapis.com", location), nil
+	}
+	return "https://databaseinsights.googleapis.com", nil
 }
 
 // FetchQueryStatsRequest is the payload for fetching query execution stats.
@@ -358,7 +357,11 @@ type BatchQueryIndexRecommendationsResponse struct {
 
 // FetchQueryStats executes the FetchQueryStats REST API method.
 func (s *Source) FetchQueryStats(ctx context.Context, req *FetchQueryStatsRequest) (*FetchQueryStatsResponse, error) {
-	url := fmt.Sprintf("%s/v1beta/%s/queryStats:fetch", s.getEndpointForParent(req.Parent), req.Parent)
+	endpoint, err := s.getEndpointForParent(req.Parent)
+	if err != nil {
+		return nil, err
+	}
+	url := fmt.Sprintf("%s/v1beta/%s/queryStats:fetch", endpoint, req.Parent)
 
 	bodyBytes, err := json.Marshal(req)
 	if err != nil {
@@ -371,12 +374,7 @@ func (s *Source) FetchQueryStats(ctx context.Context, req *FetchQueryStatsReques
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client, err := s.client(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := client.Do(httpReq)
+	resp, err := s.httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute request: %w", err)
 	}
@@ -397,7 +395,11 @@ func (s *Source) FetchQueryStats(ctx context.Context, req *FetchQueryStatsReques
 
 // FetchWaitEventStats executes the FetchWaitEventStats REST API method.
 func (s *Source) FetchWaitEventStats(ctx context.Context, req *FetchWaitEventStatsRequest) (*FetchWaitEventStatsResponse, error) {
-	url := fmt.Sprintf("%s/v1beta/%s/waitEventStats:fetch", s.getEndpointForParent(req.Parent), req.Parent)
+	endpoint, err := s.getEndpointForParent(req.Parent)
+	if err != nil {
+		return nil, err
+	}
+	url := fmt.Sprintf("%s/v1beta/%s/waitEventStats:fetch", endpoint, req.Parent)
 
 	bodyBytes, err := json.Marshal(req)
 	if err != nil {
@@ -410,12 +412,7 @@ func (s *Source) FetchWaitEventStats(ctx context.Context, req *FetchWaitEventSta
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client, err := s.client(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := client.Do(httpReq)
+	resp, err := s.httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute request: %w", err)
 	}
@@ -436,7 +433,11 @@ func (s *Source) FetchWaitEventStats(ctx context.Context, req *FetchWaitEventSta
 
 // FetchQueryTimeSeries executes the FetchQueryTimeSeries REST API method.
 func (s *Source) FetchQueryTimeSeries(ctx context.Context, req *FetchQueryTimeSeriesRequest) (*FetchQueryTimeSeriesResponse, error) {
-	url := fmt.Sprintf("%s/v1beta/%s/queryTimeSeries:fetch", s.getEndpointForParent(req.Parent), req.Parent)
+	endpoint, err := s.getEndpointForParent(req.Parent)
+	if err != nil {
+		return nil, err
+	}
+	url := fmt.Sprintf("%s/v1beta/%s/queryTimeSeries:fetch", endpoint, req.Parent)
 
 	bodyBytes, err := json.Marshal(req)
 	if err != nil {
@@ -449,12 +450,7 @@ func (s *Source) FetchQueryTimeSeries(ctx context.Context, req *FetchQueryTimeSe
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client, err := s.client(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := client.Do(httpReq)
+	resp, err := s.httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute request: %w", err)
 	}
@@ -475,7 +471,11 @@ func (s *Source) FetchQueryTimeSeries(ctx context.Context, req *FetchQueryTimeSe
 
 // FetchWaitEventTimeSeries executes the FetchWaitEventTimeSeries REST API method.
 func (s *Source) FetchWaitEventTimeSeries(ctx context.Context, req *FetchWaitEventTimeSeriesRequest) (*FetchWaitEventTimeSeriesResponse, error) {
-	url := fmt.Sprintf("%s/v1beta/%s/waitEventTimeSeries:fetch", s.getEndpointForParent(req.Parent), req.Parent)
+	endpoint, err := s.getEndpointForParent(req.Parent)
+	if err != nil {
+		return nil, err
+	}
+	url := fmt.Sprintf("%s/v1beta/%s/waitEventTimeSeries:fetch", endpoint, req.Parent)
 
 	bodyBytes, err := json.Marshal(req)
 	if err != nil {
@@ -488,12 +488,7 @@ func (s *Source) FetchWaitEventTimeSeries(ctx context.Context, req *FetchWaitEve
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client, err := s.client(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := client.Do(httpReq)
+	resp, err := s.httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute request: %w", err)
 	}
@@ -514,7 +509,11 @@ func (s *Source) FetchWaitEventTimeSeries(ctx context.Context, req *FetchWaitEve
 
 // BatchQueryIndexRecommendations executes the BatchQueryIndexRecommendations REST API method.
 func (s *Source) BatchQueryIndexRecommendations(ctx context.Context, req *BatchQueryIndexRecommendationsRequest) (*BatchQueryIndexRecommendationsResponse, error) {
-	url := fmt.Sprintf("%s/v1beta/%s/indexRecommendations:batchQuery", s.getEndpointForParent(req.Parent), req.Parent)
+	endpoint, err := s.getEndpointForParent(req.Parent)
+	if err != nil {
+		return nil, err
+	}
+	url := fmt.Sprintf("%s/v1beta/%s/indexRecommendations:batchQuery", endpoint, req.Parent)
 
 	bodyBytes, err := json.Marshal(req)
 	if err != nil {
@@ -527,12 +526,7 @@ func (s *Source) BatchQueryIndexRecommendations(ctx context.Context, req *BatchQ
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client, err := s.client(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := client.Do(httpReq)
+	resp, err := s.httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute request: %w", err)
 	}

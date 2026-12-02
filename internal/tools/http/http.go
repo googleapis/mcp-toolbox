@@ -17,12 +17,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
-	"text/template"
+	"text/template" // NOLINT: renders URL paths, not YAML
 
 	yaml "github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
@@ -48,7 +47,7 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 }
 
 type compatibleSource interface {
-	HttpDefaultHeadersContext(context.Context) (map[string]string, error)
+	HttpDefaultHeaders() map[string]string
 	HttpBaseURL() string
 	HttpQueryParams() map[string]string
 	RunRequest(context.Context, *http.Request) (any, error)
@@ -73,6 +72,10 @@ var _ tools.ToolConfig = Config{}
 
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
@@ -112,10 +115,6 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -249,16 +248,32 @@ func getURL(baseURL, path string, pathParams, queryParams parameters.Parameters,
 	return parsedURL.String(), nil
 }
 
+// Merge headers case-insensitively, with later sets overriding earlier sets.
+func mergeHeaders(headerSets ...map[string]string) map[string]string {
+	headers := make(map[string]string)
+	for _, headerSet := range headerSets {
+		for name, value := range headerSet {
+			headers[http.CanonicalHeaderKey(name)] = value
+		}
+	}
+	return headers
+}
+
 // Helper function to generate the HTTP headers upon Tool invocation.
 func getHeaders(headerParams parameters.Parameters, defaultHeaders map[string]string, paramsMap map[string]any) (map[string]string, error) {
 	// Populate header params
-	allHeaders := make(map[string]string)
-	maps.Copy(allHeaders, defaultHeaders)
+	allHeaders := mergeHeaders(defaultHeaders)
 	for _, p := range headerParams {
 		headerValue, ok := paramsMap[p.GetName()]
-		if ok {
+		// An optional header param that was not provided is present in
+		// paramsMap with a nil value; omit it, as is done for query params.
+		if ok && headerValue != nil {
 			if strValue, ok := headerValue.(string); ok {
-				allHeaders[p.GetName()] = strValue
+				// An empty string carries no header value; omit it so any
+				// source or tool header with the same name is kept.
+				if strValue != "" {
+					allHeaders[http.CanonicalHeaderKey(p.GetName())] = strValue
+				}
 			} else {
 				return nil, fmt.Errorf("header param %s got value of type %t, not string", p.GetName(), headerValue)
 			}
@@ -274,13 +289,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 	// Combine Source and Tool headers.
 	// In case of conflict, Tool header overrides Source header
-	defaultHeaders, err := source.HttpDefaultHeadersContext(ctx)
-	if err != nil {
-		return nil, util.ProcessGeneralError(err)
-	}
-	combinedHeaders := make(map[string]string)
-	maps.Copy(combinedHeaders, defaultHeaders)
-	maps.Copy(combinedHeaders, t.Cfg.Headers)
+	combinedHeaders := mergeHeaders(source.HttpDefaultHeaders(), t.Cfg.Headers)
 
 	paramsMap := params.AsMap()
 

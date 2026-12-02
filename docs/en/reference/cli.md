@@ -11,8 +11,8 @@ description: >
 | Flag (Short) | Flag (Long)                | Description                                                                                                                                                               | Default     |
 |--------------|----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `-a`         | `--address`                | Address of the interface the server will listen on.                                                                                                                       | `127.0.0.1` |
-|              | `--defer-source-connect`   | Connect to each source on first use instead of at startup.                                                                                                                | `false`     |
 |              | `--disable-ext`            | Specifies MCP extension URIs disabled on this server.                                                                                                                     |             |
+|              | `--disable-extension-check` | Disable client extension capability checks in older MCP protocol versions.                                                                                                | `false`     |
 |              | `--disable-reload`         | Disables dynamic reloading config.                                                                                                                                        |             |
 | `-h`         | `--help`                   | help for toolbox                                                                                                                                                          |             |
 |              | `--http-max-request-bytes` | Maximum MCP HTTP request body size in bytes.                                                                                                                              | `10485760`  |
@@ -112,7 +112,7 @@ toolbox skills-generate --name <name> --description <description> --toolset <too
 - `--invocation-mode`: (Optional) Invocation mode for the generated scripts: 'binary' or 'npx' (default: "npx").
 - `--toolbox-version`: (Optional) Version of @toolbox-sdk/server to use for npx approach (defaults to current toolbox version).
 
-For more detailed instructions, see [Generate Agent Skills](../documentation/configuration/skills/_index.md).
+For more detailed instructions, see [Generating Skills](../documentation/configuration/skills/generating.md).
 
 </details>
 
@@ -246,45 +246,25 @@ To launch Toolbox's interactive UI, use the `--ui` flag. This allows you to test
 tools and toolsets with features such as authorized parameters. To learn more,
 visit [Toolbox UI](../documentation/configuration/toolbox-ui/index.md).
 
-### Deferring Source Connections
-
-By default Toolbox connects to every configured source at startup and fails to
-start if any connection fails. Pass `--defer-source-connect` to defer each
-connection until the first tool call that needs it.
-
-```bash
-./toolbox --tools-file tools.yaml --defer-source-connect
-```
-
-This is useful when you want to inspect a tool catalog without provisioning
-databases, when cold start time matters, or when you would rather a broken
-source surface as a tool error the agent can read than as a server that never
-comes up. With the flag set:
-
-* Toolbox starts even when no source is reachable, and `tools/list` and
-  `/api/toolset` return the full catalog with complete schemas.
-* The first call to a tool connects its source. If that fails, the call returns
-  a tool error containing the connection failure and the server stays up. Only
-  successful connections are kept, so a source that comes up later starts
-  working without a restart.
-* A tool naming a source that does not exist, or one whose type it cannot use,
-  is still rejected at startup.
-
-Configuration is still validated at startup. A malformed value — an unparseable
-`queryTimeout`, an invalid `writeMode` — fails immediately, because detecting it
-takes no network.
-
-Environment variables are still required, since a source cannot connect without
-them, and an unset one fails startup as it does today.
-
 ### Disabling MCP Extensions
 
-By default, Toolbox advertises support for its own custom MCP extensions (e.g., `com.google.cloud/toolbox.v1`) during the client discovery phase. This extension signals to clients that they can leverage Toolbox-specific features that fall outside the official MCP specification (see the [Extension README](https://github.com/googleapis/mcp-toolbox/blob/main/extensions/2026-07-28/README.md) for a list of currently supported capabilities).
+During the client discovery phase, Toolbox advertises the extensions below. One is Toolbox's own; the others are defined by the MCP specification.
+
+| Extension URI | What it provides |
+| :--- | :--- |
+| `com.google.cloud/toolbox.v1` | Toolbox-specific features that fall outside the official MCP specification, such as secure parameters and `groups/*`. See the [Extension README](https://github.com/googleapis/mcp-toolbox/blob/main/extensions/2026-07-28/README.md) for the capabilities this extension covers. |
+| `io.modelcontextprotocol/ui` | [MCP Apps](../documentation/configuration/mcp-apps/index.md) interactive UI resources |
+| `io.modelcontextprotocol/skills` | [Agent Skills](../documentation/configuration/skills/serving.md) discovery through `skills/list` and `skills/get`. The catalogue is server-wide and is [not scoped by group](../documentation/configuration/groups/). |
 
 Disabling an extension removes it from the server's advertised capabilities. To disable specific extensions on the server, pass their URIs via the `--disable-ext` flag:
 
 ```bash
 # Disable the Toolbox v1 extension
 ./toolbox --disable-ext com.google.cloud/toolbox.v1
+
+# Disable Agent Skills, which also stops the server answering skills/list and skills/get
+./toolbox --disable-ext io.modelcontextprotocol/skills
 ```
+
+Extensions are advertised only for MCP protocol version `2026-07-28`. Older versions do not support extensions.
 

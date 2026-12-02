@@ -44,8 +44,8 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 }
 
 type compatibleSource interface {
-	CouchbaseScopeContext(context.Context) (*gocb.Scope, error)
-	RunSQL(context.Context, string, parameters.ParamValues) (any, error)
+	CouchbaseScope() *gocb.Scope
+	RunSQL(string, parameters.ParamValues) (any, error)
 }
 
 type Config struct {
@@ -61,6 +61,10 @@ var _ tools.ToolConfig = Config{}
 
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
@@ -87,10 +91,6 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -121,7 +121,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewAgentError("unable to extract standard params", err)
 	}
 
-	resp, err := source.RunSQL(ctx, newStatement, newParams)
+	resp, err := source.RunSQL(newStatement, newParams)
 	if err != nil {
 		return nil, util.ProcessGeneralError(err)
 	}

@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"strings"
 
+	dataproc "cloud.google.com/go/dataproc/v2/apiv1"
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
@@ -44,6 +45,7 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 }
 
 type compatibleSource interface {
+	GetSessionTemplateControllerClient() *dataproc.SessionTemplateControllerClient
 	GetSessionTemplate(context.Context, string) (map[string]any, error)
 }
 
@@ -59,6 +61,11 @@ var _ tools.ToolConfig = Config{}
 // ToolConfigType returns the unique name for this tool.
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+// GetSourceName returns the name of the source the tool is configured to use.
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 // Initialize creates a new Tool instance.
@@ -109,10 +116,6 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.ProcessGcpError(err)
 	}
 	return res, nil
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {

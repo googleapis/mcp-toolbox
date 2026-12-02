@@ -22,6 +22,7 @@ import (
 
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
+	"github.com/googleapis/mcp-toolbox/internal/tools/mssql/mssqlcommon"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/orderedmap"
 	_ "github.com/microsoft/go-mssqldb"
@@ -64,17 +65,23 @@ func (r Config) SourceConfigType() string {
 	return SourceType
 }
 
-func (r Config) Initialize(ctx context.Context, tracer trace.Tracer, deferConnect bool) (sources.Source, error) {
+func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.Source, error) {
 	// Initializes a MSSQL source
+	db, err := initMssqlConnection(ctx, tracer, r.Name, r.Host, r.Port, r.User, r.Password, r.Database, r.Encrypt)
+	if err != nil {
+		return nil, fmt.Errorf("unable to create db connection: %w", err)
+	}
+
+	// Verify db connection
+	err = db.PingContext(ctx)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("unable to connect successfully: %w", err)
+	}
+
 	s := &Source{
 		Config: r,
-		conn:   sources.NewConnectOnce[*sql.DB](ctx, r.Name, SourceType, tracer),
-	}
-	if deferConnect {
-		return s, nil
-	}
-	if _, err := s.MSSQLDBContext(ctx); err != nil {
-		return nil, err
+		Db:     db,
 	}
 	return s, nil
 }
@@ -83,26 +90,7 @@ var _ sources.Source = &Source{}
 
 type Source struct {
 	Config
-	conn *sources.ConnectOnce[*sql.DB]
-}
-
-// MSSQLDBContext returns the pool, connecting on first use. It is the
-// discriminator the mssql tools assert on.
-func (s *Source) MSSQLDBContext(ctx context.Context) (*sql.DB, error) {
-	return s.conn.Do(ctx, func(ctx context.Context) (*sql.DB, error) {
-		r := s.Config
-		db, err := initMssqlConnection(ctx, r.Host, r.Port, r.User, r.Password, r.Database, r.Encrypt)
-		if err != nil {
-			return nil, fmt.Errorf("unable to create db connection: %w", err)
-		}
-
-		// Verify db connection
-		if err := db.PingContext(ctx); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("unable to connect successfully: %w", err)
-		}
-		return db, nil
-	})
+	Db *sql.DB
 }
 
 func (s *Source) IsReadOnly() bool {
@@ -118,47 +106,59 @@ func (s *Source) ToConfig() sources.SourceConfig {
 	return s.Config
 }
 
+func (s *Source) MSSQLDB() *sql.DB {
+	// Returns a Cloud SQL MSSQL database connection pool
+	return s.Db
+}
+
+// function to lock specific tool to non cloud mssql
+func (s *Source) IsNonCloud() bool {
+	return true
+}
+
 func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (any, error) {
-	db, err := s.MSSQLDBContext(ctx)
+	results, err := s.MSSQLDB().QueryContext(ctx, statement, params...)
 	if err != nil {
-		return nil, err
-	}
-	results, err := db.QueryContext(ctx, statement, params...)
-	if err != nil {
-		return nil, fmt.Errorf("unable to execute query: %w", err)
+		return nil, fmt.Errorf("unable to execute query: %w", mssqlcommon.WithServerErrorDetails(err))
 	}
 	defer results.Close()
 
-	cols, err := results.Columns()
-	// If Columns() errors, it might be a DDL/DML without an OUTPUT clause.
-	// We proceed, and results.Err() will catch actual query execution errors.
-	// 'out' will remain an empty slice if cols is empty or err is not nil here.
 	out := []any{}
-	if err == nil && len(cols) > 0 {
-		// create an array of values for each column, which can be re-used to scan each row
-		rawValues := make([]any, len(cols))
-		values := make([]any, len(cols))
-		for i := range rawValues {
-			values[i] = &rawValues[i]
+	for {
+		cols, err := results.Columns()
+		// If Columns() errors, it might be a DDL/DML without an OUTPUT clause.
+		// We proceed, and results.Err() will catch actual query execution errors.
+		// 'out' will remain an empty slice if cols is empty or err is not nil here.
+		if err == nil && len(cols) > 0 {
+			// create an array of values for each column, which can be re-used to scan each row
+			rawValues := make([]any, len(cols))
+			values := make([]any, len(cols))
+			for i := range rawValues {
+				values[i] = &rawValues[i]
+			}
+
+			for results.Next() {
+				scanErr := results.Scan(values...)
+				if scanErr != nil {
+					return nil, fmt.Errorf("unable to parse row: %w", scanErr)
+				}
+				row := orderedmap.Row{}
+				for i, name := range cols {
+					row.Add(name, rawValues[i])
+				}
+				out = append(out, row)
+			}
 		}
 
-		for results.Next() {
-			scanErr := results.Scan(values...)
-			if scanErr != nil {
-				return nil, fmt.Errorf("unable to parse row: %w", scanErr)
-			}
-			row := orderedmap.Row{}
-			for i, name := range cols {
-				row.Add(name, rawValues[i])
-			}
-			out = append(out, row)
+		if !results.NextResultSet() {
+			break
 		}
 	}
 
 	// Check for errors from iterating over rows or from the query execution itself.
 	// results.Close() is handled by defer.
 	if err := results.Err(); err != nil {
-		return nil, fmt.Errorf("errors encountered during query execution or row processing: %w", err)
+		return nil, fmt.Errorf("errors encountered during query execution or row processing: %w", mssqlcommon.WithServerErrorDetails(err))
 	}
 
 	return out, nil
@@ -166,10 +166,16 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 
 func initMssqlConnection(
 	ctx context.Context,
-	host, port, user, pass, dbname, encrypt string) (
+	tracer trace.Tracer,
+	name, host, port, user, pass, dbname, encrypt string,
+) (
 	*sql.DB,
 	error,
 ) {
+	//nolint:all // Reassigned ctx
+	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
+	defer span.End()
+
 	userAgent, err := util.UserAgentFromContext(ctx)
 	if err != nil {
 		userAgent = "genai-toolbox"

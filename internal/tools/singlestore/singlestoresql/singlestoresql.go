@@ -45,7 +45,7 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 }
 
 type compatibleSource interface {
-	SingleStorePoolContext(context.Context) (*sql.DB, error)
+	SingleStorePool() *sql.DB
 	RunSQL(context.Context, string, []any) (any, error)
 }
 
@@ -65,6 +65,11 @@ var _ tools.ToolConfig = Config{}
 // ToolConfigType returns the type of the tool configuration.
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+// GetSourceName returns the name of the source the tool is configured to use.
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 // Initialize sets up and returns a new Tool instance based on the provided configuration.
@@ -139,10 +144,6 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 // EmbedParams overrides BaseTool to apply the pgvector formatter.
 func (t Tool) EmbedParams(ctx context.Context, paramValues parameters.ParamValues, pMgr tools.PrimitiveManagerI) (parameters.ParamValues, error) {
 	return parameters.EmbedParams(ctx, t.StaticParameters, paramValues, pMgr, embeddingmodels.FormatVectorForPgvector)
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {

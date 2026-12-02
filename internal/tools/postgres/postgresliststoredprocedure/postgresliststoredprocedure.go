@@ -68,7 +68,8 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 }
 
 type compatibleSource interface {
-	PostgresPoolContext(context.Context) (*pgxpool.Pool, error)
+	PostgresPool() *pgxpool.Pool
+	RunSQL(context.Context, string, []any) (any, error)
 }
 
 // validate compatible sources are still compatible
@@ -86,6 +87,10 @@ var _ tools.ToolConfig = Config{}
 
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
@@ -127,38 +132,11 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewAgentError("unable to extract standard params", err)
 	}
 	sliceParams := newParams.AsSlice()
-
-	pool, err := source.PostgresPoolContext(ctx)
+	resp, err := source.RunSQL(ctx, listStoredProcedure, sliceParams)
 	if err != nil {
 		return nil, util.ProcessGeneralError(err)
 	}
-
-	results, err := pool.Query(ctx, listStoredProcedure, sliceParams...)
-	if err != nil {
-		return nil, util.ProcessGeneralError(err)
-	}
-	defer results.Close()
-
-	fields := results.FieldDescriptions()
-	var out []map[string]any
-
-	for results.Next() {
-		values, err := results.Values()
-		if err != nil {
-			return nil, util.NewClientServerError("unable to parse row", http.StatusInternalServerError, err)
-		}
-		rowMap := make(map[string]any)
-		for i, field := range fields {
-			rowMap[string(field.Name)] = values[i]
-		}
-		out = append(out, rowMap)
-	}
-
-	return out, nil
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
+	return resp, nil
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {

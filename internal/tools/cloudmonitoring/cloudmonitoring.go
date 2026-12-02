@@ -43,7 +43,8 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 }
 
 type compatibleSource interface {
-	RunQuery(ctx context.Context, projectID, query string) (any, error)
+	Client() *http.Client
+	RunQuery(projectID, query string) (any, error)
 }
 
 type Config struct {
@@ -57,6 +58,10 @@ var _ tools.ToolConfig = Config{}
 
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
@@ -87,10 +92,6 @@ type Tool struct {
 	tools.BaseTool[Config]
 }
 
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
-}
-
 func (t Tool) ToConfig() tools.ToolConfig {
 	return t.Cfg
 }
@@ -117,15 +118,9 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if !ok {
 		return nil, util.NewAgentError("query parameter not found or not a string", nil)
 	}
-	resp, err := source.RunQuery(ctx, projectID, query)
+	resp, err := source.RunQuery(projectID, query)
 	if err != nil {
 		return nil, util.ProcessGcpError(err)
 	}
 	return resp, nil
-}
-
-// Authorized is overridden to always allow access; this tool delegates auth
-// enforcement to the underlying GCP credentials.
-func (t Tool) Authorized(verifiedAuthServices []string) bool {
-	return true
 }

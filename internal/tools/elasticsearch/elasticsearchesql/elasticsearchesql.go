@@ -25,6 +25,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 
 	"github.com/goccy/go-yaml"
+	es "github.com/googleapis/mcp-toolbox/internal/sources/elasticsearch"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 )
 
@@ -37,6 +38,7 @@ func init() {
 }
 
 type compatibleSource interface {
+	ElasticsearchClient() es.EsClient
 	RunSQL(ctx context.Context, format, query string, params []map[string]any) (any, error)
 }
 
@@ -54,6 +56,10 @@ var _ tools.ToolConfig = Config{}
 
 func (c Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (c Config) GetSourceName() string {
+	return c.Source
 }
 
 func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.ToolConfig, error) {
@@ -83,10 +89,6 @@ func (c Config) Initialize(context.Context) (tools.Tool, error) {
 			c.Parameters,
 		),
 	}, nil
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {

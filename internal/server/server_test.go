@@ -24,7 +24,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -35,7 +34,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,11 +48,12 @@ import (
 	_ "github.com/googleapis/mcp-toolbox/internal/prompts/custom"
 	"github.com/googleapis/mcp-toolbox/internal/resources"
 	_ "github.com/googleapis/mcp-toolbox/internal/resources/file"
-	_ "github.com/googleapis/mcp-toolbox/internal/resources/text"
+	"github.com/googleapis/mcp-toolbox/internal/resources/text"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	v20260728 "github.com/googleapis/mcp-toolbox/internal/server/mcp/v20260728"
+	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
-	_ "github.com/googleapis/mcp-toolbox/internal/sources/alloydbpg"
+	"github.com/googleapis/mcp-toolbox/internal/sources/alloydbpg"
 	_ "github.com/googleapis/mcp-toolbox/internal/sources/postgres"
 	_ "github.com/googleapis/mcp-toolbox/internal/sources/sqlite"
 	"github.com/googleapis/mcp-toolbox/internal/telemetry"
@@ -64,7 +63,6 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/tools/mysql/mysqlexecutesql"
 	"github.com/googleapis/mcp-toolbox/internal/tools/postgres/postgresexecutesql"
 	"github.com/googleapis/mcp-toolbox/internal/util"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // Helper function to create temporary self-signed certs for the test
@@ -418,10 +416,10 @@ func TestUpdateServer(t *testing.T) {
 	}
 
 	newSources := map[string]sources.Source{
-		"example-source": testutils.MockSource{
-			MockSourceConfig: testutils.MockSourceConfig{
-				Name: "example-source",
-				Type: "mock-source",
+		"example-source": &alloydbpg.Source{
+			Config: alloydbpg.Config{
+				Name: "example-alloydb-source",
+				Type: "alloydb-postgres",
 			},
 		},
 	}
@@ -1515,7 +1513,7 @@ func TestInitializeConfigs(t *testing.T) {
 	ctx = util.WithInstrumentation(ctx, instrumentation)
 	t.Run("valid initialization", func(t *testing.T) {
 		sourceConfig1 := testutils.MockSourceConfig{Name: "my-source", Type: "mock-source"}
-		source1, _ := sourceConfig1.Initialize(ctx, nil, false)
+		source1, _ := sourceConfig1.Initialize(ctx, nil)
 		tools1 := testutils.NewMockTool("my-tool", "mock tool for offline config", "my-source", nil, false, false)
 		validCfg := server.ServerConfig{
 			Version: "0.0.0",
@@ -1667,6 +1665,147 @@ func TestInitializeConfigs(t *testing.T) {
 		_, _, err := server.InitializeOfflineConfigs(ctx, cfg)
 		if err != nil {
 			t.Fatalf("expected InitializeOfflineConfigs to succeed, got: %v", err)
+		}
+	})
+
+	t.Run("fails to start when a skill is invalid", func(t *testing.T) {
+		cfg := server.ServerConfig{
+			ResourceConfigs: map[string]resources.ResourceConfig{
+				"guide": &text.Config{
+					ResourceConfigBase: resources.ResourceConfigBase{
+						ConfigBase: resources.ConfigBase{Name: "guide", Type: "text", MimeType: "text/markdown"},
+						URI:        "skill://analytics-guide/SKILL.md",
+					},
+					// The text has no frontmatter. Validate rejects it.
+					Text: "# Just a heading\n",
+				},
+			},
+			SkipSourceValidation: true,
+		}
+
+		_, _, _, _, _, _, _, _, err := server.InitializeConfigs(ctx, cfg)
+		if err == nil {
+			t.Fatal("expected InitializeConfigs to fail on an invalid skill")
+		}
+		if !strings.Contains(err.Error(), "frontmatter") {
+			t.Errorf("error = %v, want it to name the frontmatter problem", err)
+		}
+	})
+
+	// The test above passes even if validation rejects every skill. This test
+	// checks the opposite case. A correct skill must reach the server.
+	t.Run("starts when a skill is valid", func(t *testing.T) {
+		cfg := server.ServerConfig{
+			ResourceConfigs: map[string]resources.ResourceConfig{
+				"guide": &text.Config{
+					ResourceConfigBase: resources.ResourceConfigBase{
+						ConfigBase: resources.ConfigBase{Name: "guide", Type: "text", MimeType: "text/markdown"},
+						URI:        "skill://analytics-guide/SKILL.md",
+					},
+					Text: "---\nname: analytics-guide\ndescription: Query the warehouse\n---\n\n# Guide\n",
+				},
+				"queries": &text.Config{
+					ResourceConfigBase: resources.ResourceConfigBase{
+						ConfigBase: resources.ConfigBase{Name: "queries", Type: "text", MimeType: "text/markdown"},
+						URI:        "skill://analytics-guide/references/queries.md",
+					},
+					Text: "# Common queries\n",
+				},
+			},
+			SkipSourceValidation: true,
+		}
+
+		_, _, _, _, _, resourcesMap, _, _, err := server.InitializeConfigs(ctx, cfg)
+		if err != nil {
+			t.Fatalf("InitializeConfigs() = %v, want nil", err)
+		}
+		for _, name := range []string{"guide", "queries"} {
+			if _, ok := resourcesMap[name]; !ok {
+				t.Errorf("resource %q missing from the map", name)
+			}
+		}
+	})
+
+	// A SKILL.md configured as "guide" must be listed to clients under the
+	// skill name from its frontmatter, not under "guide".
+	t.Run("lists a SKILL.md under its frontmatter name", func(t *testing.T) {
+		const (
+			skillMD   = "---\nname: analytics-guide\ndescription: Query the warehouse\n---\n\n# Guide\n"
+			queriesMD = "# Common queries\n"
+		)
+		cfg := server.ServerConfig{
+			ResourceConfigs: map[string]resources.ResourceConfig{
+				"guide": &text.Config{
+					ResourceConfigBase: resources.ResourceConfigBase{
+						ConfigBase: resources.ConfigBase{Name: "guide", Type: "text", MimeType: "text/plain"},
+						URI:        "skill://analytics-guide/SKILL.md",
+					},
+					Text: skillMD,
+				},
+				"queries": &text.Config{
+					ResourceConfigBase: resources.ResourceConfigBase{
+						ConfigBase: resources.ConfigBase{Name: "queries", Type: "text", MimeType: "text/markdown"},
+						URI:        "skill://analytics-guide/references/queries.md",
+					},
+					Text: queriesMD,
+				},
+			},
+			SkipSourceValidation: true,
+		}
+
+		_, _, _, _, _, resourcesMap, _, _, err := server.InitializeConfigs(ctx, cfg)
+		if err != nil {
+			t.Fatalf("InitializeConfigs() = %v, want nil", err)
+		}
+
+		doc := resourcesMap["guide"]
+		if doc == nil {
+			t.Fatal("the SKILL.md resource is missing from the map")
+		}
+		if got := doc.GetName(); got != "analytics-guide" {
+			t.Errorf("GetName() = %q, want the frontmatter name", got)
+		}
+		if got := doc.GetDescription(); got != "Query the warehouse" {
+			t.Errorf("GetDescription() = %q, want the frontmatter description", got)
+		}
+		// The config says text/plain, so text/markdown here proves the
+		// SKILL.md override is applied.
+		if got := doc.GetMimeType(); got != "text/markdown" {
+			t.Errorf("GetMimeType() = %q, want text/markdown", got)
+		}
+
+		// Other files in the skill keep their config name.
+		if got := resourcesMap["queries"].GetName(); got != "queries" {
+			t.Errorf("supporting file GetName() = %q, want queries", got)
+		}
+
+		// Check the resources/list result too, since that is what a client
+		// actually sees.
+		g := group.NewGroup(group.GroupConfig{ResourceNames: []string{"guide", "queries"}})
+		pMgr := primitives.NewPrimitiveManager(nil, nil, nil, nil, nil, resourcesMap, nil,
+			map[string]group.Group{g.Name: g})
+		listed, err := v20260728.GenerateListResourcesResult(pMgr, g)
+		if err != nil {
+			t.Fatalf("GenerateListResourcesResult() = %v, want nil", err)
+		}
+		skillSize, queriesSize := int64(len(skillMD)), int64(len(queriesMD))
+		want := []v20260728.Resource{
+			{
+				BaseMetadata: v20260728.BaseMetadata{Name: "analytics-guide"},
+				Uri:          "skill://analytics-guide/SKILL.md",
+				Description:  "Query the warehouse",
+				MimeType:     "text/markdown",
+				Size:         &skillSize,
+			},
+			{
+				BaseMetadata: v20260728.BaseMetadata{Name: "queries"},
+				Uri:          "skill://analytics-guide/references/queries.md",
+				MimeType:     "text/markdown",
+				Size:         &queriesSize,
+			},
+		}
+		if diff := cmp.Diff(want, listed.Resources); diff != "" {
+			t.Errorf("resources/list mismatch (-want +got):\n%s", diff)
 		}
 	})
 }
@@ -2272,163 +2411,6 @@ func TestOpenAIAppsChallenge(t *testing.T) {
 		expectedSubstr := "failed to read openai token file at startup"
 		if !strings.Contains(err.Error(), expectedSubstr) {
 			t.Errorf("expected error containing %q, got %q", expectedSubstr, err.Error())
-		}
-	})
-}
-
-var errSourceUnreachable = errors.New("source is unreachable")
-
-// countingSourceConfig mirrors the shape every real source implements: it
-// returns its Source without connecting when deferConnect is set, and resolves
-// the handle through sources.ConnectOnce on first use.
-type countingSourceConfig struct {
-	name       string
-	connectErr error
-	connects   *atomic.Int32
-}
-
-func (c countingSourceConfig) SourceConfigType() string { return "counting-source" }
-
-func (c countingSourceConfig) Initialize(ctx context.Context, tracer trace.Tracer, deferConnect bool) (sources.Source, error) {
-	s := &countingSource{
-		cfg:  c,
-		conn: sources.NewConnectOnce[*int](ctx, c.name, "counting-source", tracer),
-	}
-	if deferConnect {
-		return s, nil
-	}
-	if _, err := s.handle(ctx); err != nil {
-		return nil, err
-	}
-	return s, nil
-}
-
-type countingSource struct {
-	cfg  countingSourceConfig
-	conn *sources.ConnectOnce[*int]
-}
-
-func (s *countingSource) handle(ctx context.Context) (*int, error) {
-	return s.conn.Do(ctx, func(ctx context.Context) (*int, error) {
-		s.cfg.connects.Add(1)
-		if s.cfg.connectErr != nil {
-			return nil, s.cfg.connectErr
-		}
-		return new(int), nil
-	})
-}
-
-func (s *countingSource) SourceType() string             { return "counting-source" }
-func (s *countingSource) ToConfig() sources.SourceConfig { return s.cfg }
-func (s *countingSource) IsReadOnly() bool               { return false }
-
-func TestInitializeConfigsDeferSourceConnect(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("error setting up logger: %s", err)
-	}
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
-
-	newCfg := func(deferConnect bool, connects *atomic.Int32, connectErr error) server.ServerConfig {
-		return server.ServerConfig{
-			Version: "0.0.0",
-			SourceConfigs: server.SourceConfigs{
-				"my-source": countingSourceConfig{name: "my-source", connectErr: connectErr, connects: connects},
-			},
-			DeferSourceConnect:   deferConnect,
-			SkipSourceValidation: true,
-		}
-	}
-
-	tcs := []struct {
-		desc         string
-		deferConnect bool
-		connectErr   error
-		wantErr      bool
-		wantConnects int32
-	}{
-		{
-			desc:         "flag off connects at startup",
-			deferConnect: false,
-			wantConnects: 1,
-		},
-		{
-			desc:         "flag off fails startup when the source is unreachable",
-			deferConnect: false,
-			connectErr:   errSourceUnreachable,
-			wantErr:      true,
-			wantConnects: 1,
-		},
-		{
-			desc:         "flag on skips connecting at startup",
-			deferConnect: true,
-			wantConnects: 0,
-		},
-		{
-			desc:         "flag on starts up even when the source is unreachable",
-			deferConnect: true,
-			connectErr:   errSourceUnreachable,
-			wantConnects: 0,
-		},
-	}
-	for _, tc := range tcs {
-		t.Run(tc.desc, func(t *testing.T) {
-			var connects atomic.Int32
-			sourcesMap, _, _, _, _, _, _, _, err := server.InitializeConfigs(ctx, newCfg(tc.deferConnect, &connects, tc.connectErr))
-			switch {
-			case tc.wantErr && err == nil:
-				t.Fatalf("expected an error but got nil")
-			case tc.wantErr && !errors.Is(err, tc.connectErr):
-				t.Fatalf("expected the connect failure to surface, got %q", err)
-			case !tc.wantErr && err != nil:
-				t.Fatalf("unexpected error: %s", err)
-			}
-			if got := connects.Load(); got != tc.wantConnects {
-				t.Fatalf("connect attempts during startup: got %d, want %d", got, tc.wantConnects)
-			}
-			if tc.wantErr {
-				return
-			}
-			// A deferred source is still listed, so its tools stay invocable.
-			if _, ok := sourcesMap["my-source"]; !ok {
-				t.Fatalf("expected %q in the sources map, got %v", "my-source", sourcesMap)
-			}
-		})
-	}
-
-	t.Run("flag on connects once on first use", func(t *testing.T) {
-		var connects atomic.Int32
-		sourcesMap, _, _, _, _, _, _, _, err := server.InitializeConfigs(ctx, newCfg(true, &connects, nil))
-		if err != nil {
-			t.Fatalf("unexpected error: %s", err)
-		}
-		s := sourcesMap["my-source"].(*countingSource)
-		for i := range 3 {
-			if _, err := s.handle(ctx); err != nil {
-				t.Fatalf("use %d failed: %s", i, err)
-			}
-		}
-		if got := connects.Load(); got != 1 {
-			t.Fatalf("connect attempts across three uses: got %d, want 1", got)
-		}
-	})
-
-	t.Run("flag on surfaces the connect failure at first use", func(t *testing.T) {
-		var connects atomic.Int32
-		sourcesMap, _, _, _, _, _, _, _, err := server.InitializeConfigs(ctx, newCfg(true, &connects, errSourceUnreachable))
-		if err != nil {
-			t.Fatalf("unexpected error: %s", err)
-		}
-		s := sourcesMap["my-source"].(*countingSource)
-		if _, err := s.handle(ctx); !errors.Is(err, errSourceUnreachable) {
-			t.Fatalf("expected the connect failure at first use, got %q", err)
-		}
-		if got := connects.Load(); got != 1 {
-			t.Fatalf("connect attempts: got %d, want 1", got)
 		}
 	})
 }

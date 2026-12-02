@@ -45,7 +45,7 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 }
 
 type compatibleSource interface {
-	FalkorDBClientContext(context.Context) (*falkordb.FalkorDB, error)
+	FalkorDBClient() *falkordb.FalkorDB
 }
 
 type Config struct {
@@ -59,6 +59,10 @@ var _ tools.ToolConfig = Config{}
 
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
@@ -85,10 +89,6 @@ type Tool struct {
 	tools.BaseTool[Config]
 }
 
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
-}
-
 func (t Tool) ToConfig() tools.ToolConfig {
 	return t.Cfg
 }
@@ -107,11 +107,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewClientServerError("source used is not compatible with the tool", http.StatusInternalServerError, nil)
 	}
 
-	client, err := source.FalkorDBClientContext(ctx)
-	if err != nil {
-		return nil, util.ProcessGeneralError(err)
-	}
-	graphs, err := client.ListGraphs()
+	graphs, err := source.FalkorDBClient().ListGraphs()
 	if err != nil {
 		return nil, util.ProcessGeneralError(err)
 	}

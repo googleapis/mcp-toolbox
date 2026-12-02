@@ -235,7 +235,7 @@ func TestInvokeLookerGetDashboard(t *testing.T) {
 		Timeout:         "5s",
 		SslVerification: false,
 	}
-	src, err := srcCfg.Initialize(ctx, nil, false)
+	src, err := srcCfg.Initialize(ctx, nil)
 	if err != nil {
 		t.Fatalf("failed to initialize source: %v", err)
 	}
@@ -262,8 +262,10 @@ func TestInvokeLookerGetDashboard(t *testing.T) {
 		t.Fatalf("unexpected invoke error: %v", toolboxErr)
 	}
 
-	if !strings.Contains(requestedFields, "certification_metadata") {
-		t.Errorf("expected requested fields to include 'certification_metadata', got %q", requestedFields)
+	for _, expectedField := range []string{"certification_metadata", "rich_content_json", "note_text", "title_hidden"} {
+		if !strings.Contains(requestedFields, expectedField) {
+			t.Errorf("expected requested fields to include %q, got %q", expectedField, requestedFields)
+		}
 	}
 
 	dash, ok := got.(v4.Dashboard)

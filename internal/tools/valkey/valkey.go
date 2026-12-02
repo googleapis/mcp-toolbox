@@ -23,6 +23,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
+	"github.com/valkey-io/valkey-go"
 )
 
 const resourceType string = "valkey"
@@ -42,6 +43,7 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 }
 
 type compatibleSource interface {
+	ValkeyClient() valkey.Client
 	RunCommand(context.Context, [][]string) (any, error)
 }
 
@@ -58,6 +60,10 @@ var _ tools.ToolConfig = Config{}
 
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
@@ -80,10 +86,6 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -139,11 +141,11 @@ func replaceCommandsParams(commands [][]string, params parameters.Parameters, pa
 				for _, item := range v.([]any) {
 					// Nested arrays will only be expanded once
 					// e.g., [A, [B, C]]  --> ["A", "[B C]"]
-					newCmd = append(newCmd, fmt.Sprintf("%s", item))
+					newCmd = append(newCmd, fmt.Sprint(item))
 				}
 				continue
 			}
-			newCmd = append(newCmd, fmt.Sprintf("%s", v))
+			newCmd = append(newCmd, fmt.Sprint(v))
 		}
 		newCommands[i] = newCmd
 	}

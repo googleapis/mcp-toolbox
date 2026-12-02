@@ -42,6 +42,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/prompts"
 	"github.com/googleapis/mcp-toolbox/internal/resources"
+	"github.com/googleapis/mcp-toolbox/internal/resources/skills"
 	"github.com/googleapis/mcp-toolbox/internal/server/mcp"
 	"github.com/googleapis/mcp-toolbox/internal/server/mcp/jsonrpc"
 	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
@@ -70,6 +71,7 @@ type Server struct {
 	openAIAppsChallengeFile string
 	httpMaxRequestBytes     int64
 	enableDraftSpecs        bool
+	disableExtensionCheck   bool
 }
 
 func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
@@ -117,7 +119,7 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 				trace.WithAttributes(attribute.String("source_name", name)),
 			)
 			defer span.End()
-			s, err := sc.Initialize(childCtx, instrumentation.Tracer, cfg.DeferSourceConnect)
+			s, err := sc.Initialize(childCtx, instrumentation.Tracer)
 			if err != nil {
 				return nil, fmt.Errorf("unable to initialize source %q: %w", name, err)
 			}
@@ -133,9 +135,6 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 		sourceNames = append(sourceNames, name)
 	}
 	l.InfoContext(ctx, fmt.Sprintf("Initialized %d sources: %s", len(sourcesMap), strings.Join(sourceNames, ", ")))
-	if cfg.DeferSourceConnect {
-		l.InfoContext(ctx, "Source connections are deferred; each source connects on first use.")
-	}
 
 	// initialize and validate the auth services from configs
 	authServicesMap := make(map[string]auth.AuthService)
@@ -258,6 +257,18 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 	}
 	l.InfoContext(ctx, fmt.Sprintf("Initialized %d resources: %s", len(resourcesMap), strings.Join(resourceNames, ", ")))
 
+	// Validate every skill the config declares. This runs after the log above
+	// because every resource did initialize: the check is across resources.
+	// Nothing is hashed here; skills/list and skills/get compute digests per
+	// request.
+	found, err := skills.Validate(ctx, resourcesMap)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+	if err := skills.WarnOnDocNameMismatch(ctx, found, resourcesMap); err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+
 	// initialize and validate the resource templates from configs
 	resourceTemplatesMap := make(map[string]resources.ResourceTemplate)
 	for name, rtc := range cfg.ResourceTemplateConfigs {
@@ -289,12 +300,48 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 	}
 	l.InfoContext(ctx, fmt.Sprintf("Initialized %d resource templates: %s", len(resourceTemplatesMap), strings.Join(resourceTemplateNames, ", ")))
 
+	registerDynamicResources(ctx, toolsMap, resourcesMap, l)
+
 	groupsMap, err := initializeGroups(ctx, cfg, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, instrumentation, l)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 
 	return sourcesMap, authServicesMap, embeddingModelsMap, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groupsMap, nil
+}
+
+// registerDynamicResources registers dynamic UI resources exposed by tools implementing resources.ResourceProvider.
+func registerDynamicResources(ctx context.Context, toolsMap map[string]tools.Tool, resourcesMap map[string]resources.Resource, l log.Logger) {
+	for _, t := range toolsMap {
+		if rp, ok := t.(resources.ResourceProvider); ok {
+			for _, res := range rp.GetResources() {
+				name := res.GetName()
+				if name == "" {
+					l.WarnContext(ctx, fmt.Sprintf("Dynamic UI resource from tool %q has an empty name and was skipped", t.GetName()))
+					continue
+				}
+				uri := res.GetURI()
+				if uri == "" {
+					l.WarnContext(ctx, fmt.Sprintf("Dynamic UI resource %q from tool %q has an empty URI and was skipped", name, t.GetName()))
+					continue
+				}
+				parsed, err := url.Parse(uri)
+				if err != nil || parsed.Scheme == "" {
+					l.WarnContext(ctx, fmt.Sprintf("Dynamic UI resource %q from tool %q has an invalid URI %q and was skipped", name, t.GetName(), uri))
+					continue
+				}
+				if res.IsUI() && parsed.Scheme != "ui" {
+					l.WarnContext(ctx, fmt.Sprintf("Dynamic UI resource %q from tool %q has invalid scheme %q (expected 'ui') and was skipped", name, t.GetName(), parsed.Scheme))
+					continue
+				}
+				if _, exists := resourcesMap[name]; !exists {
+					resourcesMap[name] = res
+				} else {
+					l.WarnContext(ctx, fmt.Sprintf("Dynamic UI resource %q from tool %q conflicts with an existing resource and was skipped", name, t.GetName()))
+				}
+			}
+		}
+	}
 }
 
 // InitializeOfflineConfigs initializes only tools, prompts, and groups from the
@@ -349,6 +396,8 @@ func InitializeOfflineConfigs(ctx context.Context, cfg ServerConfig) (
 		}
 		resourceTemplatesMap[name] = rt
 	}
+
+	registerDynamicResources(ctx, toolsMap, resourcesMap, l)
 
 	groupsMap, err := initializeGroups(ctx, cfg, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, instrumentation, l)
 	if err != nil {
@@ -623,6 +672,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		openAIAppsChallengeFile: cfg.OpenAIAppsChallengeFile,
 		httpMaxRequestBytes:     limit,
 		enableDraftSpecs:        cfg.EnableDraftSpecs,
+		disableExtensionCheck:   cfg.DisableExtensionCheck,
 	}
 
 	if s.enableDraftSpecs {
@@ -695,6 +745,13 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 
 			prmHandler(s, w, req)
 		})
+	}
+
+	// OAuth discovery/token proxy for sources with client-side OAuth enabled
+	// (see sources.OAuthProxySource). No-op when no configured source needs
+	// it, so this is zero behavior change for the vast majority of setups.
+	if err := mountOAuthProxyRoutes(ctx, r, sourcesMap, cfg.OAuthProxyCACertFile, l); err != nil {
+		return nil, err
 	}
 
 	// control plane

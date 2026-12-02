@@ -44,7 +44,7 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 }
 
 type compatibleSource interface {
-	CassandraSessionContext(context.Context) (*gocql.Session, error)
+	CassandraSession() *gocql.Session
 	RunSQL(context.Context, string, parameters.ParamValues) (any, error)
 }
 
@@ -62,6 +62,11 @@ var _ tools.ToolConfig = Config{}
 // ToolConfigType implements tools.ToolConfig.
 func (c Config) ToolConfigType() string {
 	return resourceType
+}
+
+// GetSourceName returns the name of the source the tool is configured to use.
+func (c Config) GetSourceName() string {
+	return c.Source
 }
 
 // Initialize implements tools.ToolConfig.
@@ -89,10 +94,6 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
