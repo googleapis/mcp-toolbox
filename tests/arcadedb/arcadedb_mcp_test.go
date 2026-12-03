@@ -17,9 +17,7 @@ package arcadedb
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"regexp"
-	"strings"
 	"testing"
 	"time"
 
@@ -76,7 +74,7 @@ func mcpResultBody(t *testing.T, resp *tests.MCPCallToolResponse) string {
 
 func TestArcadeDBMCPListTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	startArcadeDBMCPServer(t, ctx)
 
@@ -87,48 +85,14 @@ func TestArcadeDBMCPListTools(t *testing.T) {
 
 func TestArcadeDBMCPCallTool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	startArcadeDBMCPServer(t, ctx)
 
 	t.Cleanup(func() { teardownFixtures(t) })
 	seedFixtures(t)
 
-	for _, tc := range getArcadeDBInvokeTestCases() {
-		t.Run(tc.name, func(t *testing.T) {
-			statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
-			if err != nil {
-				t.Fatalf("native error executing %s: %s", tc.toolName, err)
-			}
-			if statusCode != http.StatusOK {
-				t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
-			}
-			if mcpResp.Error != nil {
-				t.Fatalf("%s returned JSON-RPC error: %v", tc.toolName, mcpResp.Error)
-			}
-
-			var got string
-			if tc.wantErr {
-				if !mcpResp.Result.IsError {
-					t.Fatalf("%s: expected an error result, got: %v", tc.toolName, mcpResp.Result)
-				}
-				var errText strings.Builder
-				for _, content := range mcpResp.Result.Content {
-					errText.WriteString(content.Text)
-				}
-				got = errText.String()
-			} else {
-				if mcpResp.Result.IsError {
-					t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
-				}
-				got = mcpResultBody(t, mcpResp)
-			}
-
-			if tc.validateFunc != nil {
-				tc.validateFunc(t, got)
-			}
-		})
-	}
+	runArcadeDBInvokeTests(t, withMCPExec())
 }
 
 // getArcadeDBMCPExpectedTools returns the MCP manifests for the tools loaded by getArcadeDBToolsConfig.
