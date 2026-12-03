@@ -30,11 +30,9 @@ import (
 // binds params on the server: {name:Type} placeholders get typed values, and a
 // value is never read as SQL.
 func TestClickHouseExecuteSQLQueryParameters(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	setupClickHouseInstance(ctx, t)
 	sourceConfig := getClickHouseVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 
 	toolsFile := map[string]any{
 		"sources": map[string]any{
@@ -52,10 +50,10 @@ func TestClickHouseExecuteSQLQueryParameters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	t.Cleanup(cleanup)
+	defer cleanup()
 
-	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
-	defer waitCancel()
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
 	if err != nil {
 		t.Logf("toolbox command logs: \n%s", out)

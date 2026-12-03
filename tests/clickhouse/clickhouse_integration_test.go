@@ -33,16 +33,6 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/googleapis/mcp-toolbox/tests"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/wait"
-)
-
-const (
-	// clickHouseImage is the image used for the ephemeral test container.
-	clickHouseImage = "clickhouse/clickhouse-server:25.7"
-	// clickHouseContainerPassword is the password set on the ephemeral test
-	// container's default user.
-	clickHouseContainerPassword = "toolbox-test-password"
 )
 
 var (
@@ -112,77 +102,6 @@ func initClickHouseConnectionPool(host, port, user, pass, dbname, protocol strin
 	return pool, nil
 }
 
-// setupClickHouseContainer starts an ephemeral ClickHouse container and
-// returns its host and mapped HTTP port, along with a cleanup function that
-// terminates it.
-func setupClickHouseContainer(ctx context.Context, t *testing.T) (string, string, func()) {
-	t.Helper()
-
-	req := testcontainers.ContainerRequest{
-		Image:        clickHouseImage,
-		ExposedPorts: []string{"8123/tcp"},
-		Env: map[string]string{
-			"CLICKHOUSE_PASSWORD":                  clickHouseContainerPassword,
-			"CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT": "1",
-		},
-		WaitingFor: wait.ForHTTP("/ping").WithPort("8123/tcp").WithStartupTimeout(120 * time.Second),
-	}
-
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
-	if err != nil {
-		t.Fatalf("failed to start ClickHouse container: %s", err)
-	}
-
-	cleanup := func() {
-		if err := container.Terminate(context.Background()); err != nil {
-			t.Fatalf("failed to terminate container: %s", err)
-		}
-	}
-
-	host, err := container.Host(ctx)
-	if err != nil {
-		cleanup()
-		t.Fatalf("failed to get container host: %s", err)
-	}
-
-	port, err := container.MappedPort(ctx, "8123")
-	if err != nil {
-		cleanup()
-		t.Fatalf("failed to get container mapped port 8123: %s", err)
-	}
-
-	return host, port.Port(), cleanup
-}
-
-// setupClickHouseInstance points the suite at a ClickHouse instance. It
-// defaults to an ephemeral container; the CLICKHOUSE_* environment variables
-// take precedence when pointing the suite at an external instance. The
-// package-level connection variables are restored on cleanup so each test gets
-// its own container.
-func setupClickHouseInstance(ctx context.Context, t *testing.T) {
-	t.Helper()
-	origHost, origPort, origUser, origPass := ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass
-	origDatabase, origProtocol := ClickHouseDatabase, ClickHouseProtocol
-	t.Cleanup(func() {
-		ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass = origHost, origPort, origUser, origPass
-		ClickHouseDatabase, ClickHouseProtocol = origDatabase, origProtocol
-	})
-
-	if ClickHouseHost != "" {
-		return
-	}
-	host, port, cleanup := setupClickHouseContainer(ctx, t)
-	t.Cleanup(cleanup)
-	ClickHouseHost, ClickHousePort = host, port
-	ClickHouseUser = "default"
-	ClickHousePass = clickHouseContainerPassword
-	ClickHouseDatabase = "default"
-	ClickHouseProtocol = "http"
-}
-
 // openClickHousePool opens a connection pool to the configured ClickHouse
 // instance and closes it on cleanup.
 func openClickHousePool(t *testing.T) *sql.DB {
@@ -199,10 +118,16 @@ func openClickHousePool(t *testing.T) *sql.DB {
 	return pool
 }
 
-// clickHouseTransport selects how the tests talk to the toolbox server: the
-// legacy REST API, or the MCP endpoint when isMCP is set.
-type clickHouseTransport struct {
+type clickHouseExecConfig struct {
 	isMCP bool
+}
+
+type clickHouseExecOption func(*clickHouseExecConfig)
+
+func withMCPExec() clickHouseExecOption {
+	return func(c *clickHouseExecConfig) {
+		c.isMCP = true
+	}
 }
 
 // clickHouseResult is the outcome of a tool invocation. result holds the tool
@@ -215,12 +140,17 @@ type clickHouseResult struct {
 	toolErr bool
 }
 
-// startServer starts the toolbox server with toolsFile and waits until it is
-// ready to serve. The REST API is only enabled for the non-MCP transport.
-func (tr clickHouseTransport) startServer(t *testing.T, ctx context.Context, toolsFile map[string]any) {
+// startClickHouseServer starts the toolbox server with toolsFile and waits
+// until it is ready to serve. The REST API is only enabled when withMCPExec is
+// not passed.
+func startClickHouseServer(t *testing.T, ctx context.Context, toolsFile map[string]any, opts ...clickHouseExecOption) {
 	t.Helper()
+	cfg := &clickHouseExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	var args []string
-	if !tr.isMCP {
+	if !cfg.isMCP {
 		args = append(args, "--enable-api")
 	}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
@@ -238,14 +168,19 @@ func (tr clickHouseTransport) startServer(t *testing.T, ctx context.Context, too
 	}
 }
 
-// invoke calls toolName with args through the selected transport.
-func (tr clickHouseTransport) invoke(t *testing.T, ctx context.Context, toolName string, args map[string]any) clickHouseResult {
+// invokeClickHouseTool calls toolName with args over either the REST API
+// (default) or the MCP endpoint (when withMCPExec is passed).
+func invokeClickHouseTool(t *testing.T, ctx context.Context, toolName string, args map[string]any, opts ...clickHouseExecOption) clickHouseResult {
 	t.Helper()
+	cfg := &clickHouseExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	if args == nil {
 		args = map[string]any{}
 	}
 
-	if tr.isMCP {
+	if cfg.isMCP {
 		statusCode, mcpResp, err := tests.InvokeMCPTool(t, toolName, args, nil)
 		if err != nil {
 			return clickHouseResult{status: statusCode, result: err.Error(), toolErr: true}
@@ -322,7 +257,6 @@ func (tr clickHouseTransport) invoke(t *testing.T, ctx context.Context, toolName
 // and returns the template parameter table name and the tools file.
 func setupClickHouseToolsTest(t *testing.T, ctx context.Context) (string, map[string]any) {
 	t.Helper()
-	setupClickHouseInstance(ctx, t)
 	sourceConfig := getClickHouseVars(t)
 	pool := openClickHousePool(t)
 
@@ -344,11 +278,11 @@ func setupClickHouseToolsTest(t *testing.T, ctx context.Context) (string, map[st
 }
 
 func TestClickHouse(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
 	tableNameTemplateParam, toolsFile := setupClickHouseToolsTest(t, ctx)
-	clickHouseTransport{}.startServer(t, ctx, toolsFile)
+	startClickHouseServer(t, ctx, toolsFile)
 
 	// Get configs for tests
 	select1Want, mcpSelect1Want, mcpMyFailToolWant, createTableStatement, nilIdWant := getClickHouseWants()
@@ -469,11 +403,10 @@ func addClickHouseTemplateParamConfig(t *testing.T, config map[string]any, toolT
 }
 
 func TestClickHouseBasicConnection(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	sourceConfig := getClickHouseVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	setupClickHouseInstance(ctx, t)
-	sourceConfig := getClickHouseVars(t)
 	pool := openClickHousePool(t)
 
 	// Test basic connection
@@ -518,7 +451,7 @@ func TestClickHouseBasicConnection(t *testing.T) {
 		},
 	}
 
-	clickHouseTransport{}.startServer(t, ctx, toolsFile)
+	startClickHouseServer(t, ctx, toolsFile)
 
 	tests.RunToolGetTest(t)
 	t.Logf("✅ ClickHouse basic connection test completed successfully")
@@ -534,17 +467,16 @@ func getClickHouseWants() (string, string, string, string, string) {
 }
 
 func TestClickHouseSQLTool(t *testing.T) {
-	runClickHouseSQLToolTest(t, clickHouseTransport{})
+	runClickHouseSQLToolTest(t)
 }
 
 // runClickHouseSQLToolTest exercises the clickhouse-sql tool: plain and
 // parameterized selects, empty results and invalid SQL.
-func runClickHouseSQLToolTest(t *testing.T, tr clickHouseTransport) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+func runClickHouseSQLToolTest(t *testing.T, opts ...clickHouseExecOption) {
+	sourceConfig := getClickHouseVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	setupClickHouseInstance(ctx, t)
-	sourceConfig := getClickHouseVars(t)
 	pool := openClickHousePool(t)
 
 	tableName := "test_sql_" + strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -609,7 +541,7 @@ func runClickHouseSQLToolTest(t *testing.T, tr clickHouseTransport) {
 		},
 	}
 
-	tr.startServer(t, ctx, toolsFile)
+	startClickHouseServer(t, ctx, toolsFile, opts...)
 
 	tcs := []struct {
 		name           string
@@ -645,7 +577,7 @@ func runClickHouseSQLToolTest(t *testing.T, tr clickHouseTransport) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			res := tr.invoke(t, ctx, tc.toolName, tc.args)
+			res := invokeClickHouseTool(t, ctx, tc.toolName, tc.args, opts...)
 			if tc.isErr {
 				if res.status != http.StatusOK || res.toolErr {
 					return
@@ -676,17 +608,20 @@ func runClickHouseSQLToolTest(t *testing.T, tr clickHouseTransport) {
 }
 
 func TestClickHouseExecuteSQLTool(t *testing.T) {
-	runClickHouseExecuteSQLToolTest(t, clickHouseTransport{})
+	runClickHouseExecuteSQLToolTest(t)
 }
 
 // runClickHouseExecuteSQLToolTest exercises the clickhouse-execute-sql tool:
 // DDL, DML and queries, plus rejected invocations.
-func runClickHouseExecuteSQLToolTest(t *testing.T, tr clickHouseTransport) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+func runClickHouseExecuteSQLToolTest(t *testing.T, opts ...clickHouseExecOption) {
+	cfg := &clickHouseExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	sourceConfig := getClickHouseVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	setupClickHouseInstance(ctx, t)
-	sourceConfig := getClickHouseVars(t)
 	pool := openClickHousePool(t)
 
 	tableName := "test_exec_sql_" + strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -708,7 +643,7 @@ func runClickHouseExecuteSQLToolTest(t *testing.T, tr clickHouseTransport) {
 		},
 	}
 
-	tr.startServer(t, ctx, toolsFile)
+	startClickHouseServer(t, ctx, toolsFile, opts...)
 
 	tcs := []struct {
 		name           string
@@ -751,7 +686,7 @@ func runClickHouseExecuteSQLToolTest(t *testing.T, tr clickHouseTransport) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			res := tr.invoke(t, ctx, "execute-sql-tool", map[string]any{"sql": tc.sql})
+			res := invokeClickHouseTool(t, ctx, "execute-sql-tool", map[string]any{"sql": tc.sql}, opts...)
 			if res.status != http.StatusOK {
 				if tc.isErr {
 					return
@@ -763,7 +698,7 @@ func runClickHouseExecuteSQLToolTest(t *testing.T, tr clickHouseTransport) {
 			}
 			if tc.isAgentErr {
 				// Over MCP a rejected invocation must be reported as an error result.
-				if tr.isMCP && !res.toolErr {
+				if cfg.isMCP && !res.toolErr {
 					t.Fatalf("expected an error result, got: %s", res.result)
 				}
 				return
@@ -788,17 +723,16 @@ func runClickHouseExecuteSQLToolTest(t *testing.T, tr clickHouseTransport) {
 }
 
 func TestClickHouseEdgeCases(t *testing.T) {
-	runClickHouseEdgeCasesTest(t, clickHouseTransport{})
+	runClickHouseEdgeCasesTest(t)
 }
 
 // runClickHouseEdgeCasesTest exercises long queries, null values and
 // concurrent invocations.
-func runClickHouseEdgeCasesTest(t *testing.T, tr clickHouseTransport) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+func runClickHouseEdgeCasesTest(t *testing.T, opts ...clickHouseExecOption) {
+	sourceConfig := getClickHouseVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	setupClickHouseInstance(ctx, t)
-	sourceConfig := getClickHouseVars(t)
 	pool := openClickHousePool(t)
 
 	tableName := "test_nulls_" + strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -830,7 +764,7 @@ func runClickHouseEdgeCasesTest(t *testing.T, tr clickHouseTransport) {
 		},
 	}
 
-	tr.startServer(t, ctx, toolsFile)
+	startClickHouseServer(t, ctx, toolsFile, opts...)
 
 	t.Run("VeryLongQuery", func(t *testing.T) {
 		// Create a very long but valid query
@@ -840,7 +774,7 @@ func runClickHouseEdgeCasesTest(t *testing.T, tr clickHouseTransport) {
 		}
 		longQuery := "SELECT 1 WHERE " + strings.Join(conditions, " AND ")
 
-		res := tr.invoke(t, ctx, "execute-sql-tool", map[string]any{"sql": longQuery})
+		res := invokeClickHouseTool(t, ctx, "execute-sql-tool", map[string]any{"sql": longQuery}, opts...)
 		if res.status != http.StatusOK || res.toolErr {
 			t.Fatalf("unexpected response, status %d: %s", res.status, res.result)
 		}
@@ -880,7 +814,7 @@ func runClickHouseEdgeCasesTest(t *testing.T, tr clickHouseTransport) {
 			t.Fatalf("Failed to insert null value: %v", err)
 		}
 
-		res := tr.invoke(t, ctx, "test-null-values", map[string]any{})
+		res := invokeClickHouseTool(t, ctx, "test-null-values", map[string]any{}, opts...)
 		if res.status != http.StatusOK || res.toolErr {
 			t.Fatalf("unexpected response, status %d: %s", res.status, res.result)
 		}
@@ -910,7 +844,7 @@ func runClickHouseEdgeCasesTest(t *testing.T, tr clickHouseTransport) {
 			go func(n int) {
 				defer func() { done <- true }()
 
-				res := tr.invoke(t, ctx, "test-concurrent", map[string]any{"limit": n + 1})
+				res := invokeClickHouseTool(t, ctx, "test-concurrent", map[string]any{"limit": n + 1}, opts...)
 				if res.status != http.StatusOK || res.toolErr {
 					t.Errorf("unexpected response, status %d: %s", res.status, res.result)
 					return
@@ -995,17 +929,16 @@ func setupClickHouseSQLTable(t *testing.T, ctx context.Context, pool *sql.DB, cr
 }
 
 func TestClickHouseListDatabasesTool(t *testing.T) {
-	runClickHouseListDatabasesToolTest(t, clickHouseTransport{})
+	runClickHouseListDatabasesToolTest(t)
 }
 
 // runClickHouseListDatabasesToolTest exercises the clickhouse-list-databases
 // tool.
-func runClickHouseListDatabasesToolTest(t *testing.T, tr clickHouseTransport) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+func runClickHouseListDatabasesToolTest(t *testing.T, opts ...clickHouseExecOption) {
+	sourceConfig := getClickHouseVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	setupClickHouseInstance(ctx, t)
-	sourceConfig := getClickHouseVars(t)
 	pool := openClickHousePool(t)
 
 	// Create a test database
@@ -1031,10 +964,10 @@ func runClickHouseListDatabasesToolTest(t *testing.T, tr clickHouseTransport) {
 		},
 	}
 
-	tr.startServer(t, ctx, toolsFile)
+	startClickHouseServer(t, ctx, toolsFile, opts...)
 
 	t.Run("ListDatabases", func(t *testing.T) {
-		res := tr.invoke(t, ctx, "test-list-databases", map[string]any{})
+		res := invokeClickHouseTool(t, ctx, "test-list-databases", map[string]any{}, opts...)
 		if res.status != http.StatusOK || res.toolErr {
 			t.Fatalf("unexpected response, status %d: %s", res.status, res.result)
 		}
@@ -1077,16 +1010,15 @@ func runClickHouseListDatabasesToolTest(t *testing.T, tr clickHouseTransport) {
 }
 
 func TestClickHouseListTablesTool(t *testing.T) {
-	runClickHouseListTablesToolTest(t, clickHouseTransport{})
+	runClickHouseListTablesToolTest(t)
 }
 
 // runClickHouseListTablesToolTest exercises the clickhouse-list-tables tool.
-func runClickHouseListTablesToolTest(t *testing.T, tr clickHouseTransport) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+func runClickHouseListTablesToolTest(t *testing.T, opts ...clickHouseExecOption) {
+	sourceConfig := getClickHouseVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	setupClickHouseInstance(ctx, t)
-	sourceConfig := getClickHouseVars(t)
 	pool := openClickHousePool(t)
 
 	// Create a test database with tables
@@ -1124,10 +1056,10 @@ func runClickHouseListTablesToolTest(t *testing.T, tr clickHouseTransport) {
 		},
 	}
 
-	tr.startServer(t, ctx, toolsFile)
+	startClickHouseServer(t, ctx, toolsFile, opts...)
 
 	t.Run("ListTables", func(t *testing.T) {
-		res := tr.invoke(t, ctx, "test-list-tables", map[string]any{"database": testDBName})
+		res := invokeClickHouseTool(t, ctx, "test-list-tables", map[string]any{"database": testDBName}, opts...)
 		if res.status != http.StatusOK || res.toolErr {
 			t.Fatalf("unexpected response, status %d: %s", res.status, res.result)
 		}
@@ -1173,13 +1105,12 @@ func runClickHouseListTablesToolTest(t *testing.T, tr clickHouseTransport) {
 	})
 
 	t.Run("ListTablesWithMissingDatabase", func(t *testing.T) {
-		res := tr.invoke(t, ctx, "test-list-tables", map[string]any{})
+		res := invokeClickHouseTool(t, ctx, "test-list-tables", map[string]any{}, opts...)
 		if res.status != http.StatusOK {
 			t.Errorf("Expected 200 OK for missing database parameter, but got %d", res.status)
 		}
-		// Over MCP a tool error is returned with HTTP 200, so check for it too.
-		if res.toolErr {
-			t.Errorf("unexpected error result for missing database parameter: %s", res.result)
+		if !res.toolErr {
+			t.Errorf("expected error result for missing database parameter, got: %s", res.result)
 		}
 	})
 
@@ -1216,7 +1147,7 @@ func TestClickHouseSQLToolWithEmbedding(t *testing.T) {
 	insertStmt, searchStmt := getClickHouseVectorSearchStmts(vectorTableName)
 	toolsFile = tests.AddSemanticSearchConfig(t, toolsFile, ClickHouseToolType, insertStmt, searchStmt)
 
-	clickHouseTransport{}.startServer(t, ctx, toolsFile)
+	startClickHouseServer(t, ctx, toolsFile)
 
 	tests.RunSemanticSearchToolInvokeTest(t, "[]", "", "The quick brown fox")
 }

@@ -22,15 +22,12 @@ import (
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-// clickHouseMCP is the transport used by the MCP tests.
-var clickHouseMCP = clickHouseTransport{isMCP: true}
-
 func TestClickHouseMCPListTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
 	_, toolsFile := setupClickHouseToolsTest(t, ctx)
-	clickHouseMCP.startServer(t, ctx, toolsFile)
+	startClickHouseServer(t, ctx, toolsFile, withMCPExec())
 
 	expectedTools := tests.GetBaseMCPExpectedTools()
 	expectedTools = append(expectedTools, getClickHouseExecuteSQLMCPExpectedTools()...)
@@ -41,164 +38,91 @@ func TestClickHouseMCPListTools(t *testing.T) {
 	})
 }
 
-func TestClickHouseMCPTemplateParameters(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	tableNameTemplateParam, toolsFile := setupClickHouseToolsTest(t, ctx)
-	clickHouseMCP.startServer(t, ctx, toolsFile)
-
-	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithMCPTemplate())
-}
-
-// TestClickHouseMCPCallTool runs the shared tool invocation fixtures over MCP.
-// These fixtures require a Google ID token.
+// TestClickHouseMCPCallTool runs all ClickHouse tool invocation suites over
+// MCP as subtests so each subtest cleanly stops its toolbox server before the
+// next starts on port 5000.
 func TestClickHouseMCPCallTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	t.Run("shared tools", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
 
-	_, toolsFile := setupClickHouseToolsTest(t, ctx)
-	clickHouseMCP.startServer(t, ctx, toolsFile)
+		tableNameTemplateParam, toolsFile := setupClickHouseToolsTest(t, ctx)
+		startClickHouseServer(t, ctx, toolsFile, withMCPExec())
 
-	select1Want, mcpSelect1Want, mcpMyFailToolWant, createTableStatement, nilIdWant := getClickHouseWants()
+		select1Want, mcpSelect1Want, mcpMyFailToolWant, createTableStatement, nilIdWant := getClickHouseWants()
 
-	tests.RunToolInvokeTest(t, select1Want, tests.WithMCP(), tests.WithMyToolById4Want(nilIdWant))
-	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithMCPSql())
-	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
-}
+		tests.RunToolInvokeTest(t, select1Want, tests.WithMCP(), tests.WithMyToolById4Want(nilIdWant))
+		tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithMCPSql())
+		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
+		tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithMCPTemplate())
+	})
 
-func TestClickHouseMCPSQLTool(t *testing.T) {
-	runClickHouseSQLToolTest(t, clickHouseMCP)
-}
+	t.Run("clickhouse-sql tool", func(t *testing.T) {
+		runClickHouseSQLToolTest(t, withMCPExec())
+	})
 
-func TestClickHouseMCPExecuteSQLTool(t *testing.T) {
-	runClickHouseExecuteSQLToolTest(t, clickHouseMCP)
-}
+	t.Run("clickhouse-execute-sql tool", func(t *testing.T) {
+		runClickHouseExecuteSQLToolTest(t, withMCPExec())
+	})
 
-func TestClickHouseMCPEdgeCases(t *testing.T) {
-	runClickHouseEdgeCasesTest(t, clickHouseMCP)
-}
+	t.Run("edge cases", func(t *testing.T) {
+		runClickHouseEdgeCasesTest(t, withMCPExec())
+	})
 
-func TestClickHouseMCPListDatabasesTool(t *testing.T) {
-	runClickHouseListDatabasesToolTest(t, clickHouseMCP)
-}
+	t.Run("clickhouse-list-databases tool", func(t *testing.T) {
+		runClickHouseListDatabasesToolTest(t, withMCPExec())
+	})
 
-func TestClickHouseMCPListTablesTool(t *testing.T) {
-	runClickHouseListTablesToolTest(t, clickHouseMCP)
+	t.Run("clickhouse-list-tables tool", func(t *testing.T) {
+		runClickHouseListTablesToolTest(t, withMCPExec())
+	})
 }
 
 // getClickHouseExecuteSQLMCPExpectedTools returns the MCP manifests for the
-// tools loaded by addClickHouseExecuteSqlConfig. The clickhouse-execute-sql
-// parameter description differs from the shared execute-sql tools, so
-// tests.GetExecuteSQLMCPExpectedTools can't be reused.
+// tools loaded by addClickHouseExecuteSqlConfig, starting from
+// tests.GetExecuteSQLMCPExpectedTools() and applying ClickHouse-specific
+// schema differences.
 func getClickHouseExecuteSQLMCPExpectedTools() []tests.MCPToolManifest {
-	inputSchema := map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"sql": map[string]any{"type": "string", "description": "The SQL statement to execute."},
-			"params": map[string]any{
-				"type": "object",
-				"description": "Optional query parameters for {name:Type} placeholders in the SQL statement, by name. ClickHouse binds them " +
-					"on the server. Each value is a string in ClickHouse's text format for its type (e.g. \"42\", " +
-					"\"2024-01-31\", \"['a','b']\").",
-				"additionalProperties": map[string]any{"type": "string"},
-			},
-		},
-		"required": []any{"sql"},
+	expected := tests.GetExecuteSQLMCPExpectedTools()
+	for i := range expected {
+		props := expected[i].InputSchema["properties"].(map[string]any)
+		props["sql"].(map[string]any)["description"] = "The SQL statement to execute."
+		props["params"] = map[string]any{
+			"type": "object",
+			"description": "Optional query parameters for {name:Type} placeholders in the SQL statement, by name. ClickHouse binds them " +
+				"on the server. Each value is a string in ClickHouse's text format for its type (e.g. \"42\", " +
+				"\"2024-01-31\", \"['a','b']\").",
+			"additionalProperties": map[string]any{"type": "string"},
+		}
 	}
-	return []tests.MCPToolManifest{
-		{Name: "my-exec-sql-tool", Description: "Tool to execute sql", InputSchema: inputSchema},
-		{Name: "my-auth-exec-sql-tool", Description: "Tool to execute sql", InputSchema: inputSchema},
-	}
+	return expected
 }
 
 // getClickHouseTemplateParamMCPExpectedTools returns the MCP manifests for the
 // ClickHouse-specific template parameter tools loaded by
-// addClickHouseTemplateParamConfig.
+// addClickHouseTemplateParamConfig, starting from
+// tests.GetTemplateParamMCPExpectedTools() and applying ClickHouse-specific
+// overrides.
 func getClickHouseTemplateParamMCPExpectedTools() []tests.MCPToolManifest {
-	return []tests.MCPToolManifest{
-		{
-			Name:        "create-table-templateParams-tool",
-			Description: "Create table tool with template parameters",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"columns":   map[string]any{"description": "The columns to create", "items": map[string]any{"description": "A column name that will be created", "type": "string"}, "type": "array"},
-					"tableName": map[string]any{"description": "some description", "type": "string"},
-				},
-				"required": []any{"tableName", "columns"},
-			},
-		},
-		{
-			Name:        "drop-table-templateParams-tool",
-			Description: "Drop table tool with template parameters",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"tableName": map[string]any{"description": "some description", "type": "string"},
-				},
-				"required": []any{"tableName"},
-			},
-		},
-		{
-			Name:        "insert-table-templateParams-tool",
-			Description: "Insert table tool with template parameters",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"columns":   map[string]any{"description": "The columns to insert into", "items": map[string]any{"description": "A column name that will be returned from the query.", "type": "string"}, "type": "array"},
-					"tableName": map[string]any{"description": "some description", "type": "string"},
-					"values":    map[string]any{"description": "The values to insert as a comma separated string", "type": "string"},
-				},
-				"required": []any{"tableName", "columns", "values"},
-			},
-		},
-		{
-			Name:        "select-fields-templateParams-tool",
-			Description: "Select specific fields tool with template parameters",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"tableName": map[string]any{"description": "some description", "type": "string"},
-				},
-				"required": []any{"tableName"},
-			},
-		},
-		{
-			Name:        "select-filter-templateParams-combined-tool",
-			Description: "Select table tool with filter template parameters",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"columnFilter": map[string]any{"description": "some description", "type": "string"},
-					"name":         map[string]any{"description": "the name to filter by", "type": "string"},
-					"tableName":    map[string]any{"description": "some description", "type": "string"},
-				},
-				"required": []any{"name", "tableName", "columnFilter"},
-			},
-		},
-		{
-			Name:        "select-templateParams-combined-tool",
-			Description: "Select table tool with combined template parameters",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"id":        map[string]any{"description": "the id of the user", "type": "integer"},
-					"tableName": map[string]any{"description": "some description", "type": "string"},
-				},
-				"required": []any{"id", "tableName"},
-			},
-		},
-		{
-			Name:        "select-templateParams-tool",
-			Description: "Select table tool with template parameters",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"tableName": map[string]any{"description": "some description", "type": "string"},
-				},
-				"required": []any{"tableName"},
-			},
-		},
+	expected := tests.GetTemplateParamMCPExpectedTools()
+	for i := range expected {
+		switch expected[i].Name {
+		case "insert-table-templateParams-tool":
+			expected[i].Description = "Insert table tool with template parameters"
+		case "select-templateParams-tool":
+			expected[i].Description = "Select table tool with template parameters"
+		case "select-templateParams-combined-tool":
+			expected[i].Description = "Select table tool with combined template parameters"
+		case "select-fields-templateParams-tool":
+			expected[i].Description = "Select specific fields tool with template parameters"
+			props := expected[i].InputSchema["properties"].(map[string]any)
+			delete(props, "fields")
+			expected[i].InputSchema["required"] = []any{"tableName"}
+		case "select-filter-templateParams-combined-tool":
+			expected[i].Description = "Select table tool with filter template parameters"
+			props := expected[i].InputSchema["properties"].(map[string]any)
+			props["name"].(map[string]any)["description"] = "the name to filter by"
+		}
 	}
+	return expected
 }
