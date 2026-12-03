@@ -2977,6 +2977,7 @@ func TestLooker(t *testing.T) {
 	wantResult = "/login/embed?t=" // testing for specific substring, since url is dynamic
 	tests.RunToolInvokeParametersTest(t, "generate_embed_url", []byte(`{"type": "dashboards", "id": "1"}`), wantResult)
 
+	t.Cleanup(func() { deleteTestAgents(t, fmt.Sprintf("agent_%s", randstr)) })
 	wantResult = fmt.Sprintf("agent_%s", randstr)
 	tests.RunToolInvokeParametersTest(t, "create_agent", []byte(fmt.Sprintf(`{"name": "agent_%s", "description": "test description", "instructions": "test instructions", "sources": [{"model": "the_look", "explore": "events"}]}`, randstr)), wantResult)
 
@@ -3135,6 +3136,25 @@ func findTestAgentId(t *testing.T, name string) (string, error) {
 	agentId := *agents[0].Id
 	t.Logf("Found Agent Id %s", agentId)
 	return agentId, err
+}
+
+func deleteTestAgents(t *testing.T, name string) {
+	t.Helper()
+	sdk := newLookerTestSDK(t)
+	deleted := false
+	agents, err := sdk.SearchAgents(v4.RequestSearchAgents{Name: &name, Deleted: &deleted}, nil)
+	if err != nil {
+		t.Errorf("unable to search for agent %s: %v", name, err)
+		return
+	}
+	for _, agent := range agents {
+		if agent.Id == nil || agent.Name == nil || *agent.Name != name || (agent.Deleted != nil && *agent.Deleted) {
+			continue
+		}
+		if _, err := sdk.DeleteAgent(*agent.Id, "", nil); err != nil && !strings.Contains(err.Error(), "status=404") {
+			t.Errorf("unable to delete agent %s: %v", *agent.Id, err)
+		}
+	}
 }
 
 func runConversationalAnalytics(t *testing.T, modelName, exploreName string) {
