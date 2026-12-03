@@ -51,18 +51,17 @@ type compatibleSource interface {
 
 type Config struct {
 	tools.ConfigBase        `yaml:",inline"`
-	Type                    string                 `yaml:"type" validate:"required"`
-	Source                  string                 `yaml:"source" validate:"required"`
-	Database                string                 `yaml:"database" validate:"required"`
-	Collection              string                 `yaml:"collection"`
-	CollectionAllowedValues []string               `yaml:"collectionAllowedValues"`
-	FilterPayload           string                 `yaml:"filterPayload" validate:"required"`
-	FilterParams            parameters.Parameters  `yaml:"filterParams"`
-	UpdatePayload           string                 `yaml:"updatePayload" validate:"required"`
-	UpdateParams            parameters.Parameters  `yaml:"updateParams" validate:"required"`
-	Canonical               bool                   `yaml:"canonical"`
-	Upsert                  bool                   `yaml:"upsert"`
-	Annotations             *tools.ToolAnnotations `yaml:"annotations,omitempty"`
+	Type                    string                `yaml:"type" validate:"required"`
+	Source                  string                `yaml:"source" validate:"required"`
+	Database                string                `yaml:"database" validate:"required"`
+	Collection              string                `yaml:"collection"`
+	CollectionAllowedValues []string              `yaml:"collectionAllowedValues"`
+	FilterPayload           string                `yaml:"filterPayload" validate:"required"`
+	FilterParams            parameters.Parameters `yaml:"filterParams"`
+	UpdatePayload           string                `yaml:"updatePayload" validate:"required"`
+	UpdateParams            parameters.Parameters `yaml:"updateParams" validate:"required"`
+	Canonical               bool                  `yaml:"canonical"`
+	Upsert                  bool                  `yaml:"upsert"`
 }
 
 // validate interface
@@ -70,6 +69,10 @@ var _ tools.ToolConfig = Config{}
 
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
@@ -108,10 +111,6 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {

@@ -52,9 +52,8 @@ type compatibleSource interface {
 // Config defines the configuration for the precheck-upgrade tool.
 type Config struct {
 	tools.ConfigBase `yaml:",inline"`
-	Type             string                 `yaml:"type" validate:"required"`
-	Source           string                 `yaml:"source" validate:"required"`
-	Annotations      *tools.ToolAnnotations `yaml:"annotations,omitempty"`
+	Type             string `yaml:"type" validate:"required"`
+	Source           string `yaml:"source" validate:"required"`
 }
 
 // validate interface
@@ -63,6 +62,11 @@ var _ tools.ToolConfig = Config{}
 // ToolConfigType returns the type of the tool.
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+// GetSourceName returns the name of the source the tool is configured to use.
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 // Initialize initializes the tool from the configuration.
@@ -120,10 +124,6 @@ func convertResults(items []*sqladmin.PreCheckResponse) []PreCheckResultItem {
 		}
 	}
 	return results
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -210,11 +210,6 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		}
 	}
 	return op, nil
-}
-
-// Authorized checks if the tool is authorized.
-func (t Tool) Authorized(verifiedAuthServices []string) bool {
-	return true
 }
 
 func (t Tool) RequiresClientAuthorization(source sources.Source) (bool, error) {

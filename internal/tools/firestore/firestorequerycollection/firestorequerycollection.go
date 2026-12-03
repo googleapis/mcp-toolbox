@@ -97,9 +97,8 @@ type compatibleSource interface {
 // Config represents the configuration for the Firestore query collection tool
 type Config struct {
 	tools.ConfigBase `yaml:",inline"`
-	Type             string                 `yaml:"type" validate:"required"`
-	Source           string                 `yaml:"source" validate:"required"`
-	Annotations      *tools.ToolAnnotations `yaml:"annotations,omitempty"`
+	Type             string `yaml:"type" validate:"required"`
+	Source           string `yaml:"source" validate:"required"`
 }
 
 // validate interface
@@ -108,6 +107,11 @@ var _ tools.ToolConfig = Config{}
 // ToolConfigType returns the type of tool configuration
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+// GetSourceName returns the name of the source the tool is configured to use.
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 // Initialize creates a new Tool instance from the configuration
@@ -127,10 +131,6 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 			params,
 		),
 	}, nil
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {

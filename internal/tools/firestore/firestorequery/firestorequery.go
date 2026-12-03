@@ -73,8 +73,7 @@ type Config struct {
 	AnalyzeQuery   bool           `yaml:"analyzeQuery"` // Analyze query (boolean, not parameterizable)
 
 	// Parameters for template substitution
-	Parameters  parameters.Parameters  `yaml:"parameters"`
-	Annotations *tools.ToolAnnotations `yaml:"annotations,omitempty"`
+	Parameters parameters.Parameters `yaml:"parameters"`
 }
 
 // validate interface
@@ -83,6 +82,11 @@ var _ tools.ToolConfig = Config{}
 // ToolConfigType returns the type of tool configuration
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+// GetSourceName returns the name of the source the tool is configured to use.
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 // Initialize creates a new Tool instance from the configuration
@@ -112,10 +116,6 @@ var _ tools.Tool = Tool{}
 // Tool represents the Firestore query tool
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -178,6 +178,11 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	collectionPath, err := parameters.PopulateTemplate("collectionPath", t.Cfg.CollectionPath, paramsMap)
 	if err != nil {
 		return nil, util.NewAgentError(fmt.Sprintf("failed to process collection path: %v", err), err)
+	}
+	// Reject absolute or malformed collection paths, matching the validation
+	// applied by the other Firestore collection-path tools.
+	if err := fsUtil.ValidateCollectionPath(collectionPath); err != nil {
+		return nil, util.NewAgentError(fmt.Sprintf("invalid collection path: %v", err), err)
 	}
 
 	var filter firestoreapi.EntityFilter
