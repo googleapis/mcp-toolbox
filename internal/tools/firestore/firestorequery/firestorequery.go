@@ -15,12 +15,15 @@
 package firestorequery
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"text/template"
+	"text/template/parse"
 
 	firestoreapi "cloud.google.com/go/firestore"
 	yaml "github.com/goccy/go-yaml"
@@ -188,8 +191,8 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	var filter firestoreapi.EntityFilter
 	// Process and apply filters if template is provided
 	if t.Cfg.Filters != "" {
-		// Apply template substitution to filters with JSON-escaped string parameters
-		filtersJSON, err := parameters.PopulateTemplateWithJSON("filters", t.Cfg.Filters, escapeFilterParamsMap(paramsMap))
+		// Apply template substitution to filters with JSON escaping for non-json actions
+		filtersJSON, err := populateFiltersTemplate(t.Cfg.Filters, paramsMap)
 		if err != nil {
 			return nil, util.NewAgentError(fmt.Sprintf("failed to process filters template: %v", err), err)
 		}
@@ -394,47 +397,109 @@ func (t Tool) getLimit(params map[string]any) (int, error) {
 	return limit, nil
 }
 
-// jsonSafeString escapes string content when interpolated directly via
-// text/template (such as "{{.param}}"), while marshaling the raw string for
-// {{json .param}}.
-type jsonSafeString string
+// populateFiltersTemplate evaluates the filters text/template after rewriting all
+// output actions (except those terminating in the json helper) to pass their
+// result through __jsonEscape, preventing unescaped JSON breakout from strings,
+// map keys, or nested values.
+func populateFiltersTemplate(templateString string, data map[string]any) (string, error) {
+	tmpl := template.New("filters").Funcs(template.FuncMap{
+		"json":         convertParamToJSON,
+		"__jsonEscape": jsonEscapeValue,
+	})
 
-func (s jsonSafeString) String() string {
-	b, _ := json.Marshal(string(s))
+	parsedTmpl, err := tmpl.Parse(templateString)
+	if err != nil {
+		return "", fmt.Errorf("error parsing template 'filters': %w", err)
+	}
+
+	visited := make(map[*parse.Tree]bool)
+	for _, sub := range parsedTmpl.Templates() {
+		if sub.Tree != nil && sub.Tree.Root != nil && !visited[sub.Tree] {
+			visited[sub.Tree] = true
+			wrapActionsWithJSONEscape(sub.Tree.Root)
+		}
+	}
+
+	var result bytes.Buffer
+	if err := parsedTmpl.Execute(&result, data); err != nil {
+		return "", fmt.Errorf("error executing template 'filters': %w", err)
+	}
+	return result.String(), nil
+}
+
+func convertParamToJSON(param any) (string, error) {
+	jsonData, err := json.Marshal(param)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal param to JSON: %w", err)
+	}
+	return string(jsonData), nil
+}
+
+func wrapActionsWithJSONEscape(node parse.Node) {
+	if node == nil {
+		return
+	}
+	switch n := node.(type) {
+	case *parse.ListNode:
+		if n == nil {
+			return
+		}
+		for _, child := range n.Nodes {
+			wrapActionsWithJSONEscape(child)
+		}
+	case *parse.ActionNode:
+		if n == nil || n.Pipe == nil || len(n.Pipe.Decl) > 0 || len(n.Pipe.Cmds) == 0 {
+			return
+		}
+		lastCmd := n.Pipe.Cmds[len(n.Pipe.Cmds)-1]
+		if lastCmd != nil && len(lastCmd.Args) > 0 {
+			if ident, ok := lastCmd.Args[0].(*parse.IdentifierNode); ok && (ident.Ident == "json" || ident.Ident == "__jsonEscape") {
+				return
+			}
+		}
+		n.Pipe.Cmds = append(n.Pipe.Cmds, &parse.CommandNode{
+			NodeType: parse.NodeCommand,
+			Pos:      n.Pipe.Pos,
+			Args:     []parse.Node{parse.NewIdentifier("__jsonEscape")},
+		})
+	case *parse.IfNode:
+		if n == nil {
+			return
+		}
+		wrapActionsWithJSONEscape(n.List)
+		wrapActionsWithJSONEscape(n.ElseList)
+	case *parse.RangeNode:
+		if n == nil {
+			return
+		}
+		wrapActionsWithJSONEscape(n.List)
+		wrapActionsWithJSONEscape(n.ElseList)
+	case *parse.WithNode:
+		if n == nil {
+			return
+		}
+		wrapActionsWithJSONEscape(n.List)
+		wrapActionsWithJSONEscape(n.ElseList)
+	}
+}
+
+func jsonEscapeString(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil || len(b) < 2 {
+		return ""
+	}
 	return string(b[1 : len(b)-1])
 }
 
-func (s jsonSafeString) MarshalJSON() ([]byte, error) {
-	return json.Marshal(string(s))
-}
-
-func escapeFilterParamsMap(params map[string]any) map[string]any {
-	out := make(map[string]any, len(params))
-	for k, v := range params {
-		out[k] = escapeFilterParamValue(v)
-	}
-	return out
-}
-
-func escapeFilterParamValue(v any) any {
+func jsonEscapeValue(v any) string {
 	switch val := v.(type) {
+	case nil:
+		return "<no value>"
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, bool:
+		return fmt.Sprint(val)
 	case string:
-		return jsonSafeString(val)
-	case []string:
-		out := make([]jsonSafeString, len(val))
-		for i, item := range val {
-			out[i] = jsonSafeString(item)
-		}
-		return out
-	case []any:
-		out := make([]any, len(val))
-		for i, item := range val {
-			out[i] = escapeFilterParamValue(item)
-		}
-		return out
-	case map[string]any:
-		return escapeFilterParamsMap(val)
+		return jsonEscapeString(val)
 	default:
-		return v
+		return jsonEscapeString(fmt.Sprint(val))
 	}
 }

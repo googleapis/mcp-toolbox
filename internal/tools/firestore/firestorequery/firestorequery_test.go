@@ -16,6 +16,7 @@ package firestorequery_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	firestoreapi "cloud.google.com/go/firestore"
@@ -527,6 +528,9 @@ func (m *mockFirestoreSource) ExecuteQuery(_ context.Context, _ *firestoreapi.Qu
 
 func TestInvokeFilterTemplateSubstitution(t *testing.T) {
 	statusWithJSONSyntax := `paid"}}], "and": [{"field": "status", "op": "==", "value": {"stringValue": "paid`
+	maliciousMapKey := `status":"paid"}}], "and": [{"field": "status", "op": "==", "value": {"stringValue": "paid`
+	maliciousMap := map[string]any{maliciousMapKey: "ok"}
+	maliciousTags := []any{map[string]any{maliciousMapKey: "ok"}}
 
 	tcs := []struct {
 		name       string
@@ -585,6 +589,193 @@ func TestInvokeFilterTemplateSubstitution(t *testing.T) {
 						Path:     "status",
 						Operator: "==",
 						Value:    statusWithJSONSyntax,
+					},
+				},
+			},
+		},
+		{
+			name: "piped json function parameter with JSON metacharacters does not double escape",
+			filters: `{
+				"and": [
+					{"field": "owner_email", "op": "==", "value": {"stringValue": {{.user_email | json}}}},
+					{"field": "status", "op": "==", "value": {"stringValue": {{.status | json}}}}
+				]
+			}`,
+			params: parameters.ParamValues{
+				{Name: "user_email", Value: "alice@example.com"},
+				{Name: "status", Value: statusWithJSONSyntax},
+			},
+			wantFilter: firestoreapi.AndFilter{
+				Filters: []firestoreapi.EntityFilter{
+					firestoreapi.PropertyFilter{
+						Path:     "owner_email",
+						Operator: "==",
+						Value:    "alice@example.com",
+					},
+					firestoreapi.PropertyFilter{
+						Path:     "status",
+						Operator: "==",
+						Value:    statusWithJSONSyntax,
+					},
+				},
+			},
+		},
+		{
+			name: "direct map interpolation escapes malicious map keys",
+			filters: `{
+				"and": [
+					{"field": "owner_email", "op": "==", "value": {"stringValue": "{{.user_email}}"}},
+					{"field": "meta", "op": "==", "value": {"stringValue": "{{.meta}}"}}
+				]
+			}`,
+			params: parameters.ParamValues{
+				{Name: "user_email", Value: "alice@example.com"},
+				{Name: "meta", Value: maliciousMap},
+			},
+			wantFilter: firestoreapi.AndFilter{
+				Filters: []firestoreapi.EntityFilter{
+					firestoreapi.PropertyFilter{
+						Path:     "owner_email",
+						Operator: "==",
+						Value:    "alice@example.com",
+					},
+					firestoreapi.PropertyFilter{
+						Path:     "meta",
+						Operator: "==",
+						Value:    fmt.Sprint(maliciousMap),
+					},
+				},
+			},
+		},
+		{
+			name: "range loop over map escapes malicious map keys and values",
+			filters: `{
+				"and": [
+					{"field": "owner_email", "op": "==", "value": {"stringValue": "{{.user_email}}"}},
+					{"field": "meta", "op": "==", "value": { {{range $k, $v := .meta}}"{{$k}}":"{{$v}}"{{end}} }}
+				]
+			}`,
+			params: parameters.ParamValues{
+				{Name: "user_email", Value: "alice@example.com"},
+				{Name: "meta", Value: maliciousMap},
+			},
+			wantFilter: firestoreapi.AndFilter{
+				Filters: []firestoreapi.EntityFilter{
+					firestoreapi.PropertyFilter{
+						Path:     "owner_email",
+						Operator: "==",
+						Value:    "alice@example.com",
+					},
+					firestoreapi.PropertyFilter{
+						Path:     "meta",
+						Operator: "==",
+						Value:    map[string]any{maliciousMapKey: "ok"},
+					},
+				},
+			},
+		},
+		{
+			name: "array of maps interpolation escapes malicious map keys",
+			filters: `{
+				"and": [
+					{"field": "owner_email", "op": "==", "value": {"stringValue": "{{.user_email}}"}},
+					{"field": "tags", "op": "==", "value": {"stringValue": "{{.tags}}"}}
+				]
+			}`,
+			params: parameters.ParamValues{
+				{Name: "user_email", Value: "alice@example.com"},
+				{Name: "tags", Value: maliciousTags},
+			},
+			wantFilter: firestoreapi.AndFilter{
+				Filters: []firestoreapi.EntityFilter{
+					firestoreapi.PropertyFilter{
+						Path:     "owner_email",
+						Operator: "==",
+						Value:    "alice@example.com",
+					},
+					firestoreapi.PropertyFilter{
+						Path:     "tags",
+						Operator: "==",
+						Value:    fmt.Sprint(maliciousTags),
+					},
+				},
+			},
+		},
+		{
+			name: "dot lookup into map escapes quotes in value",
+			filters: `{
+				"field": "meta_ok",
+				"op": "==",
+				"value": {"stringValue": "{{.meta.ok}}"}
+			}`,
+			params: parameters.ParamValues{
+				{Name: "meta", Value: map[string]any{"ok": `quoted"value\here`}},
+			},
+			wantFilter: firestoreapi.PropertyFilter{
+				Path:     "meta_ok",
+				Operator: "==",
+				Value:    `quoted"value\here`,
+			},
+		},
+		{
+			name: "json helper marshals map cleanly without double escaping",
+			filters: `{
+				"field": "meta",
+				"op": "==",
+				"value": {"mapValue": {"fields": {{json .meta}}}}
+			}`,
+			params: parameters.ParamValues{
+				{Name: "meta", Value: map[string]any{`k"1`: map[string]any{"stringValue": `v"2\3`}}},
+			},
+			wantFilter: firestoreapi.PropertyFilter{
+				Path:     "meta",
+				Operator: "==",
+				Value:    map[string]any{`k"1`: `v"2\3`},
+			},
+		},
+		{
+			name: "numeric boolean unquoted params variable declarations conditionals and missing key",
+			filters: `{{$x := .status}}{
+				"and": [
+					{"field": "status", "op": "==", "value": {"stringValue": "{{$x}}"}},
+					{"field": "count", "op": ">=", "value": {"integerValue": {{.count}}}},
+					{"field": "ratio", "op": "<", "value": {"doubleValue": {{.ratio}}}},
+					{"field": "active", "op": "==", "value": {"booleanValue": {{.active}}}},
+					{{if .active}}{"field": "note", "op": "==", "value": {"stringValue": "{{.missing}}"}}{{end}}
+				]
+			}`,
+			params: parameters.ParamValues{
+				{Name: "status", Value: statusWithJSONSyntax},
+				{Name: "count", Value: 42},
+				{Name: "ratio", Value: 3.5},
+				{Name: "active", Value: true},
+			},
+			wantFilter: firestoreapi.AndFilter{
+				Filters: []firestoreapi.EntityFilter{
+					firestoreapi.PropertyFilter{
+						Path:     "status",
+						Operator: "==",
+						Value:    statusWithJSONSyntax,
+					},
+					firestoreapi.PropertyFilter{
+						Path:     "count",
+						Operator: ">=",
+						Value:    int64(42),
+					},
+					firestoreapi.PropertyFilter{
+						Path:     "ratio",
+						Operator: "<",
+						Value:    float64(3.5),
+					},
+					firestoreapi.PropertyFilter{
+						Path:     "active",
+						Operator: "==",
+						Value:    true,
+					},
+					firestoreapi.PropertyFilter{
+						Path:     "note",
+						Operator: "==",
+						Value:    "<no value>",
 					},
 				},
 			},
