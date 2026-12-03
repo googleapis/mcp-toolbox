@@ -3061,14 +3061,15 @@ func RunPostgresListRolesTest(t *testing.T, ctx context.Context, pool *pgxpool.P
 	}()
 
 	t.Run("list_roles includes roles starting with pg but not pg_", func(t *testing.T) {
-		const api = "http://127.0.0.1:5000/api/tool/list_roles/invoke"
-		requestBody := bytes.NewBufferString(fmt.Sprintf(`{"role_name": "%s"}`, pgPrefixedRole))
-		resp, respBody := RunRequest(t, http.MethodPost, api, requestBody, nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, http.StatusOK, string(respBody))
+		statusCode, resultString, mcpResp := invokeToolForResult(t, "list_roles", map[string]any{"role_name": pgPrefixedRole}, config.isMCP)
+		if statusCode != http.StatusOK {
+			t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, http.StatusOK, resultString)
 		}
-		if !strings.Contains(string(respBody), pgPrefixedRole) {
-			t.Errorf("expected role %q in the response, got: %s", pgPrefixedRole, string(respBody))
+		if mcpResp != nil && (mcpResp.Error != nil || mcpResp.Result.IsError) {
+			t.Fatalf("list_roles returned error: %s", resultString)
+		}
+		if !strings.Contains(resultString, pgPrefixedRole) {
+			t.Errorf("expected role %q in the response, got: %s", pgPrefixedRole, resultString)
 		}
 	})
 }
