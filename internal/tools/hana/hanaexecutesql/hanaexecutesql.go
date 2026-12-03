@@ -96,10 +96,9 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if !ok {
 		return nil, util.NewClientServerError("source used is not compatible with the tool", http.StatusInternalServerError, nil)
 	}
-	sliceParams := params.AsSlice()
-	sqlStr, ok := sliceParams[0].(string)
+	sqlStr, ok := params.AsMap()["sql"].(string)
 	if !ok {
-		return nil, util.NewAgentError(fmt.Sprintf("unable to get cast %s", sliceParams[0]), nil)
+		return nil, util.NewAgentError("parameter 'sql' is missing or not a string", nil)
 	}
 	resp, err := source.RunSQL(ctx, sqlStr, nil)
 	if err != nil {

@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
@@ -75,7 +76,7 @@ func initHanaConnection(host, port, user, pass, dbname string) (*sql.DB, error) 
 	dsnURL := &url.URL{
 		Scheme: "hdb",
 		User:   url.UserPassword(user, pass),
-		Host:   fmt.Sprintf("%s:%s", host, port),
+		Host:   net.JoinHostPort(host, port),
 	}
 	if dbname != "" {
 		dsnURL.RawQuery = url.Values{"databaseName": {dbname}}.Encode()

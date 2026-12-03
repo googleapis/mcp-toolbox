@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"net/url"
 
 	_ "github.com/SAP/go-hdb/driver"
@@ -158,7 +159,7 @@ func initHanaConnection(ctx context.Context, tracer trace.Tracer, name, host, po
 	dsnURL := &url.URL{
 		Scheme: "hdb",
 		User:   url.UserPassword(user, pass),
-		Host:   fmt.Sprintf("%s:%s", host, port),
+		Host:   net.JoinHostPort(host, port),
 	}
 
 	qs := url.Values{}
