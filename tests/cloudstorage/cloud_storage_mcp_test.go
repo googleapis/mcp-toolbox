@@ -507,7 +507,7 @@ func TestCloudStorageMCPListTools(t *testing.T) {
 
 	// tools/list never touches the bucket, so no test bucket is created.
 	toolsFile := getCloudStorageToolsConfig(getCloudStorageVars(t), "toolbox-it-unused", t.TempDir())
-	cloudStorageTransport{isMCP: true}.startServer(t, ctx, toolsFile)
+	startCloudStorageServer(t, ctx, toolsFile, withMCPExec())
 
 	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
 		tests.RunMCPToolsListMethod(t, getCloudStorageMCPManifests())
@@ -520,8 +520,7 @@ func TestCloudStorageMCPCallTool(t *testing.T) {
 
 	env := setupCloudStorageTest(t, ctx)
 
-	tr := cloudStorageTransport{isMCP: true}
-	tr.startServer(t, ctx, env.toolsFile)
+	startCloudStorageServer(t, ctx, env.toolsFile, withMCPExec())
 
-	runCloudStorageTests(ctx, t, tr, env)
+	runCloudStorageTests(ctx, t, env, withMCPExec())
 }
