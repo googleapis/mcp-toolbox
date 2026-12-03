@@ -16,9 +16,7 @@ package neo4j
 
 import (
 	"context"
-	"net/http"
 	"regexp"
-	"strings"
 	"testing"
 	"time"
 
@@ -26,11 +24,10 @@ import (
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-// startNeo4jMCPServer sets up a Neo4j instance, starts the toolbox server with
-// the Neo4j tools config and waits until it is ready to serve.
+// startNeo4jMCPServer starts the toolbox server with the Neo4j tools config
+// and waits until it is ready to serve.
 func startNeo4jMCPServer(t *testing.T, ctx context.Context) {
 	t.Helper()
-	setupNeo4jInstance(ctx, t)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, getNeo4jToolsConfig(t))
 	if err != nil {
@@ -48,7 +45,7 @@ func startNeo4jMCPServer(t *testing.T, ctx context.Context) {
 }
 
 func TestNeo4jMCPListTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
 	startNeo4jMCPServer(t, ctx)
@@ -59,62 +56,22 @@ func TestNeo4jMCPListTools(t *testing.T) {
 }
 
 func TestNeo4jMCPCallTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
 	startNeo4jMCPServer(t, ctx)
 
-	for _, tc := range getNeo4jInvokeTestCases() {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.prepareData != nil {
-				tc.prepareData(t)
-			}
-
-			statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
-			if err != nil {
-				t.Fatalf("native error executing %s: %s", tc.toolName, err)
-			}
-			if statusCode != http.StatusOK {
-				t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
-			}
-			if mcpResp.Error != nil {
-				t.Fatalf("%s returned JSON-RPC error: %v", tc.toolName, mcpResp.Error)
-			}
-
-			var got string
-			if tc.wantErr {
-				if !mcpResp.Result.IsError {
-					t.Fatalf("%s: expected an error result, got: %v", tc.toolName, mcpResp.Result)
-				}
-				var errText strings.Builder
-				for _, content := range mcpResp.Result.Content {
-					errText.WriteString(content.Text)
-				}
-				got = errText.String()
-			} else {
-				if mcpResp.Result.IsError {
-					t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
-				}
-				// Neo4j results are returned as a single JSON document, which the
-				// MCP server sends as one text content block.
-				if len(mcpResp.Result.Content) != 1 {
-					t.Fatalf("%s returned %d content blocks, want 1: %v", tc.toolName, len(mcpResp.Result.Content), mcpResp.Result.Content)
-				}
-				got = mcpResp.Result.Content[0].Text
-			}
-
-			if tc.validateFunc != nil {
-				tc.validateFunc(t, got)
-			} else if got != tc.want {
-				t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
-			}
-		})
-	}
+	runNeo4jInvokeTests(t, ctx, withMCPExec())
 }
 
 // getNeo4jMCPExpectedTools returns the MCP manifests for the tools loaded by getNeo4jToolsConfig.
 func getNeo4jMCPExpectedTools() []tests.MCPToolManifest {
 	return []tests.MCPToolManifest{
+		{
+			Name:        "my-empty-cypher-tool",
+			Description: "Tool that matches no rows, for empty-result coverage.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "required": []any{}},
+		},
 		{
 			Name:        "my-populated-schema-tool",
 			Description: "A tool to get the Neo4j schema from a populated DB.",

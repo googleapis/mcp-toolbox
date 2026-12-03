@@ -29,18 +29,9 @@ import (
 	"time"
 
 	"github.com/neo4j/neo4j-go-driver/v6/neo4j"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
-)
-
-const (
-	// neo4jImage is the image used for the ephemeral test container.
-	neo4jImage = "neo4j:5.26"
-	// neo4jContainerPassword is the password set on the ephemeral test container.
-	neo4jContainerPassword = "toolbox-test-password"
 )
 
 var (
@@ -72,76 +63,6 @@ func getNeo4jVars(t *testing.T) map[string]any {
 		"user":     Neo4jUser,
 		"password": Neo4jPass,
 	}
-}
-
-// setupNeo4jContainer starts an ephemeral Neo4j container with the APOC plugin
-// (required by the schema tool) and returns its Bolt URI along with a cleanup
-// function that terminates it.
-func setupNeo4jContainer(ctx context.Context, t *testing.T) (string, func()) {
-	t.Helper()
-
-	req := testcontainers.ContainerRequest{
-		Image:        neo4jImage,
-		ExposedPorts: []string{"7687/tcp"},
-		Env: map[string]string{
-			"NEO4J_AUTH":    "neo4j/" + neo4jContainerPassword,
-			"NEO4J_PLUGINS": `["apoc"]`,
-		},
-		WaitingFor: wait.ForAll(
-			wait.ForLog("Started."),
-			wait.ForListeningPort("7687/tcp"),
-		).WithDeadline(300 * time.Second),
-	}
-
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
-	if err != nil {
-		t.Fatalf("failed to start Neo4j container: %s", err)
-	}
-
-	cleanup := func() {
-		if err := container.Terminate(context.Background()); err != nil {
-			t.Fatalf("failed to terminate container: %s", err)
-		}
-	}
-
-	host, err := container.Host(ctx)
-	if err != nil {
-		cleanup()
-		t.Fatalf("failed to get container host: %s", err)
-	}
-
-	port, err := container.MappedPort(ctx, "7687")
-	if err != nil {
-		cleanup()
-		t.Fatalf("failed to get container mapped port 7687: %s", err)
-	}
-
-	return fmt.Sprintf("bolt://%s:%s", host, port.Port()), cleanup
-}
-
-// setupNeo4jInstance points the suite at a Neo4j instance. It defaults to an
-// ephemeral container; the NEO4J_* environment variables take precedence when
-// pointing the suite at an external instance. The package-level connection
-// variables are restored on cleanup so each test gets its own container.
-func setupNeo4jInstance(ctx context.Context, t *testing.T) {
-	t.Helper()
-	origURI, origUser, origPass, origDatabase := Neo4jUri, Neo4jUser, Neo4jPass, Neo4jDatabase
-	t.Cleanup(func() {
-		Neo4jUri, Neo4jUser, Neo4jPass, Neo4jDatabase = origURI, origUser, origPass, origDatabase
-	})
-
-	if Neo4jUri != "" {
-		return
-	}
-	uri, cleanup := setupNeo4jContainer(ctx, t)
-	t.Cleanup(cleanup)
-	Neo4jUri = uri
-	Neo4jUser = "neo4j"
-	Neo4jPass = neo4jContainerPassword
-	Neo4jDatabase = "neo4j"
 }
 
 // getNeo4jToolsConfig returns the tools file shared by the Neo4j integration
@@ -190,6 +111,12 @@ func getNeo4jToolsConfig(t *testing.T) map[string]any {
 				"source":      "my-instance",
 				"description": "A tool to get the Neo4j schema from a populated DB.",
 			},
+			"my-empty-cypher-tool": map[string]any{
+				"type":        "neo4j-cypher",
+				"source":      "my-instance",
+				"description": "Tool that matches no rows, for empty-result coverage.",
+				"statement":   "MATCH (n:NoSuchLabel) RETURN n",
+			},
 		},
 	}
 }
@@ -197,10 +124,8 @@ func getNeo4jToolsConfig(t *testing.T) map[string]any {
 // TestNeo4jToolEndpoints sets up an integration test server and tests the API endpoints
 // for various Neo4j tools, including cypher execution and schema retrieval.
 func TestNeo4jToolEndpoints(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-
-	setupNeo4jInstance(ctx, t)
 
 	args := []string{"--enable-api"}
 	toolsFile := getNeo4jToolsConfig(t)
@@ -325,57 +250,113 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 	}
 
 	// Test tool `invoke` endpoints to verify their functionality.
-	for _, tc := range getNeo4jInvokeTestCases() {
-		t.Run(tc.name, func(t *testing.T) {
-			// Prepare data if a preparation function is provided.
-			if tc.prepareData != nil {
-				tc.prepareData(t)
-			}
-
-			api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
-			reqBytes, err := json.Marshal(tc.args)
-			if err != nil {
-				t.Fatalf("error marshaling request body: %s", err)
-			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, api, bytes.NewBuffer(reqBytes))
-			if err != nil {
-				t.Fatalf("error creating request: %s", err)
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("error when sending a request: %s", err)
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code: got %d, want %d: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
-			}
-
-			var body map[string]interface{}
-			err = json.NewDecoder(resp.Body).Decode(&body)
-			if err != nil {
-				t.Fatalf("error parsing response body")
-			}
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
-			}
-
-			if tc.validateFunc != nil {
-				// Use the custom validation function if provided.
-				tc.validateFunc(t, got)
-			} else if got != tc.want {
-				// Otherwise, perform a direct string comparison.
-				t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
-			}
-		})
-	}
+	runNeo4jInvokeTests(t, ctx)
 
 	// Semantic search tests
 	semanticInsertWant := `[{"result":1}]`
 	semanticSearchWant := `[{"content":"The quick brown fox jumps over the lazy dog"}]`
 	tests.RunSemanticSearchToolInvokeTest(t, semanticInsertWant, semanticInsertWant, semanticSearchWant)
+}
+
+type neo4jExecConfig struct {
+	isMCP bool
+}
+
+type neo4jExecOption func(*neo4jExecConfig)
+
+func withMCPExec() neo4jExecOption {
+	return func(c *neo4jExecConfig) {
+		c.isMCP = true
+	}
+}
+
+// runNeo4jInvokeTests runs the Neo4j tool invocation cases against either the
+// REST API (default) or the MCP endpoint (when withMCPExec is passed).
+func runNeo4jInvokeTests(t *testing.T, ctx context.Context, opts ...neo4jExecOption) {
+	cfg := &neo4jExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+
+	for _, tc := range getNeo4jInvokeTestCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.prepareData != nil {
+				tc.prepareData(t)
+			}
+
+			var got string
+			if cfg.isMCP {
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
+				if err != nil {
+					t.Fatalf("native error executing %s: %s", tc.toolName, err)
+				}
+				if statusCode != http.StatusOK {
+					t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
+				}
+				if mcpResp.Error != nil {
+					t.Fatalf("%s returned JSON-RPC error: %v", tc.toolName, mcpResp.Error)
+				}
+
+				if tc.wantErr {
+					if !mcpResp.Result.IsError {
+						t.Fatalf("%s: expected an error result, got: %v", tc.toolName, mcpResp.Result)
+					}
+					var errText strings.Builder
+					for _, content := range mcpResp.Result.Content {
+						errText.WriteString(content.Text)
+					}
+					got = errText.String()
+				} else {
+					if mcpResp.Result.IsError {
+						t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
+					}
+					// Neo4j results are returned as a single JSON document, which the
+					// MCP server sends as one text content block.
+					if len(mcpResp.Result.Content) != 1 {
+						t.Fatalf("%s returned %d content blocks, want 1: %v", tc.toolName, len(mcpResp.Result.Content), mcpResp.Result.Content)
+					}
+					got = mcpResp.Result.Content[0].Text
+				}
+			} else {
+				api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
+				reqBytes, err := json.Marshal(tc.args)
+				if err != nil {
+					t.Fatalf("error marshaling request body: %s", err)
+				}
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, api, bytes.NewBuffer(reqBytes))
+				if err != nil {
+					t.Fatalf("error creating request: %s", err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("error when sending a request: %s", err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code: got %d, want %d: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
+				}
+
+				var body map[string]interface{}
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				if err != nil {
+					t.Fatalf("error parsing response body")
+				}
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
+			}
+
+			if tc.validateFunc != nil {
+				tc.validateFunc(t, got)
+			} else if got != tc.want {
+				t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 // neo4jInvokeTestCase describes one tool invocation shared by the REST and MCP
@@ -400,6 +381,16 @@ func getNeo4jInvokeTestCases() []neo4jInvokeTestCase {
 			toolName: "my-simple-cypher-tool",
 			args:     map[string]any{},
 			want:     "[{\"a\":1}]",
+		},
+		{
+			name:     "invoke my-empty-cypher-tool returns an empty slice, not null",
+			toolName: "my-empty-cypher-tool",
+			args:     map[string]any{},
+			validateFunc: func(t *testing.T, body string) {
+				if body != "[]" {
+					t.Fatalf("a query that matches no rows should serialize as [], got %q", body)
+				}
+			},
 		},
 		{
 			name:     "invoke my-simple-execute-cypher-tool",
