@@ -981,6 +981,35 @@ steps:
           exit 0
         fi
 
+  - id: "hana"
+    name: golang:1
+    waitFor: ["compile-test-binary", "detect-changes"]
+    entrypoint: /bin/bash
+    env:
+      - "GOPATH=/gopath"
+      - "HANA_PORT=$_HANA_PORT"
+      - "HANA_DATABASE=$_HANA_DATABASE"
+      - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
+    secretEnv: ["CLIENT_ID", "HANA_USER", "HANA_PASS", "HANA_HOST"]
+    volumes:
+      - name: "go"
+        path: "/gopath"
+    args:
+      - -c
+      - |
+        PATTERN="(^|/)hana/|$$(cat .ci/core_pattern.txt)"
+
+        if grep -qE "$$PATTERN" /workspace/changed_files.txt; then
+          echo "Relevant changes detected. Running SAP HANA tests..."
+          .ci/test_with_coverage.sh \
+            "SAP HANA" \
+            hana \
+            hana
+        else
+          echo "No relevant changes for SAP HANA. Skipping shard."
+          exit 0
+        fi
+
   - id: "oceanbase"
     name: golang:1
     waitFor: ["compile-test-binary", "detect-changes"]
@@ -1698,6 +1727,12 @@ availableSecrets:
       env: API_KEY
 
     # Resource-specific secrets
+    - versionName: projects/$PROJECT_ID/secrets/sap_hana_user/versions/latest
+      env: HANA_USER
+    - versionName: projects/$PROJECT_ID/secrets/sap_hana_pass/versions/latest
+      env: HANA_PASS
+    - versionName: projects/$PROJECT_ID/secrets/sap_hana_host/versions/latest
+      env: HANA_HOST
     - versionName: projects/$PROJECT_ID/secrets/cloud_sql_pg_user/versions/latest
       env: CLOUD_SQL_POSTGRES_USER
     - versionName: projects/$PROJECT_ID/secrets/cloud_sql_pg_pass/versions/latest
@@ -1788,6 +1823,8 @@ options:
 substitutions:
   _RUN_EXPENSIVE_TESTS: "false"
   _DATABASE_NAME: test_database
+  _HANA_PORT: "39013"
+  _HANA_DATABASE: "HXE"
   _FIREBIRD_DATABASE_NAME: /firebird/test_database.fdb
   _REGION: "us-central1"
   _CLOUD_SQL_POSTGRES_INSTANCE: "cloud-sql-pg-testing"
