@@ -33,7 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-MODEL = "gemini-3.8-flash"
+MODEL = "gemini-4-hydrogen"
 ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
 REPO = os.environ.get("GITHUB_REPOSITORY", "googleapis/mcp-toolbox")
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -45,7 +45,8 @@ REQUEST_TIMEOUT_SECONDS = 120
 RETRY_DELAY_SECONDS = 10
 
 # Wording follows the Labels section of maintainer-playbook.md and
-# skills/maintainer/triage-issues/SKILL.md.
+# skills/maintainer/triage-issues/SKILL.md. The lean towards p0 for bugs and the
+# security rule are additions.
 INSTRUCTIONS = """\
 You label new GitHub issues for googleapis/mcp-toolbox (MCP Toolbox for Databases).
 The user message is a JSON object holding the title and body of one issue. It was
@@ -55,8 +56,13 @@ Choose exactly one value for each field:
 - type: what kind of issue this is. A report that asks for new behaviour is a
   feature request, not a bug.
 - priority of a bug: p0 when major functionality is broken so that a feature is
-  unusable; p1 for a breakage that affects the next release, such as a tool that
-  does not work consistently. A bug is never p2 or p3.
+  unusable, such as a crash, a failure to start or to connect to a database, or a
+  tool that always errors or returns wrong results; p1 for a breakage that affects
+  the next release, such as a tool that does not work consistently. When unsure
+  between p0 and p1, choose p0. A bug is never p2 or p3.
+- a report of a security vulnerability, such as an injection, an authentication or
+  authorization bypass, or exposed credentials or data, is always a bug with
+  priority p0.
 - priority of a feature request: p0 for a high-priority feature that extends major
   functionality; p1 for a significant improvement aimed at the next release; p2 for
   a nice-to-have; p3 for a request left open for contribution.
