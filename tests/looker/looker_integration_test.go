@@ -24,12 +24,14 @@ import (
 	neturl "net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"github.com/googleapis/mcp-toolbox/internal/tools/looker/lookercommon"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/tests"
 
@@ -2906,6 +2908,7 @@ func TestLooker(t *testing.T) {
 	wantResult = "dev"
 	tests.RunToolInvokeParametersTest(t, "dev_mode", []byte(`{"devMode": true}`), wantResult)
 
+	setupLookerProjectCleanup(t, randstr)
 	wantResult = "created"
 	tests.RunToolInvokeParametersTest(t, "create_project_file", []byte(fmt.Sprintf(`{"project_id": "the_look", "file_path": "foo%s.view.lkml", "file_content": "view"}`, randstr)), wantResult)
 
@@ -3231,6 +3234,93 @@ func newLookerTestSDK(t *testing.T) *v4.LookerSDK {
 		ClientSecret: LookerClientSecret,
 	}
 	return v4.NewLookerSDK(rtl.NewAuthSession(cfg))
+}
+
+func newLookerDevSDK(t *testing.T) (*v4.LookerSDK, error) {
+	t.Helper()
+	sdk := newLookerTestSDK(t)
+	workspace := "dev"
+	if _, err := sdk.UpdateSession(v4.WriteApiSession{WorkspaceId: &workspace}, nil); err != nil {
+		return nil, err
+	}
+	return sdk, nil
+}
+
+func setupLookerProjectCleanup(t *testing.T, randstr string) string {
+	t.Helper()
+	const projectId = "the_look"
+	sdk, err := newLookerDevSDK(t)
+	if err != nil {
+		t.Fatalf("unable to switch to dev mode: %v", err)
+	}
+	branch, err := sdk.GitBranch(projectId, nil)
+	if err != nil {
+		t.Fatalf("unable to get the current git branch: %v", err)
+	}
+	if branch.Name == nil || *branch.Name == "" {
+		t.Fatalf("current git branch has no name")
+	}
+	originalBranch := *branch.Name
+	if strings.HasPrefix(originalBranch, "test_branch_") {
+		branches, err := sdk.AllGitBranches(projectId, nil)
+		if err != nil {
+			t.Fatalf("unable to list git branches: %v", err)
+		}
+		i := slices.IndexFunc(branches, func(b v4.GitBranch) bool {
+			return b.Name != nil && !strings.HasPrefix(*b.Name, "test_branch_") && b.Personal != nil && *b.Personal && (b.Readonly == nil || !*b.Readonly)
+		})
+		if i < 0 {
+			t.Fatalf("currently on leftover git branch %s and no personal branch found", originalBranch)
+		}
+		originalBranch = *branches[i].Name
+		if _, err := sdk.UpdateGitBranch(projectId, v4.WriteGitBranch{Name: &originalBranch}, nil); err != nil {
+			t.Fatalf("unable to switch to git branch %s: %v", originalBranch, err)
+		}
+	}
+	filePath := fmt.Sprintf("foo%s.view.lkml", randstr)
+	dirPath := fmt.Sprintf("views%s", randstr)
+	testBranch := fmt.Sprintf("test_branch_%s", randstr)
+
+	t.Cleanup(func() {
+		sdk, err := newLookerDevSDK(t)
+		if err != nil {
+			t.Errorf("unable to switch to dev mode: %v", err)
+			return
+		}
+
+		if current, err := sdk.GitBranch(projectId, nil); err != nil {
+			t.Errorf("unable to get the current git branch: %v", err)
+		} else if current.Name != nil && *current.Name == testBranch {
+			if _, err := sdk.UpdateGitBranch(projectId, v4.WriteGitBranch{Name: &originalBranch}, nil); err != nil {
+				t.Errorf("unable to switch back to git branch %s: %v", originalBranch, err)
+			}
+		}
+
+		if files, err := sdk.AllProjectFiles(projectId, "", nil); err != nil {
+			t.Errorf("unable to list project files: %v", err)
+		} else if slices.ContainsFunc(files, func(f v4.ProjectFile) bool { return f.Path != nil && *f.Path == filePath }) {
+			if err := lookercommon.DeleteProjectFile(sdk, projectId, filePath, nil); err != nil {
+				t.Errorf("unable to delete project file %s: %v", filePath, err)
+			}
+		}
+
+		if dirs, err := lookercommon.GetProjectDirectories(sdk, projectId, nil); err != nil {
+			t.Errorf("unable to list project directories: %v", err)
+		} else if strings.Contains(dirs, dirPath) {
+			if err := lookercommon.DeleteProjectDirectory(sdk, projectId, dirPath, nil); err != nil {
+				t.Errorf("unable to delete project directory %s: %v", dirPath, err)
+			}
+		}
+
+		if branches, err := sdk.AllGitBranches(projectId, nil); err != nil {
+			t.Errorf("unable to list git branches: %v", err)
+		} else if slices.ContainsFunc(branches, func(b v4.GitBranch) bool { return b.Name != nil && *b.Name == testBranch }) {
+			if _, err := sdk.DeleteGitBranch(projectId, testBranch, nil); err != nil {
+				t.Errorf("unable to delete git branch %s: %v", testBranch, err)
+			}
+		}
+	})
+	return originalBranch
 }
 
 func testQueryById(t *testing.T, wantResult string) {
