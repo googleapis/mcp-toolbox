@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -445,8 +446,8 @@ func TestBigQueryWriteModeAllowed(t *testing.T) {
 	}
 	defer func() {
 		if err := dataset.DeleteWithContents(context.WithoutCancel(ctx)); err != nil {
-			apiErr, ok := err.(*googleapi.Error)
-			if !ok || apiErr.Code != 404 {
+			var apiErr *googleapi.Error
+			if !errors.As(err, &apiErr) || apiErr.Code != 404 {
 				t.Errorf("failed to cleanup dataset %s: %v", datasetName, err)
 			}
 		}
@@ -553,8 +554,8 @@ func TestBigQueryWriteModeProtected(t *testing.T) {
 	}
 	defer func() {
 		if err := dataset.DeleteWithContents(context.WithoutCancel(ctx)); err != nil {
-			apiErr, ok := err.(*googleapi.Error)
-			if !ok || apiErr.Code != 404 {
+			var apiErr *googleapi.Error
+			if !errors.As(err, &apiErr) || apiErr.Code != 404 {
 				t.Errorf("failed to cleanup dataset %s: %v", permanentDatasetName, err)
 			}
 		}
@@ -638,8 +639,8 @@ func TestBigQuery_ReadOnlyVulnerabilityBlock(t *testing.T) {
 	}
 	defer func() {
 		if err := dataset.DeleteWithContents(context.WithoutCancel(ctx)); err != nil {
-			apiErr, ok := err.(*googleapi.Error)
-			if !ok || apiErr.Code != 404 {
+			var apiErr *googleapi.Error
+			if !errors.As(err, &apiErr) || apiErr.Code != 404 {
 				t.Errorf("failed to cleanup dataset %s: %v", datasetName, err)
 			}
 		}
@@ -805,8 +806,8 @@ func ensureTeardownDatasets(client *bigqueryapi.Client, datasetNames ...string) 
 		defer cancel()
 		for _, dsName := range datasetNames {
 			if err := client.Dataset(dsName).DeleteWithContents(cleanupCtx); err != nil {
-				apiErr, ok := err.(*googleapi.Error)
-				if !ok || apiErr.Code != 404 {
+				var apiErr *googleapi.Error
+				if !errors.As(err, &apiErr) || apiErr.Code != 404 {
 					t.Errorf("failed to cleanup dataset %s: %v", dsName, err)
 				}
 			}
@@ -835,8 +836,8 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 	_, err := dataset.Metadata(ctx)
 
 	if err != nil {
-		apiErr, ok := err.(*googleapi.Error)
-		if !ok || apiErr.Code != 404 {
+		var apiErr *googleapi.Error
+		if !errors.As(err, &apiErr) || apiErr.Code != 404 {
 			t.Fatalf("Failed to check dataset %q existence: %v", datasetName, err)
 		}
 		if err := createDataset(ctx, dataset, datasetName); err != nil {
