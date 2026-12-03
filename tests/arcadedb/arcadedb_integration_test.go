@@ -340,31 +340,86 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 	}
 
 	// Invoke tests: end-to-end through the toolbox against the live ArcadeDB.
+	runArcadeDBInvokeTests(t)
+}
+
+type arcadeDBExecConfig struct {
+	isMCP bool
+}
+
+type arcadeDBExecOption func(*arcadeDBExecConfig)
+
+func withMCPExec() arcadeDBExecOption {
+	return func(c *arcadeDBExecConfig) {
+		c.isMCP = true
+	}
+}
+
+// runArcadeDBInvokeTests runs the ArcadeDB tool invocation cases against either
+// the REST API (default) or the MCP endpoint (when withMCPExec is passed).
+func runArcadeDBInvokeTests(t *testing.T, opts ...arcadeDBExecOption) {
+	cfg := &arcadeDBExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+
 	for _, tc := range getArcadeDBInvokeTestCases() {
 		t.Run(tc.name, func(t *testing.T) {
-			api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
-			reqBytes, err := json.Marshal(tc.args)
-			if err != nil {
-				t.Fatalf("error marshaling request body: %s", err)
-			}
-			resp, err := http.Post(api, "application/json", bytes.NewBuffer(reqBytes))
-			if err != nil {
-				t.Fatalf("error when sending a request: %s", err)
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code: got %d, want %d: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
+			var got string
+			if cfg.isMCP {
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
+				if err != nil {
+					t.Fatalf("native error executing %s: %s", tc.toolName, err)
+				}
+				if statusCode != http.StatusOK {
+					t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
+				}
+				if mcpResp.Error != nil {
+					t.Fatalf("%s returned JSON-RPC error: %v", tc.toolName, mcpResp.Error)
+				}
+
+				if tc.wantErr {
+					if !mcpResp.Result.IsError {
+						t.Fatalf("%s: expected an error result, got: %v", tc.toolName, mcpResp.Result)
+					}
+					var errText strings.Builder
+					for _, content := range mcpResp.Result.Content {
+						errText.WriteString(content.Text)
+					}
+					got = errText.String()
+				} else {
+					if mcpResp.Result.IsError {
+						t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
+					}
+					got = mcpResultBody(t, mcpResp)
+				}
+			} else {
+				api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
+				reqBytes, err := json.Marshal(tc.args)
+				if err != nil {
+					t.Fatalf("error marshaling request body: %s", err)
+				}
+				resp, err := http.Post(api, "application/json", bytes.NewBuffer(reqBytes))
+				if err != nil {
+					t.Fatalf("error when sending a request: %s", err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code: got %d, want %d: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
+				}
+
+				var body map[string]any
+				if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body: %v", body)
+				}
 			}
 
-			var body map[string]any
-			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body: %v", body)
-			}
 			if tc.validateFunc != nil {
 				tc.validateFunc(t, got)
 			}
