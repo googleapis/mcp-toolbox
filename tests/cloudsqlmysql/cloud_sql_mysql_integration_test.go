@@ -109,6 +109,11 @@ func TestCloudSQLMySQLToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create Cloud SQL connection pool: %s", err)
 	}
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("unable to close Cloud SQL connection pool: %s", err)
+		}
+	})
 
 	// cleanup test environment
 	tests.CleanupMySQLTables(t, ctx, pool)
