@@ -20,7 +20,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"regexp"
@@ -286,28 +285,29 @@ func setupMindsDBTest(t *testing.T, ctx context.Context) map[string]any {
 	return getMindsDBToolsConfig(sourceConfig, tableNameParam, tableNameAuth)
 }
 
-// mindsDBTransport selects how the tests talk to the toolbox server: the
-// legacy REST API, or the MCP endpoint when isMCP is set.
-type mindsDBTransport struct {
+type mindsDBExecConfig struct {
 	isMCP bool
 }
 
-// mindsDBResult is the outcome of a tool invocation. result holds the tool
-// result as the REST API returns it: for MCP, the per-row content blocks are
-// parsed and flattened into a single JSON array, or the error text when the
-// call returned an error. toolErr is set when MCP reported an error.
-type mindsDBResult struct {
-	status  int
-	result  string
-	toolErr bool
+type mindsDBExecOption func(*mindsDBExecConfig)
+
+func withMCPExec() mindsDBExecOption {
+	return func(c *mindsDBExecConfig) {
+		c.isMCP = true
+	}
 }
 
-// startServer starts the toolbox server with toolsFile and waits until it is
-// ready to serve. The REST API is only enabled for the non-MCP transport.
-func (tr mindsDBTransport) startServer(t *testing.T, ctx context.Context, toolsFile map[string]any) {
+// startMindsDBServer starts the toolbox server with toolsFile and waits until
+// it is ready to serve. The REST API is only enabled when withMCPExec is not
+// passed.
+func startMindsDBServer(t *testing.T, ctx context.Context, toolsFile map[string]any, opts ...mindsDBExecOption) {
 	t.Helper()
+	cfg := &mindsDBExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	var args []string
-	if !tr.isMCP {
+	if !cfg.isMCP {
 		args = append(args, "--enable-api")
 	}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
@@ -325,98 +325,13 @@ func (tr mindsDBTransport) startServer(t *testing.T, ctx context.Context, toolsF
 	}
 }
 
-// invoke calls toolName with args and request headers through the selected
-// transport.
-func (tr mindsDBTransport) invoke(t *testing.T, ctx context.Context, toolName string, args map[string]any, headers map[string]string) mindsDBResult {
+func marshalSQLParams(t *testing.T, query string) []byte {
 	t.Helper()
-	if tr.isMCP {
-		statusCode, mcpResp, err := tests.InvokeMCPTool(t, toolName, args, headers)
-		if err != nil {
-			return mindsDBResult{status: statusCode, result: err.Error(), toolErr: true}
-		}
-		if mcpResp.Error != nil {
-			return mindsDBResult{status: statusCode, result: mcpResp.Error.Message, toolErr: true}
-		}
-		if mcpResp.Result.IsError {
-			var errText strings.Builder
-			for _, content := range mcpResp.Result.Content {
-				errText.WriteString(content.Text)
-			}
-			return mindsDBResult{status: statusCode, result: errText.String(), toolErr: true}
-		}
-		rows := []any{}
-		for _, content := range mcpResp.Result.Content {
-			var item any
-			if err := json.Unmarshal([]byte(content.Text), &item); err != nil {
-				rows = append(rows, content.Text)
-				continue
-			}
-			if slice, ok := item.([]any); ok {
-				rows = append(rows, slice...)
-			} else {
-				rows = append(rows, item)
-			}
-		}
-		b, err := json.Marshal(rows)
-		if err != nil {
-			t.Fatalf("error marshaling MCP result: %s", err)
-		}
-		return mindsDBResult{status: statusCode, result: string(b)}
-	}
-
-	reqBytes, err := json.Marshal(args)
+	b, err := json.Marshal(map[string]any{"sql": query})
 	if err != nil {
-		t.Fatalf("error marshaling request body: %s", err)
+		t.Fatalf("error marshaling SQL params: %s", err)
 	}
-	api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, api, bytes.NewBuffer(reqBytes))
-	if err != nil {
-		t.Fatalf("error creating request: %s", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("error when sending request: %s", err)
-	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("error reading response body: %s", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return mindsDBResult{status: resp.StatusCode, result: string(respBody)}
-	}
-	var body map[string]any
-	if err := json.Unmarshal(respBody, &body); err != nil {
-		t.Fatalf("error parsing response body %q: %s", string(respBody), err)
-	}
-	result, ok := body["result"].(string)
-	if !ok {
-		t.Fatalf("unable to find result in response body: %s", string(respBody))
-	}
-	return mindsDBResult{status: resp.StatusCode, result: result}
-}
-
-// expectResult invokes toolName in a subtest and checks for a successful
-// response whose result contains want. Over MCP a tool error is returned with
-// HTTP 200, so it also fails on an error result, including when want is empty.
-func (tr mindsDBTransport) expectResult(t *testing.T, ctx context.Context, toolName string, args map[string]any, want string) {
-	t.Helper()
-	t.Run(fmt.Sprintf("invoke %s", toolName), func(t *testing.T) {
-		res := tr.invoke(t, ctx, toolName, args, nil)
-		if res.status != http.StatusOK {
-			t.Fatalf("response status code is not 200, got %d: %s", res.status, res.result)
-		}
-		if res.toolErr {
-			t.Fatalf("unexpected error result: %s", res.result)
-		}
-		if !strings.Contains(res.result, want) {
-			t.Fatalf("unexpected value: got %q, want %q", res.result, want)
-		}
-	})
+	return b
 }
 
 func TestMindsDBToolEndpoints(t *testing.T) {
@@ -424,9 +339,7 @@ func TestMindsDBToolEndpoints(t *testing.T) {
 	defer cancel()
 
 	toolsFile := setupMindsDBTest(t, ctx)
-
-	tr := mindsDBTransport{}
-	tr.startServer(t, ctx, toolsFile)
+	startMindsDBServer(t, ctx, toolsFile)
 
 	// Run standard tool tests with MindsDB-specific expectations
 	tests.RunToolGetTest(t)
@@ -434,159 +347,189 @@ func TestMindsDBToolEndpoints(t *testing.T) {
 		tests.DisableArrayTest(), // MindsDB doesn't support array parameters
 	)
 
-	runMindsDBTests(t, ctx, tr)
+	runMindsDBTests(t)
 }
 
 // runMindsDBTests runs the MindsDB SQL, integration, error handling and auth
-// checks.
-func runMindsDBTests(t *testing.T, ctx context.Context, tr mindsDBTransport) {
+// checks against either the REST API (default) or the MCP endpoint (when
+// withMCPExec is passed).
+func runMindsDBTests(t *testing.T, opts ...mindsDBExecOption) {
+	cfg := &mindsDBExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	var toolOpts []tests.ToolExecOption
+	if cfg.isMCP {
+		toolOpts = append(toolOpts, tests.WithMCPExec())
+	}
+
+	execSQL := func(t *testing.T, query, want string) {
+		t.Helper()
+		tests.RunToolInvokeParametersTest(t, "my-exec-sql-tool", marshalSQLParams(t, query), want, toolOpts...)
+	}
+
 	t.Run("mindsdb_core_functionality", func(t *testing.T) {
-		tr.expectResult(t, ctx, "my-simple-tool", map[string]any{}, mindsDBSelect1Want)
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT 1"}, mindsDBSelect1Want)
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT 1+1 as result"}, "[{\"result\":2}]")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT 'hello' as greeting"}, "[{\"greeting\":\"hello\"}]")
+		tests.RunToolInvokeSimpleTest(t, "my-simple-tool", mindsDBSelect1Want, toolOpts...)
+		execSQL(t, "SELECT 1", mindsDBSelect1Want)
+		execSQL(t, "SELECT 1+1 as result", "[{\"result\":2}]")
+		execSQL(t, "SELECT 'hello' as greeting", "[{\"greeting\":\"hello\"}]")
 	})
 
 	t.Run("mindsdb_sql_tests", func(t *testing.T) {
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT 1"}, mindsDBSelect1Want)
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SHOW DATABASES"}, "")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SHOW TABLES"}, "")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT TABLE_NAME FROM information_schema.TABLES LIMIT 1"}, "")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT 1+1 as result"}, "")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT UPPER('hello') as result"}, "")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT NOW() as current_time"}, "")
+		execSQL(t, "SELECT 1", mindsDBSelect1Want)
+		execSQL(t, "SHOW DATABASES", "")
+		execSQL(t, "SHOW TABLES", "")
+		execSQL(t, "SELECT TABLE_NAME FROM information_schema.TABLES LIMIT 1", "")
+		execSQL(t, "SELECT 1+1 as result", "")
+		execSQL(t, "SELECT UPPER('hello') as result", "")
+		execSQL(t, "SELECT NOW() as current_time", "")
 	})
 
 	// Test CREATE DATABASE (MindsDB's federated database capability)
 	t.Run("mindsdb_create_database", func(t *testing.T) {
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP DATABASE IF EXISTS test_postgres_db"}, "")
+		execSQL(t, "DROP DATABASE IF EXISTS test_postgres_db", "")
 
 		// Create external database integration using MindsDB's demo database
 		createDBSQL := `CREATE DATABASE test_postgres_db WITH ENGINE = 'postgres', PARAMETERS = {'user': 'demo_user', 'password': 'demo_password', 'host': 'samples.mindsdb.com', 'port': '5432', 'database': 'demo', 'schema': 'demo_data'}`
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": createDBSQL}, "")
+		execSQL(t, createDBSQL, "")
 
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SHOW DATABASES"}, "")
+		execSQL(t, "SHOW DATABASES", "")
 
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SHOW TABLES FROM test_postgres_db"}, "")
+		execSQL(t, "SHOW TABLES FROM test_postgres_db", "")
 
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP DATABASE IF EXISTS test_postgres_db"}, "")
+		execSQL(t, "DROP DATABASE IF EXISTS test_postgres_db", "")
 	})
 
 	// Test MindsDB integration capabilities with product/review data
 	t.Run("mindsdb_integration_demo", func(t *testing.T) {
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_products"}, "")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_reviews"}, "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_products", "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_reviews", "")
 
 		// Create test tables with sample data
 		createProductsSQL := `CREATE TABLE files.test_products (SELECT 'PROD001' as product_id, 'Laptop Computer' as product_name, 'Electronics' as category UNION ALL SELECT 'PROD002', 'Office Chair', 'Furniture' UNION ALL SELECT 'PROD003', 'Coffee Maker', 'Appliances' UNION ALL SELECT 'PROD004', 'Desk Lamp', 'Furniture')`
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": createProductsSQL}, "")
+		execSQL(t, createProductsSQL, "")
 
 		createReviewsSQL := `CREATE TABLE files.test_reviews (SELECT 'PROD001' as product_id, 'Great laptop, very fast!' as review, 5 as rating UNION ALL SELECT 'PROD001', 'Good value for money', 4 UNION ALL SELECT 'PROD002', 'Very comfortable chair', 5 UNION ALL SELECT 'PROD002', 'Nice design but expensive', 3 UNION ALL SELECT 'PROD003', 'Makes excellent coffee', 5 UNION ALL SELECT 'PROD004', 'Bright light, perfect for reading', 4)`
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": createReviewsSQL}, "")
+		execSQL(t, createReviewsSQL, "")
 
 		t.Run("query_created_tables", func(t *testing.T) {
-			tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT * FROM files.test_products ORDER BY product_id"}, "")
-			tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT * FROM files.test_reviews ORDER BY product_id, rating DESC"}, "")
-			tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT category, COUNT(*) as product_count FROM files.test_products GROUP BY category ORDER BY category"}, "")
-			tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT product_id, AVG(rating) as avg_rating FROM files.test_reviews GROUP BY product_id ORDER BY avg_rating DESC"}, "")
+			execSQL(t, "SELECT * FROM files.test_products ORDER BY product_id", "")
+			execSQL(t, "SELECT * FROM files.test_reviews ORDER BY product_id, rating DESC", "")
+			execSQL(t, "SELECT category, COUNT(*) as product_count FROM files.test_products GROUP BY category ORDER BY category", "")
+			execSQL(t, "SELECT product_id, AVG(rating) as avg_rating FROM files.test_reviews GROUP BY product_id ORDER BY avg_rating DESC", "")
 		})
 
 		t.Run("cross_database_join", func(t *testing.T) {
 			joinSQL := `SELECT p.product_name, p.category, r.review, r.rating FROM files.test_products p JOIN files.test_reviews r ON p.product_id = r.product_id WHERE r.rating >= 4 ORDER BY p.product_name, r.rating DESC`
-			tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": joinSQL}, "")
+			execSQL(t, joinSQL, "")
 
 			aggSQL := `SELECT p.category, COUNT(DISTINCT p.product_id) as product_count, COUNT(r.review) as review_count, AVG(r.rating) as avg_rating FROM files.test_products p LEFT JOIN files.test_reviews r ON p.product_id = r.product_id GROUP BY p.category ORDER BY avg_rating DESC`
-			tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": aggSQL}, "")
+			execSQL(t, aggSQL, "")
 		})
 
 		t.Run("advanced_sql_features", func(t *testing.T) {
 			subquerySQL := `SELECT p.product_name, p.category, AVG(r.rating) as avg_rating FROM files.test_products p JOIN files.test_reviews r ON p.product_id = r.product_id GROUP BY p.product_id, p.product_name, p.category HAVING AVG(r.rating) >= 4 ORDER BY avg_rating DESC`
-			tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": subquerySQL}, "")
+			execSQL(t, subquerySQL, "")
 
 			caseSQL := `SELECT product_id, review, rating, CASE WHEN rating >= 5 THEN 'Excellent' WHEN rating >= 4 THEN 'Good' WHEN rating >= 3 THEN 'Average' ELSE 'Poor' END as rating_category FROM files.test_reviews ORDER BY rating DESC, product_id`
-			tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": caseSQL}, "")
+			execSQL(t, caseSQL, "")
 		})
 
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_product_summary"}, "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_product_summary", "")
 
 		t.Run("data_manipulation", func(t *testing.T) {
 			summarySQL := `CREATE TABLE files.test_product_summary (SELECT p.product_id, p.product_name, p.category, COUNT(r.review) as total_reviews, AVG(r.rating) as avg_rating, MAX(r.rating) as max_rating, MIN(r.rating) as min_rating FROM files.test_products p LEFT JOIN files.test_reviews r ON p.product_id = r.product_id GROUP BY p.product_id, p.product_name, p.category)`
-			tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": summarySQL}, "")
+			execSQL(t, summarySQL, "")
 
-			tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT * FROM files.test_product_summary ORDER BY avg_rating DESC"}, "")
+			execSQL(t, "SELECT * FROM files.test_product_summary ORDER BY avg_rating DESC", "")
 		})
 
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_products"}, "")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_reviews"}, "")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_product_summary"}, "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_products", "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_reviews", "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_product_summary", "")
 	})
 
 	// Test database integration and cross-database joins
 	t.Run("mindsdb_create_database_integration", func(t *testing.T) {
 		showDBSQL := `SHOW DATABASES`
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": showDBSQL}, "")
+		execSQL(t, showDBSQL, "")
 
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SHOW TABLES FROM files"}, "")
+		execSQL(t, "SHOW TABLES FROM files", "")
 
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_integration_data"}, "")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_local_data"}, "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_integration_data", "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_local_data", "")
 
 		createIntegrationTableSQL := `CREATE TABLE files.test_integration_data (SELECT 1 as id, 'Data from integration' as description, CURDATE() as created_at UNION ALL SELECT 2, 'Another record', CURDATE() UNION ALL SELECT 3, 'Third record', CURDATE())`
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": createIntegrationTableSQL}, "")
+		execSQL(t, createIntegrationTableSQL, "")
 
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT * FROM files.test_integration_data ORDER BY id"}, "")
+		execSQL(t, "SELECT * FROM files.test_integration_data ORDER BY id", "")
 
 		createLocalTableSQL := `CREATE TABLE files.test_local_data (SELECT 1 as id, 'Local metadata' as metadata UNION ALL SELECT 2, 'More metadata')`
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": createLocalTableSQL}, "")
+		execSQL(t, createLocalTableSQL, "")
 
 		crossJoinSQL := `SELECT i.id, i.description, l.metadata FROM files.test_integration_data i LEFT JOIN files.test_local_data l ON i.id = l.id ORDER BY i.id`
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": crossJoinSQL}, "")
+		execSQL(t, crossJoinSQL, "")
 
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_integration_data"}, "")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_local_data"}, "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_integration_data", "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_local_data", "")
 	})
 
 	// Test data transformation with customer order data
 	t.Run("mindsdb_data_transformation", func(t *testing.T) {
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_orders"}, "")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_customer_summary"}, "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_orders", "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_customer_summary", "")
 
 		createOrdersSQL := `CREATE TABLE files.test_orders (SELECT 1 as order_id, 'CUST001' as customer_id, 100.50 as amount, '2024-01-15' as order_date UNION ALL SELECT 2, 'CUST001', 250.00, '2024-02-20' UNION ALL SELECT 3, 'CUST002', 75.25, '2024-01-18' UNION ALL SELECT 4, 'CUST003', 500.00, '2024-03-10' UNION ALL SELECT 5, 'CUST002', 150.00, '2024-02-25')`
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": createOrdersSQL}, "")
+		execSQL(t, createOrdersSQL, "")
 
 		customerSummarySQL := `CREATE TABLE files.test_customer_summary (SELECT customer_id, COUNT(*) as total_orders, SUM(amount) as total_spent, AVG(amount) as avg_order_value, MIN(order_date) as first_order_date, MAX(order_date) as last_order_date FROM files.test_orders GROUP BY customer_id)`
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": customerSummarySQL}, "")
+		execSQL(t, customerSummarySQL, "")
 
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "SELECT * FROM files.test_customer_summary ORDER BY total_spent DESC"}, "")
+		execSQL(t, "SELECT * FROM files.test_customer_summary ORDER BY total_spent DESC", "")
 
 		segmentSQL := `SELECT customer_id, total_spent, CASE WHEN total_spent >= 300 THEN 'High Value' WHEN total_spent >= 150 THEN 'Medium Value' ELSE 'Low Value' END as customer_segment FROM files.test_customer_summary ORDER BY total_spent DESC`
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": segmentSQL}, "")
+		execSQL(t, segmentSQL, "")
 
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_orders"}, "")
-		tr.expectResult(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "DROP TABLE IF EXISTS files.test_customer_summary"}, "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_orders", "")
+		execSQL(t, "DROP TABLE IF EXISTS files.test_customer_summary", "")
 	})
 
 	// Test error handling - these are expected to fail but exercise error paths
 	t.Run("mindsdb_error_handling", func(t *testing.T) {
-		// Test invalid SQL - expect this to fail with 400
-		res := tr.invoke(t, ctx, "my-exec-sql-tool", map[string]any{"sql": "INVALID SQL QUERY"}, nil)
-		if res.status != http.StatusBadRequest {
-			t.Logf("Expected 400 for invalid SQL, got %d (tool error: %v) (this exercises error handling)", res.status, res.toolErr)
-		}
-
-		// Test empty SQL - expect this to fail with 400
-		res = tr.invoke(t, ctx, "my-exec-sql-tool", map[string]any{"sql": ""}, nil)
-		if res.status != http.StatusBadRequest {
-			t.Logf("Expected 400 for empty SQL, got %d (tool error: %v) (this exercises error handling)", res.status, res.toolErr)
+		for _, tc := range []struct {
+			label string
+			sql   string
+		}{
+			{label: "invalid SQL", sql: "INVALID SQL QUERY"},
+			{label: "empty SQL", sql: ""},
+		} {
+			if cfg.isMCP {
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "my-exec-sql-tool", map[string]any{"sql": tc.sql}, nil)
+				toolErr := err != nil || (mcpResp != nil && (mcpResp.Error != nil || mcpResp.Result.IsError))
+				if statusCode != http.StatusBadRequest {
+					t.Logf("Expected 400 for %s, got %d (tool error: %v) (this exercises error handling)", tc.label, statusCode, toolErr)
+				}
+			} else {
+				resp, _ := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke", bytes.NewBuffer(marshalSQLParams(t, tc.sql)), nil)
+				if resp.StatusCode != http.StatusBadRequest {
+					t.Logf("Expected 400 for %s, got %d (this exercises error handling)", tc.label, resp.StatusCode)
+				}
+			}
 		}
 	})
 
 	// Test authentication - these are expected to fail but exercise auth code paths
 	t.Run("mindsdb_auth_tests", func(t *testing.T) {
-		// Test auth-required tool without auth - expect this to fail with 401
-		res := tr.invoke(t, ctx, "my-auth-exec-sql-tool", map[string]any{"sql": "SELECT 1"}, nil)
-		if res.status != http.StatusUnauthorized {
-			t.Logf("Expected 401 for missing auth, got %d (this exercises auth handling)", res.status)
+		if cfg.isMCP {
+			statusCode, _, _ := tests.InvokeMCPTool(t, "my-auth-exec-sql-tool", map[string]any{"sql": "SELECT 1"}, nil)
+			if statusCode != http.StatusUnauthorized {
+				t.Logf("Expected 401 for missing auth, got %d (this exercises auth handling)", statusCode)
+			}
+		} else {
+			resp, _ := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/my-auth-exec-sql-tool/invoke", bytes.NewBuffer(marshalSQLParams(t, "SELECT 1")), nil)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Logf("Expected 401 for missing auth, got %d (this exercises auth handling)", resp.StatusCode)
+			}
 		}
 	})
 }
