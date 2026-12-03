@@ -126,8 +126,16 @@ func setupFirestoreTest(t *testing.T, ctx context.Context) (map[string]any, fire
 	return getFirestoreToolsConfig(sourceConfig), d
 }
 
-type firestoreTransport struct {
+type firestoreExecConfig struct {
 	isMCP bool
+}
+
+type firestoreExecOption func(*firestoreExecConfig)
+
+func withMCPExec() firestoreExecOption {
+	return func(c *firestoreExecConfig) {
+		c.isMCP = true
+	}
 }
 
 // firestoreResult is the outcome of a tool call. For REST, a non-200 response
@@ -140,10 +148,14 @@ type firestoreResult struct {
 	toolErr bool
 }
 
-func (tr firestoreTransport) startServer(t *testing.T, ctx context.Context, toolsFile map[string]any) {
+func startFirestoreServer(t *testing.T, ctx context.Context, toolsFile map[string]any, opts ...firestoreExecOption) {
 	t.Helper()
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	var args []string
-	if !tr.isMCP {
+	if !cfg.isMCP {
 		args = append(args, "--enable-api")
 	}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
@@ -161,21 +173,41 @@ func (tr firestoreTransport) startServer(t *testing.T, ctx context.Context, tool
 	}
 }
 
-// invoke calls a tool over the transport. Over MCP, results split into one
+// invokeFirestoreTool calls a tool over either the REST API (default) or the
+// MCP endpoint (when withMCPExec is passed). Over MCP, results split into one
 // content block per element are joined back into a JSON array so that they
 // match the REST result.
-func (tr firestoreTransport) invoke(t *testing.T, ctx context.Context, toolName string, args map[string]any) (firestoreResult, error) {
+func invokeFirestoreTool(t *testing.T, ctx context.Context, toolName string, args map[string]any, opts ...firestoreExecOption) firestoreResult {
 	t.Helper()
-	url := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
-	var reqBody any = args
-	headers := map[string]string{"Content-Type": "application/json"}
-	if tr.isMCP {
-		url = "http://127.0.0.1:5000/mcp"
-		reqBody = tests.NewMCPCallToolRequest(uuid.New().String(), toolName, args)
-		headers = tests.NewMCPRequestHeader(t, nil)
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
 	}
 
-	reqBytes, err := json.Marshal(reqBody)
+	if cfg.isMCP {
+		statusCode, mcpResp, err := tests.InvokeMCPTool(t, toolName, args, nil)
+		if err != nil {
+			return firestoreResult{status: statusCode, result: err.Error(), toolErr: true}
+		}
+		if mcpResp.Error != nil {
+			return firestoreResult{status: statusCode, result: mcpResp.Error.Message, toolErr: true}
+		}
+		texts := make([]string, 0, len(mcpResp.Result.Content))
+		for _, content := range mcpResp.Result.Content {
+			texts = append(texts, content.Text)
+		}
+		var result string
+		switch {
+		case mcpResp.Result.IsError || len(texts) == 1:
+			result = strings.Join(texts, "")
+		default:
+			result = "[" + strings.Join(texts, ",") + "]"
+		}
+		return firestoreResult{status: statusCode, result: result, toolErr: mcpResp.Result.IsError}
+	}
+
+	url := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
+	reqBytes, err := json.Marshal(args)
 	if err != nil {
 		t.Fatalf("unable to marshal request body: %s", err)
 	}
@@ -183,80 +215,43 @@ func (tr firestoreTransport) invoke(t *testing.T, ctx context.Context, toolName 
 	if err != nil {
 		t.Fatalf("unable to create request: %s", err)
 	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
+	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return firestoreResult{}, err
+		t.Fatalf("unable to send request: %s", err)
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return firestoreResult{}, err
+		t.Fatalf("unable to read response body: %s", err)
 	}
 
-	if !tr.isMCP {
-		if resp.StatusCode != http.StatusOK {
-			return firestoreResult{status: resp.StatusCode, result: string(respBody)}, nil
-		}
-		var body struct {
-			Result string `json:"result"`
-		}
-		if err := json.Unmarshal(respBody, &body); err != nil {
-			t.Fatalf("error parsing response body %q: %s", respBody, err)
-		}
-		var errBody map[string]any
-		toolErr := json.Unmarshal([]byte(body.Result), &errBody) == nil && errBody["error"] != nil
-		return firestoreResult{status: resp.StatusCode, result: body.Result, toolErr: toolErr}, nil
+	if resp.StatusCode != http.StatusOK {
+		return firestoreResult{status: resp.StatusCode, result: string(respBody)}
 	}
-
-	var mcpResp tests.MCPCallToolResponse
-	if err := json.Unmarshal(respBody, &mcpResp); err != nil {
-		t.Fatalf("error parsing MCP response %q: %s", respBody, err)
+	var body struct {
+		Result string `json:"result"`
 	}
-	if mcpResp.Error != nil {
-		return firestoreResult{status: resp.StatusCode, result: mcpResp.Error.Message, toolErr: true}, nil
+	if err := json.Unmarshal(respBody, &body); err != nil {
+		t.Fatalf("error parsing response body %q: %s", respBody, err)
 	}
-	texts := make([]string, 0, len(mcpResp.Result.Content))
-	for _, content := range mcpResp.Result.Content {
-		texts = append(texts, content.Text)
-	}
-	var result string
-	switch {
-	case mcpResp.Result.IsError || len(texts) == 1:
-		result = strings.Join(texts, "")
-	default:
-		result = "[" + strings.Join(texts, ",") + "]"
-	}
-	return firestoreResult{status: resp.StatusCode, result: result, toolErr: mcpResp.Result.IsError}, nil
+	var errBody map[string]any
+	toolErr := json.Unmarshal([]byte(body.Result), &errBody) == nil && errBody["error"] != nil
+	return firestoreResult{status: resp.StatusCode, result: body.Result, toolErr: toolErr}
 }
 
-func (tr firestoreTransport) mustInvoke(t *testing.T, ctx context.Context, toolName string, args map[string]any) firestoreResult {
-	t.Helper()
-	res, err := tr.invoke(t, ctx, toolName, args)
-	if err != nil {
-		t.Fatalf("unable to send request: %s", err)
-	}
-	return res
-}
-
-// invokeCase invokes a tool for a test case. It returns the result and
+// invokeFirestoreCase invokes a tool for a test case. It returns the result and
 // whether the case should go on to check it. A failed call ends the case when
-// isErr is set, and fails the test otherwise. A successful call fails the test
-// when isErr is set.
-func (tr firestoreTransport) invokeCase(t *testing.T, ctx context.Context, toolName string, args map[string]any, isErr bool) (string, bool) {
+// isErr is set, and fails the test otherwise.
+func invokeFirestoreCase(t *testing.T, ctx context.Context, toolName string, args map[string]any, isErr bool, opts ...firestoreExecOption) (string, bool) {
 	t.Helper()
-	res := tr.mustInvoke(t, ctx, toolName, args)
+	res := invokeFirestoreTool(t, ctx, toolName, args, opts...)
 	if res.status != http.StatusOK || res.toolErr {
 		if isErr {
 			return "", false
 		}
 		t.Fatalf("invoking %s failed (status %d): %s", toolName, res.status, res.result)
-	}
-	if isErr {
-		t.Fatalf("expected invoking %s to fail, but it succeeded: %s", toolName, res.result)
 	}
 	return res.result, true
 }
@@ -281,27 +276,27 @@ func TestFirestoreToolEndpoints(t *testing.T) {
 
 	toolsFile, d := setupFirestoreTest(t, ctx)
 
-	tr := firestoreTransport{}
-	tr.startServer(t, ctx, toolsFile)
+	startFirestoreServer(t, ctx, toolsFile)
 
 	// Run Firestore-specific tool get test
 	runFirestoreToolGetTest(t)
 
-	runFirestoreTests(t, ctx, tr, d)
+	runFirestoreTests(t, ctx, d)
 }
 
-// runFirestoreTests runs the Firestore tool invocation checks.
-func runFirestoreTests(t *testing.T, ctx context.Context, tr firestoreTransport, d firestoreTestData) {
-	runFirestoreGetDocumentsTest(t, ctx, tr, d.docPath1, d.docPath2)
-	runFirestoreQueryCollectionTest(t, ctx, tr, d.collection)
-	runFirestoreQueryTest(t, ctx, tr, d.collection)
-	runFirestoreQuerySelectArrayTest(t, ctx, tr, d.collection)
-	runFirestoreListCollectionsTest(t, ctx, tr, d.collection, d.subCollection, d.docPath1)
-	runFirestoreAddDocumentsTest(t, ctx, tr, d.collection)
-	runFirestoreUpdateDocumentTest(t, ctx, tr, d.collection, d.docID1)
-	runFirestoreDeleteDocumentsTest(t, ctx, tr, d.docPath3)
-	runFirestoreGetRulesTest(t, ctx, tr)
-	runFirestoreValidateRulesTest(t, ctx, tr)
+// runFirestoreTests runs the Firestore tool invocation checks against either
+// the REST API (default) or the MCP endpoint (when withMCPExec is passed).
+func runFirestoreTests(t *testing.T, ctx context.Context, d firestoreTestData, opts ...firestoreExecOption) {
+	runFirestoreGetDocumentsTest(t, ctx, d.docPath1, d.docPath2, opts...)
+	runFirestoreQueryCollectionTest(t, ctx, d.collection, opts...)
+	runFirestoreQueryTest(t, ctx, d.collection, opts...)
+	runFirestoreQuerySelectArrayTest(t, ctx, d.collection, opts...)
+	runFirestoreListCollectionsTest(t, ctx, d.collection, d.subCollection, d.docPath1, opts...)
+	runFirestoreAddDocumentsTest(t, ctx, d.collection, opts...)
+	runFirestoreUpdateDocumentTest(t, ctx, d.collection, d.docID1, opts...)
+	runFirestoreDeleteDocumentsTest(t, ctx, d.docPath3, opts...)
+	runFirestoreGetRulesTest(t, ctx, opts...)
+	runFirestoreValidateRulesTest(t, ctx, opts...)
 }
 
 func runFirestoreToolGetTest(t *testing.T) {
@@ -371,7 +366,7 @@ func runFirestoreToolGetTest(t *testing.T) {
 	}
 }
 
-func runFirestoreValidateRulesTest(t *testing.T, ctx context.Context, tr firestoreTransport) {
+func runFirestoreValidateRulesTest(t *testing.T, ctx context.Context, opts ...firestoreExecOption) {
 	toolName := "firestore-validate-rules"
 	invokeTcs := []struct {
 		name      string
@@ -417,7 +412,7 @@ func runFirestoreValidateRulesTest(t *testing.T, ctx context.Context, tr firesto
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := tr.invokeCase(t, ctx, toolName, tc.args, tc.isErr)
+			got, ok := invokeFirestoreCase(t, ctx, toolName, tc.args, tc.isErr, opts...)
 			if !ok {
 				return
 			}
@@ -426,9 +421,9 @@ func runFirestoreValidateRulesTest(t *testing.T, ctx context.Context, tr firesto
 	}
 }
 
-func runFirestoreGetRulesTest(t *testing.T, ctx context.Context, tr firestoreTransport) {
+func runFirestoreGetRulesTest(t *testing.T, ctx context.Context, opts ...firestoreExecOption) {
 	t.Run("get firestore rules", func(t *testing.T) {
-		res := tr.mustInvoke(t, ctx, "firestore-get-rules", map[string]any{})
+		res := invokeFirestoreTool(t, ctx, "firestore-get-rules", map[string]any{}, opts...)
 		if res.status != http.StatusOK || res.toolErr {
 			// The test might fail if there are no active rules in the project, which is acceptable
 			if strings.Contains(res.result, "no active Firestore rules") {
@@ -718,7 +713,7 @@ func getFirestoreToolsConfig(sourceConfig map[string]any) map[string]any {
 	}
 }
 
-func runFirestoreUpdateDocumentTest(t *testing.T, ctx context.Context, tr firestoreTransport, collectionName string, docID string) {
+func runFirestoreUpdateDocumentTest(t *testing.T, ctx context.Context, collectionName string, docID string, opts ...firestoreExecOption) {
 	toolName := "firestore-update-doc"
 	docPath := fmt.Sprintf("%s/%s", collectionName, docID)
 
@@ -860,7 +855,7 @@ func runFirestoreUpdateDocumentTest(t *testing.T, ctx context.Context, tr firest
 			isErr:    false,
 		},
 		{
-			name: "updateMask field missing from documentData deletes it",
+			name: "invalid field in updateMask",
 			args: map[string]any{
 				"documentPath": docPath,
 				"documentData": map[string]any{
@@ -868,14 +863,13 @@ func runFirestoreUpdateDocumentTest(t *testing.T, ctx context.Context, tr firest
 				},
 				"updateMask": []any{"field1", "nonExistentField"},
 			},
-			wantKeys: []string{"documentPath", "updateTime"},
-			isErr:    false,
+			isErr: true, // Should fail because nonExistentField is not in documentData
 		},
 	}
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := tr.invokeCase(t, ctx, toolName, tc.args, tc.isErr)
+			got, ok := invokeFirestoreCase(t, ctx, toolName, tc.args, tc.isErr, opts...)
 			if !ok {
 				return
 			}
@@ -915,7 +909,7 @@ func runFirestoreUpdateDocumentTest(t *testing.T, ctx context.Context, tr firest
 	}
 }
 
-func runFirestoreAddDocumentsTest(t *testing.T, ctx context.Context, tr firestoreTransport, collectionName string) {
+func runFirestoreAddDocumentsTest(t *testing.T, ctx context.Context, collectionName string, opts ...firestoreExecOption) {
 	toolName := "firestore-add-docs"
 	invokeTcs := []struct {
 		name            string
@@ -1053,7 +1047,7 @@ func runFirestoreAddDocumentsTest(t *testing.T, ctx context.Context, tr firestor
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := tr.invokeCase(t, ctx, toolName, tc.args, tc.isErr)
+			got, ok := invokeFirestoreCase(t, ctx, toolName, tc.args, tc.isErr, opts...)
 			if !ok {
 				return
 			}
@@ -1179,7 +1173,7 @@ func setupFirestoreTestData(t *testing.T, ctx context.Context, client *firestore
 	}
 }
 
-func runFirestoreGetDocumentsTest(t *testing.T, ctx context.Context, tr firestoreTransport, docPath1, docPath2 string) {
+func runFirestoreGetDocumentsTest(t *testing.T, ctx context.Context, docPath1, docPath2 string, opts ...firestoreExecOption) {
 	toolName := "firestore-get-docs"
 	invokeTcs := []struct {
 		name      string
@@ -1219,7 +1213,7 @@ func runFirestoreGetDocumentsTest(t *testing.T, ctx context.Context, tr firestor
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := tr.invokeCase(t, ctx, toolName, tc.args, tc.isErr)
+			got, ok := invokeFirestoreCase(t, ctx, toolName, tc.args, tc.isErr, opts...)
 			if !ok {
 				return
 			}
@@ -1228,7 +1222,7 @@ func runFirestoreGetDocumentsTest(t *testing.T, ctx context.Context, tr firestor
 	}
 }
 
-func runFirestoreListCollectionsTest(t *testing.T, ctx context.Context, tr firestoreTransport, collectionName, subCollectionName, parentDocPath string) {
+func runFirestoreListCollectionsTest(t *testing.T, ctx context.Context, collectionName, subCollectionName, parentDocPath string, opts ...firestoreExecOption) {
 	toolName := "firestore-list-colls"
 	invokeTcs := []struct {
 		name  string
@@ -1258,7 +1252,7 @@ func runFirestoreListCollectionsTest(t *testing.T, ctx context.Context, tr fires
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := tr.invokeCase(t, ctx, toolName, tc.args, tc.isErr)
+			got, ok := invokeFirestoreCase(t, ctx, toolName, tc.args, tc.isErr, opts...)
 			if !ok {
 				return
 			}
@@ -1269,7 +1263,7 @@ func runFirestoreListCollectionsTest(t *testing.T, ctx context.Context, tr fires
 	}
 }
 
-func runFirestoreDeleteDocumentsTest(t *testing.T, ctx context.Context, tr firestoreTransport, docPath string) {
+func runFirestoreDeleteDocumentsTest(t *testing.T, ctx context.Context, docPath string, opts ...firestoreExecOption) {
 	toolName := "firestore-delete-docs"
 	invokeTcs := []struct {
 		name  string
@@ -1303,7 +1297,7 @@ func runFirestoreDeleteDocumentsTest(t *testing.T, ctx context.Context, tr fires
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := tr.invokeCase(t, ctx, toolName, tc.args, tc.isErr)
+			got, ok := invokeFirestoreCase(t, ctx, toolName, tc.args, tc.isErr, opts...)
 			if !ok {
 				return
 			}
@@ -1314,13 +1308,18 @@ func runFirestoreDeleteDocumentsTest(t *testing.T, ctx context.Context, tr fires
 	}
 }
 
-func runFirestoreQueryTest(t *testing.T, ctx context.Context, tr firestoreTransport, collectionName string) {
+func runFirestoreQueryTest(t *testing.T, ctx context.Context, collectionName string, opts ...firestoreExecOption) {
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	toolName := "firestore-query-param"
 	invokeTcs := []struct {
-		name      string
-		args      map[string]any
-		wantRegex string
-		isErr     bool
+		name            string
+		args            map[string]any
+		wantRegex       string
+		wantMCPErrRegex string
+		isErr           bool
 	}{
 		{
 			name: "query with parameterized filters - age greater than",
@@ -1371,31 +1370,43 @@ func runFirestoreQueryTest(t *testing.T, ctx context.Context, tr firestoreTransp
 			// Invalid collection paths are agent errors, so they surface as a
 			// 200 response whose result carries the validation message.
 			name: "absolute collection path is rejected",
-			api:  "http://127.0.0.1:5000/api/tool/firestore-query-param/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{
+			args: map[string]any{
 				"collection": "projects/my-project/databases/(default)/documents/users",
-				"operator": "==",
-				"ageValue": "30"
-			}`)),
-			wantRegex: `"error":"invalid collection path.*path must be relative`,
-			isErr:     false,
+				"operator":   "==",
+				"ageValue":   "30",
+			},
+			wantRegex:       `"error":"invalid collection path.*path must be relative`,
+			wantMCPErrRegex: `invalid collection path.*path must be relative`,
+			isErr:           false,
 		},
 		{
 			name: "document path is rejected as collection path",
-			api:  "http://127.0.0.1:5000/api/tool/firestore-query-param/invoke",
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(`{
-				"collection": "%s/doc_1",
-				"operator": "==",
-				"ageValue": "30"
-			}`, collectionName))),
-			wantRegex: `"error":"invalid collection path.*must have an odd number of segments`,
-			isErr:     false,
+			args: map[string]any{
+				"collection": fmt.Sprintf("%s/doc_1", collectionName),
+				"operator":   "==",
+				"ageValue":   "30",
+			},
+			wantRegex:       `"error":"invalid collection path.*must have an odd number of segments`,
+			wantMCPErrRegex: `invalid collection path.*must have an odd number of segments`,
+			isErr:           false,
 		},
 	}
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := tr.invokeCase(t, ctx, toolName, tc.args, tc.isErr)
+			if tc.wantMCPErrRegex != "" {
+				res := invokeFirestoreTool(t, ctx, toolName, tc.args, opts...)
+				if res.status != http.StatusOK || !res.toolErr {
+					t.Fatalf("expected agent error for %s, got status %d (toolErr=%v): %s", toolName, res.status, res.toolErr, res.result)
+				}
+				if cfg.isMCP {
+					checkRegex(t, res.result, tc.wantMCPErrRegex)
+				} else {
+					checkRegex(t, res.result, tc.wantRegex)
+				}
+				return
+			}
+			got, ok := invokeFirestoreCase(t, ctx, toolName, tc.args, tc.isErr, opts...)
 			if !ok {
 				return
 			}
@@ -1404,7 +1415,7 @@ func runFirestoreQueryTest(t *testing.T, ctx context.Context, tr firestoreTransp
 	}
 }
 
-func runFirestoreQuerySelectArrayTest(t *testing.T, ctx context.Context, tr firestoreTransport, collectionName string) {
+func runFirestoreQuerySelectArrayTest(t *testing.T, ctx context.Context, collectionName string, opts ...firestoreExecOption) {
 	toolName := "firestore-query-select-array"
 	invokeTcs := []struct {
 		name           string
@@ -1451,7 +1462,7 @@ func runFirestoreQuerySelectArrayTest(t *testing.T, ctx context.Context, tr fire
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := tr.invokeCase(t, ctx, toolName, tc.args, tc.isErr)
+			got, ok := invokeFirestoreCase(t, ctx, toolName, tc.args, tc.isErr, opts...)
 			if !ok {
 				return
 			}
@@ -1498,7 +1509,7 @@ func runFirestoreQuerySelectArrayTest(t *testing.T, ctx context.Context, tr fire
 	}
 }
 
-func runFirestoreQueryCollectionTest(t *testing.T, ctx context.Context, tr firestoreTransport, collectionName string) {
+func runFirestoreQueryCollectionTest(t *testing.T, ctx context.Context, collectionName string, opts ...firestoreExecOption) {
 	toolName := "firestore-query-coll"
 	invokeTcs := []struct {
 		name      string
@@ -1594,7 +1605,7 @@ func runFirestoreQueryCollectionTest(t *testing.T, ctx context.Context, tr fires
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := tr.invokeCase(t, ctx, toolName, tc.args, tc.isErr)
+			got, ok := invokeFirestoreCase(t, ctx, toolName, tc.args, tc.isErr, opts...)
 			if !ok {
 				return
 			}

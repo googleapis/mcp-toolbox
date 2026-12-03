@@ -217,8 +217,7 @@ func TestFirestoreMCPListTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	tr := firestoreTransport{isMCP: true}
-	tr.startServer(t, ctx, getFirestoreToolsConfig(getFirestoreVars(t)))
+	startFirestoreServer(t, ctx, getFirestoreToolsConfig(getFirestoreVars(t)), withMCPExec())
 
 	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
 		tests.RunMCPToolsListMethod(t, getFirestoreMCPManifests())
@@ -231,11 +230,10 @@ func TestFirestoreMCPCallTool(t *testing.T) {
 
 	toolsFile, d := setupFirestoreTest(t, ctx)
 
-	tr := firestoreTransport{isMCP: true}
-	tr.startServer(t, ctx, toolsFile)
+	startFirestoreServer(t, ctx, toolsFile, withMCPExec())
 
 	// Run Firestore-specific MCP test
 	runFirestoreMCPToolCallMethod(t, d.docPath1, d.docPath2)
 
-	runFirestoreTests(t, ctx, tr, d)
+	runFirestoreTests(t, ctx, d, withMCPExec())
 }
