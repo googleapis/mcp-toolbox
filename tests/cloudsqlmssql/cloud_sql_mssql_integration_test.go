@@ -117,7 +117,11 @@ func TestCloudSQLMSSQLToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create Cloud SQL connection pool: %s", err)
 	}
-	defer db.Close()
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("unable to close Cloud SQL connection pool: %s", err)
+		}
+	})
 
 	// Generate a unique ID for per-run table isolation
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")

@@ -151,7 +151,11 @@ func TestMySQLToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create MySQL connection pool: %s", err)
 	}
-	defer pool.Close()
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("unable to close MySQL connection pool: %s", err)
+		}
+	})
 
 	// Generate a unique ID for per-run table isolation
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")

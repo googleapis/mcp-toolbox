@@ -3744,6 +3744,12 @@ func RunMySQLListTablesMissingUniqueIndexes(t *testing.T, ctx context.Context, p
 					t.Fatalf("failed to unmarshal nested listDetails string: %v", err)
 				}
 			}
+			for _, d := range details {
+				switch d.TableSchema {
+				case "sys", "performance_schema", "mysql", "information_schema":
+					t.Errorf("unexpected system schema table returned: %#v", d)
+				}
+			}
 			if tc.wantCount > 0 {
 				if len(details) != tc.wantCount {
 					t.Errorf("Unexpected result count: got %d (%#v), want %d", len(details), details, tc.wantCount)
@@ -3942,7 +3948,16 @@ func RunMySQLListTableStatsTest(t *testing.T, ctx context.Context, pool *sql.DB,
 					t.Fatalf("failed to unmarshal outer JSON array into []tableInfo: %v", err)
 				}
 			}
+			for _, d := range details {
+				switch d.TableSchema {
+				case "sys", "performance_schema", "mysql", "information_schema":
+					t.Errorf("unexpected system schema table returned: %#v", d)
+				}
+			}
 			rawCount := len(details)
+			if tc.allowDefaultLimitTruncation && rawCount > 10 {
+				t.Errorf("default limit of 10 exceeded: got %d rows", rawCount)
+			}
 			if tc.filterOwnTables {
 				filtered := []tableStatsDetails{}
 				for _, d := range details {
@@ -3954,7 +3969,7 @@ func RunMySQLListTableStatsTest(t *testing.T, ctx context.Context, pool *sql.DB,
 			}
 			// If default limit (10) truncated results under heavy concurrent CI runs,
 			// tc3 ("limit": 100) still strictly asserts both tables are present.
-			if tc.allowDefaultLimitTruncation && rawCount >= 10 && len(details) < 2 {
+			if tc.allowDefaultLimitTruncation && rawCount == 10 && len(details) < 2 {
 				return
 			}
 			var got any = details
