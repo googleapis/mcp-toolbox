@@ -3370,10 +3370,14 @@ func testMakeLook(t *testing.T, randstr string) func() {
 	})
 
 	return func() {
+		if id == "" {
+			return
+		}
 		sdk := newLookerTestSDK(t)
 
 		if _, err := sdk.DeleteLook(id, nil); err != nil {
-			t.Fatalf("error deleting look: %v", err)
+			t.Errorf("error deleting look: %v", err)
+			return
 		}
 		t.Logf("deleted Look %s", id)
 	}
@@ -3509,10 +3513,13 @@ func testMakeDashboard(t *testing.T, randstr string) (string, func()) {
 	})
 
 	return id, func() {
+		if id == "" {
+			return
+		}
 		sdk := newLookerTestSDK(t)
 
 		if _, err := sdk.DeleteDashboard(id, nil); err != nil {
-			t.Fatalf("error deleting dashboard: %v", err)
+			t.Errorf("error deleting dashboard: %v", err)
 		}
 	}
 }
@@ -3731,7 +3738,7 @@ func testImportDashboardFromLookml(t *testing.T, randstr string) func() {
 		sdk := newLookerTestSDK(t)
 
 		if _, err := sdk.DeleteDashboard(id, nil); err != nil {
-			t.Fatalf("error deleting imported dashboard: %v", err)
+			t.Errorf("error deleting imported dashboard: %v", err)
 		}
 	}
 }
@@ -3827,7 +3834,7 @@ func testDataAppExtensionLifecycle(t *testing.T, randstr string) func() {
 		sdk := newLookerTestSDK(t)
 		var delResp any
 		if err := sdk.AuthSession.Do(&delResp, "DELETE", "/4.0", "/data_app_extension/"+neturl.PathEscape(id), nil, nil, nil); err != nil {
-			t.Fatalf("error deleting data app extension %s: %v", id, err)
+			t.Errorf("error deleting data app extension %s: %v", id, err)
 		}
 	}
 }
