@@ -795,7 +795,10 @@ func getBigQueryTmplToolStatement() (string, string) {
 func createDataset(ctx context.Context, dataset *bigqueryapi.Dataset, datasetName string) error {
 	metadataToCreate := &bigqueryapi.DatasetMetadata{
 		Name:                   datasetName,
-		DefaultTableExpiration: 0,
+		DefaultTableExpiration: 2 * time.Hour,
+		Labels: map[string]string{
+			"created_at": fmt.Sprintf("%d", time.Now().Unix()),
+		},
 	}
 	return dataset.Create(ctx, metadataToCreate)
 }
@@ -3562,7 +3565,15 @@ func cleanupOrphanedBigQueryResources(ctx context.Context) {
 				continue
 			}
 
-			if now.Sub(meta.CreationTime) > orphanedResourceTTL {
+			createdAt := meta.CreationTime
+			if createdAtStr, ok := meta.Labels["created_at"]; ok {
+				var createdAtUnix int64
+				if _, err := fmt.Sscanf(createdAtStr, "%d", &createdAtUnix); err == nil && createdAtUnix > 0 {
+					createdAt = time.Unix(createdAtUnix, 0)
+				}
+			}
+
+			if now.Sub(createdAt) > orphanedResourceTTL {
 				if err := client.Dataset(name).DeleteWithContents(ctx); err != nil {
 					fmt.Printf("INTEGRATION CLEANUP: Failed to delete dataset %s: %v\n", name, err)
 				} else {
