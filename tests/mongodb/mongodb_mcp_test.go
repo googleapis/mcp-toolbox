@@ -17,8 +17,6 @@ package mongodb
 import (
 	"context"
 	"encoding/json"
-	"net/http"
-	"reflect"
 	"regexp"
 	"testing"
 	"time"
@@ -98,46 +96,8 @@ func TestMongoDBMCPListTools(t *testing.T) {
 	})
 }
 
-// TestMongoDBMCPInvokeTool runs the delete, insert, update, aggregate and
-// runtime collection invocations over MCP. These cases need no auth token.
-func TestMongoDBMCPInvokeTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	startMongoDBMCPServer(t, ctx)
-
-	for _, tc := range getMongoDBInvokeTestCases() {
-		t.Run(tc.name, func(t *testing.T) {
-			statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
-			if err != nil {
-				t.Fatalf("native error executing %s: %s", tc.toolName, err)
-			}
-			if statusCode != http.StatusOK {
-				t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
-			}
-
-			if tc.wantMCPErr != "" {
-				tests.AssertMCPError(t, mcpResp, tc.wantMCPErr)
-				return
-			}
-
-			if mcpResp.Error != nil {
-				t.Fatalf("%s returned JSON-RPC error: %v", tc.toolName, mcpResp.Error)
-			}
-			if mcpResp.Result.IsError {
-				t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
-			}
-			got := mcpResultValue(t, mcpResp)
-			want := wantResultValue(t, tc.want)
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("unexpected value: got %v, want %v", got, want)
-			}
-		})
-	}
-}
-
-// TestMongoDBMCPCallTool runs the shared tool invocation fixtures over MCP.
-// These fixtures require a Google ID token.
+// TestMongoDBMCPCallTool runs the shared tool invocation fixtures and the
+// MongoDB-specific tool invocations over MCP.
 func TestMongoDBMCPCallTool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -154,14 +114,38 @@ func TestMongoDBMCPCallTool(t *testing.T) {
 		tests.WithMcpMyToolId3NameAliceWant(mongoDBMcpMyToolId3NameAliceWant),
 		tests.WithMcpSelect1Want(mongoDBMcpAuthRequiredWant),
 	)
+
+	t.Run("mongodb specific tools", func(t *testing.T) {
+		runMongoDBInvokeTests(t, ctx, withMCPExec())
+	})
 }
 
 // getMongoDBMCPExpectedTools returns the MCP manifests for the tools loaded by
-// getMongoDBToolsConfig. my-secure-tool is not listed because tools with secure
-// parameters are excluded from tools/list in this protocol version.
+// getMongoDBToolsConfig, built from tests.GetBaseMCPExpectedTools() with
+// MongoDB-specific overrides and additional tools. my-secure-tool is not listed
+// because tools with secure parameters are excluded from tools/list in this
+// protocol version.
 func getMongoDBMCPExpectedTools() []tests.MCPToolManifest {
-	return []tests.MCPToolManifest{
-		{
+	expected := tests.GetBaseMCPExpectedTools()
+	for i := range expected {
+		switch expected[i].Name {
+		case "my-array-tool":
+			expected[i].Description = "Tool to test invocation with array."
+			expected[i].InputSchema = map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"nameArray": map[string]any{"description": "user names", "items": map[string]any{"description": "string item", "type": "string"}, "type": "array"},
+				},
+				"required": []any{"nameArray"},
+			}
+		case "my-tool", "my-tool-by-id":
+			props := expected[i].InputSchema["properties"].(map[string]any)
+			props["id"].(map[string]any)["description"] = "user id"
+		}
+	}
+
+	return append(expected,
+		tests.MCPToolManifest{
 			Name:        "my-aggregate-tool",
 			Description: "Tool to test an aggregation.",
 			InputSchema: map[string]any{
@@ -172,49 +156,17 @@ func getMongoDBMCPExpectedTools() []tests.MCPToolManifest {
 				"required": []any{"name"},
 			},
 		},
-		{
-			Name:        "my-array-tool",
-			Description: "Tool to test invocation with array.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"nameArray": map[string]any{"description": "user names", "items": map[string]any{"description": "string item", "type": "string"}, "type": "array"},
-				},
-				"required": []any{"nameArray"},
-			},
-		},
-		{
-			Name:        "my-auth-required-tool",
-			Description: "Tool to test auth required invocation.",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "required": []any{}},
-		},
-		{
-			Name:        "my-auth-tool",
-			Description: "Tool to test authenticated parameters.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"email": map[string]any{"description": "user email", "type": "string"},
-				},
-				"required": []any{"email"},
-			},
-		},
-		{
+		tests.MCPToolManifest{
 			Name:        "my-delete-many-tool",
 			Description: "Tool to test deleting multiple entries.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "required": []any{}},
 		},
-		{
+		tests.MCPToolManifest{
 			Name:        "my-delete-one-tool",
 			Description: "Tool to test deleting an entry.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "required": []any{}},
 		},
-		{
-			Name:        "my-fail-tool",
-			Description: "Tool to test statement with incorrect syntax.",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "required": []any{}},
-		},
-		{
+		tests.MCPToolManifest{
 			Name:        "my-insert-many-tool",
 			Description: "Tool to test inserting multiple entries.",
 			InputSchema: map[string]any{
@@ -225,7 +177,7 @@ func getMongoDBMCPExpectedTools() []tests.MCPToolManifest {
 				"required": []any{"data"},
 			},
 		},
-		{
+		tests.MCPToolManifest{
 			Name:        "my-insert-one-tool",
 			Description: "Tool to test inserting an entry.",
 			InputSchema: map[string]any{
@@ -236,7 +188,7 @@ func getMongoDBMCPExpectedTools() []tests.MCPToolManifest {
 				"required": []any{"data"},
 			},
 		},
-		{
+		tests.MCPToolManifest{
 			Name:        "my-read-only-aggregate-tool",
 			Description: "Tool to test an aggregation.",
 			InputSchema: map[string]any{
@@ -247,7 +199,7 @@ func getMongoDBMCPExpectedTools() []tests.MCPToolManifest {
 				"required": []any{"name"},
 			},
 		},
-		{
+		tests.MCPToolManifest{
 			Name:        "my-read-write-aggregate-tool",
 			Description: "Tool to test an aggregation.",
 			InputSchema: map[string]any{
@@ -258,7 +210,7 @@ func getMongoDBMCPExpectedTools() []tests.MCPToolManifest {
 				"required": []any{"name"},
 			},
 		},
-		{
+		tests.MCPToolManifest{
 			Name:        "my-runtime-collection-tool",
 			Description: "Tool to test runtime collection selection.",
 			InputSchema: map[string]any{
@@ -270,46 +222,7 @@ func getMongoDBMCPExpectedTools() []tests.MCPToolManifest {
 				"required": []any{"id", "collection"},
 			},
 		},
-		{
-			Name:        "my-simple-tool",
-			Description: "Simple tool to test end to end functionality.",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "required": []any{}},
-		},
-		{
-			Name:        "my-tool",
-			Description: "Tool to test invocation with params.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"id":   map[string]any{"description": "user id", "type": "integer"},
-					"name": map[string]any{"description": "user name", "type": "string"},
-				},
-				"required": []any{"id", "name"},
-			},
-		},
-		{
-			Name:        "my-tool-by-id",
-			Description: "Tool to test invocation with params.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"id": map[string]any{"description": "user id", "type": "integer"},
-				},
-				"required": []any{"id"},
-			},
-		},
-		{
-			Name:        "my-tool-by-name",
-			Description: "Tool to test invocation with params.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"name": map[string]any{"description": "user name", "type": "string"},
-				},
-				"required": []any{},
-			},
-		},
-		{
+		tests.MCPToolManifest{
 			Name:        "my-update-many-tool",
 			Description: "Tool to test updating multiple entries.",
 			InputSchema: map[string]any{
@@ -321,7 +234,7 @@ func getMongoDBMCPExpectedTools() []tests.MCPToolManifest {
 				"required": []any{"id", "name"},
 			},
 		},
-		{
+		tests.MCPToolManifest{
 			Name:        "my-update-one-tool",
 			Description: "Tool to test updating an entry.",
 			InputSchema: map[string]any{
@@ -333,5 +246,5 @@ func getMongoDBMCPExpectedTools() []tests.MCPToolManifest {
 				"required": []any{"id", "name"},
 			},
 		},
-	}
+	)
 }

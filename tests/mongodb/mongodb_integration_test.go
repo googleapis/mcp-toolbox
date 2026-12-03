@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"testing"
 	"time"
@@ -179,7 +180,7 @@ func TestMongoDBToolEndpoints(t *testing.T) {
 		tests.WithMcpSelect1Want(mongoDBMcpAuthRequiredWant),
 	)
 
-	runMongoDBRESTInvokeTests(t, ctx)
+	runMongoDBInvokeTests(t, ctx)
 }
 
 // mongoDBInvokeTestCase describes one tool invocation shared by the REST and
@@ -277,11 +278,56 @@ func getMongoDBInvokeTestCases() []mongoDBInvokeTestCase {
 	}
 }
 
-// runMongoDBRESTInvokeTests runs the shared invocation cases against the REST
-// API.
-func runMongoDBRESTInvokeTests(t *testing.T, ctx context.Context) {
+type mongoDBExecConfig struct {
+	isMCP bool
+}
+
+type mongoDBExecOption func(*mongoDBExecConfig)
+
+func withMCPExec() mongoDBExecOption {
+	return func(c *mongoDBExecConfig) {
+		c.isMCP = true
+	}
+}
+
+// runMongoDBInvokeTests runs the shared invocation cases against either the
+// REST API (default) or the MCP endpoint (when withMCPExec is passed).
+func runMongoDBInvokeTests(t *testing.T, ctx context.Context, opts ...mongoDBExecOption) {
+	cfg := &mongoDBExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+
 	for _, tc := range getMongoDBInvokeTestCases() {
 		t.Run(tc.name, func(t *testing.T) {
+			if cfg.isMCP {
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
+				if err != nil {
+					t.Fatalf("native error executing %s: %s", tc.toolName, err)
+				}
+				if statusCode != http.StatusOK {
+					t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
+				}
+
+				if tc.wantMCPErr != "" {
+					tests.AssertMCPError(t, mcpResp, tc.wantMCPErr)
+					return
+				}
+
+				if mcpResp.Error != nil {
+					t.Fatalf("%s returned JSON-RPC error: %v", tc.toolName, mcpResp.Error)
+				}
+				if mcpResp.Result.IsError {
+					t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
+				}
+				got := mcpResultValue(t, mcpResp)
+				want := wantResultValue(t, tc.want)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("unexpected value: got %v, want %v", got, want)
+				}
+				return
+			}
+
 			api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
 			reqBytes, err := json.Marshal(tc.args)
 			if err != nil {
