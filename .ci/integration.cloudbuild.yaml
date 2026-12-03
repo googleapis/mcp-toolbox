@@ -426,8 +426,9 @@ steps:
 
         if grep -qE "$$PATTERN" /workspace/changed_files.txt; then
           echo "Changes detected. Running Dataform tests..."
+          # TODO: unpin once golang:1 ships Node.js >= 22.12.0 (@dataform/cli >= 3.2.0 requires Node 22+).
           apt-get update && apt-get install -y npm && \
-          npm install -g @dataform/cli && \
+          npm install -g @dataform/cli@3.1.10 && \
           .ci/test_with_coverage.sh \
             "Dataform" \
             dataform \
