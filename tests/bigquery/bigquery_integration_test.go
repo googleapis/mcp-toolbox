@@ -3564,28 +3564,19 @@ func cleanupOrphanedBigQueryResources(ctx context.Context) {
 				continue
 			}
 
-			// If created_at label exists, check TTL
+			createdAt := meta.CreationTime
 			if createdAtStr, ok := meta.Labels["created_at"]; ok {
 				var createdAtUnix int64
-				fmt.Sscanf(createdAtStr, "%d", &createdAtUnix)
-				if createdAtUnix > 0 {
-					createdAt := time.Unix(createdAtUnix, 0)
-					if now.Sub(createdAt) > orphanedResourceTTL {
-						if err := client.Dataset(name).DeleteWithContents(ctx); err != nil {
-							fmt.Printf("INTEGRATION CLEANUP: Failed to delete dataset %s: %v\n", name, err)
-						} else {
-							fmt.Printf("INTEGRATION CLEANUP: Deleted orphaned dataset %s\n", name)
-						}
-					}
+				if _, err := fmt.Sscanf(createdAtStr, "%d", &createdAtUnix); err == nil && createdAtUnix > 0 {
+					createdAt = time.Unix(createdAtUnix, 0)
 				}
-			} else {
-				// No created_at label, fallback to CreationTime from metadata
-				if now.Sub(meta.CreationTime) > orphanedResourceTTL {
-					if err := client.Dataset(name).DeleteWithContents(ctx); err != nil {
-						fmt.Printf("INTEGRATION CLEANUP: Failed to delete dataset %s: %v\n", name, err)
-					} else {
-						fmt.Printf("INTEGRATION CLEANUP: Deleted orphaned dataset %s\n", name)
-					}
+			}
+
+			if now.Sub(createdAt) > orphanedResourceTTL {
+				if err := client.Dataset(name).DeleteWithContents(ctx); err != nil {
+					fmt.Printf("INTEGRATION CLEANUP: Failed to delete dataset %s: %v\n", name, err)
+				} else {
+					fmt.Printf("INTEGRATION CLEANUP: Deleted orphaned dataset %s\n", name)
 				}
 			}
 		}
