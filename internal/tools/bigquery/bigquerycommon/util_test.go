@@ -738,3 +738,263 @@ func TestValidateQueryAgainstAllowedDatasetsFailClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateQueryAgainstAllowedDatasetsResidualFixes(t *testing.T) {
+	testCases := []struct {
+		name               string
+		sql                string
+		statementType      string
+		mainReferenced     []*bigquery.TableReference
+		viewReferenced     []*bigquery.TableReference
+		ddlTargetDataset   *bigquery.DatasetReference
+		dclTargetDataset   *bigquery.DatasetReference
+		dclTargetTable     *bigquery.TableReference
+		dclTargetView      *bigquery.TableReference
+		ddlTargetRAP       *bigquery.RowAccessPolicyReference
+		referencedRoutines []*bigquery.RoutineReference
+		referencedGraphs   []*bigquery.PropertyGraphReference
+		wantErr            bool
+		wantErrSub         string
+	}{
+		{
+			name:           "CR-terminated dash comment cannot hide EXECUTE IMMEDIATE",
+			sql:            "SELECT 1 -- comment\rEXECUTE IMMEDIATE \"SELECT * FROM proj.forbidden_ds.secret_table\"",
+			statementType:  "SCRIPT",
+			mainReferenced: nil,
+			wantErr:        true,
+			wantErrSub:     "EXECUTE IMMEDIATE is not allowed",
+		},
+		{
+			name:           "CR-terminated hash comment cannot hide EXECUTE IMMEDIATE",
+			sql:            "SELECT 1 # comment\rEXECUTE IMMEDIATE \"SELECT * FROM proj.forbidden_ds.secret_table\"",
+			statementType:  "SCRIPT",
+			mainReferenced: nil,
+			wantErr:        true,
+			wantErrSub:     "EXECUTE IMMEDIATE is not allowed",
+		},
+		{
+			name:          "CR-terminated dash comment cannot hide piggyback UNION ALL behind allowed view",
+			sql:           "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view) -- comment\rUNION ALL SELECT secret_col FROM proj.forbidden_ds.base",
+			statementType: "SELECT",
+			mainReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			viewReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "CR-terminated hash comment cannot hide piggyback UNION ALL behind allowed view",
+			sql:           "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view) # comment\rUNION ALL SELECT secret_col FROM proj.forbidden_ds.base",
+			statementType: "SELECT",
+			mainReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			viewReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:           "slash-star-slash comment cannot hide EXECUTE IMMEDIATE",
+			sql:            "EXECUTE/*/ ' */ IMMEDIATE \"SELECT * FROM proj.forbidden_ds.secret_table\" -- '",
+			statementType:  "SCRIPT",
+			mainReferenced: nil,
+			wantErr:        true,
+			wantErrSub:     "EXECUTE IMMEDIATE is not allowed",
+		},
+		{
+			name:          "slash-star-slash comment cannot hide piggyback read behind allowed view",
+			sql:           "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view), secret_col/*/ ' */ FROM proj.forbidden_ds.base -- '",
+			statementType: "SELECT",
+			mainReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			viewReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "unclosed slash-star-slash in parseIdentifierSequence fails closed",
+			sql:           "SELECT col/*/ FROM proj.forbidden_ds.base",
+			statementType: "SELECT",
+			wantErr:       true,
+			wantErrSub:    "unclosed string literal or multiline comment",
+		},
+		{
+			name:          "UNDROP_SCHEMA statement type is rejected",
+			sql:           "UNDROP SCHEMA proj.forbidden_ds",
+			statementType: "UNDROP_SCHEMA",
+			wantErr:       true,
+			wantErrSub:    "dataset-level operations like 'UNDROP_SCHEMA' are not allowed",
+		},
+		{
+			name:          "disallowed DdlTargetDataset is rejected",
+			sql:           "CREATE EXTERNAL SCHEMA proj.forbidden_ds OPTIONS(location='US')",
+			statementType: "CREATE_EXTERNAL_SCHEMA",
+			ddlTargetDataset: &bigquery.DatasetReference{
+				ProjectId: "proj",
+				DatasetId: "forbidden_ds",
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "disallowed DdlTargetDataset with empty ProjectId defaults to query project",
+			sql:           "CREATE EXTERNAL SCHEMA forbidden_ds OPTIONS(location='US')",
+			statementType: "CREATE_EXTERNAL_SCHEMA",
+			ddlTargetDataset: &bigquery.DatasetReference{
+				DatasetId: "forbidden_ds",
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "disallowed DclTargetDataset is rejected",
+			sql:           "GRANT `roles/bigquery.dataViewer` ON SCHEMA proj.forbidden_ds TO 'user:alice@example.com'",
+			statementType: "GRANT_ON_SCHEMA",
+			dclTargetDataset: &bigquery.DatasetReference{
+				ProjectId: "proj",
+				DatasetId: "forbidden_ds",
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "allowed DclTargetDataset is permitted",
+			sql:           "GRANT `roles/bigquery.dataViewer` ON SCHEMA proj.allowed_ds TO 'user:alice@example.com'",
+			statementType: "GRANT_ON_SCHEMA",
+			dclTargetDataset: &bigquery.DatasetReference{
+				ProjectId: "proj",
+				DatasetId: "allowed_ds",
+			},
+			wantErr: false,
+		},
+		{
+			name:          "disallowed DclTargetTable is rejected",
+			sql:           "GRANT `roles/bigquery.dataViewer` ON TABLE proj.forbidden_ds.secret_table TO 'user:alice@example.com'",
+			statementType: "GRANT_ON_TABLE",
+			dclTargetTable: &bigquery.TableReference{
+				ProjectId: "proj",
+				DatasetId: "forbidden_ds",
+				TableId:   "secret_table",
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "disallowed DclTargetView is rejected",
+			sql:           "GRANT `roles/bigquery.dataViewer` ON VIEW proj.forbidden_ds.secret_view TO 'user:alice@example.com'",
+			statementType: "GRANT_ON_VIEW",
+			dclTargetView: &bigquery.TableReference{
+				ProjectId: "proj",
+				DatasetId: "forbidden_ds",
+				TableId:   "secret_view",
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "disallowed DdlTargetRowAccessPolicy is rejected",
+			sql:           "CREATE ROW ACCESS POLICY rap ON proj.forbidden_ds.secret_table GRANT TO ('user:alice@example.com') FILTER USING (TRUE)",
+			statementType: "CREATE_ROW_ACCESS_POLICY",
+			ddlTargetRAP: &bigquery.RowAccessPolicyReference{
+				ProjectId: "proj",
+				DatasetId: "forbidden_ds",
+				TableId:   "secret_table",
+				PolicyId:  "rap",
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "disallowed ReferencedRoutines is rejected",
+			sql:           "SELECT proj.forbidden_ds.my_udf(1)",
+			statementType: "SELECT",
+			referencedRoutines: []*bigquery.RoutineReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", RoutineId: "my_udf"},
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "disallowed ReferencedPropertyGraphs is rejected",
+			sql:           "GRAPH proj.forbidden_ds.my_graph MATCH (n) RETURN n",
+			statementType: "SELECT",
+			referencedGraphs: []*bigquery.PropertyGraphReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", PropertyGraphId: "my_graph"},
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/tables/") {
+					_ = json.NewEncoder(w).Encode(&bigquery.Table{Type: "VIEW"})
+					return
+				}
+				var reqJob bigquery.Job
+				_ = json.NewDecoder(r.Body).Decode(&reqJob)
+				refs := tc.mainReferenced
+				if reqJob.Configuration != nil && reqJob.Configuration.Query != nil {
+					if strings.HasPrefix(reqJob.Configuration.Query.Query, "SELECT * FROM `proj.allowed_ds.") {
+						refs = tc.viewReferenced
+					}
+				}
+				job := &bigquery.Job{
+					Statistics: &bigquery.JobStatistics{
+						Query: &bigquery.JobStatistics2{
+							StatementType:            tc.statementType,
+							ReferencedTables:         refs,
+							DdlTargetDataset:         tc.ddlTargetDataset,
+							DclTargetDataset:         tc.dclTargetDataset,
+							DclTargetTable:           tc.dclTargetTable,
+							DclTargetView:            tc.dclTargetView,
+							DdlTargetRowAccessPolicy: tc.ddlTargetRAP,
+							ReferencedRoutines:       tc.referencedRoutines,
+							ReferencedPropertyGraphs: tc.referencedGraphs,
+						},
+					},
+				}
+				_ = json.NewEncoder(w).Encode(job)
+			}))
+			defer server.Close()
+
+			restService, err := bigquery.NewService(context.Background(), option.WithoutAuthentication(), option.WithEndpoint(server.URL))
+			if err != nil {
+				t.Fatalf("failed to create bigquery service: %v", err)
+			}
+
+			_, errToolbox := bigquerycommon.ValidateQueryAgainstAllowedDatasets(
+				context.Background(),
+				restService,
+				"proj",
+				"US",
+				tc.sql,
+				nil,
+				nil,
+				mockDatasetValidator{},
+				0,
+				false,
+			)
+			if tc.wantErr {
+				if errToolbox == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantErrSub)
+				}
+				if !strings.Contains(errToolbox.Error(), tc.wantErrSub) {
+					t.Errorf("error = %q, want it to contain %q", errToolbox.Error(), tc.wantErrSub)
+				}
+			} else if errToolbox != nil {
+				t.Fatalf("unexpected error: %v", errToolbox)
+			}
+		})
+	}
+}

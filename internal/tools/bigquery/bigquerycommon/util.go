@@ -287,7 +287,7 @@ func ValidateQueryAgainstAllowedDatasets(
 	// rejected outright. The dry run reports these reliably and yields statement-specific
 	// error messages; the lexical analysis error (parseErr) is enforced right after.
 	switch queryStats.StatementType {
-	case "CREATE_SCHEMA", "DROP_SCHEMA", "ALTER_SCHEMA":
+	case "CREATE_SCHEMA", "DROP_SCHEMA", "ALTER_SCHEMA", "UNDROP_SCHEMA":
 		return nil, util.NewAgentError(fmt.Sprintf(
 			"dataset-level operations like '%s' are not allowed when dataset restrictions are in place",
 			queryStats.StatementType), nil)
@@ -312,10 +312,25 @@ func ValidateQueryAgainstAllowedDatasets(
 		return nil, util.NewAgentError("could not safely analyze query with dataset restrictions", parseErr)
 	}
 
+	for _, ds := range []*bigqueryrestapi.DatasetReference{queryStats.DdlTargetDataset, queryStats.DclTargetDataset} {
+		if ds != nil && ds.DatasetId != "" {
+			pID := ds.ProjectId
+			if pID == "" {
+				pID = projectID
+			}
+			if !validator.IsDatasetAllowed(pID, ds.DatasetId) {
+				return nil, notAllowedDatasetsErr([]string{fmt.Sprintf("%s.%s", pID, ds.DatasetId)})
+			}
+		}
+	}
+
 	// Use a structured map to avoid duplicate table names from the dry run result.
 	// Storing typed tableReference objects avoids issues with domain-scoped project IDs (e.g. "google.com:project-id").
 	tableRefSet := make(map[tableReference]struct{})
 	addTableRef := func(pID, dsID, tID string) {
+		if pID == "" {
+			pID = projectID
+		}
 		if pID != "" && dsID != "" && tID != "" {
 			tableRefSet[tableReference{
 				ProjectID: pID,
@@ -335,12 +350,35 @@ func ValidateQueryAgainstAllowedDatasets(
 	if tableRef := queryStats.DdlTargetTable; tableRef != nil && !vOpts.isSessionTempTargetTable(projectID, tableRef) {
 		addTableRef(tableRef.ProjectId, tableRef.DatasetId, tableRef.TableId)
 	}
-	if tableRef := queryStats.DdlDestinationTable; tableRef != nil {
-		addTableRef(tableRef.ProjectId, tableRef.DatasetId, tableRef.TableId)
+	for _, tableRef := range []*bigqueryrestapi.TableReference{
+		queryStats.DdlDestinationTable,
+		queryStats.DclTargetTable,
+		queryStats.DclTargetView,
+	} {
+		if tableRef != nil {
+			addTableRef(tableRef.ProjectId, tableRef.DatasetId, tableRef.TableId)
+		}
 	}
 	// DROP FUNCTION / DROP PROCEDURE etc. target a routine, not a table.
 	if routineRef := queryStats.DdlTargetRoutine; routineRef != nil {
 		addTableRef(routineRef.ProjectId, routineRef.DatasetId, routineRef.RoutineId)
+	}
+	if rap := queryStats.DdlTargetRowAccessPolicy; rap != nil {
+		id := rap.TableId
+		if id == "" {
+			id = rap.PolicyId
+		}
+		addTableRef(rap.ProjectId, rap.DatasetId, id)
+	}
+	for _, routineRef := range queryStats.ReferencedRoutines {
+		if routineRef != nil {
+			addTableRef(routineRef.ProjectId, routineRef.DatasetId, routineRef.RoutineId)
+		}
+	}
+	for _, graphRef := range queryStats.ReferencedPropertyGraphs {
+		if graphRef != nil {
+			addTableRef(graphRef.ProjectId, graphRef.DatasetId, graphRef.PropertyGraphId)
+		}
 	}
 
 	var violatingTables []string
