@@ -16,6 +16,9 @@ package alloydbadmin_test
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -23,6 +26,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/sources/alloydbadmin"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"golang.org/x/oauth2"
 )
 
 func TestParseFromYamlAlloyDBAdmin(t *testing.T) {
@@ -138,6 +142,101 @@ func TestFailParseFromYaml(t *testing.T) {
 			errStr := err.Error()
 			if errStr != tc.err {
 				t.Fatalf("unexpected error: got %q, want %q", errStr, tc.err)
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestGetService_BearerToken(t *testing.T) {
+	t.Parallel()
+	tcs := []struct {
+		desc        string
+		accessToken string
+		wantAuth    string
+		wantErr     bool
+	}{
+		{
+			desc:        "valid Bearer token sends single Bearer prefix",
+			accessToken: "Bearer test-oauth-token",
+			wantAuth:    "Bearer test-oauth-token",
+		},
+		{
+			desc:        "lowercase bearer prefix sends single Bearer prefix",
+			accessToken: "bearer test-oauth-token",
+			wantAuth:    "Bearer test-oauth-token",
+		},
+		{
+			desc:        "empty token returns error",
+			accessToken: "",
+			wantErr:     true,
+		},
+		{
+			desc:        "missing Bearer prefix returns error",
+			accessToken: "test-oauth-token",
+			wantErr:     true,
+		},
+		{
+			desc:        "wrong auth scheme returns error",
+			accessToken: "Basic dXNlcjpwYXNz",
+			wantErr:     true,
+		},
+		{
+			desc:        "malformed Bearer header with extra parts returns error",
+			accessToken: "Bearer extra parts",
+			wantErr:     true,
+		},
+	}
+
+	for _, tc := range tcs {
+		tc := tc
+		t.Run(tc.desc, func(t *testing.T) {
+			t.Parallel()
+			var gotAuth string
+			var called bool
+			httpClient := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					called = true
+					gotAuth = r.Header.Get("Authorization")
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"clusters":[]}`)),
+					}, nil
+				}),
+			}
+			ctx := context.WithValue(context.Background(), oauth2.HTTPClient, httpClient)
+			src := &alloydbadmin.Source{
+				Config: alloydbadmin.Config{
+					Name:           "my-alloydb-admin",
+					Type:           alloydbadmin.SourceType,
+					UseClientOAuth: true,
+				},
+			}
+
+			_, err := src.ListCluster(ctx, "test-project", "us-central1", tc.accessToken)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got nil", tc.accessToken)
+				}
+				if called {
+					t.Fatalf("expected no outbound HTTP request on invalid token")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ListCluster(%q) failed: %v", tc.accessToken, err)
+			}
+			if !called {
+				t.Fatal("expected outbound HTTP request, got none")
+			}
+			if gotAuth != tc.wantAuth {
+				t.Errorf("Authorization header = %q, want %q", gotAuth, tc.wantAuth)
 			}
 		})
 	}

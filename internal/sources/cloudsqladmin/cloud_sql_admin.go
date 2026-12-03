@@ -27,6 +27,7 @@ import (
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
+	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2"
@@ -134,7 +135,11 @@ func (s *Source) GetDefaultProject() string {
 // GetService returns a new Cloud SQL Admin service for the given access token.
 func (s *Source) GetService(ctx context.Context, accessToken string) (*sqladmin.Service, error) {
 	if s.UseClientOAuth {
-		token := &oauth2.Token{AccessToken: accessToken}
+		tokenStr, err := tools.AccessToken(accessToken).ParseBearerToken()
+		if err != nil {
+			return nil, fmt.Errorf("error parsing access token: %w", err)
+		}
+		token := &oauth2.Token{AccessToken: tokenStr}
 		client := oauth2.NewClient(ctx, oauth2.StaticTokenSource(token))
 		service, err := sqladmin.NewService(ctx, option.WithHTTPClient(client))
 		if err != nil {

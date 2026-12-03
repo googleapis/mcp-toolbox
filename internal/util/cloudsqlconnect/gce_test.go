@@ -15,6 +15,15 @@
 package cloudsqlconnect
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -92,6 +101,122 @@ func TestIsSameVPC(t *testing.T) {
 		t.Run(tc.desc, func(t *testing.T) {
 			if got := IsSameVPC(tc.sqlVPC, tc.vmVPC); got != tc.wantSameVPC {
 				t.Errorf("IsSameVPC(%q, %q) = %v, want %v", tc.sqlVPC, tc.vmVPC, got, tc.wantSameVPC)
+			}
+		})
+	}
+}
+
+func TestGetComputeService_BearerToken(t *testing.T) {
+	var mu sync.Mutex
+	var gotAuth string
+	var called bool
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		called = true
+		gotAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"name":"test-vm"}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "nonexistent.json"))
+	t.Setenv("GCE_METADATA_HOST", "127.0.0.1:0")
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", "")
+
+	origTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	srvAddr := srv.Listener.Addr().String()
+	http.DefaultTransport = &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: pool},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return nil, fmt.Errorf("blocked non-TLS dial to %s", addr)
+		},
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, _ := net.SplitHostPort(addr)
+			if host == "compute.googleapis.com" || host == "127.0.0.1" {
+				d := &tls.Dialer{Config: &tls.Config{RootCAs: pool, ServerName: "127.0.0.1"}}
+				return d.DialContext(ctx, "tcp", srvAddr)
+			}
+			return nil, fmt.Errorf("blocked external TLS dial to %s", addr)
+		},
+	}
+
+	tcs := []struct {
+		desc        string
+		accessToken string
+		wantAuth    string
+		wantErr     bool
+	}{
+		{
+			desc:        "valid Bearer token sends single Bearer prefix",
+			accessToken: "Bearer test-oauth-token",
+			wantAuth:    "Bearer test-oauth-token",
+		},
+		{
+			desc:        "lowercase bearer prefix sends single Bearer prefix",
+			accessToken: "bearer test-oauth-token",
+			wantAuth:    "Bearer test-oauth-token",
+		},
+		{
+			desc:        "missing Bearer prefix returns error",
+			accessToken: "test-oauth-token",
+			wantErr:     true,
+		},
+		{
+			desc:        "wrong auth scheme returns error",
+			accessToken: "Basic dXNlcjpwYXNz",
+			wantErr:     true,
+		},
+		{
+			desc:        "malformed Bearer header with extra parts returns error",
+			accessToken: "Bearer extra parts",
+			wantErr:     true,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			mu.Lock()
+			called = false
+			gotAuth = ""
+			mu.Unlock()
+
+			ctx := context.Background()
+			svc, err := GetComputeService(ctx, tc.accessToken)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got nil", tc.accessToken)
+				}
+				mu.Lock()
+				wasCalled := called
+				mu.Unlock()
+				if wasCalled {
+					t.Fatalf("expected no outbound HTTP request on invalid token")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GetComputeService(%q) failed: %v", tc.accessToken, err)
+			}
+
+			if _, err := svc.Instances.Get("test-project", "us-central1-a", "test-vm").Context(ctx).Do(); err != nil {
+				t.Fatalf("Instances.Get failed: %v", err)
+			}
+			mu.Lock()
+			wasCalled := called
+			auth := gotAuth
+			mu.Unlock()
+			if !wasCalled {
+				t.Fatal("expected outbound HTTP request, got none")
+			}
+			if auth != tc.wantAuth {
+				t.Errorf("Authorization header = %q, want %q", auth, tc.wantAuth)
 			}
 		})
 	}
