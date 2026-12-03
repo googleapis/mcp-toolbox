@@ -87,6 +87,7 @@ func TestBigQueryToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create Cloud SQL connection pool: %s", err)
 	}
+	defer client.Close()
 
 	// create table name with UUID
 	datasetName := fmt.Sprintf("temp_toolbox_test_%s", uniqueID)
@@ -233,6 +234,7 @@ func TestBigQueryToolWithDatasetRestriction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create BigQuery client: %s", err)
 	}
+	defer client.Close()
 
 	// Create two datasets, one allowed, one not.
 	baseName := uniqueID
@@ -435,14 +437,18 @@ func TestBigQueryWriteModeAllowed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create BigQuery connection: %s", err)
 	}
+	defer client.Close()
 
 	dataset := client.Dataset(datasetName)
-	if err := dataset.Create(ctx, &bigqueryapi.DatasetMetadata{Name: datasetName}); err != nil {
+	if err := createDataset(ctx, dataset, datasetName); err != nil {
 		t.Fatalf("Failed to create dataset %q: %v", datasetName, err)
 	}
 	defer func() {
 		if err := dataset.DeleteWithContents(context.WithoutCancel(ctx)); err != nil {
-			t.Logf("failed to cleanup dataset %s: %v", datasetName, err)
+			apiErr, ok := err.(*googleapi.Error)
+			if !ok || apiErr.Code != 404 {
+				t.Errorf("failed to cleanup dataset %s: %v", datasetName, err)
+			}
 		}
 	}()
 
@@ -493,6 +499,11 @@ func TestBigQueryWriteModeBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create BigQuery connection: %s", err)
 	}
+	defer client.Close()
+
+	cleanupDatasets := ensureTeardownDatasets(client, datasetName)
+	defer cleanupDatasets(t)
+
 	createParamTableStmt, insertParamTableStmt, _, _, _, _, paramTestParams := getBigQueryParamToolInfo(tableNameParam)
 	teardownTable := setupBigQueryTable(t, ctx, client, createParamTableStmt, insertParamTableStmt, datasetName, tableNameParam, paramTestParams)
 	defer teardownTable(t)
@@ -535,13 +546,17 @@ func TestBigQueryWriteModeProtected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create BigQuery connection: %s", err)
 	}
+	defer client.Close()
 	dataset := client.Dataset(permanentDatasetName)
-	if err := dataset.Create(ctx, &bigqueryapi.DatasetMetadata{Name: permanentDatasetName}); err != nil {
+	if err := createDataset(ctx, dataset, permanentDatasetName); err != nil {
 		t.Fatalf("Failed to create dataset %q: %v", permanentDatasetName, err)
 	}
 	defer func() {
 		if err := dataset.DeleteWithContents(context.WithoutCancel(ctx)); err != nil {
-			t.Logf("failed to cleanup dataset %s: %v", permanentDatasetName, err)
+			apiErr, ok := err.(*googleapi.Error)
+			if !ok || apiErr.Code != 404 {
+				t.Errorf("failed to cleanup dataset %s: %v", permanentDatasetName, err)
+			}
 		}
 	}()
 	if err := dataset.Table("perm_table").Create(ctx, &bigqueryapi.TableMetadata{
@@ -615,14 +630,18 @@ func TestBigQuery_ReadOnlyVulnerabilityBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create BigQuery connection: %s", err)
 	}
+	defer client.Close()
 
 	dataset := client.Dataset(datasetName)
-	if err := dataset.Create(ctx, &bigqueryapi.DatasetMetadata{Name: datasetName}); err != nil {
+	if err := createDataset(ctx, dataset, datasetName); err != nil {
 		t.Fatalf("Failed to create dataset %q: %v", datasetName, err)
 	}
 	defer func() {
 		if err := dataset.DeleteWithContents(context.WithoutCancel(ctx)); err != nil {
-			t.Logf("failed to cleanup dataset %s: %v", datasetName, err)
+			apiErr, ok := err.(*googleapi.Error)
+			if !ok || apiErr.Code != 404 {
+				t.Errorf("failed to cleanup dataset %s: %v", datasetName, err)
+			}
 		}
 	}()
 
@@ -772,13 +791,27 @@ func getBigQueryTmplToolStatement() (string, string) {
 	return tmplSelectCombined, tmplSelectFilterCombined
 }
 
+func createDataset(ctx context.Context, dataset *bigqueryapi.Dataset, datasetName string) error {
+	metadataToCreate := &bigqueryapi.DatasetMetadata{
+		Name: datasetName,
+		Labels: map[string]string{
+			"created_at": fmt.Sprintf("%d", time.Now().Unix()),
+		},
+		DefaultTableExpiration: 2 * time.Hour,
+	}
+	return dataset.Create(ctx, metadataToCreate)
+}
+
 func ensureTeardownDatasets(client *bigqueryapi.Client, datasetNames ...string) func(*testing.T) {
 	return func(t *testing.T) {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		for _, dsName := range datasetNames {
 			if err := client.Dataset(dsName).DeleteWithContents(cleanupCtx); err != nil {
-				t.Logf("failed to cleanup dataset %s: %v", dsName, err)
+				apiErr, ok := err.(*googleapi.Error)
+				if !ok || apiErr.Code != 404 {
+					t.Errorf("failed to cleanup dataset %s: %v", dsName, err)
+				}
 			}
 		}
 	}
@@ -809,8 +842,7 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 		if !ok || apiErr.Code != 404 {
 			t.Fatalf("Failed to check dataset %q existence: %v", datasetName, err)
 		}
-		metadataToCreate := &bigqueryapi.DatasetMetadata{Name: datasetName}
-		if err := dataset.Create(ctx, metadataToCreate); err != nil {
+		if err := createDataset(ctx, dataset, datasetName); err != nil {
 			t.Fatalf("Failed to create dataset %q: %v", datasetName, err)
 		}
 	}
@@ -3487,4 +3519,75 @@ func getBigQueryVectorSearchStmts(vectorTableName string) (string, string) {
 	insertStmt := fmt.Sprintf("INSERT INTO %s (id, content, embedding) VALUES (1, @content, @text_to_embed)", vectorTableName)
 	searchStmt := fmt.Sprintf("SELECT id, content, ML.DISTANCE(embedding, @query, 'COSINE') AS distance FROM %s ORDER BY distance LIMIT 1", vectorTableName)
 	return insertStmt, searchStmt
+}
+
+const orphanedResourceTTL = 2 * time.Hour
+
+func TestMain(m *testing.M) {
+	if BigqueryProject != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		cleanupOrphanedBigQueryResources(ctx)
+		cancel()
+	}
+	os.Exit(m.Run())
+}
+
+func cleanupOrphanedBigQueryResources(ctx context.Context) {
+	client, err := initBigQueryConnection(BigqueryProject)
+	if err != nil {
+		fmt.Printf("INTEGRATION CLEANUP: Failed to create BigQuery client: %v\n", err)
+		return
+	}
+	defer client.Close()
+
+	datasetIterator := client.Datasets(ctx)
+	now := time.Now()
+	for {
+		dataset, err := datasetIterator.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			fmt.Printf("INTEGRATION CLEANUP: Failed to iterate datasets: %v\n", err)
+			break
+		}
+
+		name := dataset.DatasetID
+		if strings.HasPrefix(name, "temp_toolbox_test_") ||
+			strings.HasPrefix(name, "allowed_dataset_") ||
+			strings.HasPrefix(name, "disallowed_dataset_") ||
+			strings.HasPrefix(name, "perm_dataset_") {
+
+			meta, err := client.Dataset(name).Metadata(ctx)
+			if err != nil {
+				fmt.Printf("INTEGRATION CLEANUP: Failed to get metadata for %s: %v\n", name, err)
+				continue
+			}
+
+			// If created_at label exists, check TTL
+			if createdAtStr, ok := meta.Labels["created_at"]; ok {
+				var createdAtUnix int64
+				fmt.Sscanf(createdAtStr, "%d", &createdAtUnix)
+				if createdAtUnix > 0 {
+					createdAt := time.Unix(createdAtUnix, 0)
+					if now.Sub(createdAt) > orphanedResourceTTL {
+						if err := client.Dataset(name).DeleteWithContents(ctx); err != nil {
+							fmt.Printf("INTEGRATION CLEANUP: Failed to delete dataset %s: %v\n", name, err)
+						} else {
+							fmt.Printf("INTEGRATION CLEANUP: Deleted orphaned dataset %s\n", name)
+						}
+					}
+				}
+			} else {
+				// No created_at label, fallback to CreationTime from metadata
+				if now.Sub(meta.CreationTime) > orphanedResourceTTL {
+					if err := client.Dataset(name).DeleteWithContents(ctx); err != nil {
+						fmt.Printf("INTEGRATION CLEANUP: Failed to delete dataset %s: %v\n", name, err)
+					} else {
+						fmt.Printf("INTEGRATION CLEANUP: Deleted orphaned dataset %s\n", name)
+					}
+				}
+			}
+		}
+	}
 }
