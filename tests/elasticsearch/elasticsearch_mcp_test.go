@@ -16,7 +16,6 @@ package elasticsearch
 
 import (
 	"context"
-	"net/http"
 	"regexp"
 	"testing"
 	"time"
@@ -82,7 +81,7 @@ func getElasticsearchMCPExpectedTools() []tests.MCPToolManifest {
 
 func TestElasticsearchMCPListTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	startElasticsearchMCPServer(t, ctx)
 
@@ -93,7 +92,7 @@ func TestElasticsearchMCPListTools(t *testing.T) {
 
 func TestElasticsearchMCPCallTool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	startElasticsearchMCPServer(t, ctx)
 
@@ -109,32 +108,5 @@ func TestElasticsearchMCPCallTool(t *testing.T) {
 		tests.WithNullWant("["+wants.Null+"]"),
 	)
 	tests.RunMCPToolCallMethod(t, wants.McpMyFailTool, wants.McpSelect1, tests.WithMcpMyToolId3NameAliceWant(wants.McpMyToolId3NameAlice))
-	runExecuteEsqlMCPTest(t, elasticsearchMCPIndex)
-}
-
-// runExecuteEsqlMCPTest invokes my-execute-tool through the MCP endpoint.
-func runExecuteEsqlMCPTest(t *testing.T, index string) {
-	t.Run("invoke my-execute-tool", func(t *testing.T) {
-		statusCode, mcpResp, err := tests.InvokeMCPTool(t, "my-execute-tool", map[string]any{"query": executeEsqlQuery(index)}, nil)
-		if err != nil {
-			t.Fatalf("native error executing my-execute-tool: %s", err)
-		}
-		if statusCode != http.StatusOK {
-			t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
-		}
-		if mcpResp.Error != nil {
-			t.Fatalf("my-execute-tool returned JSON-RPC error: %v", mcpResp.Error)
-		}
-		if mcpResp.Result.IsError {
-			t.Fatalf("my-execute-tool returned error result: %v", mcpResp.Result)
-		}
-		// ES|QL results are returned as a single JSON document, which the MCP
-		// server sends as one text content block.
-		if len(mcpResp.Result.Content) != 1 {
-			t.Fatalf("my-execute-tool returned %d content blocks, want 1: %v", len(mcpResp.Result.Content), mcpResp.Result.Content)
-		}
-		if got := mcpResp.Result.Content[0].Text; got != executeEsqlWant {
-			t.Fatalf("unexpected value: got %q, want %q", got, executeEsqlWant)
-		}
-	})
+	runExecuteEsqlTest(t, elasticsearchMCPIndex, withMCPExec())
 }

@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -68,7 +67,7 @@ func setupElasticsearchContainer(ctx context.Context, t *testing.T) (string, fun
 	}
 
 	cleanup := func() {
-		if err := container.Terminate(context.Background()); err != nil {
+		if err := container.Terminate(ctx); err != nil {
 			t.Fatalf("failed to terminate container: %s", err)
 		}
 	}
@@ -112,7 +111,7 @@ func setupElasticsearchInstance(ctx context.Context, t *testing.T) {
 
 // seedElasticsearchIndex creates the test index (with a dense_vector mapping
 // for semantic search) and indexes the sample documents. The index is deleted
-// and the client closed when the test finishes.
+// when the test finishes.
 func seedElasticsearchIndex(ctx context.Context, t *testing.T, index string) {
 	t.Helper()
 	esClient, err := elasticsearch.NewBase(
@@ -122,25 +121,14 @@ func seedElasticsearchIndex(ctx context.Context, t *testing.T, index string) {
 	if err != nil {
 		t.Fatalf("error creating the Elasticsearch client: %s", err)
 	}
-	t.Cleanup(func() {
-		if err := esClient.Close(context.Background()); err != nil {
-			t.Errorf("error closing the Elasticsearch client: %s", err)
-		}
-	})
 
-	// Registered before the index is created so a partially failed setup is
-	// still cleaned up. Runs before the client is closed.
+	// Delete indices if already exists
 	t.Cleanup(func() {
-		res, err := esapi.IndicesDeleteRequest{
+		_, err = esapi.IndicesDeleteRequest{
 			Index: []string{index},
-		}.Do(context.Background(), esClient)
+		}.Do(ctx, esClient)
 		if err != nil {
 			t.Errorf("error deleting indices: %s", err)
-			return
-		}
-		defer res.Body.Close()
-		if res.IsError() && res.StatusCode != http.StatusNotFound {
-			t.Errorf("error deleting indices: %s", res.String())
 		}
 	})
 
@@ -170,7 +158,6 @@ func seedElasticsearchIndex(ctx context.Context, t *testing.T, index string) {
 	if err != nil {
 		t.Fatalf("error creating index: %s", err)
 	}
-	defer res.Body.Close()
 	if res.IsError() {
 		t.Logf("Create index response error (might be ignored): %s", res.String())
 	}
@@ -201,14 +188,12 @@ func seedElasticsearchIndex(ctx context.Context, t *testing.T, index string) {
 			Body:    strings.NewReader(doc),
 			Refresh: "true",
 		}.Do(ctx, esClient)
+		if res.IsError() {
+			t.Fatalf("error indexing document: %s", res.String())
+		}
 		if err != nil {
 			t.Fatalf("error indexing document: %s", err)
 		}
-		if res.IsError() {
-			res.Body.Close()
-			t.Fatalf("error indexing document: %s", res.String())
-		}
-		res.Body.Close()
 	}
 }
 
@@ -224,7 +209,7 @@ type ElasticsearchWants struct {
 
 func TestElasticsearchToolEndpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	setupElasticsearchInstance(ctx, t)
 
@@ -274,7 +259,7 @@ func TestElasticsearchToolEndpoints(t *testing.T) {
 	// Semantic search tests
 	semanticSearchWant := `[{"id":5,"name":"Semantic"}]`
 	tests.RunSemanticSearchToolInvokeTest(t, "[]", "[]", semanticSearchWant)
-	runExecuteEsqlTest(t, ctx, index)
+	runExecuteEsqlTest(t, index)
 }
 
 func getElasticsearchQueries(index string) (string, string, string, string, string) {
@@ -432,44 +417,63 @@ func getElasticsearchToolsConfig(sourceConfig map[string]any, toolType, paramToo
 	return toolsFile
 }
 
-// executeEsqlWant is the expected result of running the ES|QL query in
-// executeEsqlQuery against the seeded index.
-const executeEsqlWant = `[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5}]`
-
-// executeEsqlQuery returns the ES|QL query used to exercise my-execute-tool.
-func executeEsqlQuery(index string) string {
-	return fmt.Sprintf("FROM %s | KEEP id | SORT id ASC", index)
+type elasticsearchExecConfig struct {
+	isMCP bool
 }
 
-func runExecuteEsqlTest(t *testing.T, ctx context.Context, index string) {
+type elasticsearchExecOption func(*elasticsearchExecConfig)
+
+func withMCPExec() elasticsearchExecOption {
+	return func(c *elasticsearchExecConfig) {
+		c.isMCP = true
+	}
+}
+
+func runExecuteEsqlTest(t *testing.T, index string, opts ...elasticsearchExecOption) {
+	cfg := &elasticsearchExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+
 	t.Run("invoke my-execute-tool", func(t *testing.T) {
-		api := "http://127.0.0.1:5000/api/tool/my-execute-tool/invoke"
 		reqBody := map[string]any{
-			"query": executeEsqlQuery(index),
+			"query": fmt.Sprintf("FROM %s | KEEP id | SORT id ASC", index),
 		}
-		bodyBytes, err := json.Marshal(reqBody)
-		if err != nil {
-			t.Fatalf("error marshaling request body: %s", err)
+		want := `[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5}]`
+
+		if cfg.isMCP {
+			statusCode, mcpResp, err := tests.InvokeMCPTool(t, "my-execute-tool", reqBody, nil)
+			if err != nil {
+				t.Fatalf("native error executing my-execute-tool: %s", err)
+			}
+			if statusCode != http.StatusOK {
+				t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
+			}
+			if mcpResp.Error != nil {
+				t.Fatalf("my-execute-tool returned JSON-RPC error: %v", mcpResp.Error)
+			}
+			if mcpResp.Result.IsError {
+				t.Fatalf("my-execute-tool returned error result: %v", mcpResp.Result)
+			}
+			// ES|QL results are returned as a single JSON document, which the MCP
+			// server sends as one text content block.
+			if len(mcpResp.Result.Content) != 1 {
+				t.Fatalf("my-execute-tool returned %d content blocks, want 1: %v", len(mcpResp.Result.Content), mcpResp.Result.Content)
+			}
+			if got := mcpResp.Result.Content[0].Text; got != want {
+				t.Fatalf("unexpected value: got %q, want %q", got, want)
+			}
+			return
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, api, bytes.NewBuffer(bodyBytes))
-		if err != nil {
-			t.Fatalf("error creating request: %s", err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("error when sending a request: %s", err)
-		}
-		defer resp.Body.Close()
-		respBody, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatalf("error reading response body: %s", err)
-		}
+
+		api := "http://127.0.0.1:5000/api/tool/my-execute-tool/invoke"
+		bodyBytes, _ := json.Marshal(reqBody)
+		resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer(bodyBytes), nil)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
 		}
 		var body map[string]interface{}
-		err = json.Unmarshal(respBody, &body)
+		err := json.Unmarshal(respBody, &body)
 		if err != nil {
 			t.Fatalf("error parsing response body")
 		}
@@ -477,8 +481,8 @@ func runExecuteEsqlTest(t *testing.T, ctx context.Context, index string) {
 		if !ok {
 			t.Fatalf("unable to find result in response body")
 		}
-		if got != executeEsqlWant {
-			t.Fatalf("unexpected value: got %q, want %q", got, executeEsqlWant)
+		if got != want {
+			t.Fatalf("unexpected value: got %q, want %q", got, want)
 		}
 	})
 }
