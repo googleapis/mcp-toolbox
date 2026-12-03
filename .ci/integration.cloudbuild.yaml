@@ -427,8 +427,9 @@ steps:
 
         if grep -qE "$$PATTERN" /workspace/changed_files.txt; then
           echo "Changes detected. Running Dataform tests..."
+          # TODO: unpin once golang:1 ships Node.js >= 22.12.0 (@dataform/cli >= 3.2.0 requires Node 22+).
           apt-get update && apt-get install -y npm && \
-          npm install -g @dataform/cli && \
+          npm install -g @dataform/cli@3.1.10 && \
           .ci/test_with_coverage.sh \
             "Dataform" \
             dataform \
@@ -771,11 +772,8 @@ steps:
     entrypoint: /bin/bash
     env:
       - "GOPATH=/gopath"
-      - "MYSQL_DATABASE=$_DATABASE_NAME"
-      - "MYSQL_HOST=$_MYSQL_HOST"
-      - "MYSQL_PORT=$_MYSQL_PORT"
       - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
-    secretEnv: ["MYSQL_USER", "MYSQL_PASS", "CLIENT_ID"]
+    secretEnv: ["CLIENT_ID"]
     volumes:
       - name: "go"
         path: "/gopath"
@@ -937,7 +935,7 @@ steps:
     env:
       - "GOPATH=/gopath"
       - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
-    secretEnv: ["REDIS_ADDRESS", "REDIS_PASS", "CLIENT_ID"]
+    secretEnv: ["CLIENT_ID"]
     volumes:
       - name: "go"
         path: "/gopath"
@@ -991,11 +989,8 @@ steps:
     entrypoint: /bin/bash
     env:
       - "GOPATH=/gopath"
-      - "OCEANBASE_PORT=$_OCEANBASE_PORT"
-      - "OCEANBASE_DATABASE=$_OCEANBASE_DATABASE"
       - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
-    secretEnv:
-      ["CLIENT_ID", "OCEANBASE_HOST", "OCEANBASE_USER", "OCEANBASE_PASSWORD"]
+    secretEnv: ["CLIENT_ID"]
     volumes:
       - name: "go"
         path: "/gopath"
@@ -1457,9 +1452,7 @@ steps:
     env:
       - "GOPATH=/gopath"
       - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
-      - "ORACLE_SERVER_NAME=$_ORACLE_SERVER_NAME"
-    secretEnv:
-      ["CLIENT_ID", "ORACLE_USERNAME", "ORACLE_PASSWORD", "ORACLE_HOST"]
+    secretEnv: ["CLIENT_ID"]
     volumes:
       - name: "go"
         path: "/gopath"
@@ -1473,11 +1466,11 @@ steps:
           # Install the C compiler and Oracle SDK headers needed for cgo
           dnf install -y gcc oracle-instantclient-devel
           # Install Go
-          curl -L -o go.tar.gz "https://go.dev/dl/go1.27.3.linux-amd64.tar.gz"
+          curl -L -o go.tar.gz "https://go.dev/dl/go1.27.4.linux-amd64.tar.gz"
           tar -C /usr/local -xzf go.tar.gz
           export PATH="/usr/local/go/bin:$$PATH"
 
-          if ! go test -v ./tests/oracle/... \
+          if ! go test -v -timeout 15m ./tests/oracle/... \
             -coverprofile=oracle_coverage.out \
             -coverpkg=./internal/sources/oracle/...,./internal/tools/oracle/...; then
             echo "Error: Oracle tests failed. Exiting."
@@ -1735,18 +1728,10 @@ availableSecrets:
       env: CLOUD_SQL_MYSQL_USER
     - versionName: projects/$PROJECT_ID/secrets/cloud_sql_mysql_pass/versions/latest
       env: CLOUD_SQL_MYSQL_PASS
-    - versionName: projects/$PROJECT_ID/secrets/mysql_user/versions/latest
-      env: MYSQL_USER
-    - versionName: projects/$PROJECT_ID/secrets/mysql_pass/versions/latest
-      env: MYSQL_PASS
     - versionName: projects/$PROJECT_ID/secrets/mssql_user/versions/latest
       env: MSSQL_USER
     - versionName: projects/$PROJECT_ID/secrets/mssql_pass/versions/latest
       env: MSSQL_PASS
-    - versionName: projects/$PROJECT_ID/secrets/memorystore_redis_address/versions/latest
-      env: REDIS_ADDRESS
-    - versionName: projects/$PROJECT_ID/secrets/memorystore_redis_pass/versions/latest
-      env: REDIS_PASS
     - versionName: projects/$PROJECT_ID/secrets/memorystore_valkey_address/versions/latest
       env: VALKEY_ADDRESS
     - versionName: projects/$PROJECT_ID/secrets/looker_base_url/versions/latest
@@ -1765,12 +1750,6 @@ availableSecrets:
       env: FIREBIRD_PASS
     - versionName: projects/$PROJECT_ID/secrets/trino_user/versions/latest
       env: TRINO_USER
-    - versionName: projects/$PROJECT_ID/secrets/oceanbase_host/versions/latest
-      env: OCEANBASE_HOST
-    - versionName: projects/$PROJECT_ID/secrets/oceanbase_user/versions/latest
-      env: OCEANBASE_USER
-    - versionName: projects/$PROJECT_ID/secrets/oceanbase_pass/versions/latest
-      env: OCEANBASE_PASSWORD
     - versionName: projects/$PROJECT_ID/secrets/mindsdb_host/versions/latest
       env: MINDSDB_HOST
     - versionName: projects/$PROJECT_ID/secrets/mindsdb_user/versions/latest
@@ -1789,12 +1768,6 @@ availableSecrets:
       env: SNOWFLAKE_USER
     - versionName: projects/$PROJECT_ID/secrets/snowflake_pass/versions/latest
       env: SNOWFLAKE_PASSWORD
-    - versionName: projects/$PROJECT_ID/secrets/oracle_user/versions/latest
-      env: ORACLE_USERNAME
-    - versionName: projects/$PROJECT_ID/secrets/oracle_pass/versions/latest
-      env: ORACLE_PASSWORD
-    - versionName: projects/$PROJECT_ID/secrets/oracle_host/versions/latest
-      env: ORACLE_HOST
     - versionName: projects/$PROJECT_ID/secrets/singlestore_pass/versions/latest
       env: SINGLESTORE_PASSWORD
     - versionName: projects/$PROJECT_ID/secrets/singlestore_host/versions/latest
@@ -1832,8 +1805,6 @@ substitutions:
   _NEO4J_DATABASE: "neo4j"
   _CLOUD_SQL_MSSQL_INSTANCE: "cloud-sql-mssql-testing"
   _CLOUD_SQL_MYSQL_INSTANCE: "cloud-sql-mysql-testing"
-  _MYSQL_HOST: 127.0.0.1
-  _MYSQL_PORT: "3306"
   _MSSQL_HOST: 127.0.0.1
   _MSSQL_PORT: "1433"
   _LOOKER_LOCATION: "us"
@@ -1848,14 +1819,11 @@ substitutions:
   _TRINO_PORT: "8080"
   _TRINO_CATALOG: "memory"
   _TRINO_SCHEMA: "default"
-  _OCEANBASE_PORT: "2883"
-  _OCEANBASE_DATABASE: "oceanbase"
   _MINDSDB_PORT: "47335"
   _MINDSDB_DATABASE: "mindsdb_test"
   _YUGABYTEDB_DATABASE: "yugabyte"
   _YUGABYTEDB_PORT: "5433"
   _YUGABYTEDB_LOADBALANCE: "false"
-  _ORACLE_SERVER_NAME: "FREEPDB1"
   _SINGLESTORE_HOST: 127.0.0.1
   _SINGLESTORE_PORT: "3308"
   _SINGLESTORE_DATABASE: "singlestore"
