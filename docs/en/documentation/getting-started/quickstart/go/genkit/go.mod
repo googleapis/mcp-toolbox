@@ -1,6 +1,6 @@
 module genkit-quickstart
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/firebase/genkit/go v1.5.0
