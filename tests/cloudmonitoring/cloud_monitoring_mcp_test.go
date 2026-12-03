@@ -15,83 +15,188 @@
 package cloudmonitoring
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"regexp"
 	"testing"
+	"time"
 
-	"github.com/google/go-cmp/cmp"
+	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-func TestCloudMonitoringMCPListTools(t *testing.T) {
-	calls := setupCloudMonitoringTest(t)
-	tests.RunMCPToolsListMethod(t, []tests.MCPToolManifest{{
-		Name: "query-prometheus", Description: "Query Prometheus metrics.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"projectId": map[string]any{"type": "string", "description": "The Id of the Google Cloud project."},
-				"query":     map[string]any{"type": "string", "description": "The promql query to execute."},
-			},
-			"required": []any{"projectId", "query"},
-		},
-	}})
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("discovery made %d backend requests, want 0", got)
+var (
+	CloudMonitoringSourceType = "cloud-monitoring"
+	CloudMonitoringToolType   = "cloud-monitoring-query-prometheus"
+	CloudMonitoringProject    = os.Getenv("CLOUD_MONITORING_PROJECT")
+)
+
+const (
+	queryPrometheusToolName = "query-prometheus"
+	queryPrometheusToolDesc = "Query Prometheus metrics in Cloud Monitoring."
+)
+
+func getCloudMonitoringVars(t *testing.T) map[string]any {
+	t.Helper()
+	if CloudMonitoringProject == "" {
+		t.Fatal("'CLOUD_MONITORING_PROJECT' not set")
+	}
+	// The source authenticates with Application Default Credentials.
+	return map[string]any{
+		"type": CloudMonitoringSourceType,
 	}
 }
 
-func TestCloudMonitoringMCPCallTools(t *testing.T) {
-	calls := setupCloudMonitoringTest(t)
-	for _, tc := range []struct {
-		name, query string
-		wantError   bool
-	}{
-		{name: "empty query result", query: "up"},
-		{name: "backend failure", query: "backend-error", wantError: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			before := calls.Load()
-			status, response, err := tests.InvokeMCPTool(t, "query-prometheus", map[string]any{"projectId": "test-project", "query": tc.query}, nil)
-			if err != nil || status != http.StatusOK {
-				t.Fatalf("tools/call status=%d: %v", status, err)
-			}
-			if response.Error != nil {
-				t.Fatalf("unexpected JSON-RPC error: %+v", response.Error)
-			}
-			if response.Result.IsError != tc.wantError {
-				t.Fatalf("isError=%v, want %v: %+v", response.Result.IsError, tc.wantError, response.Result)
-			}
-			if got := calls.Load() - before; got != 1 {
-				t.Fatalf("backend requests=%d, want 1", got)
-			}
-			if tc.wantError {
-				tests.AssertMCPError(t, response, "monitoring backend unavailable")
-				return
-			}
-			content := response.Result.Content
-			if len(content) != 1 || content[0].Type != "text" {
-				t.Fatalf("unexpected content: %+v", content)
-			}
-			var got any
-			if err := json.Unmarshal([]byte(content[0].Text), &got); err != nil {
-				t.Fatal(err)
-			}
-			want := map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": []any{}}}
-			if diff := cmp.Diff(want, got); diff != "" {
-				t.Fatalf("query result mismatch (-want +got):\n%s", diff)
-			}
-		})
+// setupCloudMonitoringMCPServer starts a Toolbox server serving the Cloud
+// Monitoring tool over the MCP endpoint. The server is stopped via t.Cleanup.
+func setupCloudMonitoringMCPServer(t *testing.T, ctx context.Context) {
+	t.Helper()
+
+	toolsFile := map[string]any{
+		"sources": map[string]any{
+			"my-monitoring-instance": getCloudMonitoringVars(t),
+		},
+		"tools": map[string]any{
+			queryPrometheusToolName: map[string]any{
+				"type":        CloudMonitoringToolType,
+				"source":      "my-monitoring-instance",
+				"description": queryPrometheusToolDesc,
+			},
+		},
 	}
-	t.Run("missing query", func(t *testing.T) {
-		before := calls.Load()
-		status, response, err := tests.InvokeMCPTool(t, "query-prometheus", map[string]any{"projectId": "test-project"}, nil)
-		if err != nil || status != http.StatusOK {
-			t.Fatalf("tools/call status=%d: %v", status, err)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+}
+
+func TestCloudMonitoringMCPListTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
+
+	setupCloudMonitoringMCPServer(t, ctx)
+
+	expectedTools := []tests.MCPToolManifest{
+		{
+			Name:        queryPrometheusToolName,
+			Description: queryPrometheusToolDesc,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"projectId": map[string]any{
+						"type":        "string",
+						"description": "The Id of the Google Cloud project.",
+					},
+					"query": map[string]any{
+						"type":        "string",
+						"description": "The promql query to execute.",
+					},
+				},
+				"required": []any{"projectId", "query"},
+			},
+		},
+	}
+
+	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
+		tests.RunMCPToolsListMethod(t, expectedTools)
+	})
+}
+
+func TestCloudMonitoringMCPCallTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
+
+	setupCloudMonitoringMCPServer(t, ctx)
+
+	t.Run("query returns a successful prometheus response", func(t *testing.T) {
+		statusCode, resp, err := tests.InvokeMCPTool(t, queryPrometheusToolName, map[string]any{
+			"projectId": CloudMonitoringProject,
+			"query":     "up",
+		}, nil)
+		if err != nil {
+			t.Fatalf("native error executing %s: %s", queryPrometheusToolName, err)
 		}
-		tests.AssertMCPError(t, response, `parameter "query" is required`)
-		if got := calls.Load() - before; got != 0 {
-			t.Fatalf("invalid call made %d backend requests", got)
+		if statusCode != http.StatusOK {
+			t.Fatalf("expected status 200, got %d", statusCode)
+		}
+		if resp.Error != nil {
+			t.Fatalf("unexpected JSON-RPC error: %+v", resp.Error)
+		}
+		if resp.Result.IsError {
+			t.Fatalf("%s returned error result: %+v", queryPrometheusToolName, resp.Result)
+		}
+		if len(resp.Result.Content) != 1 || resp.Result.Content[0].Type != "text" {
+			t.Fatalf("unexpected content: %+v", resp.Result.Content)
+		}
+
+		// The time series returned depend on the project, so only the
+		// Prometheus envelope is asserted.
+		var got struct {
+			Status string `json:"status"`
+			Data   struct {
+				ResultType string `json:"resultType"`
+				Result     []any  `json:"result"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &got); err != nil {
+			t.Fatalf("error parsing query result %q: %s", resp.Result.Content[0].Text, err)
+		}
+		if got.Status != "success" {
+			t.Errorf("status = %q, want %q", got.Status, "success")
+		}
+		if got.Data.ResultType != "vector" {
+			t.Errorf("data.resultType = %q, want %q", got.Data.ResultType, "vector")
 		}
 	})
+
+	errorCases := []struct {
+		name    string
+		args    map[string]any
+		wantErr string
+	}{
+		{
+			name:    "invalid promql query",
+			args:    map[string]any{"projectId": CloudMonitoringProject, "query": "up{"},
+			wantErr: "request failed",
+		},
+		{
+			name:    "invalid project id",
+			args:    map[string]any{"projectId": "../invalid", "query": "up"},
+			wantErr: "invalid projectId",
+		},
+		{
+			name:    "missing required query parameter",
+			args:    map[string]any{"projectId": CloudMonitoringProject},
+			wantErr: `parameter "query" is required`,
+		},
+		{
+			name:    "missing required projectId parameter",
+			args:    map[string]any{"query": "up"},
+			wantErr: `parameter "projectId" is required`,
+		},
+	}
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			statusCode, resp, err := tests.InvokeMCPTool(t, queryPrometheusToolName, tc.args, nil)
+			if err != nil {
+				t.Fatalf("native error executing %s: %s", queryPrometheusToolName, err)
+			}
+			if statusCode != http.StatusOK {
+				t.Fatalf("expected status 200, got %d", statusCode)
+			}
+			tests.AssertMCPError(t, resp, tc.wantErr)
+		})
+	}
 }
