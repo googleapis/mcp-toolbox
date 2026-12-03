@@ -77,6 +77,18 @@ tools:
       - name: value
         type: integer
         description: int value
+  csv-tool:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "csv tool"
+    outputFormat: csv
+    statement: "SELECT 1 AS id, 'SFO-JFK' AS route UNION ALL SELECT 2 AS id, 'LAX-NYC' AS route"
+  markdown-tool:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "markdown tool"
+    outputFormat: markdown
+    statement: "SELECT 1 AS id, 'SFO-JFK' AS route"
 `
 
 	toolsFilePath := filepath.Join(tmpDir, "tools.yaml")
@@ -105,6 +117,16 @@ tools:
 			desc: "success - tool call with integer parameters",
 			args: []string{"invoke", "int-tool", `{"value": 42}`, "--tools-file", toolsFilePath},
 			want: `"val": 42`,
+		},
+		{
+			desc: "success - csv outputFormat",
+			args: []string{"invoke", "csv-tool", "--config", toolsFilePath},
+			want: "id,route\n1,SFO-JFK\n2,LAX-NYC",
+		},
+		{
+			desc: "success - markdown outputFormat",
+			args: []string{"invoke", "markdown-tool", "--config", toolsFilePath},
+			want: "| id | route |\n| --- | --- |\n| 1 | SFO-JFK |",
 		},
 		{
 			desc:    "error - tool not found",

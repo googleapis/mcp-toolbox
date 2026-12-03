@@ -24,6 +24,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
@@ -316,6 +317,58 @@ func TestConfigBase_GetToolUIMetadata(t *testing.T) {
 			got := tc.config.GetToolUIMetadata()
 			if !reflect.DeepEqual(got, tc.expected) {
 				t.Errorf("GetToolUIMetadata() mismatch: expected %v, got %v", tc.expected, got)
+			}
+		})
+	}
+}
+
+func TestConfigBase_OutputFormat(t *testing.T) {
+	tcs := []struct {
+		name    string
+		raw     map[string]any
+		want    tools.OutputFormat
+		wantErr bool
+	}{
+		{
+			name: "omitted defaults to json",
+			raw:  map[string]any{"name": "t1"},
+			want: tools.OutputFormatJSON,
+		},
+		{
+			name: "explicit json",
+			raw:  map[string]any{"name": "t1", "outputFormat": "json"},
+			want: tools.OutputFormatJSON,
+		},
+		{
+			name: "csv",
+			raw:  map[string]any{"name": "t1", "outputFormat": "csv"},
+			want: tools.OutputFormatCSV,
+		},
+		{
+			name: "markdown",
+			raw:  map[string]any{"name": "t1", "outputFormat": "markdown"},
+			want: tools.OutputFormatMarkdown,
+		},
+		{
+			name:    "invalid format rejected by validator",
+			raw:     map[string]any{"name": "t1", "outputFormat": "yaml"},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			dec, err := util.NewStrictDecoder(tc.raw)
+			if err != nil {
+				t.Fatalf("NewStrictDecoder() error = %v", err)
+			}
+			var cfg tools.ConfigBase
+			err = dec.DecodeContext(context.Background(), &cfg)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("DecodeContext() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && cfg.GetOutputFormat() != tc.want {
+				t.Errorf("GetOutputFormat() = %q, want %q", cfg.GetOutputFormat(), tc.want)
 			}
 		})
 	}

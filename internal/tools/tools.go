@@ -133,6 +133,7 @@ type Tool interface {
 	GetAuthRequired() []string
 	GetAnnotations(sources.Source) *ToolAnnotations
 	GetToolUIMetadata() *ToolUIMetadata
+	GetOutputFormat() OutputFormat
 	Invoke(context.Context, sources.Source, parameters.ParamValues, AccessToken) (any, util.ToolboxError)
 	EmbedParams(context.Context, parameters.ParamValues, PrimitiveManagerI) (parameters.ParamValues, error)
 	Manifest(sources.Source) (Manifest, error)
@@ -193,7 +194,17 @@ type ToolMeta interface {
 	GetAuthRequired() []string
 	GetScopesRequired() []string
 	GetToolUIMetadata() *ToolUIMetadata
+	GetOutputFormat() OutputFormat
 }
+
+// OutputFormat controls how tabular tool invocation results are serialized.
+type OutputFormat string
+
+const (
+	OutputFormatJSON     OutputFormat = "json"
+	OutputFormatCSV      OutputFormat = "csv"
+	OutputFormatMarkdown OutputFormat = "markdown"
+)
 
 // ToolVisibility defines the visibility of a tool in the UI.
 type ToolVisibility string
@@ -221,12 +232,19 @@ type ConfigBase struct {
 	ScopesRequired []string         `yaml:"scopesRequired"`
 	Annotations    *ToolAnnotations `yaml:"annotations,omitempty"`
 	UI             *ToolUIMetadata  `yaml:"ui,omitempty"`
+	OutputFormat   OutputFormat     `yaml:"outputFormat,omitempty" validate:"omitempty,oneof=json csv markdown"`
 }
 
 func (c ConfigBase) GetName() string             { return c.Name }
 func (c ConfigBase) GetDescription() string      { return c.Description }
 func (c ConfigBase) GetAuthRequired() []string   { return c.AuthRequired }
 func (c ConfigBase) GetScopesRequired() []string { return c.ScopesRequired }
+func (c ConfigBase) GetOutputFormat() OutputFormat {
+	if c.OutputFormat == "" {
+		return OutputFormatJSON
+	}
+	return c.OutputFormat
+}
 func (c ConfigBase) GetToolUIMetadata() *ToolUIMetadata {
 	if c.UI == nil {
 		return nil
@@ -342,4 +360,8 @@ func ShouldSuppress(ctx context.Context, t Tool, src sources.Source) bool {
 
 func (b BaseTool[T]) GetToolUIMetadata() *ToolUIMetadata {
 	return b.Cfg.GetToolUIMetadata()
+}
+
+func (b BaseTool[T]) GetOutputFormat() OutputFormat {
+	return b.Cfg.GetOutputFormat()
 }
