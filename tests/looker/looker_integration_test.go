@@ -2908,7 +2908,7 @@ func TestLooker(t *testing.T) {
 	wantResult = "dev"
 	tests.RunToolInvokeParametersTest(t, "dev_mode", []byte(`{"devMode": true}`), wantResult)
 
-	setupLookerProjectCleanup(t, randstr)
+	originalBranch := setupLookerProjectCleanup(t, randstr)
 	wantResult = "created"
 	tests.RunToolInvokeParametersTest(t, "create_project_file", []byte(fmt.Sprintf(`{"project_id": "the_look", "file_path": "foo%s.view.lkml", "file_content": "view"}`, randstr)), wantResult)
 
@@ -2947,8 +2947,8 @@ func TestLooker(t *testing.T) {
 	wantResult = fmt.Sprintf("test_branch_%s", randstr)
 	tests.RunToolInvokeParametersTest(t, "get_git_branch", []byte(`{"project_id": "the_look"}`), wantResult)
 
-	wantResult = "dev-mike-deangelo-twqb"
-	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(`{"project_id": "the_look", "branch": "dev-mike-deangelo-twqb"}`), wantResult)
+	wantResult = originalBranch
+	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "%s"}`, originalBranch)), wantResult)
 
 	wantResult = "Deleted"
 	tests.RunToolInvokeParametersTest(t, "delete_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s"}`, randstr)), wantResult)
