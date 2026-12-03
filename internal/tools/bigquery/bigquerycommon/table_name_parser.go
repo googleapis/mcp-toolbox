@@ -652,7 +652,7 @@ func parseSQL(
 				i++
 			}
 		case stateInSingleLineCommentDash, stateInSingleLineCommentHash:
-			if char == '\n' {
+			if char == '\n' || char == '\r' {
 				state = stateNormal
 			}
 			i++
@@ -826,7 +826,7 @@ func IsAnyTableExplicitlyReferenced(sql, defaultProjectID string, targetTableIDs
 				continue
 			}
 		case stateInSingleLineCommentDash, stateInSingleLineCommentHash:
-			if char == '\n' {
+			if char == '\n' || char == '\r' {
 				state = stateNormal
 			}
 		case stateInMultiLineComment:
@@ -902,34 +902,56 @@ func matchesTableTarget(candidate, cleanTarget string) bool {
 	return false
 }
 
+// findLineEnd returns the index of the first '\n' or '\r' in runes, or -1 if none.
+func findLineEnd(runes []rune) int {
+	for i, r := range runes {
+		if r == '\n' || r == '\r' {
+			return i
+		}
+	}
+	return -1
+}
+
+// skipWhitespaceAndComments advances offset past any whitespace, block comments,
+// and single-line comments starting at runes[offset].
+func skipWhitespaceAndComments(runes []rune, offset int) (int, error) {
+	for offset < len(runes) {
+		original := offset
+		for offset < len(runes) && unicode.IsSpace(runes[offset]) {
+			offset++
+		}
+		if hasPrefix(runes, offset, "/*") {
+			endIdx := indexRunes(runes[offset+2:], "*/")
+			if endIdx == -1 {
+				return 0, fmt.Errorf("unclosed string literal or multiline comment")
+			}
+			offset += 2 + endIdx + 2
+		} else if hasPrefix(runes, offset, "--") || (offset < len(runes) && runes[offset] == '#') {
+			endIdx := findLineEnd(runes[offset:])
+			if endIdx != -1 {
+				offset += endIdx + 1
+			} else {
+				offset = len(runes)
+			}
+		}
+		if offset == original {
+			break
+		}
+	}
+	return offset, nil
+}
+
 // parseIdentifierSequence parses a sequence of dot-separated identifiers.
 // It returns the parts of the identifier, the number of characters consumed, and an error.
 func parseIdentifierSequence(runes []rune) ([]string, int, error) {
 	var parts []string
 	var totalConsumed int
 	for {
+		var err error
 		// Skip whitespace and comments before identifier part
-		for {
-			originalConsumed := totalConsumed
-			for totalConsumed < len(runes) && unicode.IsSpace(runes[totalConsumed]) {
-				totalConsumed++
-			}
-			if hasPrefix(runes, totalConsumed, "/*") {
-				endIdx := indexRunes(runes[totalConsumed:], "*/")
-				if endIdx != -1 {
-					totalConsumed += endIdx + 2
-				}
-			} else if hasPrefix(runes, totalConsumed, "--") || (totalConsumed < len(runes) && runes[totalConsumed] == '#') {
-				endIdx := indexRunes(runes[totalConsumed:], "\n")
-				if endIdx != -1 {
-					totalConsumed += endIdx + 1
-				} else {
-					totalConsumed = len(runes)
-				}
-			}
-			if totalConsumed == originalConsumed {
-				break
-			}
+		totalConsumed, err = skipWhitespaceAndComments(runes, totalConsumed)
+		if err != nil {
+			return nil, 0, err
 		}
 		if totalConsumed >= len(runes) {
 			break
@@ -963,27 +985,9 @@ func parseIdentifierSequence(runes []rune) ([]string, int, error) {
 		totalConsumed += consumed
 
 		// Skip whitespace and comments between parts (before potential dot)
-		for {
-			originalConsumed := totalConsumed
-			for totalConsumed < len(runes) && unicode.IsSpace(runes[totalConsumed]) {
-				totalConsumed++
-			}
-			if hasPrefix(runes, totalConsumed, "/*") {
-				endIdx := indexRunes(runes[totalConsumed:], "*/")
-				if endIdx != -1 {
-					totalConsumed += endIdx + 2
-				}
-			} else if hasPrefix(runes, totalConsumed, "--") || (totalConsumed < len(runes) && runes[totalConsumed] == '#') {
-				endIdx := indexRunes(runes[totalConsumed:], "\n")
-				if endIdx != -1 {
-					totalConsumed += endIdx + 1
-				} else {
-					totalConsumed = len(runes)
-				}
-			}
-			if totalConsumed == originalConsumed {
-				break
-			}
+		totalConsumed, err = skipWhitespaceAndComments(runes, totalConsumed)
+		if err != nil {
+			return nil, 0, err
 		}
 
 		if totalConsumed >= len(runes) || runes[totalConsumed] != '.' {
@@ -1046,13 +1050,13 @@ func isSubqueryStart(runes []rune, offset int) bool {
 			i++
 		}
 		if hasPrefix(runes, i, "/*") {
-			endIdx := indexRunes(runes[i:], "*/")
+			endIdx := indexRunes(runes[i+2:], "*/")
 			if endIdx == -1 {
 				return false
 			}
-			i += endIdx + 2
+			i += 2 + endIdx + 2
 		} else if hasPrefix(runes, i, "--") || (i < len(runes) && runes[i] == '#') {
-			endIdx := indexRunes(runes[i:], "\n")
+			endIdx := findLineEnd(runes[i:])
 			if endIdx == -1 {
 				return false
 			}

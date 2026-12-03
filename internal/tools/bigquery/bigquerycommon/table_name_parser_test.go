@@ -956,6 +956,71 @@ func TestTableParser(t *testing.T) {
 			wantErr:          true,
 			wantErrMsg:       "unclosed string literal or multiline comment",
 		},
+		{
+			name:             "CR-terminated dash comment exits before EXECUTE IMMEDIATE",
+			sql:              "SELECT 1 -- comment\rEXECUTE IMMEDIATE \"SELECT * FROM proj.forbidden_ds.secret_table\"",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "EXECUTE IMMEDIATE is not allowed",
+		},
+		{
+			name:             "CR-terminated hash comment exits before EXECUTE IMMEDIATE",
+			sql:              "SELECT 1 # comment\rEXECUTE IMMEDIATE \"SELECT * FROM proj.forbidden_ds.secret_table\"",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "EXECUTE IMMEDIATE is not allowed",
+		},
+		{
+			name:             "CR-terminated dash comment exits before piggyback UNION ALL behind allowed view",
+			sql:              "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view) -- comment\rUNION ALL SELECT secret_col FROM proj.forbidden_ds.base",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.allowed_ds.safe_view", "proj.forbidden_ds.base"},
+		},
+		{
+			name:             "CR-terminated hash comment exits before piggyback UNION ALL behind allowed view",
+			sql:              "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view) # comment\rUNION ALL SELECT secret_col FROM proj.forbidden_ds.base",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.allowed_ds.safe_view", "proj.forbidden_ds.base"},
+		},
+		{
+			name:             "slash-star-slash comment after identifier does not hide EXECUTE IMMEDIATE",
+			sql:              "EXECUTE/*/ ' */ IMMEDIATE \"SELECT * FROM proj.forbidden_ds.secret_table\" -- '",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "EXECUTE IMMEDIATE is not allowed",
+		},
+		{
+			name:             "slash-star-slash comment after identifier does not hide piggyback read behind allowed view",
+			sql:              "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view), secret_col/*/ ' */ FROM proj.forbidden_ds.base -- '",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.allowed_ds.safe_view", "proj.forbidden_ds.base"},
+		},
+		{
+			name:             "unclosed slash-star-slash comment in parseIdentifierSequence returns error",
+			sql:              "SELECT col/*/ FROM proj.forbidden_ds.base",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "unclosed string literal or multiline comment",
+		},
+		{
+			name:             "unclosed multiline comment in parseIdentifierSequence before dot returns error",
+			sql:              "SELECT * FROM proj /* unclosed",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "unclosed string literal or multiline comment",
+		},
+		{
+			name:             "subquery starting after CR-terminated dash comment parses table",
+			sql:              "SELECT (-- comment\rSELECT * FROM proj.forbidden_ds.t)",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.forbidden_ds.t"},
+		},
+		{
+			name:             "subquery starting after slash-star-slash comment parses table",
+			sql:              "SELECT (/*/ ' */ SELECT * FROM proj.forbidden_ds.t)",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.forbidden_ds.t"},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1156,6 +1221,27 @@ func TestIsAnyTableExplicitlyReferenced(t *testing.T) {
 			targetTableIDs:   []string{"proj.forbidden_ds.2026_users"},
 			want:             true,
 		},
+		{
+			name:             "CR-terminated dash comment exits before forbidden table",
+			sql:              "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view) -- comment\rUNION ALL SELECT secret_col FROM proj.forbidden_ds.base",
+			defaultProjectID: "proj",
+			targetTableIDs:   []string{"proj.forbidden_ds.base"},
+			want:             true,
+		},
+		{
+			name:             "CR-terminated hash comment exits before forbidden table",
+			sql:              "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view) # comment\rUNION ALL SELECT secret_col FROM proj.forbidden_ds.base",
+			defaultProjectID: "proj",
+			targetTableIDs:   []string{"proj.forbidden_ds.base"},
+			want:             true,
+		},
+		{
+			name:             "slash-star-slash comment after identifier exits at real close before forbidden table",
+			sql:              "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view), secret_col/*/ ' */ FROM proj.forbidden_ds.base -- '",
+			defaultProjectID: "proj",
+			targetTableIDs:   []string{"proj.forbidden_ds.base"},
+			want:             true,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1174,6 +1260,13 @@ func TestIsAnyTableExplicitlyReferenced(t *testing.T) {
 		_, err := bigquerycommon.IsAnyTableExplicitlyReferenced("SELECT 'unclosed FROM p.forbidden_ds.t", "p", []string{"p.forbidden_ds.t"})
 		if err == nil || !strings.Contains(err.Error(), "unclosed string literal or multiline comment") {
 			t.Fatalf("expected unclosed literal error, got %v", err)
+		}
+	})
+
+	t.Run("unclosed slash-star-slash comment in identifier sequence returns error", func(t *testing.T) {
+		_, err := bigquerycommon.IsAnyTableExplicitlyReferenced("SELECT col/*/ FROM p.forbidden_ds.t", "p", []string{"p.forbidden_ds.t"})
+		if err == nil || !strings.Contains(err.Error(), "unclosed string literal or multiline comment") {
+			t.Fatalf("expected unclosed multiline comment error, got %v", err)
 		}
 	})
 }
