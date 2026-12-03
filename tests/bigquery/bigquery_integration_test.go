@@ -795,7 +795,7 @@ func getBigQueryTmplToolStatement() (string, string) {
 func createDataset(ctx context.Context, dataset *bigqueryapi.Dataset, datasetName string) error {
 	metadataToCreate := &bigqueryapi.DatasetMetadata{
 		Name:                   datasetName,
-		DefaultTableExpiration: 2 * time.Hour,
+		DefaultTableExpiration: 0,
 	}
 	return dataset.Create(ctx, metadataToCreate)
 }
