@@ -199,7 +199,7 @@ type AuthService struct {
 }
 
 // Close cancels the background JWKS refresh goroutine.
-func (a AuthService) Close() {
+func (a *AuthService) Close() {
 	if a.cancel != nil {
 		a.cancel()
 	}
