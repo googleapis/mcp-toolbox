@@ -16,6 +16,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,8 +24,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/googleapis/mcp-toolbox/internal/auth"
+	"github.com/googleapis/mcp-toolbox/internal/group"
+	"github.com/googleapis/mcp-toolbox/internal/log"
+	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
 func TestToolsetEndpoint(t *testing.T) {
@@ -358,5 +364,132 @@ func TestApiRequestBodyLimitOverride(t *testing.T) {
 	wantError := fmt.Sprintf("request body exceeds %d bytes", customLimit)
 	if got["error"] != wantError {
 		t.Fatalf("unexpected error message: got %v, want %s", got["error"], wantError)
+	}
+}
+
+type stubAPIAuthService struct {
+	name   string
+	claims map[string]any
+}
+
+func (a stubAPIAuthService) AuthServiceType() string { return "generic" }
+func (a stubAPIAuthService) GetName() string         { return a.name }
+func (a stubAPIAuthService) GetClaimsFromHeader(_ context.Context, h http.Header) (map[string]any, error) {
+	if h.Get(a.name+"_token") == "" {
+		return nil, nil
+	}
+	return a.claims, nil
+}
+func (a stubAPIAuthService) ToConfig() auth.AuthServiceConfig { return nil }
+
+func TestApiDebugLogRedaction(t *testing.T) {
+	const secretClaim = "super-secret-user-99"
+	authTool := testutils.NewMockTool(
+		"auth_tool",
+		"Tool with authServices parameter",
+		"",
+		parameters.Parameters{
+			parameters.NewStringParameter("query", "user query"),
+			parameters.NewStringParameter("app_user_id", "verified user id", parameters.WithStringAuth([]parameters.ParamAuthService{
+				{Name: "my_auth", Field: "sub"},
+			})),
+		},
+		false,
+		false,
+	)
+	authTool.ReturnParamsInInvoke = true
+
+	intAuthTool := testutils.NewMockTool(
+		"int_auth_tool",
+		"Tool with integer authServices parameter",
+		"",
+		parameters.Parameters{
+			parameters.NewStringParameter("query", "user query"),
+			parameters.NewIntParameter("app_org_id", "verified org id", parameters.WithIntAuth([]parameters.ParamAuthService{
+				{Name: "my_auth", Field: "sub"},
+			})),
+		},
+		false,
+		false,
+	)
+
+	toolsMap := map[string]tools.Tool{
+		authTool.GetName():    authTool,
+		intAuthTool.GetName(): intAuthTool,
+	}
+	groups := map[string]group.Group{
+		"": group.NewGroup(group.GroupConfig{
+			Name:      "",
+			ToolNames: []string{authTool.GetName(), intAuthTool.GetName()},
+		}),
+	}
+	authServices := map[string]auth.AuthService{
+		"my_auth": stubAPIAuthService{
+			name:   "my_auth",
+			claims: map[string]any{"sub": secretClaim},
+		},
+	}
+
+	var logBuf bytes.Buffer
+	debugLogger, err := log.NewStdLogger(&logBuf, io.Discard, "debug")
+	if err != nil {
+		t.Fatalf("failed to create debug logger: %v", err)
+	}
+
+	r, shutdown := setUpServer(t, "api", toolsMap, nil, nil, nil, groups, func(s *Server) {
+		s.logger = debugLogger
+		s.PrimitiveMgr = primitives.NewPrimitiveManager(nil, authServices, nil, toolsMap, nil, nil, nil, groups)
+	})
+	defer shutdown()
+	ts := runServer(r, false)
+
+	resp, body, err := runRequest(
+		ts,
+		http.MethodPost,
+		fmt.Sprintf("/tool/%s/invoke", authTool.GetName()),
+		bytes.NewBufferString(`{"query":"show my revenue","app_user_id":"spoofed-user"}`),
+		map[string]string{"my_auth_token": "valid-jwt"},
+	)
+	if err != nil {
+		ts.Close()
+		t.Fatalf("invoke failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		ts.Close()
+		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), secretClaim) || strings.Contains(string(body), "spoofed-user") {
+		ts.Close()
+		t.Fatalf("expected verified authServices claim in tool invoke result, got: %s", body)
+	}
+
+	// Trigger a ParseParams failure on the sensitive integer authServices parameter.
+	badResp, badBody, err := runRequest(
+		ts,
+		http.MethodPost,
+		fmt.Sprintf("/tool/%s/invoke", intAuthTool.GetName()),
+		bytes.NewBufferString(`{"query":"show my revenue"}`),
+		map[string]string{"my_auth_token": "valid-jwt"},
+	)
+	ts.Close()
+	if err != nil {
+		t.Fatalf("invalid-claim invoke failed: %v", err)
+	}
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401; body=%s", badResp.StatusCode, badBody)
+	}
+	if strings.Contains(string(badBody), secretClaim) {
+		t.Fatalf("401 error body leaked authServices claim %q: %s", secretClaim, badBody)
+	}
+
+	logs := logBuf.String()
+	if strings.Contains(logs, secretClaim) {
+		t.Fatalf("DEBUG logs leaked authServices claim %q:\n%s", secretClaim, logs)
+	}
+	if !strings.Contains(logs, "{app_user_id:<REDACTED>}") {
+		t.Fatalf("DEBUG logs missing redacted marker {app_user_id:<REDACTED>}:\n%s", logs)
+	}
+	if !strings.Contains(logs, "{query:show my revenue}") {
+		t.Fatalf("DEBUG logs missing non-sensitive query param:\n%s", logs)
 	}
 }

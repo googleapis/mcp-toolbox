@@ -357,7 +357,7 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 			Result:  CallToolResult{Content: []TextContent{text}, IsError: true},
 		}, nil
 	}
-	logger.DebugContext(ctx, fmt.Sprintf("invocation params: %s", params))
+	logger.DebugContext(ctx, fmt.Sprintf("invocation params: %s", parameters.FormatRedacted(toolParams, params)))
 
 	params, err = tool.EmbedParams(ctx, params, primitiveMgr)
 	if err != nil {
@@ -547,7 +547,7 @@ func promptsGetHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group,
 		err = fmt.Errorf("invalid arguments for prompt %q: %w", promptName, err)
 		return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
 	}
-	logger.DebugContext(ctx, fmt.Sprintf("parsed args: %v", argValues))
+	logger.DebugContext(ctx, fmt.Sprintf("parsed args: %s", parameters.FormatRedacted(prompt.GetArguments().Parameters(), argValues)))
 
 	// Substitute the argument values into the prompt's messages.
 	substituted, err := prompt.SubstituteParams(argValues)

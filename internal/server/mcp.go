@@ -467,7 +467,7 @@ func sseHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	q.Set("sessionId", sessionId)
 	messageEndpoint := fmt.Sprintf("%s://%s/mcp%s?%s", proto, r.Host, toolsetURL, q.Encode())
-	s.logger.DebugContext(ctx, fmt.Sprintf("sending endpoint event: %s", messageEndpoint))
+	s.logger.DebugContext(ctx, fmt.Sprintf("sending endpoint event: %s://%s/mcp%s?<REDACTED>", proto, r.Host, toolsetURL))
 	fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", messageEndpoint)
 	flusher.Flush()
 

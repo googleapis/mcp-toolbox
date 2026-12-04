@@ -275,10 +275,10 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var clientServerErr *util.ClientServerError
 
-		// Return 401 Authentication errors
-		if errors.As(err, &clientServerErr) && clientServerErr.Code == http.StatusUnauthorized {
-			s.logger.DebugContext(ctx, fmt.Sprintf("auth error: %v", err))
-			_ = render.Render(w, r, newErrResponse(err, http.StatusUnauthorized))
+		// Return 401 Authentication or 400 Bad Request errors directly.
+		if errors.As(err, &clientServerErr) && (clientServerErr.Code == http.StatusUnauthorized || clientServerErr.Code == http.StatusBadRequest) {
+			s.logger.DebugContext(ctx, fmt.Sprintf("parameter error: %v", err))
+			_ = render.Render(w, r, newErrResponse(err, clientServerErr.Code))
 			return
 		}
 
@@ -297,7 +297,7 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 		_ = render.Render(w, r, newErrResponse(err, http.StatusInternalServerError))
 		return
 	}
-	s.logger.DebugContext(ctx, fmt.Sprintf("invocation params: %s", params))
+	s.logger.DebugContext(ctx, fmt.Sprintf("invocation params: %s", parameters.FormatRedacted(toolParams, params)))
 
 	params, err = tool.EmbedParams(ctx, params, s.PrimitiveMgr)
 	if err != nil {
