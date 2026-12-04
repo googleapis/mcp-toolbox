@@ -27,7 +27,6 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/tools/conversationalanalytics"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
-	"google.golang.org/api/option"
 )
 
 const toolType string = "conversational-analytics-delete-data-agent"
@@ -136,13 +135,13 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	endpoint := t.endpoint
 	if endpoint == "" {
-		endpoint = util.GetGDAEndpoint()
+		endpoint = conversationalanalytics.ResolveEndpoint(source)
 	}
 
 	client := t.httpClient
 	if client == nil {
 		var err error
-		client, err = util.NewGDAClient(ctx, option.WithTokenSource(tokenSource))
+		client, err = conversationalanalytics.NewGDAClient(ctx, source, tokenSource)
 		if err != nil {
 			return nil, util.NewClientServerError("failed to create GDA client", http.StatusInternalServerError, err)
 		}

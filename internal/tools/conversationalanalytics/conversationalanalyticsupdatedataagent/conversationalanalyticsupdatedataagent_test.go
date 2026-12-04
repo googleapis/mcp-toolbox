@@ -39,6 +39,7 @@ import (
 type fakeSource struct {
 	sources.Source
 	projectID  string
+	endpoint   string
 	clientAuth bool
 }
 
@@ -46,6 +47,7 @@ func (f *fakeSource) GoogleCloudTokenSourceWithScope(ctx context.Context, scope 
 	return oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "fake-token"}), nil
 }
 func (f *fakeSource) GetProjectID() string         { return f.projectID }
+func (f *fakeSource) GetEndpoint() string          { return f.endpoint }
 func (f *fakeSource) UseClientAuthorization() bool { return f.clientAuth }
 
 func TestParseFromYamlConversationalAnalyticsUpdateDataAgent(t *testing.T) {
