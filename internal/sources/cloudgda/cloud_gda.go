@@ -15,7 +15,10 @@ package cloudgda
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
+	"sync"
 
 	geminidataanalytics "cloud.google.com/go/geminidataanalytics/apiv1beta"
 	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
@@ -26,6 +29,8 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 const SourceType string = "cloud-gemini-data-analytics"
@@ -63,6 +68,32 @@ func (r Config) SourceConfigType() string {
 	return SourceType
 }
 
+type bearerTokenContextKey struct{}
+
+func withBearerToken(ctx context.Context, token string) context.Context {
+	return context.WithValue(ctx, bearerTokenContextKey{}, token)
+}
+
+// contextBearerCreds attaches per-request OAuth Bearer tokens to a shared TLS
+// gRPC channel without re-dialing on every RPC.
+type contextBearerCreds struct{}
+
+var _ credentials.PerRPCCredentials = contextBearerCreds{}
+
+func (contextBearerCreds) GetRequestMetadata(ctx context.Context, _ ...string) (map[string]string, error) {
+	tok, _ := ctx.Value(bearerTokenContextKey{}).(string)
+	if tok == "" {
+		return nil, fmt.Errorf("client-side OAuth is enabled but no access token was provided")
+	}
+	return map[string]string{
+		"authorization": "Bearer " + tok,
+	}, nil
+}
+
+func (contextBearerCreds) RequireTransportSecurity() bool {
+	return true
+}
+
 // Initialize initializes a Gemini Data Analytics Source instance.
 func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.Source, error) {
 	ua, err := util.UserAgentFromContext(ctx)
@@ -92,6 +123,11 @@ type Source struct {
 	Config
 	Client    *geminidataanalytics.DataChatClient
 	userAgent string
+
+	mu          sync.Mutex
+	closed      bool
+	oauthClient *geminidataanalytics.DataChatClient
+	dialDone    chan struct{}
 }
 
 func (s *Source) IsReadOnly() bool {
@@ -126,32 +162,133 @@ func (s *Source) UseClientAuthorization() bool {
 	return s.UseClientOAuth
 }
 
-func (s *Source) GetClient(ctx context.Context, tokenStr string) (*geminidataanalytics.DataChatClient, func(), error) {
-	if s.UseClientOAuth {
-		if tokenStr == "" {
-			return nil, nil, fmt.Errorf("client-side OAuth is enabled but no access token was provided")
+// getOAuthClient lazily creates and caches a shared TLS gRPC client for
+// useClientOAuth using context.Background(). Dialing runs without holding s.mu
+// so Close() is never blocked by network I/O, while dialDone deduplicates
+// concurrent cold-start dials. Transient dial errors are never cached so
+// subsequent calls can recover.
+func (s *Source) getOAuthClient(ctx context.Context) (*geminidataanalytics.DataChatClient, error) {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, fmt.Errorf("cloud-gemini-data-analytics source %q is closed", s.Name)
 		}
-		token := &oauth2.Token{AccessToken: tokenStr}
+		if s.oauthClient != nil {
+			client := s.oauthClient
+			s.mu.Unlock()
+			return client, nil
+		}
+		if s.dialDone != nil {
+			wait := s.dialDone
+			s.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		done := make(chan struct{})
+		s.dialDone = done
+		s.mu.Unlock()
+
 		opts := []option.ClientOption{
 			option.WithUserAgent(s.userAgent),
-			option.WithTokenSource(oauth2.StaticTokenSource(token)),
+			option.WithoutAuthentication(),
+			option.WithGRPCDialOption(grpc.WithPerRPCCredentials(contextBearerCreds{})),
 		}
 
-		client, err := NewDataChatClient(ctx, opts...)
+		var (
+			client *geminidataanalytics.DataChatClient
+			err    error
+		)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					s.mu.Lock()
+					s.dialDone = nil
+					close(done)
+					s.mu.Unlock()
+					panic(r)
+				}
+			}()
+			client, err = NewDataChatClient(context.Background(), opts...)
+		}()
+
+		s.mu.Lock()
+		s.dialDone = nil
+		close(done)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to create per-request DataChatClient: %w", err)
+			s.mu.Unlock()
+			return nil, fmt.Errorf("failed to create OAuth DataChatClient: %w", err)
 		}
-		return client, func() { client.Close() }, nil
+		if s.closed {
+			s.mu.Unlock()
+			_ = client.Close()
+			return nil, fmt.Errorf("cloud-gemini-data-analytics source %q is closed", s.Name)
+		}
+		s.oauthClient = client
+		s.mu.Unlock()
+		return client, nil
 	}
-	return s.Client, func() {}, nil
+}
+
+// Close closes any underlying gRPC DataChatClient connections held by the Source
+// and prevents subsequent RunQuery calls from using or re-dialing clients.
+func (s *Source) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	adcClient := s.Client
+	s.Client = nil
+	oauthClient := s.oauthClient
+	s.oauthClient = nil
+	s.mu.Unlock()
+
+	var errs []error
+	if adcClient != nil {
+		if err := adcClient.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if oauthClient != nil {
+		if err := oauthClient.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Source) getClient(ctx context.Context, tokenStr string) (context.Context, *geminidataanalytics.DataChatClient, error) {
+	if s.UseClientOAuth {
+		if strings.TrimSpace(tokenStr) == "" {
+			return ctx, nil, fmt.Errorf("client-side OAuth is enabled but no access token was provided")
+		}
+		client, err := s.getOAuthClient(ctx)
+		if err != nil {
+			return ctx, nil, err
+		}
+		return withBearerToken(ctx, tokenStr), client, nil
+	}
+
+	s.mu.Lock()
+	closed := s.closed
+	client := s.Client
+	s.mu.Unlock()
+
+	if closed {
+		return ctx, nil, fmt.Errorf("cloud-gemini-data-analytics source %q is closed", s.Name)
+	}
+	if client == nil {
+		return ctx, nil, fmt.Errorf("cloud-gemini-data-analytics source %q client is not initialized", s.Name)
+	}
+	return ctx, client, nil
 }
 
 func (s *Source) RunQuery(ctx context.Context, tokenStr string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-	client, cleanup, err := s.GetClient(ctx, tokenStr)
+	ctx, client, err := s.getClient(ctx, tokenStr)
 	if err != nil {
 		return nil, err
 	}
-	defer cleanup()
-
 	return client.QueryData(ctx, req)
 }
