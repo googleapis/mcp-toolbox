@@ -142,12 +142,92 @@ func TestUIConfig_Validation(t *testing.T) {
 			cfg: resources.ConfigBase{
 				Name: "test", Type: "mock", UI: true,
 				CSP: &resources.CSPConfig{
-					ConnectDomains:  []string{"https://api.example.com", "http://localhost:3000"},
+					ConnectDomains:  []string{"https://api.example.com", "https://api.example.com:8443", "http://localhost:3000", "https://[::1]:8443"},
 					ResourceDomains: []string{"https://cdn.example.com", "http://localhost:8080", "https://*.cloudflare.com"},
 					FrameDomains:    []string{"https://frame.example.com"},
 				},
 			},
 			errSubstr: "",
+		},
+		{
+			name: "SemicolonCSPInjectionRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{ConnectDomains: []string{"https://example.com/; script-src 'unsafe-inline'"}},
+			},
+			errSubstr: "invalid csp",
+		},
+		{
+			name: "PathInConnectDomainsRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{ConnectDomains: []string{"https://example.com/api"}},
+			},
+			errSubstr: "invalid csp",
+		},
+		{
+			name: "TrailingSlashInConnectDomainsRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{ConnectDomains: []string{"https://example.com/"}},
+			},
+			errSubstr: "invalid csp",
+		},
+		{
+			name: "UserinfoInDomainsRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{ResourceDomains: []string{"https://user:pass@example.com"}},
+			},
+			errSubstr: "invalid csp",
+		},
+		{
+			name: "QueryInDomainsRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{FrameDomains: []string{"https://example.com?a=1"}},
+			},
+			errSubstr: "invalid csp",
+		},
+		{
+			name: "FragmentInDomainsRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{BaseUriDomains: []string{"https://example.com#frag"}},
+			},
+			errSubstr: "invalid csp",
+		},
+		{
+			name: "ControlCharAndCommaInDomainsRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{ConnectDomains: []string{"https://example.com,https://evil.com"}},
+			},
+			errSubstr: "invalid csp",
+		},
+		{
+			name: "InvalidPortRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{ConnectDomains: []string{"https://example.com:70000"}},
+			},
+			errSubstr: "invalid csp",
+		},
+		{
+			name: "EmptyPortColonRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{ConnectDomains: []string{"https://example.com:"}},
+			},
+			errSubstr: "invalid csp",
+		},
+		{
+			name: "BareWildcardRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{ResourceDomains: []string{"https://*"}},
+			},
+			errSubstr: "invalid csp",
 		},
 		{
 			name: "InvalidURLInConnectDomains",
@@ -237,6 +317,30 @@ func TestUIConfig_Validation(t *testing.T) {
 				Domain: "://invalid-domain",
 			},
 			errSubstr: "must be a valid absolute URI with scheme and host",
+		},
+		{
+			name: "InvalidDomainWithPathAndSemicolon",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				Domain: "https://example.com/;script-src",
+			},
+			errSubstr: "invalid domain",
+		},
+		{
+			name: "InvalidDomainWithUserinfo",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				Domain: "https://user@example.com",
+			},
+			errSubstr: "invalid domain",
+		},
+		{
+			name: "InvalidDomainMissingHostname",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				Domain: "https://:8080",
+			},
+			errSubstr: "invalid domain",
 		},
 	}
 

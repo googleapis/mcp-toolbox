@@ -539,3 +539,9 @@ func validateUIScheme(ui bool, scheme, name, entity string) error {
 type ResourceProvider interface {
 	GetResources() []Resource
 }
+
+// AuthRequiredResource is an optional interface implemented by resources or
+// resource templates that require verified authentication services before read.
+type AuthRequiredResource interface {
+	GetAuthRequired() []string
+}
