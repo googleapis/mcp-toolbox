@@ -20,23 +20,60 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strings"
 
 	cloudgdads "github.com/googleapis/mcp-toolbox/internal/sources/cloudgda"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"golang.org/x/oauth2"
+	"google.golang.org/api/option"
 )
 
 // CompatibleSource defines the source interface required by conversational analytics tools.
 type CompatibleSource interface {
 	GoogleCloudTokenSourceWithScope(ctx context.Context, scope string) (oauth2.TokenSource, error)
 	GetProjectID() string
+	GetEndpoint() string
 	UseClientAuthorization() bool
 }
 
 // validate compatible sources are still compatible
 var _ CompatibleSource = &cloudgdads.Source{}
+
+// ResolveEndpoint returns the HTTPS base endpoint for Gemini Data Analytics
+// HTTP API calls. When the source specifies a custom or regional (DRZ) endpoint
+// (normalized to host:port), it converts it to an https:// base URL; otherwise
+// it falls back to util.GetGDAEndpoint().
+func ResolveEndpoint(source CompatibleSource) string {
+	ep := strings.TrimSpace(source.GetEndpoint())
+	if ep == "" {
+		return util.GetGDAEndpoint()
+	}
+	if strings.HasPrefix(ep, "https://") {
+		return strings.TrimRight(ep, "/")
+	}
+	host, port, err := net.SplitHostPort(ep)
+	if err == nil && port == "443" {
+		if strings.Contains(host, ":") {
+			return "https://[" + host + "]"
+		}
+		return "https://" + host
+	}
+	return "https://" + ep
+}
+
+// NewGDAClient creates an HTTP client for Gemini Data Analytics calls using
+// tokenSource and overriding the endpoint when the source configures a custom
+// or regional endpoint.
+func NewGDAClient(ctx context.Context, source CompatibleSource, tokenSource oauth2.TokenSource) (*http.Client, error) {
+	opts := []option.ClientOption{option.WithTokenSource(tokenSource)}
+	if strings.TrimSpace(source.GetEndpoint()) != "" {
+		opts = append(opts, option.WithEndpoint(ResolveEndpoint(source)))
+	}
+	return util.NewGDAClient(ctx, opts...)
+}
 
 // GetTokenSource resolves the OAuth2 token source from either the client-supplied
 // Bearer access token (when client authorization is enabled on the source) or the
@@ -49,6 +86,9 @@ func GetTokenSource(ctx context.Context, source CompatibleSource, accessToken to
 		tokenStr, err := accessToken.ParseBearerToken()
 		if err != nil {
 			return nil, util.NewClientServerError("error parsing access token", http.StatusUnauthorized, err)
+		}
+		if strings.TrimSpace(tokenStr) == "" {
+			return nil, util.NewClientServerError("error parsing access token: empty bearer token", http.StatusUnauthorized, nil)
 		}
 		return oauth2.StaticTokenSource(&oauth2.Token{AccessToken: tokenStr}), nil
 	}

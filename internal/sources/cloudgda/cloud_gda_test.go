@@ -16,16 +16,33 @@ package cloudgda_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"fmt"
+	"math/big"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	geminidataanalytics "cloud.google.com/go/geminidataanalytics/apiv1beta"
+	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/sources/cloudgda"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
 )
 
 func TestParseFromYamlCloudGDA(t *testing.T) {
@@ -85,6 +102,24 @@ func TestParseFromYamlCloudGDA(t *testing.T) {
 					Type:      cloudgda.SourceType,
 					ProjectID: "test-project-id",
 					ReadOnly:  true,
+				},
+			},
+		},
+		{
+			desc: "regional DRZ endpoint example",
+			in: `
+			kind: source
+			name: my-gda-eu
+			type: cloud-gemini-data-analytics
+			projectId: test-project-id
+			endpoint: geminidataanalytics.eu.rep.googleapis.com:443
+			`,
+			want: map[string]sources.SourceConfig{
+				"my-gda-eu": cloudgda.Config{
+					Name:      "my-gda-eu",
+					Type:      cloudgda.SourceType,
+					ProjectID: "test-project-id",
+					Endpoint:  "geminidataanalytics.eu.rep.googleapis.com:443",
 				},
 			},
 		},
@@ -148,7 +183,6 @@ func TestIsReadOnly(t *testing.T) {
 }
 
 func TestInitialize(t *testing.T) {
-	// Create a dummy credentials file for testing ADC
 	credFile := filepath.Join(t.TempDir(), "application_default_credentials.json")
 	dummyCreds := `{
 		"client_id": "foo",
@@ -161,7 +195,6 @@ func TestInitialize(t *testing.T) {
 	}
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credFile)
 
-	// Use ContextWithUserAgent to avoid "unable to retrieve user agent" error
 	ctx := testutils.ContextWithUserAgent(context.Background(), "test-user-agent")
 	tracer := noop.NewTracerProvider().Tracer("test")
 
@@ -196,36 +229,220 @@ func TestInitialize(t *testing.T) {
 				t.Fatalf("expected *cloudgda.Source, got %T", src)
 			}
 
-			// Check that the client is non-nil
 			if gdaSrc.Client == nil && !tc.wantClientOAuth {
-				t.Fatal("expected non-nil HTTP client for ADC, got nil")
+				t.Fatal("expected non-nil DataChatClient for ADC, got nil")
 			}
-			// When client OAuth is true, the source's client should be nil.
 			if gdaSrc.Client != nil && tc.wantClientOAuth {
-				t.Fatal("expected nil HTTP client for client OAuth config, got non-nil")
+				t.Fatal("expected nil eager DataChatClient for client OAuth config, got non-nil")
 			}
-
-			// Test UseClientAuthorization method
 			if gdaSrc.UseClientAuthorization() != tc.wantClientOAuth {
 				t.Errorf("UseClientAuthorization mismatch: want %t, got %t", tc.wantClientOAuth, gdaSrc.UseClientAuthorization())
 			}
 
-			// Test GetClient with accessToken for client OAuth scenarios
 			if tc.wantClientOAuth {
-				client, cleanup, err := gdaSrc.GetClient(ctx, "dummy-token")
-				if err != nil {
-					t.Fatalf("GetClient with token failed: %v", err)
-				}
-				defer cleanup()
-				if client == nil {
-					t.Fatal("expected non-nil HTTP client from GetClient with token, got nil")
-				}
-				// Ensure passing empty token with UseClientOAuth enabled returns error
-				_, _, err = gdaSrc.GetClient(ctx, "")
+				_, err = gdaSrc.RunQuery(ctx, "", &geminidataanalyticspb.QueryDataRequest{})
 				if err == nil || err.Error() != "client-side OAuth is enabled but no access token was provided" {
 					t.Errorf("expected 'client-side OAuth is enabled but no access token was provided' error, got: %v", err)
 				}
 			}
+			if gdaSrc.Client != nil {
+				if err := gdaSrc.Client.Close(); err != nil {
+					t.Errorf("Client.Close failed: %v", err)
+				}
+			}
 		})
+	}
+}
+
+func TestEndpointValidation(t *testing.T) {
+	t.Parallel()
+	ctx := testutils.ContextWithUserAgent(context.Background(), "test-user-agent")
+	tracer := noop.NewTracerProvider().Tracer("test")
+
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{in: "", want: ""},
+		{in: "geminidataanalytics.us.rep.googleapis.com:443", want: "geminidataanalytics.us.rep.googleapis.com:443"},
+		{in: "https://geminidataanalytics.eu.rep.googleapis.com:443", want: "geminidataanalytics.eu.rep.googleapis.com:443"},
+		{in: "https://geminidataanalytics.eu.rep.googleapis.com", want: "geminidataanalytics.eu.rep.googleapis.com:443"},
+		{in: "https://geminidataanalytics.eu.rep.googleapis.com/", want: "geminidataanalytics.eu.rep.googleapis.com:443"},
+		{in: "https://geminidataanalytics.eu.rep.googleapis.com:0443", want: "geminidataanalytics.eu.rep.googleapis.com:443"},
+		{in: "geminidataanalytics.us.rep.googleapis.com", want: "geminidataanalytics.us.rep.googleapis.com:443"},
+		{in: "localhost:50051", want: "localhost:50051"},
+	}
+	for _, tc := range valid {
+		tc := tc
+		t.Run("valid_"+tc.in, func(t *testing.T) {
+			t.Parallel()
+			cfg := cloudgda.Config{
+				Name:           "gda-ep",
+				Type:           cloudgda.SourceType,
+				ProjectID:      "p",
+				Endpoint:       tc.in,
+				UseClientOAuth: true,
+			}
+			src, err := cfg.Initialize(ctx, tracer)
+			if err != nil {
+				t.Fatalf("expected valid endpoint %q, got err: %v", tc.in, err)
+			}
+			gdaSrc := src.(*cloudgda.Source)
+			if got := gdaSrc.GetEndpoint(); got != tc.want {
+				t.Fatalf("GetEndpoint() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	invalid := []string{
+		"http://127.0.0.1:50051",
+		"http://localhost:50051",
+		"http://evil.example.com:443",
+		"ftp://geminidataanalytics.googleapis.com:443",
+		"geminidataanalytics.us.rep.googleapis.com:443/v1beta",
+		"https://geminidataanalytics.us.rep.googleapis.com:443/extra",
+		"geminidataanalytics.googleapis.com:443?foo=bar",
+		"geminidataanalytics.googleapis.com:443#frag",
+		"geminidataanalytics .googleapis.com:443",
+		"geminidataanalytics.googleapis.com:99999",
+		"user:secretpass@geminidataanalytics.googleapis.com:443",
+		"https://user:secretpass@geminidataanalytics.googleapis.com:443",
+	}
+	for _, ep := range invalid {
+		ep := ep
+		t.Run("invalid_"+ep, func(t *testing.T) {
+			t.Parallel()
+			cfg := cloudgda.Config{
+				Name:           "gda-bad-ep",
+				Type:           cloudgda.SourceType,
+				ProjectID:      "p",
+				Endpoint:       ep,
+				UseClientOAuth: true,
+			}
+			_, err := cfg.Initialize(ctx, tracer)
+			if err == nil {
+				t.Fatalf("expected endpoint %q to fail validation, got nil", ep)
+			}
+			if strings.Contains(err.Error(), "secretpass") {
+				t.Fatalf("endpoint validation error leaked userinfo password: %v", err)
+			}
+		})
+	}
+}
+
+type mockDataChatServer struct {
+	geminidataanalyticspb.UnimplementedDataChatServiceServer
+}
+
+func (m *mockDataChatServer) QueryData(ctx context.Context, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return nil, fmt.Errorf("missing incoming metadata")
+	}
+	authVals := md.Get("authorization")
+	if len(authVals) != 1 {
+		return nil, fmt.Errorf("expected 1 authorization header, got %v", authVals)
+	}
+	return &geminidataanalyticspb.QueryDataResponse{
+		GeneratedQuery:        authVals[0],
+		NaturalLanguageAnswer: req.GetPrompt(),
+	}, nil
+}
+
+func startLocalTLSDataChatServer(t *testing.T) (string, *x509.CertPool) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	cert := tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+	}
+	parsedCert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(parsedCert)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv := grpc.NewServer(grpc.Creds(credentials.NewServerTLSFromCert(&cert)))
+	geminidataanalyticspb.RegisterDataChatServiceServer(srv, &mockDataChatServer{})
+	go func() {
+		_ = srv.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		srv.Stop()
+		_ = lis.Close()
+	})
+	return lis.Addr().String(), pool
+}
+
+func TestADCInitializeForwardsCustomEndpoint(t *testing.T) {
+	addr, certPool := startLocalTLSDataChatServer(t)
+
+	origFactory := cloudgda.NewDataChatClient
+	t.Cleanup(func() {
+		cloudgda.NewDataChatClient = origFactory
+	})
+
+	var sawEndpointOption bool
+	cloudgda.NewDataChatClient = func(ctx context.Context, opts ...option.ClientOption) (*geminidataanalytics.DataChatClient, error) {
+		for _, o := range opts {
+			if strings.Contains(fmt.Sprintf("%v", o), addr) {
+				sawEndpointOption = true
+			}
+		}
+		tlsCreds := credentials.NewTLS(&tls.Config{RootCAs: certPool, ServerName: "127.0.0.1"})
+		testOpts := append([]option.ClientOption{}, opts...)
+		testOpts = append(testOpts,
+			option.WithoutAuthentication(),
+			option.WithGRPCDialOption(grpc.WithTransportCredentials(tlsCreds)),
+		)
+		return origFactory(ctx, testOpts...)
+	}
+
+	initCtx := testutils.ContextWithUserAgent(context.Background(), "test-user-agent")
+	tracer := noop.NewTracerProvider().Tracer("test")
+	srcAny, err := (cloudgda.Config{
+		Name:           "adc-custom-ep",
+		Type:           cloudgda.SourceType,
+		ProjectID:      "test-proj",
+		Endpoint:       "https://" + addr + "/",
+		UseClientOAuth: false,
+	}).Initialize(initCtx, tracer)
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	gdaSrc := srcAny.(*cloudgda.Source)
+	defer func() {
+		if gdaSrc.Client != nil {
+			_ = gdaSrc.Client.Close()
+		}
+	}()
+
+	if !sawEndpointOption {
+		t.Fatalf("expected ADC Initialize to forward custom endpoint %q to NewDataChatClient", addr)
+	}
+	if got := gdaSrc.GetEndpoint(); got != addr {
+		t.Fatalf("GetEndpoint() = %q, want %q", got, addr)
 	}
 }
