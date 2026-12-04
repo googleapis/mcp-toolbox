@@ -15,6 +15,8 @@
 package primitives_test
 
 import (
+	"context"
+	"net/http"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -229,5 +231,52 @@ func TestMatchResourceTemplateURI(t *testing.T) {
 				t.Errorf("MatchResourceTemplateURI(%q, %q) params mismatch (-want +got):\n%s", tc.tmpl, tc.uri, diff)
 			}
 		})
+	}
+}
+
+type mockClosableAuthService struct {
+	name   string
+	closed bool
+}
+
+func (m *mockClosableAuthService) AuthServiceType() string          { return "mock" }
+func (m *mockClosableAuthService) GetName() string                  { return m.name }
+func (m *mockClosableAuthService) ToConfig() auth.AuthServiceConfig { return nil }
+func (m *mockClosableAuthService) GetClaimsFromHeader(context.Context, http.Header) (map[string]any, error) {
+	return nil, nil
+}
+func (m *mockClosableAuthService) Close() { m.closed = true }
+
+func TestSetPrimitivesClosesReplacedAuthServices(t *testing.T) {
+	replaced := &mockClosableAuthService{name: "replaced"}
+	retained := &mockClosableAuthService{name: "retained"}
+	replacement := &mockClosableAuthService{name: "replacement"}
+
+	primMgr := primitives.NewPrimitiveManager(
+		nil,
+		map[string]auth.AuthService{
+			"replaced": replaced,
+			"retained": retained,
+		},
+		nil, nil, nil, nil, nil, nil,
+	)
+
+	primMgr.SetPrimitives(
+		nil,
+		map[string]auth.AuthService{
+			"retained":    retained,
+			"replacement": replacement,
+		},
+		nil, nil, nil, nil, nil, nil,
+	)
+
+	if !replaced.closed {
+		t.Error("expected replaced auth service to be closed on SetPrimitives")
+	}
+	if retained.closed {
+		t.Error("expected retained auth service not to be closed on SetPrimitives")
+	}
+	if replacement.closed {
+		t.Error("expected new auth service not to be closed on SetPrimitives")
 	}
 }

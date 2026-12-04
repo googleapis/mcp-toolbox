@@ -924,7 +924,13 @@ func (s *Server) ServeStdio(ctx context.Context, stdin io.Reader, stdout io.Writ
 // connections. It uses http.Server.Shutdown() and has the same functionality.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.DebugContext(ctx, "shutting down the server.")
-	return s.srv.Shutdown(ctx)
+	err := s.srv.Shutdown(ctx)
+	for _, svc := range s.PrimitiveMgr.AuthServices() {
+		if closer, ok := svc.(interface{ Close() }); ok {
+			closer.Close()
+		}
+	}
+	return err
 }
 
 func (s *Server) Addr() string {

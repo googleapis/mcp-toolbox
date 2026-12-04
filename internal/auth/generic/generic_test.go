@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,7 +179,10 @@ func TestInitialize_Validation(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := tc.config.Initialize()
+			svc, err := tc.config.Initialize()
+			if closer, ok := svc.(interface{ Close() }); ok {
+				defer closer.Close()
+			}
 			if (err != nil) != tc.wantError {
 				t.Fatalf("Initialize() returned error: %v, wantError: %v", err, tc.wantError)
 			}
@@ -186,6 +190,95 @@ func TestInitialize_Validation(t *testing.T) {
 				t.Errorf("expected error containing %q, got %v", tc.errString, err)
 			}
 		})
+	}
+}
+
+func TestInitialize_JWKSUsesSecureHTTPClient(t *testing.T) {
+	privateKey := generateRSAPrivateKey(t)
+	keyID := "redirect-key-id"
+
+	var targetHits atomic.Int32
+	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		options := jwkset.JWKOptions{
+			Metadata: jwkset.JWKMetadataOptions{
+				KID: keyID,
+			},
+		}
+		jwk, err := jwkset.NewJWKFromKey(privateKey.Public(), options)
+		if err != nil {
+			t.Fatalf("failed to create JWK: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []jwkset.JWKMarshal{jwk.Marshal()},
+		})
+	}))
+	defer targetServer.Close()
+
+	oidcServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/openid-configuration" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":   "https://example.com",
+				"jwks_uri": "http://" + r.Host + "/jwks",
+			})
+			return
+		}
+		if r.URL.Path == "/jwks" {
+			http.Redirect(w, r, targetServer.URL+"/jwks", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer oidcServer.Close()
+
+	cfg := Config{
+		Name:                "test-generic-auth",
+		Type:                "generic",
+		Audience:            "my-audience",
+		McpEnabled:          true,
+		AuthorizationServer: oidcServer.URL,
+	}
+
+	svc, err := cfg.Initialize()
+	if err != nil {
+		t.Fatalf("Initialize() unexpected error: %v", err)
+	}
+	genericAuth, ok := svc.(*AuthService)
+	if !ok {
+		t.Fatalf("expected *AuthService, got %T", svc)
+	}
+	defer genericAuth.Close()
+
+	if genericAuth.client == nil || genericAuth.client.Timeout != 10*time.Second {
+		t.Fatalf("expected secure HTTP client with 10s timeout, got %+v", genericAuth.client)
+	}
+	if hits := targetHits.Load(); hits != 0 {
+		t.Fatalf("expected JWKS client not to follow HTTP redirect, but target received %d request(s)", hits)
+	}
+
+	token := generateValidToken(t, privateKey, keyID, jwt.MapClaims{
+		"iss":   "https://example.com",
+		"aud":   "my-audience",
+		"sub":   "user-1",
+		"scope": "read:files",
+		"exp":   time.Now().Add(time.Hour).Unix(),
+	})
+
+	logger, err := log.NewLogger("standard", log.Debug, &bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("failed to create logger: %v", err)
+	}
+	ctx := util.WithLogger(context.Background(), logger)
+	header := http.Header{}
+	header.Set("Authorization", "Bearer "+token)
+
+	if _, err := genericAuth.ValidateMCPAuth(ctx, header); err == nil {
+		t.Fatalf("expected token verification to fail when JWKS endpoint redirected, got nil")
+	}
+	if hits := targetHits.Load(); hits != 0 {
+		t.Fatalf("expected unknown-KID refresh not to follow HTTP redirect, but target received %d request(s)", hits)
 	}
 }
 
@@ -212,6 +305,7 @@ func TestGetClaimsFromHeader(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected *AuthService, got %T", authService)
 	}
+	defer genericAuth.Close()
 
 	ctx := context.Background()
 
@@ -579,6 +673,7 @@ func TestValidateMCPAuth_Opaque(t *testing.T) {
 			if !ok {
 				t.Fatalf("expected *AuthService, got %T", authService)
 			}
+			defer genericAuth.Close()
 
 			logger, err := log.NewLogger("standard", log.Debug, &bytes.Buffer{}, &bytes.Buffer{})
 			if err != nil {
@@ -631,6 +726,7 @@ func TestValidateJwtToken(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected *AuthService, got %T", authService)
 	}
+	defer genericAuth.Close()
 
 	tests := []struct {
 		name        string
