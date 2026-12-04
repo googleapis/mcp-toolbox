@@ -108,6 +108,12 @@ func toolGetHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 		_ = render.Render(w, r, newErrResponse(err, http.StatusNotFound))
 		return
 	}
+	if tool.HasSecureParams() {
+		err = fmt.Errorf("tool %q has secure parameters and is not supported by the legacy HTTP API", toolName)
+		s.logger.DebugContext(ctx, err.Error())
+		_ = render.Render(w, r, newErrResponse(err, http.StatusForbidden))
+		return
+	}
 	srcName := tool.GetSourceName()
 	var src sources.Source
 	if srcName != "" {
@@ -159,6 +165,12 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 		err = fmt.Errorf("invalid tool name: tool with name %q does not exist", toolName)
 		s.logger.DebugContext(ctx, err.Error())
 		_ = render.Render(w, r, newErrResponse(err, http.StatusNotFound))
+		return
+	}
+	if tool.HasSecureParams() {
+		err = fmt.Errorf("tool %q has secure parameters and is not supported by the legacy HTTP API", toolName)
+		s.logger.DebugContext(ctx, err.Error())
+		_ = render.Render(w, r, newErrResponse(err, http.StatusForbidden))
 		return
 	}
 
