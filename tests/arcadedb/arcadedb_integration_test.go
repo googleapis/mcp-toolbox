@@ -141,36 +141,39 @@ func teardownFixtures(t *testing.T) {
 	arcadeExecSQL(t, fmt.Sprintf("DROP TYPE %s IF EXISTS UNSAFE", integrationTestVertexType))
 }
 
-// TestArcadeDBToolEndpoints spins up a toolbox server backed by a live
-// ArcadeDB instance and exercises the manifest and invoke surfaces of the
-// Cypher and SQL execution tools, including readOnly enforcement, dry_run
-// plan output, and parameter binding.
-func TestArcadeDBToolEndpoints(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	t.Cleanup(cancel)
-
-	var containerCleanup func()
+// setupArcadeDBInstance points the suite at an ArcadeDB instance. It defaults
+// to an ephemeral container; the ARCADEDB_* environment variables take
+// precedence when pointing the suite at an external instance. The
+// package-level connection variables are restored on cleanup so each test gets
+// its own container.
+func setupArcadeDBInstance(ctx context.Context, t *testing.T) {
+	t.Helper()
+	origURI, origHTTPURL, origUser, origPass, origDatabase := ArcadeDBURI, ArcadeDBHTTPURL, ArcadeDBUser, ArcadeDBPass, ArcadeDBDatabase
+	t.Cleanup(func() {
+		ArcadeDBURI, ArcadeDBHTTPURL, ArcadeDBUser, ArcadeDBPass, ArcadeDBDatabase = origURI, origHTTPURL, origUser, origPass, origDatabase
+	})
 
 	if ArcadeDBURI != "" {
-		containerCleanup = func() {}
-	} else {
-		boltURI, httpURL, cleanupFn := setupArcadeDBContainer(ctx, t)
-		containerCleanup = cleanupFn
-		ArcadeDBURI = boltURI
-		ArcadeDBHTTPURL = httpURL
-		ArcadeDBUser = "root"
-		ArcadeDBPass = "playwithdata"
-		ArcadeDBDatabase = "test_database"
-
-		createDatabase(t, httpURL, ArcadeDBDatabase)
+		return
 	}
-	t.Cleanup(containerCleanup)
+	boltURI, httpURL, cleanupFn := setupArcadeDBContainer(ctx, t)
+	t.Cleanup(cleanupFn)
+	ArcadeDBURI = boltURI
+	ArcadeDBHTTPURL = httpURL
+	ArcadeDBUser = "root"
+	ArcadeDBPass = "playwithdata"
+	ArcadeDBDatabase = "test_database"
 
+	createDatabase(t, httpURL, ArcadeDBDatabase)
+}
+
+// getArcadeDBToolsConfig returns the tools file shared by the ArcadeDB
+// integration tests.
+func getArcadeDBToolsConfig(t *testing.T) map[string]any {
+	t.Helper()
 	sourceConfig := getArcadeDBVars(t)
 
-	args := []string{"--enable-api"}
-
-	toolsFile := map[string]any{
+	return map[string]any{
 		"sources": map[string]any{
 			"my-arcadedb": sourceConfig,
 		},
@@ -199,6 +202,20 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 	}
+}
+
+// TestArcadeDBToolEndpoints spins up a toolbox server backed by a live
+// ArcadeDB instance and exercises the manifest and invoke surfaces of the
+// Cypher and SQL execution tools, including readOnly enforcement, dry_run
+// plan output, and parameter binding.
+func TestArcadeDBToolEndpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancel)
+
+	setupArcadeDBInstance(ctx, t)
+
+	args := []string{"--enable-api"}
+	toolsFile := getArcadeDBToolsConfig(t)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
@@ -214,8 +231,8 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	seedFixtures(t)
 	t.Cleanup(func() { teardownFixtures(t) })
+	seedFixtures(t)
 
 	// Manifest tests: assert each tool exposes the expected parameter surface.
 	manifestTcs := []struct {
@@ -323,18 +340,112 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 	}
 
 	// Invoke tests: end-to-end through the toolbox against the live ArcadeDB.
-	invokeTcs := []struct {
-		name         string
-		api          string
-		requestBody  io.Reader
-		wantStatus   int
-		validateFunc func(t *testing.T, body string)
-	}{
+	runArcadeDBInvokeTests(t)
+}
+
+type arcadeDBExecConfig struct {
+	isMCP bool
+}
+
+type arcadeDBExecOption func(*arcadeDBExecConfig)
+
+func withMCPExec() arcadeDBExecOption {
+	return func(c *arcadeDBExecConfig) {
+		c.isMCP = true
+	}
+}
+
+// runArcadeDBInvokeTests runs the ArcadeDB tool invocation cases against either
+// the REST API (default) or the MCP endpoint (when withMCPExec is passed).
+func runArcadeDBInvokeTests(t *testing.T, opts ...arcadeDBExecOption) {
+	cfg := &arcadeDBExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+
+	for _, tc := range getArcadeDBInvokeTestCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var got string
+			if cfg.isMCP {
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
+				if err != nil {
+					t.Fatalf("native error executing %s: %s", tc.toolName, err)
+				}
+				if statusCode != http.StatusOK {
+					t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
+				}
+				if mcpResp.Error != nil {
+					t.Fatalf("%s returned JSON-RPC error: %v", tc.toolName, mcpResp.Error)
+				}
+
+				if tc.wantErr {
+					if !mcpResp.Result.IsError {
+						t.Fatalf("%s: expected an error result, got: %v", tc.toolName, mcpResp.Result)
+					}
+					var errText strings.Builder
+					for _, content := range mcpResp.Result.Content {
+						errText.WriteString(content.Text)
+					}
+					got = errText.String()
+				} else {
+					if mcpResp.Result.IsError {
+						t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
+					}
+					got = mcpResultBody(t, mcpResp)
+				}
+			} else {
+				api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
+				reqBytes, err := json.Marshal(tc.args)
+				if err != nil {
+					t.Fatalf("error marshaling request body: %s", err)
+				}
+				resp, err := http.Post(api, "application/json", bytes.NewBuffer(reqBytes))
+				if err != nil {
+					t.Fatalf("error when sending a request: %s", err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code: got %d, want %d: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
+				}
+
+				var body map[string]any
+				if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body: %v", body)
+				}
+			}
+
+			if tc.validateFunc != nil {
+				tc.validateFunc(t, got)
+			}
+		})
+	}
+}
+
+// arcadeDBInvokeTestCase describes one tool invocation shared by the REST and
+// MCP ArcadeDB integration tests. wantErr marks invocations the tool is
+// expected to reject; the MCP test asserts these return an error result.
+type arcadeDBInvokeTestCase struct {
+	name         string
+	toolName     string
+	args         map[string]any
+	wantErr      bool
+	validateFunc func(t *testing.T, body string)
+}
+
+// getArcadeDBInvokeTestCases returns the tool invocations exercised by both the
+// REST and MCP ArcadeDB integration tests.
+func getArcadeDBInvokeTestCases() []arcadeDBInvokeTestCase {
+	return []arcadeDBInvokeTestCase{
 		{
-			name:        "cypher: simple read",
-			api:         "http://127.0.0.1:5000/api/tool/my-execute-cypher/invoke",
-			requestBody: bytes.NewBufferString(`{"cypher": "RETURN 1 AS a"}`),
-			wantStatus:  http.StatusOK,
+			name:     "cypher: simple read",
+			toolName: "my-execute-cypher",
+			args:     map[string]any{"cypher": "RETURN 1 AS a"},
 			validateFunc: func(t *testing.T, body string) {
 				if !strings.Contains(body, `"a":1`) {
 					t.Errorf("expected result to contain \"a\":1, got %s", body)
@@ -342,10 +453,9 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "cypher: read from seeded vertex type",
-			api:         "http://127.0.0.1:5000/api/tool/my-execute-cypher/invoke",
-			requestBody: bytes.NewBufferString(fmt.Sprintf(`{"cypher": "MATCH (n:%s) RETURN count(n) AS c"}`, integrationTestVertexType)),
-			wantStatus:  http.StatusOK,
+			name:     "cypher: read from seeded vertex type",
+			toolName: "my-execute-cypher",
+			args:     map[string]any{"cypher": fmt.Sprintf("MATCH (n:%s) RETURN count(n) AS c", integrationTestVertexType)},
 			validateFunc: func(t *testing.T, body string) {
 				if !strings.Contains(body, `"c":2`) {
 					t.Errorf("expected count 2 for seeded fixture, got %s", body)
@@ -353,13 +463,9 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name: "cypher: parameterized read",
-			api:  "http://127.0.0.1:5000/api/tool/my-execute-cypher/invoke",
-			requestBody: bytes.NewBufferString(fmt.Sprintf(
-				`{"cypher": "MATCH (n:%s {name: $name}) RETURN n.age AS age", "params": {"name": "Alice"}}`,
-				integrationTestVertexType,
-			)),
-			wantStatus: http.StatusOK,
+			name:     "cypher: parameterized read",
+			toolName: "my-execute-cypher",
+			args:     map[string]any{"cypher": fmt.Sprintf("MATCH (n:%s {name: $name}) RETURN n.age AS age", integrationTestVertexType), "params": map[string]any{"name": "Alice"}},
 			validateFunc: func(t *testing.T, body string) {
 				if !strings.Contains(body, `"age":30`) {
 					t.Errorf("expected age 30 for Alice, got %s", body)
@@ -367,10 +473,9 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "cypher: dry_run returns a plan",
-			api:         "http://127.0.0.1:5000/api/tool/my-execute-cypher/invoke",
-			requestBody: bytes.NewBufferString(fmt.Sprintf(`{"cypher": "MATCH (n:%s) RETURN n", "dry_run": true}`, integrationTestVertexType)),
-			wantStatus:  http.StatusOK,
+			name:     "cypher: dry_run returns a plan",
+			toolName: "my-execute-cypher",
+			args:     map[string]any{"cypher": fmt.Sprintf("MATCH (n:%s) RETURN n", integrationTestVertexType), "dry_run": true},
 			validateFunc: func(t *testing.T, body string) {
 				var result []map[string]any
 				if err := json.Unmarshal([]byte(body), &result); err != nil {
@@ -385,10 +490,10 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "cypher: readOnly rejects write",
-			api:         "http://127.0.0.1:5000/api/tool/my-readonly-cypher/invoke",
-			requestBody: bytes.NewBufferString(fmt.Sprintf(`{"cypher": "CREATE (n:%s {name: 'Mallory'})"}`, integrationTestVertexType)),
-			wantStatus:  http.StatusOK,
+			name:     "cypher: readOnly rejects write",
+			toolName: "my-readonly-cypher",
+			args:     map[string]any{"cypher": fmt.Sprintf("CREATE (n:%s {name: 'Mallory'})", integrationTestVertexType)},
+			wantErr:  true,
 			validateFunc: func(t *testing.T, body string) {
 				if !strings.Contains(strings.ToLower(body), "read-only") {
 					t.Errorf("expected read-only rejection, got %s", body)
@@ -396,10 +501,9 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "sql: simple read",
-			api:         "http://127.0.0.1:5000/api/tool/my-execute-sql/invoke",
-			requestBody: bytes.NewBufferString(`{"sql": "SELECT 1 AS a"}`),
-			wantStatus:  http.StatusOK,
+			name:     "sql: simple read",
+			toolName: "my-execute-sql",
+			args:     map[string]any{"sql": "SELECT 1 AS a"},
 			validateFunc: func(t *testing.T, body string) {
 				if !strings.Contains(body, `"a":1`) {
 					t.Errorf("expected result to contain \"a\":1, got %s", body)
@@ -407,10 +511,9 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "sql: read from seeded vertex type",
-			api:         "http://127.0.0.1:5000/api/tool/my-execute-sql/invoke",
-			requestBody: bytes.NewBufferString(fmt.Sprintf(`{"sql": "SELECT count(*) AS c FROM %s"}`, integrationTestVertexType)),
-			wantStatus:  http.StatusOK,
+			name:     "sql: read from seeded vertex type",
+			toolName: "my-execute-sql",
+			args:     map[string]any{"sql": fmt.Sprintf("SELECT count(*) AS c FROM %s", integrationTestVertexType)},
 			validateFunc: func(t *testing.T, body string) {
 				if !strings.Contains(body, `"c":2`) {
 					t.Errorf("expected count 2 for seeded fixture, got %s", body)
@@ -418,13 +521,9 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name: "sql: parameterized read",
-			api:  "http://127.0.0.1:5000/api/tool/my-execute-sql/invoke",
-			requestBody: bytes.NewBufferString(fmt.Sprintf(
-				`{"sql": "SELECT age FROM %s WHERE name = :name", "params": {"name": "Bob"}}`,
-				integrationTestVertexType,
-			)),
-			wantStatus: http.StatusOK,
+			name:     "sql: parameterized read",
+			toolName: "my-execute-sql",
+			args:     map[string]any{"sql": fmt.Sprintf("SELECT age FROM %s WHERE name = :name", integrationTestVertexType), "params": map[string]any{"name": "Bob"}},
 			validateFunc: func(t *testing.T, body string) {
 				if !strings.Contains(body, `"age":25`) {
 					t.Errorf("expected age 25 for Bob, got %s", body)
@@ -432,10 +531,9 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "sql: dry_run returns a plan",
-			api:         "http://127.0.0.1:5000/api/tool/my-execute-sql/invoke",
-			requestBody: bytes.NewBufferString(fmt.Sprintf(`{"sql": "SELECT * FROM %s", "dry_run": true}`, integrationTestVertexType)),
-			wantStatus:  http.StatusOK,
+			name:     "sql: dry_run returns a plan",
+			toolName: "my-execute-sql",
+			args:     map[string]any{"sql": fmt.Sprintf("SELECT * FROM %s", integrationTestVertexType), "dry_run": true},
 			validateFunc: func(t *testing.T, body string) {
 				if !strings.Contains(body, "executionPlan") && !strings.Contains(body, "executionPlanAsString") {
 					t.Errorf("expected an execution plan in dry_run response, got %s", body)
@@ -443,10 +541,10 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "sql: readOnly rejects write",
-			api:         "http://127.0.0.1:5000/api/tool/my-readonly-sql/invoke",
-			requestBody: bytes.NewBufferString(fmt.Sprintf(`{"sql": "INSERT INTO %s SET name = 'Mallory'"}`, integrationTestVertexType)),
-			wantStatus:  http.StatusOK,
+			name:     "sql: readOnly rejects write",
+			toolName: "my-readonly-sql",
+			args:     map[string]any{"sql": fmt.Sprintf("INSERT INTO %s SET name = 'Mallory'", integrationTestVertexType)},
+			wantErr:  true,
 			validateFunc: func(t *testing.T, body string) {
 				low := strings.ToLower(body)
 				if !strings.Contains(low, "read-only") && !strings.Contains(low, "readonly") && !strings.Contains(low, "idempotent") {
@@ -455,10 +553,10 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "sql: readOnly rejects stacked write after read",
-			api:         "http://127.0.0.1:5000/api/tool/my-readonly-sql/invoke",
-			requestBody: bytes.NewBufferString(fmt.Sprintf(`{"sql": "SELECT * FROM %s; DELETE FROM %s"}`, integrationTestVertexType, integrationTestVertexType)),
-			wantStatus:  http.StatusOK,
+			name:     "sql: readOnly rejects stacked write after read",
+			toolName: "my-readonly-sql",
+			args:     map[string]any{"sql": fmt.Sprintf("SELECT * FROM %s; DELETE FROM %s", integrationTestVertexType, integrationTestVertexType)},
+			wantErr:  true,
 			validateFunc: func(t *testing.T, body string) {
 				low := strings.ToLower(body)
 				if !strings.Contains(low, "read-only") && !strings.Contains(low, "readonly") && !strings.Contains(low, "idempotent") && !strings.Contains(low, "syntax error") && !strings.Contains(low, "mismatched input") {
@@ -472,10 +570,9 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "sql: write then read round-trip",
-			api:         "http://127.0.0.1:5000/api/tool/my-execute-sql/invoke",
-			requestBody: bytes.NewBufferString(fmt.Sprintf(`{"sql": "INSERT INTO %s SET name = 'Carol', age = 40"}`, integrationTestVertexType)),
-			wantStatus:  http.StatusOK,
+			name:     "sql: write then read round-trip",
+			toolName: "my-execute-sql",
+			args:     map[string]any{"sql": fmt.Sprintf("INSERT INTO %s SET name = 'Carol', age = 40", integrationTestVertexType)},
 			validateFunc: func(t *testing.T, body string) {
 				if strings.Contains(strings.ToLower(body), "error") {
 					t.Errorf("unexpected error on INSERT: %s", body)
@@ -486,32 +583,6 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 				}
 			},
 		},
-	}
-
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			resp, err := http.Post(tc.api, "application/json", tc.requestBody)
-			if err != nil {
-				t.Fatalf("error when sending a request: %s", err)
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != tc.wantStatus {
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code: got %d, want %d: %s", resp.StatusCode, tc.wantStatus, string(bodyBytes))
-			}
-
-			var body map[string]any
-			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body: %v", body)
-			}
-			if tc.validateFunc != nil {
-				tc.validateFunc(t, got)
-			}
-		})
 	}
 }
 
