@@ -99,7 +99,7 @@ func validateHTTPOrigin(raw string) error {
 		}
 	}
 	if strings.Contains(u.Host, ":") {
-		if !(strings.HasPrefix(u.Host, "[") && strings.HasSuffix(u.Host, "]")) {
+		if !strings.HasPrefix(u.Host, "[") || !strings.HasSuffix(u.Host, "]") {
 			host, port, splitErr := net.SplitHostPort(u.Host)
 			if splitErr != nil || host == "" || port == "" {
 				return fmt.Errorf("must have a valid host and port")
