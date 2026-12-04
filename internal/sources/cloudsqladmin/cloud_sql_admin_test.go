@@ -16,10 +16,13 @@ package cloudsqladmin_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
@@ -247,5 +250,209 @@ func TestGetService_BearerToken(t *testing.T) {
 				t.Errorf("Authorization header = %q, want %q", gotAuth, tc.wantAuth)
 			}
 		})
+	}
+}
+
+func TestGetWaitForOperations_ClientOAuth(t *testing.T) {
+	t.Parallel()
+	const connTemplate = "project={{.Project}} region={{.Region}} instance={{.Instance}} db={{.Database}} type={{.DBType}} upper={{.DBTypeUpper}}"
+
+	tcs := []struct {
+		desc              string
+		accessToken       string
+		opResponse        string
+		instanceStatus    int
+		instanceResponse  string
+		wantOpsCalls      int
+		wantInstanceCalls int
+		wantAuth          string
+		wantMessage       string
+		wantRawOperation  bool
+		wantNil           bool
+	}{
+		{
+			desc:              "CREATE_DATABASE DONE reuses authenticated service to fetch instance data",
+			accessToken:       "Bearer test-oauth-token",
+			opResponse:        `{"name":"op-123","status":"DONE","operationType":"CREATE_DATABASE","targetLink":"https://sqladmin.googleapis.com/sql/v1/projects/test-project/instances/test-instance/databases/test-db"}`,
+			instanceStatus:    http.StatusOK,
+			instanceResponse:  `{"name":"test-instance","region":"us-central1","databaseVersion":"POSTGRES_15"}`,
+			wantOpsCalls:      1,
+			wantInstanceCalls: 1,
+			wantAuth:          "Bearer test-oauth-token",
+			wantMessage:       "project=test-project region=us-central1 instance=test-instance db=test-db type=postgres upper=POSTGRES",
+		},
+		{
+			desc:              "lowercase bearer prefix reuses authenticated service with single Bearer header",
+			accessToken:       "bearer test-oauth-token",
+			opResponse:        `{"name":"op-123","status":"DONE","operationType":"CREATE_DATABASE","targetLink":"https://sqladmin.googleapis.com/sql/v1/projects/test-project/instances/test-instance/databases/app-db"}`,
+			instanceStatus:    http.StatusOK,
+			instanceResponse:  `{"name":"test-instance","region":"europe-west1","databaseVersion":"MYSQL_8_0"}`,
+			wantOpsCalls:      1,
+			wantInstanceCalls: 1,
+			wantAuth:          "Bearer test-oauth-token",
+			wantMessage:       "project=test-project region=europe-west1 instance=test-instance db=app-db type=mysql upper=MYSQL",
+		},
+		{
+			desc:              "instance fetch HTTP error falls back to raw operation JSON",
+			accessToken:       "Bearer test-oauth-token",
+			opResponse:        `{"name":"op-123","status":"DONE","operationType":"CREATE_DATABASE","targetLink":"https://sqladmin.googleapis.com/sql/v1/projects/test-project/instances/test-instance/databases/test-db"}`,
+			instanceStatus:    http.StatusNotFound,
+			instanceResponse:  `{"error":{"code":404,"message":"not found"}}`,
+			wantOpsCalls:      1,
+			wantInstanceCalls: 1,
+			wantAuth:          "Bearer test-oauth-token",
+			wantRawOperation:  true,
+		},
+		{
+			desc:              "non-CREATE_DATABASE DONE operation returns raw JSON without fetching instance",
+			accessToken:       "Bearer test-oauth-token",
+			opResponse:        `{"name":"op-123","status":"DONE","operationType":"CREATE","targetLink":"https://sqladmin.googleapis.com/sql/v1/projects/test-project/instances/test-instance"}`,
+			wantOpsCalls:      1,
+			wantInstanceCalls: 0,
+			wantAuth:          "Bearer test-oauth-token",
+			wantRawOperation:  true,
+		},
+		{
+			desc:              "incomplete operation returns nil without fetching instance",
+			accessToken:       "Bearer test-oauth-token",
+			opResponse:        `{"name":"op-123","status":"RUNNING","operationType":"CREATE_DATABASE","targetLink":"https://sqladmin.googleapis.com/sql/v1/projects/test-project/instances/test-instance/databases/test-db"}`,
+			wantOpsCalls:      1,
+			wantInstanceCalls: 0,
+			wantAuth:          "Bearer test-oauth-token",
+			wantNil:           true,
+		},
+	}
+
+	for _, tc := range tcs {
+		tc := tc
+		t.Run(tc.desc, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var opsCalls int
+			var instanceCalls int
+			var authHeaders []string
+
+			httpClient := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+					switch {
+					case strings.HasSuffix(r.URL.Path, "/operations/op-123"):
+						opsCalls++
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(tc.opResponse)),
+						}, nil
+					case strings.HasSuffix(r.URL.Path, "/instances/test-instance"):
+						instanceCalls++
+						status := tc.instanceStatus
+						if status == 0 {
+							status = http.StatusOK
+						}
+						return &http.Response{
+							StatusCode: status,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(tc.instanceResponse)),
+						}, nil
+					default:
+						return &http.Response{
+							StatusCode: http.StatusNotFound,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{}`)),
+						}, nil
+					}
+				}),
+			}
+
+			baseCtx, err := testutils.ContextWithNewLogger()
+			if err != nil {
+				t.Fatalf("ContextWithNewLogger failed: %v", err)
+			}
+			ctx := context.WithValue(baseCtx, oauth2.HTTPClient, httpClient)
+
+			src := &cloudsqladmin.Source{
+				Config: cloudsqladmin.Config{
+					Name:           "my-cloud-sql-admin",
+					Type:           cloudsqladmin.SourceType,
+					UseClientOAuth: true,
+				},
+			}
+
+			svc, err := src.GetService(ctx, tc.accessToken)
+			if err != nil {
+				t.Fatalf("GetService(%q) failed: %v", tc.accessToken, err)
+			}
+
+			got, err := src.GetWaitForOperations(ctx, svc, "test-project", "op-123", connTemplate, time.Millisecond)
+			if err != nil {
+				t.Fatalf("GetWaitForOperations failed: %v", err)
+			}
+
+			mu.Lock()
+			gotOpsCalls := opsCalls
+			gotInstanceCalls := instanceCalls
+			gotAuthHeaders := append([]string(nil), authHeaders...)
+			mu.Unlock()
+
+			if gotOpsCalls != tc.wantOpsCalls {
+				t.Errorf("operations calls = %d, want %d", gotOpsCalls, tc.wantOpsCalls)
+			}
+			if gotInstanceCalls != tc.wantInstanceCalls {
+				t.Errorf("instances calls = %d, want %d", gotInstanceCalls, tc.wantInstanceCalls)
+			}
+			for i, auth := range gotAuthHeaders {
+				if auth != tc.wantAuth {
+					t.Errorf("request %d Authorization header = %q, want %q", i, auth, tc.wantAuth)
+				}
+			}
+
+			if tc.wantNil {
+				if got != nil {
+					t.Fatalf("GetWaitForOperations = %#v, want nil", got)
+				}
+				return
+			}
+
+			gotStr, ok := got.(string)
+			if !ok {
+				t.Fatalf("GetWaitForOperations returned %T (%#v), want string", got, got)
+			}
+			if tc.wantRawOperation {
+				var wantObj, gotObj map[string]any
+				if err := json.Unmarshal([]byte(tc.opResponse), &wantObj); err != nil {
+					t.Fatalf("unmarshal want op: %v", err)
+				}
+				if err := json.Unmarshal([]byte(gotStr), &gotObj); err != nil {
+					t.Fatalf("GetWaitForOperations returned non-JSON %q: %v", gotStr, err)
+				}
+				if diff := cmp.Diff(wantObj, gotObj); diff != "" {
+					t.Errorf("raw operation mismatch (-want +got):\n%s", diff)
+				}
+				return
+			}
+			if gotStr != tc.wantMessage {
+				t.Errorf("GetWaitForOperations = %q, want %q", gotStr, tc.wantMessage)
+			}
+		})
+	}
+}
+
+func TestGetWaitForOperations_NilService(t *testing.T) {
+	t.Parallel()
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("ContextWithNewLogger failed: %v", err)
+	}
+	src := &cloudsqladmin.Source{
+		Config: cloudsqladmin.Config{
+			Name:           "my-cloud-sql-admin",
+			Type:           cloudsqladmin.SourceType,
+			UseClientOAuth: true,
+		},
+	}
+	if _, err := src.GetWaitForOperations(ctx, nil, "test-project", "op-123", "", time.Millisecond); err == nil {
+		t.Fatal("expected error when service is nil, got nil")
 	}
 }
