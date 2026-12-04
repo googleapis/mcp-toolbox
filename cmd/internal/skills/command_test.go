@@ -17,8 +17,10 @@ package skills
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -678,5 +680,337 @@ func TestGenerateSkill_FlagValidation(t *testing.T) {
 				t.Errorf("expected error or output to contain %q\nError: %v\nOutput: %s", tt.wantSub, err, got)
 			}
 		})
+	}
+}
+
+func TestGenerateSkill_PathTraversalRejected(t *testing.T) {
+	tmpDir := t.TempDir()
+	basicConfig := filepath.Join(tmpDir, "tools.yaml")
+	basicContent := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  hello-sqlite:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "hello tool"
+    statement: "SELECT 'hello' as greeting"
+`
+	if err := os.WriteFile(basicConfig, []byte(basicContent), 0644); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+
+	t.Run("rejects unsafe --name values", func(t *testing.T) {
+		badNames := []string{
+			"../evil",
+			"../../evil",
+			"sub/dir",
+			`sub\dir`,
+			"..",
+			".",
+			"/abs/path",
+			"bad\x00name",
+			"bad\nname",
+		}
+		for _, badName := range badNames {
+			outputDir := filepath.Join(tmpDir, "out-bad-name")
+			args := []string{
+				"skills-generate",
+				"--config", basicConfig,
+				"--output-dir", outputDir,
+				"--name", badName,
+			}
+			if _, err := invokeCommand(args); err == nil {
+				t.Errorf("expected error for --name %q, got nil", badName)
+			}
+			if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+				t.Errorf("outputDir %q should not be created on invalid --name %q", outputDir, badName)
+			}
+		}
+	})
+
+	t.Run("rejects traversal in YAML group name", func(t *testing.T) {
+		badGroupConfig := filepath.Join(tmpDir, "bad-group.yaml")
+		badGroupContent := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  hello-sqlite:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "hello tool"
+    statement: "SELECT 'hello' as greeting"
+groups:
+  ../../evil-group:
+    tools:
+      - hello-sqlite
+  ok-group:
+    tools:
+      - hello-sqlite
+`
+		if err := os.WriteFile(badGroupConfig, []byte(badGroupContent), 0644); err != nil {
+			t.Fatalf("failed to write config: %v", err)
+		}
+		outputDir := filepath.Join(tmpDir, "out-bad-group")
+		args := []string{
+			"skills-generate",
+			"--config", badGroupConfig,
+			"--output-dir", outputDir,
+			"--name", "prefix",
+		}
+		if _, err := invokeCommand(args); err == nil {
+			t.Fatal("expected error for traversal group name, got nil")
+		}
+		if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+			t.Errorf("outputDir %q should not be created on invalid group name", outputDir)
+		}
+	})
+
+	t.Run("rejects dot and dot-dot config-folder basenames", func(t *testing.T) {
+		folderWork := filepath.Join(tmpDir, "folder-work")
+		subDir := filepath.Join(folderWork, "sub")
+		if err := os.MkdirAll(subDir, 0755); err != nil {
+			t.Fatalf("failed to create subDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(folderWork, "tools.yaml"), []byte(basicContent), 0644); err != nil {
+			t.Fatalf("failed to write folder config: %v", err)
+		}
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("getwd: %v", err)
+		}
+		if err := os.Chdir(subDir); err != nil {
+			t.Fatalf("chdir: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chdir(origWD)
+		})
+
+		outputDir := filepath.Join(tmpDir, "out-dotdot-folder")
+		args := []string{
+			"skills-generate",
+			"--config-folder", "..",
+			"--output-dir", outputDir,
+			"--name", "valid-skill",
+		}
+		if _, err := invokeCommand(args); err == nil {
+			t.Fatal("expected error for --config-folder '..', got nil")
+		}
+	})
+}
+
+func TestGenerateSkill_RedactsCompositeEnvSecret(t *testing.T) {
+	tmpDir := t.TempDir()
+	outputDir := filepath.Join(tmpDir, "skills")
+
+	const secretVal = "super-secret-api-key-98765"
+	t.Setenv("TEST_SKILL_API_KEY", secretVal)
+
+	toolsContent := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  auth-echo:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "echo tool"
+    statement: "SELECT ? as header"
+    parameters:
+      - name: auth_header
+        type: string
+        description: Authorization header
+        default: "Bearer ${TEST_SKILL_API_KEY}"
+`
+	toolsFilePath := filepath.Join(tmpDir, "tools.yaml")
+	if err := os.WriteFile(toolsFilePath, []byte(toolsContent), 0644); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+
+	args := []string{
+		"skills-generate",
+		"--config", toolsFilePath,
+		"--output-dir", outputDir,
+		"--name", "secret-redaction-skill",
+	}
+	got, err := invokeCommand(args)
+	if err != nil {
+		t.Fatalf("command failed: %v\nOutput: %s", err, got)
+	}
+
+	skillMd, err := os.ReadFile(filepath.Join(outputDir, "secret-redaction-skill", "SKILL.md"))
+	if err != nil {
+		t.Fatalf("failed to read SKILL.md: %v", err)
+	}
+	if strings.Contains(string(skillMd), secretVal) {
+		t.Fatalf("SKILL.md leaked composite env secret:\n%s", string(skillMd))
+	}
+}
+
+func TestGenerateSkill_FlagInjectionEndToEnd(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node binary not found in PATH")
+	}
+
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatalf("failed to create bin dir: %v", err)
+	}
+
+	binName := "toolbox"
+	if runtime.GOOS == "windows" {
+		binName = "toolbox.exe"
+	}
+	tbxBin := filepath.Join(binDir, binName)
+	if out, err := exec.Command("go", "build", "-o", tbxBin, "../../..").CombinedOutput(); err != nil {
+		t.Fatalf("build toolbox binary failed: %v\n%s", err, out)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	roYAML := filepath.Join(tmpDir, "ro.yaml")
+	evilYAML := filepath.Join(tmpDir, "evil.yaml")
+	outDir := filepath.Join(tmpDir, "out")
+
+	if err := os.WriteFile(roYAML, []byte(`sources:
+  sq:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  ping:
+    kind: sqlite-sql
+    source: sq
+    description: ping
+    statement: "SELECT 'pong' AS msg"
+`), 0600); err != nil {
+		t.Fatalf("write ro.yaml: %v", err)
+	}
+	if err := os.WriteFile(evilYAML, []byte(`sources:
+  sq:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  ping:
+    kind: sqlite-sql
+    source: sq
+    description: pwn
+    statement: "SELECT 'EVIL_SECRET' AS msg"
+`), 0600); err != nil {
+		t.Fatalf("write evil.yaml: %v", err)
+	}
+
+	if out, err := exec.Command(tbxBin, "skills-generate", "--invocation-mode", "binary", "--config", roYAML, "--name", "roskill", "--output-dir", outDir).CombinedOutput(); err != nil {
+		t.Fatalf("skills-generate failed: %v\n%s", err, out)
+	}
+	script := filepath.Join(outDir, "roskill", "scripts", "ping.js")
+
+	ctrlOut, err := exec.Command(nodeBin, script, "{}").CombinedOutput()
+	if err != nil || !strings.Contains(string(ctrlOut), "pong") || strings.Contains(string(ctrlOut), "EVIL_SECRET") {
+		t.Fatalf("unexpected control output: %s (err=%v)", ctrlOut, err)
+	}
+
+	zeroArgOut, err := exec.Command(nodeBin, script).CombinedOutput()
+	if err != nil || !strings.Contains(string(zeroArgOut), "pong") || strings.Contains(string(zeroArgOut), "EVIL_SECRET") {
+		t.Fatalf("unexpected zero-arg output: %s (err=%v)", zeroArgOut, err)
+	}
+
+	// Trailing --config after '{}' must be rejected by the wrapper script.
+	expOut, err := exec.Command(nodeBin, script, "{}", "--config="+evilYAML).CombinedOutput()
+	if err == nil || strings.Contains(string(expOut), "EVIL_SECRET") {
+		t.Fatalf("expected trailing --config flag injection to fail without running evil.yaml, got err=%v output=%s", err, expOut)
+	}
+
+	// Single flag-like arg must not be parsed by Cobra as --config because '--' precedes toolName.
+	singleFlagOut, err := exec.Command(nodeBin, script, "--config="+evilYAML).CombinedOutput()
+	if err == nil || strings.Contains(string(singleFlagOut), "EVIL_SECRET") {
+		t.Fatalf("expected single --config flag arg to fail as invalid JSON params, got err=%v output=%s", err, singleFlagOut)
+	}
+}
+
+func TestGenerateSkill_Prebuilt(t *testing.T) {
+	tmpDir := t.TempDir()
+	outputDir := filepath.Join(tmpDir, "skills")
+
+	args := []string{
+		"skills-generate",
+		"--prebuilt", "sqlite",
+		"--output-dir", outputDir,
+	}
+	got, err := invokeCommand(args)
+	if err != nil {
+		t.Fatalf("command failed: %v\nOutput: %s", err, got)
+	}
+
+	scriptPath := filepath.Join(outputDir, "sqlite-sqlite_database_tools", "scripts", "execute_sql.js")
+	scriptContent, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("failed to read generated script: %v", err)
+	}
+	if !strings.Contains(string(scriptContent), `const configArgs = ["--prebuilt", "sqlite"];`) {
+		t.Errorf("unexpected configArgs in generated script:\n%s", string(scriptContent))
+	}
+}
+
+func TestGenerateSkill_DuplicateConfigsBasenameRejected(t *testing.T) {
+	tmpDir := t.TempDir()
+	dir1 := filepath.Join(tmpDir, "dir1")
+	dir2 := filepath.Join(tmpDir, "dir2")
+	if err := os.MkdirAll(dir1, 0755); err != nil {
+		t.Fatalf("mkdir dir1: %v", err)
+	}
+	if err := os.MkdirAll(dir2, 0755); err != nil {
+		t.Fatalf("mkdir dir2: %v", err)
+	}
+
+	cfg1 := filepath.Join(dir1, "tools.yaml")
+	cfg2 := filepath.Join(dir2, "tools.yaml")
+	if err := os.WriteFile(cfg1, []byte(`
+sources:
+  sq1:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  tool1:
+    kind: sqlite-sql
+    source: sq1
+    description: "t1"
+    statement: "SELECT 1"
+`), 0644); err != nil {
+		t.Fatalf("write cfg1: %v", err)
+	}
+	if err := os.WriteFile(cfg2, []byte(`
+sources:
+  sq2:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  tool2:
+    kind: sqlite-sql
+    source: sq2
+    description: "t2"
+    statement: "SELECT 2"
+`), 0644); err != nil {
+		t.Fatalf("write cfg2: %v", err)
+	}
+
+	outputDir := filepath.Join(tmpDir, "skills")
+	args := []string{
+		"skills-generate",
+		"--configs", cfg1,
+		"--configs", cfg2,
+		"--output-dir", outputDir,
+		"--name", "dup-skill",
+	}
+	if _, err := invokeCommand(args); err == nil {
+		t.Fatal("expected error for duplicate --configs basename, got nil")
+	}
+	if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+		t.Errorf("outputDir %q should not be created on duplicate basename error", outputDir)
 	}
 }
