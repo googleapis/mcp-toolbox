@@ -23,9 +23,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -70,6 +73,26 @@ func collectOAuthProxySources(sourcesMap map[string]sources.Source) map[string]s
 	return matches
 }
 
+// resolveOAuthProxyBaseURL validates and normalizes an explicit --toolbox-url
+// for OAuth discovery metadata. Relative paths accepted by PRM parsing fall
+// back to validated request headers at request time.
+func resolveOAuthProxyBaseURL(toolboxURL string) (string, error) {
+	if toolboxURL == "" {
+		return "", nil
+	}
+	u, err := url.Parse(toolboxURL)
+	if err != nil {
+		return "", fmt.Errorf("oauth proxy: invalid toolbox-url %q: %w", toolboxURL, err)
+	}
+	if u.Scheme == "" && u.Host == "" {
+		return "", nil
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("oauth proxy: invalid toolbox-url %q: must use http or https scheme with host", toolboxURL)
+	}
+	return u.Scheme + "://" + u.Host + strings.TrimRight(u.Path, "/"), nil
+}
+
 // mountOAuthProxyRoutes registers OAuth discovery and token proxy endpoints
 // (see sources.OAuthProxySource) on r for every configured source that
 // needs them, namespaced by source name so any number of such sources can
@@ -85,10 +108,18 @@ func collectOAuthProxySources(sourcesMap map[string]sources.Source) map[string]s
 //
 // It is a no-op — zero added routes, zero behavior change — when no
 // configured source needs it.
-func mountOAuthProxyRoutes(ctx context.Context, r chi.Router, sourcesMap map[string]sources.Source, caCertFile string, logger log.Logger) error {
+func mountOAuthProxyRoutes(ctx context.Context, r chi.Router, sourcesMap map[string]sources.Source, caCertFile, toolboxURL string, logger log.Logger) error {
 	matches := collectOAuthProxySources(sourcesMap)
 	if len(matches) == 0 {
 		return nil
+	}
+
+	fixedBaseURL, err := resolveOAuthProxyBaseURL(toolboxURL)
+	if err != nil {
+		return err
+	}
+	if fixedBaseURL == "" {
+		logger.WarnContext(ctx, "OAuth proxy is enabled without an absolute --toolbox-url; discovery metadata will derive base URLs from validated request Host and TLS headers.")
 	}
 
 	httpClient, err := newOAuthProxyHTTPClient(caCertFile)
@@ -121,7 +152,7 @@ func mountOAuthProxyRoutes(ctx context.Context, r chi.Router, sourcesMap map[str
 			name, base, authEndpoint, tokenEndpoint))
 
 		r.Get("/.well-known/oauth-authorization-server"+base, func(w http.ResponseWriter, req *http.Request) {
-			oauthDiscoveryHandler(w, req, base, authEndpoint, capabilities)
+			oauthDiscoveryHandler(w, req, base, authEndpoint, fixedBaseURL, capabilities)
 		})
 
 		r.Post(base+"/token", func(w http.ResponseWriter, req *http.Request) {
@@ -158,16 +189,31 @@ func oauthCapabilitiesFor(src sources.OAuthProxySource) oauthCapabilities {
 }
 
 // requestBaseURL reconstructs the scheme+host the client used to reach this
-// toolbox instance, honoring X-Forwarded-Proto for deployments behind a
-// reverse proxy or load balancer that terminates TLS.
-func requestBaseURL(req *http.Request) string {
+// toolbox instance when --toolbox-url is unset. Only "http" and "https"
+// values in X-Forwarded-Proto are accepted (never downgrading active TLS
+// connections), and req.Host is validated against authority/path injection.
+func requestBaseURL(req *http.Request) (string, error) {
 	scheme := "http"
-	if proto := req.Header.Get("X-Forwarded-Proto"); proto != "" {
-		scheme = proto
-	} else if req.TLS != nil {
+	if req.TLS != nil {
 		scheme = "https"
 	}
-	return fmt.Sprintf("%s://%s", scheme, req.Host)
+	if rawProto := req.Header.Get("X-Forwarded-Proto"); rawProto != "" {
+		proto, _, _ := strings.Cut(rawProto, ",")
+		proto = strings.TrimSpace(proto)
+		if strings.EqualFold(proto, "https") {
+			scheme = "https"
+		} else if strings.EqualFold(proto, "http") && req.TLS == nil {
+			scheme = "http"
+		}
+	}
+	if req.Host == "" || strings.ContainsAny(req.Host, " \t\r\n/?#@\\") {
+		return "", errors.New("invalid Host header")
+	}
+	parsed, err := url.Parse("http://" + req.Host)
+	if err != nil || parsed.Host != req.Host || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", errors.New("invalid Host header")
+	}
+	return fmt.Sprintf("%s://%s", scheme, req.Host), nil
 }
 
 // oauthDiscoveryHandler serves an OAuth Authorization Server Metadata
@@ -182,8 +228,16 @@ func requestBaseURL(req *http.Request) string {
 // token_endpoint is routed through the CORS-safe proxy automatically,
 // rather than hitting the authorization server's CORS-less token endpoint
 // directly and failing.
-func oauthDiscoveryHandler(w http.ResponseWriter, req *http.Request, routeBase string, authorizationEndpoint string, capabilities oauthCapabilities) {
-	toolboxBaseURL := requestBaseURL(req)
+func oauthDiscoveryHandler(w http.ResponseWriter, req *http.Request, routeBase, authorizationEndpoint, fixedBaseURL string, capabilities oauthCapabilities) {
+	toolboxBaseURL := fixedBaseURL
+	if toolboxBaseURL == "" {
+		var err error
+		toolboxBaseURL, err = requestBaseURL(req)
+		if err != nil {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "invalid Host header")
+			return
+		}
+	}
 	metadata := oauthAuthorizationServerMetadata{
 		Issuer:                        toolboxBaseURL + routeBase,
 		AuthorizationEndpoint:         authorizationEndpoint,
@@ -193,6 +247,9 @@ func oauthDiscoveryHandler(w http.ResponseWriter, req *http.Request, routeBase s
 		CodeChallengeMethodsSupported: capabilities.codeChallengeMethodsSupported,
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(metadata)
 }
@@ -207,11 +264,27 @@ const (
 )
 
 // setTokenResponseHeaders sets the headers RFC 6749 section 5.1 requires on
-// every token endpoint response so no intermediary caches tokens.
+// every token endpoint response so no intermediary caches tokens, and hardens
+// browser rendering against MIME sniffing and active HTML/script execution.
 func setTokenResponseHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
+}
+
+func hasMediaType(raw string, allowed ...string) bool {
+	mediaType, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return false
+	}
+	for _, want := range allowed {
+		if strings.EqualFold(mediaType, want) {
+			return true
+		}
+	}
+	return false
 }
 
 // writeOAuthError writes an RFC 6749 section 5.2 style JSON error. It does
@@ -228,19 +301,21 @@ func writeOAuthError(w http.ResponseWriter, status int, code, description string
 
 // oauthTokenProxyHandler relays a token request to tokenEndpoint (the
 // authorization server's real token endpoint) server-side, where CORS does
-// not apply, and relays the response back to the caller.
+// not apply, and relays JSON responses back to the caller.
 //
-// The request body and Content-Type are forwarded unchanged, so every
-// parameter the client sent (including resource, scope, and any extension
-// parameters) reaches the authorization server, and standard
-// application/x-www-form-urlencoded token requests (RFC 6749 section 4.1.3)
-// stay form-encoded. The upstream status code and body are returned as-is.
+// Only application/x-www-form-urlencoded (RFC 6749 section 4.1.3) and
+// application/json request bodies are accepted, and non-JSON upstream
+// responses are rejected to avoid relaying active HTML or SVG payloads.
 // Request and response sizes are bounded, and redirects from the upstream
 // are not followed.
 func oauthTokenProxyHandler(w http.ResponseWriter, req *http.Request, tokenEndpoint string, httpClient *http.Client, logger log.Logger) {
 	contentType := req.Header.Get("Content-Type")
 	if contentType == "" {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "missing Content-Type header")
+		return
+	}
+	if !hasMediaType(contentType, "application/x-www-form-urlencoded", "application/json") {
+		writeOAuthError(w, http.StatusUnsupportedMediaType, "invalid_request", "Content-Type must be application/x-www-form-urlencoded or application/json")
 		return
 	}
 
@@ -278,11 +353,19 @@ func oauthTokenProxyHandler(w http.ResponseWriter, req *http.Request, tokenEndpo
 	}
 	defer resp.Body.Close()
 
-	setTokenResponseHeaders(w)
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
+	ct := resp.Header.Get("Content-Type")
+	isRedirect := resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest
+	if !isRedirect && ct != "" && !hasMediaType(ct, "application/json") {
+		logger.WarnContext(req.Context(), fmt.Sprintf("oauth proxy: rejected non-JSON token response content-type %q", ct))
+		writeOAuthError(w, http.StatusBadGateway, "server_error", "authorization server returned non-JSON response")
+		return
 	}
+
+	setTokenResponseHeaders(w)
 	w.WriteHeader(resp.StatusCode)
+	if isRedirect && !hasMediaType(ct, "application/json") {
+		return
+	}
 	if _, err := io.Copy(w, io.LimitReader(resp.Body, maxTokenResponseBodySize)); err != nil {
 		logger.ErrorContext(req.Context(), fmt.Sprintf("oauth proxy: failed to copy token response: %v", err))
 	}

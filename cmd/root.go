@@ -452,14 +452,15 @@ func run(cmd *cobra.Command, opts *internal.ToolboxOptions) error {
 		}
 	}
 
+	if opts.Cfg.ToolboxUrl == "" {
+		opts.Cfg.ToolboxUrl = os.Getenv("TOOLBOX_URL")
+	}
+
 	if mcpAuthEnabled {
 		if opts.Cfg.EnableAPI {
 			errMsg := fmt.Errorf("MCP Auth cannot be enabled together with the legacy HTTP API (--enable-api)")
 			opts.Logger.ErrorContext(ctx, errMsg.Error())
 			return errMsg
-		}
-		if opts.Cfg.ToolboxUrl == "" {
-			opts.Cfg.ToolboxUrl = os.Getenv("TOOLBOX_URL")
 		}
 		if opts.Cfg.ToolboxUrl == "" {
 			errMsg := fmt.Errorf("MCP Auth is enabled but Toolbox URL is missing. Please provide it via --toolbox-url flag or TOOLBOX_URL environment variable")
