@@ -17,6 +17,7 @@ package bigquery
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -695,6 +696,21 @@ func NormalizeValue(v any) any {
 			return nil
 		}
 		return iv.String()
+	}
+
+	// FLOAT64 NaN and ±Infinity have no JSON number form, so encoding/json
+	// fails on them. Return the strings BigQuery itself uses for these values
+	// in JSON ("NaN", "Infinity", "-Infinity"). Finite values are unchanged.
+	if f, ok := v.(float64); ok {
+		switch {
+		case math.IsNaN(f):
+			return "NaN"
+		case math.IsInf(f, 1):
+			return "Infinity"
+		case math.IsInf(f, -1):
+			return "-Infinity"
+		}
+		return v
 	}
 
 	// Handle *big.Rat specifically.
