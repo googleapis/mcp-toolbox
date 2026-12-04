@@ -1579,6 +1579,15 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 
 	wantSchema := map[string]any{"functions": float64(0), "grants": map[string]any{}, "owner": owner, "schema_name": schemaName, "tables": float64(0), "views": float64(0)}
 
+	// A schema whose only table is partitioned must report it in "tables".
+	partitionedSchemaName := "test_schema_partitioned_" + uniqueID
+	cleanupPartitioned := setupPostgresSchemas(t, ctx, pool, partitionedSchemaName)
+	defer cleanupPartitioned()
+	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE TABLE %s.measurements (id int) PARTITION BY RANGE (id)", partitionedSchemaName)); err != nil {
+		t.Fatalf("failed to create partitioned table: %v", err)
+	}
+	wantPartitionedSchema := map[string]any{"functions": float64(0), "grants": map[string]any{}, "owner": owner, "schema_name": partitionedSchemaName, "tables": float64(1), "views": float64(0)}
+
 	invokeTcs := []struct {
 		name           string
 		requestBody    io.Reader
@@ -1605,6 +1614,12 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf(`{"schema_name": "%s","limit": 1}`, schemaName))),
 			wantStatusCode: http.StatusOK,
 			want:           []map[string]any{wantSchema},
+		},
+		{
+			name:           "invoke list_schemas counts partitioned tables",
+			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf(`{"schema_name": "%s"}`, partitionedSchemaName))),
+			wantStatusCode: http.StatusOK,
+			want:           []map[string]any{wantPartitionedSchema},
 		},
 		{
 			name:           "invoke list_schemas with non-existent schema",
