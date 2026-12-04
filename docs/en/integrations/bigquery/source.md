@@ -163,14 +163,15 @@ useClientOAuth: true
 
 ### Session Sharing in Protected Mode
 
-> [!WARNING]
-> With `writeMode: protected`, every tool call that uses the source runs in the
-> same BigQuery session, regardless of which user or MCP client made the call.
-> Temporary tables, session variables, and other session state are visible to
-> every caller of the source, and any caller can overwrite or drop another
-> caller's temporary tables. Do not use `protected` mode for a source that is
-> shared by multiple users. For multi-user deployments, use `writeMode: blocked`,
-> or run a separate Toolbox instance for each user.
+{{< notice warning >}}
+With `writeMode: protected`, every tool call that uses the source runs in the
+same BigQuery session, regardless of which user or MCP client made the call.
+Temporary tables, session variables, and other session state are visible to
+every caller of the source, and any caller can overwrite or drop another
+caller's temporary tables. Do not use `protected` mode for a source that is
+shared by multiple users. For multi-user deployments, use `writeMode: blocked`,
+or run a separate Toolbox instance for each user.
+{{< /notice >}}
 
 ### SQL Commenter: Job Labels
 
