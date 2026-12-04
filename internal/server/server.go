@@ -204,6 +204,18 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
+	if cfg.EnableAPI {
+		var secureTools []string
+		for name, t := range toolsMap {
+			if t.HasSecureParams() {
+				secureTools = append(secureTools, name)
+			}
+		}
+		if len(secureTools) > 0 {
+			slices.Sort(secureTools)
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("tools with secure parameters (%s) cannot be enabled together with the legacy HTTP API (--enable-api)", strings.Join(secureTools, ", "))
+		}
+	}
 
 	// initialize and validate the prompts from configs
 	promptsMap := make(map[string]prompts.Prompt)
