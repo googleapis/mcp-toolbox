@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
 	"github.com/goccy/go-yaml"
@@ -27,6 +28,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 const resourceType string = "cloud-gemini-data-analytics-query"
@@ -128,6 +130,44 @@ func (cfg Config) GetSourceName() string {
 	return cfg.Source
 }
 
+func clearEmptyAgentContextRef(ref **geminidataanalyticspb.AgentContextReference) {
+	if ref != nil && *ref != nil && strings.TrimSpace((*ref).ContextSetId) == "" {
+		*ref = nil
+	}
+}
+
+func stripEmptyAgentContextReference(qdc *geminidataanalyticspb.QueryDataContext) {
+	if qdc == nil || qdc.DatasourceReferences == nil {
+		return
+	}
+	switch ref := qdc.DatasourceReferences.References.(type) {
+	case *geminidataanalyticspb.DatasourceReferences_Alloydb:
+		if ref.Alloydb != nil {
+			clearEmptyAgentContextRef(&ref.Alloydb.AgentContextReference)
+		}
+	case *geminidataanalyticspb.DatasourceReferences_CloudSqlReference:
+		if ref.CloudSqlReference != nil {
+			clearEmptyAgentContextRef(&ref.CloudSqlReference.AgentContextReference)
+		}
+	case *geminidataanalyticspb.DatasourceReferences_SpannerReference:
+		if ref.SpannerReference != nil {
+			clearEmptyAgentContextRef(&ref.SpannerReference.AgentContextReference)
+		}
+	case *geminidataanalyticspb.DatasourceReferences_BigtableReference:
+		if ref.BigtableReference != nil {
+			clearEmptyAgentContextRef(&ref.BigtableReference.AgentContextReference)
+		}
+	case *geminidataanalyticspb.DatasourceReferences_FirestoreReference:
+		if ref.FirestoreReference != nil {
+			clearEmptyAgentContextRef(&ref.FirestoreReference.AgentContextReference)
+		}
+	case *geminidataanalyticspb.DatasourceReferences_Bq:
+		if ref.Bq != nil {
+			clearEmptyAgentContextRef(&ref.Bq.AgentContextReference)
+		}
+	}
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if cfg.Description == "" {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
@@ -142,6 +182,12 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	guidance := Guidance
 	cfg.Description += "\n\n" + guidance
 
+	var preparedContext *geminidataanalyticspb.QueryDataContext
+	if cfg.Context != nil && cfg.Context.QueryDataContext != nil {
+		preparedContext = proto.CloneOf(cfg.Context.QueryDataContext)
+		stripEmptyAgentContextReference(preparedContext)
+	}
+
 	return Tool{
 		BaseTool: tools.NewBaseTool(
 			cfg,
@@ -149,6 +195,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 			tools.Manifest{Description: cfg.Description, Parameters: allParameters.Manifest(), AuthRequired: cfg.AuthRequired},
 			allParameters,
 		),
+		preparedContext: preparedContext,
 	}, nil
 }
 
@@ -157,6 +204,7 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
+	preparedContext *geminidataanalyticspb.QueryDataContext
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -200,8 +248,8 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		Prompt: query,
 	}
 
-	if t.Cfg.Context != nil {
-		req.Context = t.Cfg.Context.QueryDataContext
+	if t.preparedContext != nil {
+		req.Context = proto.CloneOf(t.preparedContext)
 	}
 
 	if t.Cfg.GenerationOptions != nil {

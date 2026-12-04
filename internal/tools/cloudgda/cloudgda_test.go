@@ -162,6 +162,21 @@ func (f *fakeSource) RunQuery(ctx context.Context, token string, req *geminidata
 	return f.response, nil
 }
 
+type capturingSource struct {
+	projectID      string
+	useClientOAuth bool
+	runQueryFn     func(ctx context.Context, token string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error)
+}
+
+func (c *capturingSource) GetProjectID() string           { return c.projectID }
+func (c *capturingSource) UseClientAuthorization() bool   { return c.useClientOAuth }
+func (c *capturingSource) IsReadOnly() bool               { return false }
+func (c *capturingSource) SourceType() string             { return "cloud-gemini-data-analytics" }
+func (c *capturingSource) ToConfig() sources.SourceConfig { return nil }
+func (c *capturingSource) RunQuery(ctx context.Context, token string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
+	return c.runQueryFn(ctx, token, req)
+}
+
 func TestInitialize(t *testing.T) {
 	t.Parallel()
 
@@ -279,5 +294,180 @@ func TestInvoke(t *testing.T) {
 
 	if diff := cmp.Diff(expectedResp, gotResp, cmpopts.IgnoreUnexported(geminidataanalyticspb.QueryDataResponse{})); diff != "" {
 		t.Errorf("unexpected result mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestStripEmptyAgentContextReference(t *testing.T) {
+	t.Parallel()
+
+	tcs := []struct {
+		name      string
+		buildRef  func(ctxSetID string) *geminidataanalyticspb.DatasourceReferences
+		getCtxRef func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference
+	}{
+		{
+			name: "alloydb",
+			buildRef: func(id string) *geminidataanalyticspb.DatasourceReferences {
+				return &geminidataanalyticspb.DatasourceReferences{
+					References: &geminidataanalyticspb.DatasourceReferences_Alloydb{
+						Alloydb: &geminidataanalyticspb.AlloyDbReference{
+							AgentContextReference: &geminidataanalyticspb.AgentContextReference{ContextSetId: id},
+						},
+					},
+				}
+			},
+			getCtxRef: func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference {
+				return qdc.GetDatasourceReferences().GetAlloydb().GetAgentContextReference()
+			},
+		},
+		{
+			name: "cloudSql",
+			buildRef: func(id string) *geminidataanalyticspb.DatasourceReferences {
+				return &geminidataanalyticspb.DatasourceReferences{
+					References: &geminidataanalyticspb.DatasourceReferences_CloudSqlReference{
+						CloudSqlReference: &geminidataanalyticspb.CloudSqlReference{
+							AgentContextReference: &geminidataanalyticspb.AgentContextReference{ContextSetId: id},
+						},
+					},
+				}
+			},
+			getCtxRef: func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference {
+				return qdc.GetDatasourceReferences().GetCloudSqlReference().GetAgentContextReference()
+			},
+		},
+		{
+			name: "spanner",
+			buildRef: func(id string) *geminidataanalyticspb.DatasourceReferences {
+				return &geminidataanalyticspb.DatasourceReferences{
+					References: &geminidataanalyticspb.DatasourceReferences_SpannerReference{
+						SpannerReference: &geminidataanalyticspb.SpannerReference{
+							AgentContextReference: &geminidataanalyticspb.AgentContextReference{ContextSetId: id},
+						},
+					},
+				}
+			},
+			getCtxRef: func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference {
+				return qdc.GetDatasourceReferences().GetSpannerReference().GetAgentContextReference()
+			},
+		},
+		{
+			name: "bigtable",
+			buildRef: func(id string) *geminidataanalyticspb.DatasourceReferences {
+				return &geminidataanalyticspb.DatasourceReferences{
+					References: &geminidataanalyticspb.DatasourceReferences_BigtableReference{
+						BigtableReference: &geminidataanalyticspb.BigtableReference{
+							AgentContextReference: &geminidataanalyticspb.AgentContextReference{ContextSetId: id},
+						},
+					},
+				}
+			},
+			getCtxRef: func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference {
+				return qdc.GetDatasourceReferences().GetBigtableReference().GetAgentContextReference()
+			},
+		},
+		{
+			name: "firestore",
+			buildRef: func(id string) *geminidataanalyticspb.DatasourceReferences {
+				return &geminidataanalyticspb.DatasourceReferences{
+					References: &geminidataanalyticspb.DatasourceReferences_FirestoreReference{
+						FirestoreReference: &geminidataanalyticspb.FirestoreReference{
+							AgentContextReference: &geminidataanalyticspb.AgentContextReference{ContextSetId: id},
+						},
+					},
+				}
+			},
+			getCtxRef: func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference {
+				return qdc.GetDatasourceReferences().GetFirestoreReference().GetAgentContextReference()
+			},
+		},
+		{
+			name: "bigquery",
+			buildRef: func(id string) *geminidataanalyticspb.DatasourceReferences {
+				return &geminidataanalyticspb.DatasourceReferences{
+					References: &geminidataanalyticspb.DatasourceReferences_Bq{
+						Bq: &geminidataanalyticspb.BigQueryTableReferences{
+							AgentContextReference: &geminidataanalyticspb.AgentContextReference{ContextSetId: id},
+						},
+					},
+				}
+			},
+			getCtxRef: func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference {
+				return qdc.GetDatasourceReferences().GetBq().GetAgentContextReference()
+			},
+		},
+	}
+
+	for _, tc := range tcs {
+		tc := tc
+		t.Run(tc.name+"_empty_stripped_at_initialize", func(t *testing.T) {
+			t.Parallel()
+			origCtx := &geminidataanalyticspb.QueryDataContext{
+				DatasourceReferences: tc.buildRef("   "),
+			}
+			cfg := cloudgdatool.Config{
+				ConfigBase: tools.ConfigBase{Name: "strip_" + tc.name, Description: "Strip test"},
+				Type:       "cloud-gemini-data-analytics-query",
+				Source:     "gda",
+				Location:   "us-central1",
+				Context:    &cloudgdatool.QueryDataContext{QueryDataContext: origCtx},
+			}
+			tool, err := cfg.Initialize(context.Background())
+			if err != nil {
+				t.Fatalf("Initialize failed: %v", err)
+			}
+			// Original Config proto must not be mutated in place.
+			if tc.getCtxRef(origCtx) == nil {
+				t.Fatalf("Initialize mutated caller's original Config.Context proto in place")
+			}
+
+			var gotReq *geminidataanalyticspb.QueryDataRequest
+			src := &capturingSource{
+				projectID: "p",
+				runQueryFn: func(_ context.Context, _ string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
+					gotReq = req
+					return &geminidataanalyticspb.QueryDataResponse{}, nil
+				},
+			}
+			if _, invokeErr := tool.Invoke(context.Background(), src, parameters.ParamValues{{Name: "query", Value: "count"}}, ""); invokeErr != nil {
+				t.Fatalf("Invoke failed: %v", invokeErr)
+			}
+			if tc.getCtxRef(gotReq.GetContext()) != nil {
+				t.Fatalf("expected empty AgentContextReference to be stripped for %s", tc.name)
+			}
+		})
+
+		t.Run(tc.name+"_non_empty_preserved", func(t *testing.T) {
+			t.Parallel()
+			const wantID = "projects/p/locations/us-east1/contextSets/cs1"
+			cfg := cloudgdatool.Config{
+				ConfigBase: tools.ConfigBase{Name: "keep_" + tc.name, Description: "Keep test"},
+				Type:       "cloud-gemini-data-analytics-query",
+				Source:     "gda",
+				Location:   "us-central1",
+				Context: &cloudgdatool.QueryDataContext{
+					QueryDataContext: &geminidataanalyticspb.QueryDataContext{
+						DatasourceReferences: tc.buildRef(wantID),
+					},
+				},
+			}
+			tool, err := cfg.Initialize(context.Background())
+			if err != nil {
+				t.Fatalf("Initialize failed: %v", err)
+			}
+			var gotReq *geminidataanalyticspb.QueryDataRequest
+			src := &capturingSource{
+				projectID: "p",
+				runQueryFn: func(_ context.Context, _ string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
+					gotReq = req
+					return &geminidataanalyticspb.QueryDataResponse{}, nil
+				},
+			}
+			if _, invokeErr := tool.Invoke(context.Background(), src, parameters.ParamValues{{Name: "query", Value: "count"}}, ""); invokeErr != nil {
+				t.Fatalf("Invoke failed: %v", invokeErr)
+			}
+			if got := tc.getCtxRef(gotReq.GetContext()).GetContextSetId(); got != wantID {
+				t.Fatalf("got contextSetId %q, want %q", got, wantID)
+			}
+		})
 	}
 }
