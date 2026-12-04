@@ -39,6 +39,13 @@ the Google Cloud console][spanner-quickstart].
 - [Spanner using MCP](../../documentation/connect-to/ides/spanner_mcp.md)
 Connect your IDE to Spanner using Toolbox.
 
+- [Spanner QueryData (`--prebuilt spanner-querydata`)](../cloudgda/prebuilt-configs/querydata.md)
+Query Spanner in natural language using Gemini Data Analytics QueryData.
+
+### Natural Language Queries (QueryData)
+
+For managed natural-language querying over Spanner (**GoogleSQL**, **PostgreSQL**, and **Spanner Graph** via `graphIds`) with **Knowledge Catalog context sets**, use [`cloud-gemini-data-analytics-query`](../cloudgda/tools/cloud-gda-query.md) on a [`cloud-gemini-data-analytics`](../cloudgda/source.md) source (or start immediately with `--prebuilt spanner-querydata`).
+
 ## Requirements
 
 ### IAM Permissions

@@ -2747,6 +2747,71 @@ func TestPrebuiltTools(t *testing.T) {
 	}
 }
 
+func TestHybridQueryDataSampleConfig(t *testing.T) {
+	t.Setenv("CLOUD_GDA_PROJECT", "my-project")
+	t.Setenv("ALLOYDB_POSTGRES_PROJECT", "my-project")
+	t.Setenv("ALLOYDB_POSTGRES_REGION", "us-central1")
+	t.Setenv("ALLOYDB_POSTGRES_CLUSTER", "my-cluster")
+	t.Setenv("ALLOYDB_POSTGRES_INSTANCE", "primary-instance")
+	t.Setenv("ALLOYDB_POSTGRES_DATABASE", "app_db")
+	t.Setenv("DB_RO_USER", "ro_user")
+	t.Setenv("DB_RO_PASSWORD", "ro-pass")
+	t.Setenv("DB_RW_USER", "rw_user")
+	t.Setenv("DB_RW_PASSWORD", "rw-pass")
+	t.Setenv("OIDC_ISSUER", "https://auth.example.com")
+	t.Setenv("OIDC_AUDIENCE", "my-toolbox-app")
+	t.Setenv("OPS_OIDC_ISSUER", "https://ops-auth.example.com")
+	t.Setenv("OPS_OIDC_AUDIENCE", "my-toolbox-ops")
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	samplePath := filepath.Join("..", "..", "docs", "en", "integrations", "cloudgda", "samples", "hybrid-querydata.yaml")
+	raw, err := os.ReadFile(samplePath)
+	if err != nil {
+		t.Fatalf("failed to read %s: %v", samplePath, err)
+	}
+
+	parser := ConfigParser{}
+	cfg, err := parser.ParseConfig(ctx, raw)
+	if err != nil {
+		t.Fatalf("ParseConfig(hybrid-querydata.yaml) failed: %v", err)
+	}
+
+	if len(cfg.AuthServices) != 2 || len(cfg.Sources) != 3 || len(cfg.Tools) != 4 || len(cfg.Groups) != 2 {
+		t.Fatalf("unexpected hybrid sample counts: auth=%d sources=%d tools=%d groups=%d",
+			len(cfg.AuthServices), len(cfg.Sources), len(cfg.Tools), len(cfg.Groups))
+	}
+
+	endUserGroup, ok := cfg.Groups["end_user_billing_agent"]
+	if !ok {
+		t.Fatalf("missing end_user_billing_agent group")
+	}
+	if diff := cmp.Diff([]string{"get_order_by_id", "update_order_status", "query_user_invoices"}, endUserGroup.ToolNames); diff != "" {
+		t.Fatalf("end_user_billing_agent tools mismatch (-want +got):\n%s", diff)
+	}
+
+	opsGroup, ok := cfg.Groups["internal_ops_analytics_agent"]
+	if !ok {
+		t.Fatalf("missing internal_ops_analytics_agent group")
+	}
+	if diff := cmp.Diff([]string{"query_billing_analytics"}, opsGroup.ToolNames); diff != "" {
+		t.Fatalf("internal_ops_analytics_agent tools mismatch (-want +got):\n%s", diff)
+	}
+
+	for name, tCfg := range cfg.Tools {
+		tool, err := tCfg.Initialize(ctx)
+		if err != nil {
+			t.Fatalf("Initialize(%q) failed: %v", name, err)
+		}
+		if len(tool.GetAuthRequired()) == 0 {
+			t.Fatalf("tool %q in hybrid sample must enforce authRequired", name)
+		}
+	}
+}
+
 func TestPrebuiltConversationalAnalyticsReadOnly(t *testing.T) {
 	raw, err := prebuiltconfigs.Get("conversational-analytics-with-data-agent")
 	if err != nil {

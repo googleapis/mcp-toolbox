@@ -31,6 +31,13 @@ to a database by following these instructions][csql-pg-quickstart].
   MCP](https://mcp-toolbox.dev/documentation/connect-to/ides/cloud_sql_pg_mcp/)
 Connect your IDE to Cloud SQL for Postgres using Toolbox.
 
+- [Cloud SQL for PostgreSQL QueryData (`--prebuilt cloud-sql-postgres-querydata`)](../cloudgda/prebuilt-configs/querydata.md)
+Query Cloud SQL for PostgreSQL in natural language using Gemini Data Analytics QueryData.
+
+### Natural Language Queries (QueryData)
+
+For managed natural-language-to-SQL analytics over Cloud SQL for PostgreSQL with **Knowledge Catalog context sets** and per-user **Parameterized Secure Views (PSV)**, use [`cloud-gemini-data-analytics-query`](../cloudgda/tools/cloud-gda-query.md) on a [`cloud-gemini-data-analytics`](../cloudgda/source.md) source (or `--prebuilt cloud-sql-postgres-querydata`).
+
 ## Requirements
 
 ### IAM Permissions

@@ -31,6 +31,13 @@ to a database by following these instructions][csql-mysql-quickstart].
   MCP](https://mcp-toolbox.dev/documentation/connect-to/ides/cloud_sql_mysql_mcp/)
   Connect your IDE to Cloud SQL for MySQL using Toolbox.
 
+- [Cloud SQL for MySQL QueryData (`--prebuilt cloud-sql-mysql-querydata`)](../cloudgda/prebuilt-configs/querydata.md)
+  Query Cloud SQL for MySQL in natural language using Gemini Data Analytics QueryData.
+
+### Natural Language Queries (QueryData)
+
+For managed natural-language-to-SQL analytics over Cloud SQL for MySQL with **Knowledge Catalog context sets** and per-user **Parameterized Secure Views (PSV)**, use [`cloud-gemini-data-analytics-query`](../cloudgda/tools/cloud-gda-query.md) on a [`cloud-gemini-data-analytics`](../cloudgda/source.md) source (or `--prebuilt cloud-sql-mysql-querydata`).
+
 ## Requirements
 
 ### IAM Permissions

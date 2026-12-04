@@ -11,6 +11,11 @@ description: >
 
 ## About
 
+{{< notice note >}}
+**Choosing between `alloydb-ai-nl` and QueryData (`cloud-gemini-data-analytics-query`):**
+Both tools support per-user Parameterized Secure Views (`nlConfigParameters` in `alloydb-ai-nl` and `psvParameters` in QueryData). Choose `alloydb-ai-nl` when you run **AlloyDB Omni**, need SQL-native `execute_nl_query` with in-database `nl_config` management, or authenticate with non-IAM PostgreSQL users. Choose the managed [**Gemini Data Analytics QueryData tool (`cloud-gemini-data-analytics-query`)**](../../cloudgda/tools/cloud-gda-query.md) for a unified managed API across AlloyDB, Cloud SQL, Spanner, Bigtable, and Firestore with **Knowledge Catalog context sets** and zero in-database NL extension setup.
+{{< /notice >}}
+
 The `alloydb-ai-nl` tool leverages [AlloyDB AI next-generation natural
 Language][alloydb-ai-nl-overview] support to allow an Agent the ability to query
 the database directly using natural language. Natural language streamlines the
