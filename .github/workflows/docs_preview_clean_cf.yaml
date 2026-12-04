@@ -14,24 +14,22 @@
 
 name: "CF: Cleanup PR Preview"
 
-permissions:
-  pull-requests: write
+permissions: {}
 
-# This Workflow depends on 'github.event.number',
-# not compatible with branch or manual triggers.
-on:
-  pull_request:
+# zizmor flags pull_request_target, but this workflow performs no repository checkout or untrusted code execution.
+on: # zizmor: ignore[dangerous-triggers]
+  pull_request_target:
     types:
       - closed
 
 jobs:
   clean:
-    # Only run for PRs from the same repository to ensure secret access
-    if: "${{ github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name }}"
     runs-on: ubuntu-26.04
+    permissions:
+      pull-requests: write
     concurrency:
       # Shared concurrency group with preview staging.
-      group: "cf-preview-${{ github.event.number }}"
+      group: "cf-preview-${{ github.event.pull_request.number }}"
       cancel-in-progress: true
     steps:
       - name: Delete Cloudflare Pages Deployments via API
@@ -39,7 +37,7 @@ jobs:
           ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           PROJECT_NAME: toolbox-docs
-          BRANCH_NAME: pr-${{ github.event.number }}
+          BRANCH_NAME: pr-${{ github.event.pull_request.number }}
         run: |
           echo "Fetching deployments for preview branch: $BRANCH_NAME"
 
@@ -63,11 +61,14 @@ jobs:
 
       - name: Comment
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         with:
           script: |
+            const prNumber = Number(process.env.PR_NUMBER);
             github.rest.issues.createComment({
-              issue_number: context.payload.number,
+              issue_number: prNumber,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              body: "🧨 **Preview deployments removed.**\n\nCloudflare Pages environments for `pr-${{ github.event.number }}` have been deleted."
+              body: `🧨 **Preview deployments removed.**\n\nCloudflare Pages environments for \`pr-${prNumber}\` have been deleted.`
             })
