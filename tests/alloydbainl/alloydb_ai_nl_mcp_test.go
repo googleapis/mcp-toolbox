@@ -16,14 +16,19 @@ package alloydbainl
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
+	"sync"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/alloydbconn"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
+	"github.com/jackc/pgx/v5"
 )
 
 func TestAlloyDBAINLListTools(t *testing.T) {
@@ -102,6 +107,7 @@ func TestAlloyDBAINLListTools(t *testing.T) {
 
 func TestAlloyDBAINLCallTool(t *testing.T) {
 	sourceConfig := getAlloyDBAINLVars(t)
+	requireNLConfig(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
@@ -256,6 +262,120 @@ var (
 	AlloyDBAINLPass       = os.Getenv("ALLOYDB_AI_NL_PASS")
 )
 
+const (
+	// AlloyDBAINLConfig is the AlloyDB AI natural language configuration used by
+	// these read-only tests. It is provisioned out of band on the shared test
+	// instance alongside its parameterized secure view, Vertex AI schema context,
+	// and seeded rows; requireNLConfig verifies it exists so a missing config
+	// fails fast with an actionable error instead of opaque tool failures.
+	AlloyDBAINLConfig = "my_nl_config"
+
+	nlPreflightTimeout      = time.Minute
+	nlPreflightCloseTimeout = 10 * time.Second
+)
+
+type nlRowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+type nlConfigChecker struct {
+	once sync.Once
+	err  error
+}
+
+func (c *nlConfigChecker) check(fn func() error) error {
+	c.once.Do(func() {
+		c.err = fn()
+	})
+	return c.err
+}
+
+var defaultNLConfigChecker nlConfigChecker
+
+func buildNLPreflightConnConfig(database, user, password string, dialFn func(context.Context, string, string) (net.Conn, error)) (*pgx.ConnConfig, error) {
+	config, err := pgx.ParseConfig("sslmode=disable")
+	if err != nil {
+		return nil, fmt.Errorf("unable to parse connection config: %w", err)
+	}
+	config.Database = database
+	config.User = user
+	config.Password = password
+	config.DialFunc = dialFn
+	return config, nil
+}
+
+func verifyNLConfig(ctx context.Context, q nlRowQuerier, configID, instanceURI string) error {
+	var extExists bool
+	if err := q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'alloydb_ai_nl')").Scan(&extExists); err != nil {
+		return fmt.Errorf("unable to check alloydb_ai_nl extension on %s: %w", instanceURI, err)
+	}
+	if !extExists {
+		return fmt.Errorf("extension \"alloydb_ai_nl\" is not installed on %s; it must be provisioned on the test instance before running these tests", instanceURI)
+	}
+
+	var configExists bool
+	if err := q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM alloydb_ai_nl.g_magic_configuration WHERE configuration_id = $1)", configID).Scan(&configExists); err != nil {
+		return fmt.Errorf("unable to look up natural language configuration %q on %s: %w", configID, instanceURI, err)
+	}
+	if !configExists {
+		return fmt.Errorf("natural language configuration %q does not exist on %s; it must be provisioned out of band on the test instance before running these tests", configID, instanceURI)
+	}
+	return nil
+}
+
+func checkNLConfigOnInstance(ctx context.Context) error {
+	dialer, err := alloydbconn.NewDialer(
+		ctx,
+		alloydbconn.WithDefaultDialOptions(alloydbconn.WithPublicIP()),
+		alloydbconn.WithLazyRefresh(),
+		alloydbconn.WithOptOutOfBuiltInTelemetry(),
+	)
+	if err != nil {
+		return fmt.Errorf("unable to create AlloyDB dialer: %w", err)
+	}
+	defer func() { _ = dialer.Close() }()
+
+	instanceURI := fmt.Sprintf("projects/%s/locations/%s/clusters/%s/instances/%s", AlloyDBAINLProject, AlloyDBAINLRegion, AlloyDBAINLCluster, AlloyDBAINLInstance)
+	config, err := buildNLPreflightConnConfig(
+		AlloyDBAINLDatabase,
+		AlloyDBAINLUser,
+		AlloyDBAINLPass,
+		func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.Dial(ctx, instanceURI)
+		},
+	)
+	if err != nil {
+		return err
+	}
+
+	conn, err := pgx.ConnectConfig(ctx, config)
+	if err != nil {
+		return fmt.Errorf("unable to connect to the AlloyDB AI NL test instance %s: %w", instanceURI, err)
+	}
+	defer func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), nlPreflightCloseTimeout)
+		defer closeCancel()
+		_ = conn.Close(closeCtx)
+	}()
+
+	return verifyNLConfig(ctx, conn, AlloyDBAINLConfig, instanceURI)
+}
+
+// requireNLConfig verifies once per test package run that the alloydb_ai_nl
+// extension and AlloyDBAINLConfig exist on the test instance. It only reads
+// catalog tables and never mutates shared state.
+func requireNLConfig(t *testing.T) {
+	t.Helper()
+	err := defaultNLConfigChecker.check(func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), nlPreflightTimeout)
+		defer cancel()
+		return checkNLConfigOnInstance(ctx)
+	})
+	if err != nil {
+		t.Fatalf("%s", err)
+	}
+}
+
 func getAlloyDBAINLVars(t *testing.T) map[string]any {
 	switch "" {
 	case AlloyDBAINLProject:
@@ -302,13 +422,13 @@ func getAINLToolsConfig(sourceConfig map[string]any) map[string]any {
 				"type":        AlloyDBAINLToolType,
 				"source":      "my-instance",
 				"description": "Simple tool to test end to end functionality.",
-				"nlConfig":    "my_nl_config",
+				"nlConfig":    AlloyDBAINLConfig,
 			},
 			"my-auth-tool": map[string]any{
 				"type":        AlloyDBAINLToolType,
 				"source":      "my-instance",
 				"description": "Tool to test authenticated parameters.",
-				"nlConfig":    "my_nl_config",
+				"nlConfig":    AlloyDBAINLConfig,
 				"nlConfigParameters": []map[string]any{
 					{
 						"name":        "email",
@@ -327,7 +447,7 @@ func getAINLToolsConfig(sourceConfig map[string]any) map[string]any {
 				"type":        AlloyDBAINLToolType,
 				"source":      "my-instance",
 				"description": "Tool to test auth required invocation.",
-				"nlConfig":    "my_nl_config",
+				"nlConfig":    AlloyDBAINLConfig,
 				"authRequired": []string{
 					"my-google-auth",
 				},
