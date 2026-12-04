@@ -294,9 +294,12 @@ func configureReadOnlyCockroachDBTools(t *testing.T, config map[string]any) map[
 			continue
 		}
 		if toolCfg["source"] == "my-instance" {
-			toolCfg["annotations"] = map[string]any{
-				"readOnlyHint": true,
+			ann, ok := toolCfg["annotations"].(map[string]any)
+			if !ok {
+				ann = make(map[string]any)
+				toolCfg["annotations"] = ann
 			}
+			ann["readOnlyHint"] = true
 		}
 	}
 	return config
