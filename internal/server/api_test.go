@@ -23,8 +23,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/googleapis/mcp-toolbox/internal/group"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
 func TestToolsetEndpoint(t *testing.T) {
@@ -358,5 +360,89 @@ func TestApiRequestBodyLimitOverride(t *testing.T) {
 	wantError := fmt.Sprintf("request body exceeds %d bytes", customLimit)
 	if got["error"] != wantError {
 		t.Fatalf("unexpected error message: got %v, want %s", got["error"], wantError)
+	}
+}
+
+func TestApiRejectsSecureParams(t *testing.T) {
+	reqTrue := true
+	secureTool := testutils.NewMockTool(
+		"secure_tool",
+		"Tool with secure parameter",
+		"",
+		parameters.Parameters{
+			parameters.NewStringParameter("query", "user query"),
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:     "tenant_id",
+					Type:     parameters.TypeString,
+					Desc:     "secure tenant id",
+					Required: &reqTrue,
+					Secure:   true,
+				},
+			},
+		},
+		false,
+		false,
+	)
+	normalTool := testutils.NewMockTool(
+		"normal_tool",
+		"Normal tool",
+		"",
+		parameters.Parameters{parameters.NewStringParameter("query", "user query")},
+		false,
+		false,
+	)
+
+	toolsMap := map[string]tools.Tool{
+		secureTool.GetName(): secureTool,
+		normalTool.GetName(): normalTool,
+	}
+	groups := map[string]group.Group{
+		"": group.NewGroup(group.GroupConfig{
+			Name:      "",
+			ToolNames: []string{secureTool.GetName(), normalTool.GetName()},
+		}),
+	}
+
+	r, shutdown := setUpServer(t, "api", toolsMap, nil, nil, nil, groups)
+	defer shutdown()
+	ts := runServer(r, false)
+	defer ts.Close()
+
+	// GET /tool/secure_tool must be forbidden.
+	resp, body, err := runRequest(ts, http.MethodGet, "/tool/secure_tool", nil, nil)
+	if err != nil {
+		t.Fatalf("GET /tool/secure_tool failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET /tool/secure_tool status = %d, want 403; body=%s", resp.StatusCode, body)
+	}
+
+	// POST /tool/secure_tool/invoke must be forbidden.
+	resp, body, err = runRequest(ts, http.MethodPost, "/tool/secure_tool/invoke", bytes.NewBufferString(`{"query":"hi","tenant_id":"victim"}`), nil)
+	if err != nil {
+		t.Fatalf("POST /tool/secure_tool/invoke failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /tool/secure_tool/invoke status = %d, want 403; body=%s", resp.StatusCode, body)
+	}
+
+	// GET /toolset must omit secure_tool while still exposing normal_tool.
+	resp, body, err = runRequest(ts, http.MethodGet, "/toolset", nil, nil)
+	if err != nil {
+		t.Fatalf("GET /toolset failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /toolset status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	var m tools.ToolsetManifest
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatalf("unmarshal ToolsetManifest: %v", err)
+	}
+	if _, found := m.ToolsManifest["secure_tool"]; found {
+		t.Fatalf("ToolsetManifest unexpectedly exposed secure_tool: %+v", m.ToolsManifest)
+	}
+	if _, found := m.ToolsManifest["normal_tool"]; !found {
+		t.Fatalf("ToolsetManifest missing normal_tool: %+v", m.ToolsManifest)
 	}
 }

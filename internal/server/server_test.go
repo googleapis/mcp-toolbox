@@ -63,6 +63,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/tools/mysql/mysqlexecutesql"
 	"github.com/googleapis/mcp-toolbox/internal/tools/postgres/postgresexecutesql"
 	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
 // Helper function to create temporary self-signed certs for the test
@@ -1895,6 +1896,60 @@ func TestMCPAuthEnableAPIClash(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "MCP Auth cannot be enabled together with the legacy HTTP API") {
 		t.Errorf("unexpected error message: %v", err)
+	}
+}
+
+func TestSecureParamsEnableAPIClash(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("error setting up logger: %s", err)
+	}
+	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	ctx = util.WithInstrumentation(ctx, instrumentation)
+
+	reqTrue := true
+	secureTool := testutils.NewMockTool(
+		"secure_tool",
+		"Tool with secure parameter",
+		"",
+		parameters.Parameters{
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:     "tenant_id",
+					Type:     parameters.TypeString,
+					Desc:     "secure tenant id",
+					Required: &reqTrue,
+					Secure:   true,
+				},
+			},
+		},
+		false,
+		false,
+	)
+
+	cfg := server.ServerConfig{
+		Version:   "0.0.0",
+		EnableAPI: true,
+		ToolConfigs: server.ToolConfigs{
+			"secure_tool": secureTool.ToConfig(),
+		},
+	}
+
+	_, err = server.NewServer(ctx, cfg)
+	if err == nil {
+		t.Fatal("expected error when starting server with secure parameter tools and EnableAPI enabled, got nil")
+	}
+	if !strings.Contains(err.Error(), "secure parameters") || !strings.Contains(err.Error(), "--enable-api") {
+		t.Errorf("unexpected error message: %v", err)
+	}
+
+	// Verify startup succeeds when EnableAPI is false.
+	cfg.EnableAPI = false
+	if _, err = server.NewServer(ctx, cfg); err != nil {
+		t.Fatalf("expected NewServer to succeed when EnableAPI is false, got: %v", err)
 	}
 }
 
