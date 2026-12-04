@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.20.0](https://github.com/googleapis/mcp-toolbox/compare/v1.19.0...v1.20.0) (2026-12-04)
+
+
+### Features
+
+* **server:** Add support for restricting sources and tools via env vars ([#4409](https://github.com/googleapis/mcp-toolbox/issues/4409)) ([505be10](https://github.com/googleapis/mcp-toolbox/commit/505be10063e0fa4e455d4c84935000a629cc1bba))
+
 ## [1.19.0](https://github.com/googleapis/mcp-toolbox/compare/v1.18.0...v1.19.0) (2026-12-04)
 
 
