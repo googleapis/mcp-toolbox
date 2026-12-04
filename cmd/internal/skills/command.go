@@ -430,10 +430,16 @@ func validateSkillOutputs(skillNames []string, skillsToContents map[string]skill
 	if opts.ConfigFolder != "" {
 		return validatePathSegment("config folder", filepath.Base(opts.ConfigFolder))
 	}
+	seenConfigBases := make(map[string]string, len(opts.Configs))
 	for _, f := range opts.Configs {
-		if err := validatePathSegment("config file", filepath.Base(f)); err != nil {
+		baseName := filepath.Base(f)
+		if err := validatePathSegment("config file", baseName); err != nil {
 			return err
 		}
+		if prev, exists := seenConfigBases[baseName]; exists {
+			return fmt.Errorf("duplicate config file base name %q from %q and %q", baseName, prev, f)
+		}
+		seenConfigBases[baseName] = f
 	}
 	if opts.Config != "" {
 		return validatePathSegment("config file", filepath.Base(opts.Config))

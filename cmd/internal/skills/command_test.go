@@ -956,3 +956,61 @@ func TestGenerateSkill_Prebuilt(t *testing.T) {
 		t.Errorf("unexpected configArgs in generated script:\n%s", string(scriptContent))
 	}
 }
+
+func TestGenerateSkill_DuplicateConfigsBasenameRejected(t *testing.T) {
+	tmpDir := t.TempDir()
+	dir1 := filepath.Join(tmpDir, "dir1")
+	dir2 := filepath.Join(tmpDir, "dir2")
+	if err := os.MkdirAll(dir1, 0755); err != nil {
+		t.Fatalf("mkdir dir1: %v", err)
+	}
+	if err := os.MkdirAll(dir2, 0755); err != nil {
+		t.Fatalf("mkdir dir2: %v", err)
+	}
+
+	cfg1 := filepath.Join(dir1, "tools.yaml")
+	cfg2 := filepath.Join(dir2, "tools.yaml")
+	if err := os.WriteFile(cfg1, []byte(`
+sources:
+  sq1:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  tool1:
+    kind: sqlite-sql
+    source: sq1
+    description: "t1"
+    statement: "SELECT 1"
+`), 0644); err != nil {
+		t.Fatalf("write cfg1: %v", err)
+	}
+	if err := os.WriteFile(cfg2, []byte(`
+sources:
+  sq2:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  tool2:
+    kind: sqlite-sql
+    source: sq2
+    description: "t2"
+    statement: "SELECT 2"
+`), 0644); err != nil {
+		t.Fatalf("write cfg2: %v", err)
+	}
+
+	outputDir := filepath.Join(tmpDir, "skills")
+	args := []string{
+		"skills-generate",
+		"--configs", cfg1,
+		"--configs", cfg2,
+		"--output-dir", outputDir,
+		"--name", "dup-skill",
+	}
+	if _, err := invokeCommand(args); err == nil {
+		t.Fatal("expected error for duplicate --configs basename, got nil")
+	}
+	if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+		t.Errorf("outputDir %q should not be created on duplicate basename error", outputDir)
+	}
+}
