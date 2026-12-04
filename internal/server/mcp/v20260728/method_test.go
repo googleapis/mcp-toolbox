@@ -15,6 +15,7 @@
 package v20260728
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -1776,6 +1777,250 @@ func TestToolsCallHandlerWithSecureParams(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestToolsCallHandlerSecureParamsValidationAndRedaction(t *testing.T) {
+	origExts := ServerExtensions
+	t.Cleanup(func() {
+		ServerExtensions = origExts
+	})
+	Initialize(nil)
+
+	const secretVal = "super-secret-token-xyz-999"
+	const badIntSecret = "secret-not-an-integer-888"
+
+	allowedTool := testutils.NewMockTool(
+		"secure_allowed_tool",
+		"Tool with secure allowed/excluded string param and valueFromParam",
+		"",
+		parameters.Parameters{
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:           "api_key",
+					Type:           parameters.TypeString,
+					Desc:           "Secure API key",
+					Secure:         true,
+					AllowedValues:  []any{"^allowed-.*"},
+					ExcludedValues: []any{"allowed-forbidden"},
+				},
+			},
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:           "api_key_copy",
+					Type:           parameters.TypeString,
+					Desc:           "Copied secure key",
+					ValueFromParam: "api_key",
+				},
+			},
+			parameters.NewStringParameter("query", "Standard query"),
+		},
+		false,
+		false,
+	)
+
+	intTool := testutils.NewMockTool(
+		"secure_int_tool",
+		"Tool with secure int param",
+		"",
+		parameters.Parameters{
+			&parameters.IntParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:   "pin",
+					Type:   parameters.TypeInt,
+					Desc:   "Secure numeric pin",
+					Secure: true,
+				},
+			},
+		},
+		false,
+		false,
+	)
+
+	toolsMap := map[string]tools.Tool{
+		"secure_allowed_tool": allowedTool,
+		"secure_int_tool":     intTool,
+	}
+	g := group.NewGroup(group.GroupConfig{
+		Name:      "sec-group",
+		ToolNames: []string{"secure_allowed_tool", "secure_int_tool"},
+	})
+	groups := map[string]group.Group{
+		"":          g,
+		"sec-group": g,
+	}
+	primitiveMgr := primitives.NewPrimitiveManager(nil, nil, nil, toolsMap, nil, nil, nil, groups)
+
+	t.Run("validation failures and null secureArguments return INVALID_PARAMS without leaking secrets", func(t *testing.T) {
+		tcs := []struct {
+			name        string
+			body        string
+			secret      string
+			errContains string
+		}{
+			{
+				name: "allowedValues failure",
+				body: `{
+					"jsonrpc": "2.0",
+					"id": 1,
+					"method": "tools/call",
+					"params": {
+						"name": "secure_allowed_tool",
+						"arguments": {"query": "hello"},
+						"secureArguments": {"api_key": "` + secretVal + `"},
+						"_meta": {
+							"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+							"io.modelcontextprotocol/clientInfo": {"name": "TestClient", "version": "1.0"},
+							"io.modelcontextprotocol/clientCapabilities": {"extensions": {"com.google.cloud/toolbox.v1": {}}}
+						}
+					}
+				}`,
+				secret:      secretVal,
+				errContains: `invalid secure parameter "api_key": is not an allowed value`,
+			},
+			{
+				name: "excludedValues failure",
+				body: `{
+					"jsonrpc": "2.0",
+					"id": 1,
+					"method": "tools/call",
+					"params": {
+						"name": "secure_allowed_tool",
+						"arguments": {"query": "hello"},
+						"secureArguments": {"api_key": "allowed-forbidden"},
+						"_meta": {
+							"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+							"io.modelcontextprotocol/clientInfo": {"name": "TestClient", "version": "1.0"},
+							"io.modelcontextprotocol/clientCapabilities": {"extensions": {"com.google.cloud/toolbox.v1": {}}}
+						}
+					}
+				}`,
+				secret:      "allowed-forbidden",
+				errContains: `invalid secure parameter "api_key": is an excluded value`,
+			},
+			{
+				name: "type mismatch failure",
+				body: `{
+					"jsonrpc": "2.0",
+					"id": 1,
+					"method": "tools/call",
+					"params": {
+						"name": "secure_int_tool",
+						"arguments": {},
+						"secureArguments": {"pin": "` + badIntSecret + `"},
+						"_meta": {
+							"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+							"io.modelcontextprotocol/clientInfo": {"name": "TestClient", "version": "1.0"},
+							"io.modelcontextprotocol/clientCapabilities": {"extensions": {"com.google.cloud/toolbox.v1": {}}}
+						}
+					}
+				}`,
+				secret:      badIntSecret,
+				errContains: `invalid secure parameter "pin": invalid type, expected "integer"`,
+			},
+			{
+				name: "null value in secureArguments returns protocol INVALID_PARAMS",
+				body: `{
+					"jsonrpc": "2.0",
+					"id": 1,
+					"method": "tools/call",
+					"params": {
+						"name": "secure_allowed_tool",
+						"arguments": {"query": "hello"},
+						"secureArguments": {"api_key": null},
+						"_meta": {
+							"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+							"io.modelcontextprotocol/clientInfo": {"name": "TestClient", "version": "1.0"},
+							"io.modelcontextprotocol/clientCapabilities": {"extensions": {"com.google.cloud/toolbox.v1": {}}}
+						}
+					}
+				}`,
+				errContains: `missing required secure parameter "api_key" in secureArguments`,
+			},
+		}
+
+		for _, tc := range tcs {
+			t.Run(tc.name, func(t *testing.T) {
+				var outBuf, errBuf bytes.Buffer
+				debugLogger, err := log.NewStdLogger(&outBuf, &errBuf, "debug")
+				if err != nil {
+					t.Fatalf("unable to initialize logger: %s", err)
+				}
+				ctx := util.WithLogger(util.WithToolboxVersionKey(context.Background(), "v0.0.0"), debugLogger)
+
+				got, err := toolsCallHandler(ctx, dummyID, g, primitiveMgr, []byte(tc.body), nil)
+				if err == nil {
+					t.Fatalf("expected error, got nil (response: %#v)", got)
+				}
+				rpcErr, ok := got.(jsonrpc.JSONRPCError)
+				if !ok {
+					t.Fatalf("expected jsonrpc.JSONRPCError (never CallToolResult IsError), got %T (%#v)", got, got)
+				}
+				if rpcErr.Error.Code != jsonrpc.INVALID_PARAMS {
+					t.Errorf("rpcErr.Error.Code = %d, want %d (INVALID_PARAMS)", rpcErr.Error.Code, jsonrpc.INVALID_PARAMS)
+				}
+				if !strings.Contains(rpcErr.Error.Message, tc.errContains) {
+					t.Errorf("rpcErr.Error.Message = %q, want substring %q", rpcErr.Error.Message, tc.errContains)
+				}
+				if tc.secret != "" {
+					if strings.Contains(err.Error(), tc.secret) {
+						t.Errorf("error leaked secret %q: %q", tc.secret, err.Error())
+					}
+					if strings.Contains(rpcErr.Error.Message, tc.secret) {
+						t.Errorf("rpcErr message leaked secret %q: %q", tc.secret, rpcErr.Error.Message)
+					}
+					if strings.Contains(outBuf.String()+errBuf.String(), tc.secret) {
+						t.Errorf("logs leaked secret %q: stdout=%q stderr=%q", tc.secret, outBuf.String(), errBuf.String())
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("debug logs redact invocation params for secure and valueFromParam parameters", func(t *testing.T) {
+		const validSecret = "allowed-secret-value-42"
+		var outBuf, errBuf bytes.Buffer
+		debugLogger, err := log.NewStdLogger(&outBuf, &errBuf, "debug")
+		if err != nil {
+			t.Fatalf("unable to initialize logger: %s", err)
+		}
+		ctx := util.WithLogger(util.WithToolboxVersionKey(context.Background(), "v0.0.0"), debugLogger)
+
+		body := `{
+			"jsonrpc": "2.0",
+			"id": 1,
+			"method": "tools/call",
+			"params": {
+				"name": "secure_allowed_tool",
+				"arguments": {"query": "visible-query"},
+				"secureArguments": {"api_key": "` + validSecret + `"},
+				"_meta": {
+					"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+					"io.modelcontextprotocol/clientInfo": {"name": "TestClient", "version": "1.0"},
+					"io.modelcontextprotocol/clientCapabilities": {"extensions": {"com.google.cloud/toolbox.v1": {}}}
+				}
+			}
+		}`
+		got, err := toolsCallHandler(ctx, dummyID, g, primitiveMgr, []byte(body), nil)
+		if err != nil {
+			t.Fatalf("toolsCallHandler() unexpected error: %v", err)
+		}
+		if _, ok := got.(jsonrpc.JSONRPCResponse); !ok {
+			t.Fatalf("expected jsonrpc.JSONRPCResponse, got %T", got)
+		}
+		logs := outBuf.String() + errBuf.String()
+		if !strings.Contains(logs, "invocation params:") {
+			t.Fatalf("expected 'invocation params:' debug log, got: %q", logs)
+		}
+		if !strings.Contains(logs, "{api_key [REDACTED]}") || !strings.Contains(logs, "{api_key_copy [REDACTED]}") {
+			t.Errorf("expected redacted secure params in debug log, got: %q", logs)
+		}
+		if !strings.Contains(logs, "{query visible-query}") {
+			t.Errorf("expected non-secure param in debug log, got: %q", logs)
+		}
+		if strings.Contains(logs, validSecret) {
+			t.Errorf("debug log leaked secret %q: %q", validSecret, logs)
+		}
+	})
 }
 
 func TestResourcesListHandler(t *testing.T) {
