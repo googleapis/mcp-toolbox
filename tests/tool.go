@@ -3348,12 +3348,13 @@ func RunMySQLListTablesTest(t *testing.T, databaseName, tableNameParam, tableNam
 				cmpopts.SortSlices(func(a, b map[string]any) bool { return a["name"].(string) < b["name"].(string) }),
 			}
 
-			// Checking only the current database where the test tables are created to avoid brittle tests.
+			// Checking only the tables created by this test run to avoid brittle tests.
+			// The database is shared, so other test runs may have their own tables in it.
 			if tc.isAllTables {
 				filteredGot := []objectDetails{}
 				if got != nil {
 					for _, item := range got.([]objectDetails) {
-						if item.SchemaName == databaseName {
+						if item.SchemaName == databaseName && (item.ObjectName == tableNameParam || item.ObjectName == tableNameAuth) {
 							filteredGot = append(filteredGot, item)
 						}
 					}
@@ -4068,18 +4069,27 @@ func RunMySQLListTableFragmentationTest(t *testing.T, databaseName, tableNamePar
 		requestBody    io.Reader
 		wantStatusCode int
 		want           any
+		// isAllTables marks requests that are not scoped to this run's tables.
+		// The database is shared with other test runs, so only this run's
+		// tables are compared.
+		isAllTables bool
+		// wantCountOnly compares only the number of rows returned, for requests
+		// where the returned table may belong to another test run.
+		wantCountOnly bool
 	}{
 		{
 			name:           "invoke list_table_fragmentation on all, no data_free threshold, expected to have 2 results",
 			requestBody:    bytes.NewBufferString(`{"data_free_threshold_bytes": 0}`),
 			wantStatusCode: http.StatusOK,
 			want:           []tableFragmentationDetails{authTableEntryWanted, paramTableEntryWanted},
+			isAllTables:    true,
 		},
 		{
 			name:           "invoke list_table_fragmentation on all, no data_free threshold, limit to 1, expected to have 1 results",
 			requestBody:    bytes.NewBufferString(`{"data_free_threshold_bytes": 0, "limit": 1}`),
 			wantStatusCode: http.StatusOK,
 			want:           []tableFragmentationDetails{authTableEntryWanted},
+			wantCountOnly:  true,
 		},
 		{
 			name:           "invoke list_table_fragmentation on all databases and 1 specific table name, no data_free threshold, expected to have 1 result",
@@ -4169,6 +4179,22 @@ func RunMySQLListTableFragmentationTest(t *testing.T, databaseName, tableNamePar
 				if err := json.Unmarshal([]byte(resultString), &details); err != nil {
 					t.Fatalf("failed to unmarshal outer JSON array into []tableInfo: %v", err)
 				}
+			}
+			if tc.wantCountOnly {
+				if wantLen := len(tc.want.([]tableFragmentationDetails)); len(details) != wantLen {
+					t.Errorf("Unexpected number of results: got %d (%#v), want %d", len(details), details, wantLen)
+				}
+				return
+			}
+
+			if tc.isAllTables {
+				filtered := []tableFragmentationDetails{}
+				for _, d := range details {
+					if d.TableSchema == databaseName && (d.TableName == tableNameParam || d.TableName == tableNameAuth) {
+						filtered = append(filtered, d)
+					}
+				}
+				details = filtered
 			}
 			got = details
 
