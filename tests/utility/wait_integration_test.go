@@ -15,12 +15,10 @@
 package utility
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"io"
 	"net/http"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,11 +26,9 @@ import (
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-func RunWaitTool(t *testing.T) {
+func TestWaitTool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-
-	args := []string{"--port", "5001"}
 
 	toolsFile := map[string]any{
 		"tools": map[string]any{
@@ -43,7 +39,7 @@ func RunWaitTool(t *testing.T) {
 			},
 		},
 	}
-	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
@@ -58,60 +54,43 @@ func RunWaitTool(t *testing.T) {
 	}
 
 	invokeTcs := []struct {
-		name        string
-		api         string
-		requestBody io.Reader
-		want        string
-		isErr       bool
+		name      string
+		arguments map[string]any
+		want      string
+		isErr     bool
 	}{
 		{
-			name:        "invoke my-wait-for-tool",
-			api:         "http://127.0.0.1:5001/api/tool/my-wait-for-tool/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{"duration": "1s"}`)),
-			want:        `["Wait for 1s completed successfully."]`,
-			isErr:       false,
+			name:      "invoke my-wait-for-tool",
+			arguments: map[string]any{"duration": "1s"},
+			want:      "Wait for 1s completed successfully.",
 		},
 		{
-			name:        "invoke my-wait-for-tool with invalid duration",
-			api:         "http://127.0.0.1:5001/api/tool/my-wait-for-tool/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{"duration": "invalid"}`)),
-			isErr:       true,
+			name:      "invoke my-wait-for-tool with invalid duration",
+			arguments: map[string]any{"duration": "invalid"},
+			want:      "invalid duration format",
+			isErr:     true,
 		},
 	}
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
+			statusCode, resp, err := tests.InvokeMCPTool(t, "my-wait-for-tool", tc.arguments, nil)
 			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
+				t.Fatalf("unable to invoke tool: %s", err)
 			}
-			req.Header.Add("Content-type", "application/json")
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
+			if statusCode != http.StatusOK {
+				t.Fatalf("response status code is not 200, got %d", statusCode)
 			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
-				if tc.isErr {
-					return
-				}
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+			if resp.Error != nil {
+				t.Fatalf("unexpected MCP protocol error: %v", resp.Error)
 			}
-
-			var body map[string]interface{}
-			err = json.NewDecoder(resp.Body).Decode(&body)
-			if err != nil {
-				t.Fatalf("error parsing response body")
+			if resp.Result.IsError != tc.isErr {
+				t.Fatalf("unexpected isError: got %t, want %t (result: %+v)", resp.Result.IsError, tc.isErr, resp.Result.Content)
 			}
-
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
+			if len(resp.Result.Content) == 0 {
+				t.Fatalf("result has no content")
 			}
-
-			if got != tc.want {
-				t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
+			if got := resp.Result.Content[0].Text; !strings.Contains(got, tc.want) {
+				t.Fatalf("unexpected result: got %q, want it to contain %q", got, tc.want)
 			}
 		})
 	}
