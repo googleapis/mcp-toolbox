@@ -29,7 +29,7 @@ description: "Details of the Conversational Analytics with Data Agent prebuilt c
         sources via a specific Data Agent. For more information on
         required roles, API setup, and IAM configuration, see the setup and
         authentication section of the [Conversational Analytics API
-        documentation](https://cloud.google.com/gemini/docs/conversational-analytics-api/overview).
+        documentation](https://cloud.google.com/gemini/data-agents/conversational-analytics-api/overview).
     *   `create_data_agent`: Create a new Data Agent for conversational analytics.
     *   `update_data_agent`: Update an existing Data Agent for conversational analytics.
     *   `delete_data_agent`: Delete an existing Data Agent in conversational analytics.

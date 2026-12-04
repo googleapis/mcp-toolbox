@@ -1,0 +1,54 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+kind: source
+name: cloud-gda-querydata-source
+type: cloud-gemini-data-analytics
+projectId: ${CLOUD_GDA_PROJECT}
+endpoint: "${CLOUD_GDA_ENDPOINT:}"
+useClientOAuth: ${CLOUD_GDA_USE_CLIENT_OAUTH:false}
+readOnly: true
+---
+kind: tool
+name: alloydb_query_data
+type: cloud-gemini-data-analytics-query
+source: cloud-gda-querydata-source
+location: ${CLOUD_GDA_LOCATION:us-central1}
+description: |
+  Answer open-ended analytical and operational questions in natural language
+  over the configured AlloyDB for PostgreSQL database using the Gemini Data
+  Analytics QueryData API (read-only).
+context:
+  datasourceReferences:
+    alloydb:
+      databaseReference:
+        projectId: "${ALLOYDB_POSTGRES_PROJECT}"
+        region: "${ALLOYDB_POSTGRES_REGION}"
+        clusterId: "${ALLOYDB_POSTGRES_CLUSTER}"
+        instanceId: "${ALLOYDB_POSTGRES_INSTANCE}"
+        databaseId: "${ALLOYDB_POSTGRES_DATABASE}"
+      agentContextReference:
+        contextSetId: "${ALLOYDB_POSTGRES_CONTEXT_SET_ID:}"
+generationOptions:
+  generateQueryResult: true
+  generateNaturalLanguageAnswer: true
+  generateExplanation: true
+  generateDisambiguationQuestion: true
+maxResults: ${CLOUD_GDA_MAX_RESULTS:100}
+---
+kind: group
+name: alloydb_postgres_querydata_tools
+description: Natural-language QueryData tool for AlloyDB for PostgreSQL.
+tools:
+- alloydb_query_data
