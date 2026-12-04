@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,6 +39,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 	"golang.org/x/oauth2/google"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/healthcare/v1"
 	"google.golang.org/api/option"
 )
@@ -188,7 +190,7 @@ func TestHealthcareToolEndpoints(t *testing.T) {
 	runGetFHIRStoreToolInvokeTest(t, fhirStoreID, fhirStoreWant)
 	runGetFHIRStoreMetricsToolInvokeTest(t, fhirStoreID, `"metrics"`)
 	runGetFHIRResourceToolInvokeTest(t, fhirStoreID, "Patient", patient1ID, `"id":"`+patient1ID+`"`)
-	runFHIRPatientSearchToolInvokeTest(t, fhirStoreID, patient1ID, patient2ID)
+	runFHIRPatientSearchToolInvokeTest(t, fhirStoreID, []string{patient1ID, patient2ID})
 	runFHIRPatientEverythingToolInvokeTest(t, fhirStoreID, patient1ID, `"resourceType":"Bundle"`)
 
 	nextURL := getNextPageURLForPatientEverything(t, fhirStoreID, patient2ID)
@@ -301,11 +303,27 @@ func newHealthcareService(ctx context.Context) (*healthcare.Service, error) {
 	return healthcareService, nil
 }
 
-func setupHealthcareResources(t *testing.T, service *healthcare.Service, datasetID, fhirStoreID, dicomStoreID string) (string, string) {
+func isHealthcareNotFound(err error) bool {
+	var gerr *googleapi.Error
+	return errors.As(err, &gerr) && gerr.Code == http.StatusNotFound
+}
+
+func setupHealthcareStoresOnly(t *testing.T, service *healthcare.Service, datasetID, fhirStoreID, dicomStoreID string) (*healthcare.FhirStore, *healthcare.DicomStore) {
+	t.Helper()
 	datasetName := fmt.Sprintf("projects/%s/locations/%s/datasets/%s", healthcareProject, healthcareRegion, datasetID)
+	fhirStoreName := fmt.Sprintf("%s/fhirStores/%s", datasetName, fhirStoreID)
+	dicomStoreName := fmt.Sprintf("%s/dicomStores/%s", datasetName, dicomStoreID)
 	var err error
 
-	// Create FHIR store
+	// Pre-register FHIR store cleanup before Create so partial or timed-out
+	// creations never leak cloud resources.
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if _, err := service.Projects.Locations.Datasets.FhirStores.Delete(fhirStoreName).Context(cleanupCtx).Do(); err != nil && !isHealthcareNotFound(err) {
+			t.Errorf("failed to delete fhir store %s: %v", fhirStoreName, err)
+		}
+	})
 	fhirStore := &healthcare.FhirStore{
 		Version: "R4",
 		Labels:  map[string]string{"created_at": strconv.FormatInt(time.Now().Unix(), 10)},
@@ -313,26 +331,27 @@ func setupHealthcareResources(t *testing.T, service *healthcare.Service, dataset
 	if fhirStore, err = service.Projects.Locations.Datasets.FhirStores.Create(datasetName, fhirStore).FhirStoreId(fhirStoreID).Do(); err != nil {
 		t.Fatalf("failed to create fhir store: %v", err)
 	}
-	// Register cleanup
+
+	// Pre-register DICOM store cleanup before Create.
 	t.Cleanup(func() {
-		if _, err := service.Projects.Locations.Datasets.FhirStores.Delete(fhirStore.Name).Do(); err != nil {
-			t.Logf("failed to delete fhir store: %v", err)
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if _, err := service.Projects.Locations.Datasets.DicomStores.Delete(dicomStoreName).Context(cleanupCtx).Do(); err != nil && !isHealthcareNotFound(err) {
+			t.Errorf("failed to delete dicom store %s: %v", dicomStoreName, err)
 		}
 	})
-
-	// Create DICOM store
 	dicomStore := &healthcare.DicomStore{
 		Labels: map[string]string{"created_at": strconv.FormatInt(time.Now().Unix(), 10)},
 	}
 	if dicomStore, err = service.Projects.Locations.Datasets.DicomStores.Create(datasetName, dicomStore).DicomStoreId(dicomStoreID).Do(); err != nil {
 		t.Fatalf("failed to create dicom store: %v", err)
 	}
-	// Register cleanup
-	t.Cleanup(func() {
-		if _, err := service.Projects.Locations.Datasets.DicomStores.Delete(dicomStore.Name).Do(); err != nil {
-			t.Logf("failed to delete dicom store: %v", err)
-		}
-	})
+
+	return fhirStore, dicomStore
+}
+
+func setupHealthcareResources(t *testing.T, service *healthcare.Service, datasetID, fhirStoreID, dicomStoreID string) (string, string) {
+	fhirStore, dicomStore := setupHealthcareStoresOnly(t, service, datasetID, fhirStoreID, dicomStoreID)
 
 	// Create Patient 1
 	patient1Body := bytes.NewBuffer([]byte(`{
@@ -412,10 +431,38 @@ func uploadDummyDICOM(t *testing.T, service *healthcare.Service, storeName strin
 	writeTag(0x0020, 0x000D, "UI", inst.study)
 	writeTag(0x0020, 0x000E, "UI", inst.series)
 
+	writeUS := func(group, element, value uint16) {
+		_ = binary.Write(buf, binary.LittleEndian, group)
+		_ = binary.Write(buf, binary.LittleEndian, element)
+		buf.WriteString("US")
+		_ = binary.Write(buf, binary.LittleEndian, uint16(2))
+		_ = binary.Write(buf, binary.LittleEndian, value)
+	}
+	writeOB := func(group, element uint16, data []byte) {
+		_ = binary.Write(buf, binary.LittleEndian, group)
+		_ = binary.Write(buf, binary.LittleEndian, element)
+		buf.WriteString("OB")
+		_ = binary.Write(buf, binary.LittleEndian, uint16(0))
+		_ = binary.Write(buf, binary.LittleEndian, uint32(len(data)))
+		buf.Write(data)
+	}
+
 	writeTag(0x0008, 0x0020, "DA", "20170101")
 	writeTag(0x0008, 0x0090, "PN", "Frederick^Bryant^^Ph.D.")
 	writeTag(0x0008, 0x0060, "CS", "SM")
+
+	// Minimal 2x2 8-bit grayscale Image Pixel Module so RetrieveRendered succeeds.
+	writeUS(0x0028, 0x0002, 1)                     // SamplesPerPixel
+	writeTag(0x0028, 0x0004, "CS", "MONOCHROME2 ") // PhotometricInterpretation (even-length CS)
+	writeUS(0x0028, 0x0010, 2)                     // Rows
+	writeUS(0x0028, 0x0011, 2)                     // Columns
+	writeUS(0x0028, 0x0100, 8)                     // BitsAllocated
+	writeUS(0x0028, 0x0101, 8)                     // BitsStored
+	writeUS(0x0028, 0x0102, 7)                     // HighBit
+	writeUS(0x0028, 0x0103, 0)                     // PixelRepresentation (unsigned)
+
 	writeTag(0x5200, 0x9230, "UI", "1.2.3")
+	writeOB(0x7FE0, 0x0010, []byte{0x00, 0x7F, 0x7F, 0xFF}) // PixelData (2x2 single frame)
 
 	call := service.Projects.Locations.Datasets.DicomStores.StoreInstances(storeName, "studies", buf)
 	call.Header().Set("Content-Type", "application/dicom")
@@ -735,7 +782,17 @@ func addClientAuthSourceConfig(t *testing.T, config map[string]any) map[string]a
 	return config
 }
 
-func runGetDatasetToolInvokeTest(t *testing.T, want string) {
+type healthcareInvokeTestCase struct {
+	name          string
+	toolName      string
+	requestHeader map[string]string
+	args          map[string]any
+	want          string
+	isErr         bool
+}
+
+func getHealthcareAuthTokens(t *testing.T) (string, string) {
+	t.Helper()
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -745,1030 +802,840 @@ func runGetDatasetToolInvokeTest(t *testing.T, want string) {
 	if err != nil {
 		t.Fatalf("error getting access token from ADC: %s", err)
 	}
-	accessToken = "Bearer " + accessToken
+	return idToken, "Bearer " + accessToken
+}
 
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+func runInvokeTestCases(t *testing.T, config *chcExecConfig, invokeTcs []healthcareInvokeTestCase) {
+	t.Helper()
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status, isToolErr := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if !isToolErr {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK || isToolErr {
+				t.Errorf("expected status OK without error, got status=%d isErr=%v body=%q", status, isToolErr, got)
+			} else if tc.want != "" && !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
+}
+
+func runGetDatasetToolInvokeTest(t *testing.T, want string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
+
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-get-dataset-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-dataset-tool/invoke",
+			toolName:      "my-get-dataset-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-dataset-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-dataset-tool/invoke",
+			toolName:      "my-auth-get-dataset-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-dataset-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-dataset-tool/invoke",
+			toolName:      "my-get-dataset-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-dataset-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-dataset-tool/invoke",
+			toolName:      "my-auth-get-dataset-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-get-dataset-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-dataset-tool/invoke",
+			toolName:      "my-auth-get-dataset-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-dataset-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-dataset-tool/invoke",
+			toolName:      "my-client-auth-get-dataset-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-get-dataset-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-dataset-tool/invoke",
+			toolName:      "my-client-auth-get-dataset-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-dataset-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-dataset-tool/invoke",
+			toolName:      "my-client-auth-get-dataset-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         true,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runListFHIRStoresToolInvokeTest(t *testing.T, want string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runListFHIRStoresToolInvokeTest(t *testing.T, want string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-list-fhir-stores-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-list-fhir-stores-tool/invoke",
+			toolName:      "my-list-fhir-stores-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-list-fhir-stores-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-list-fhir-stores-tool/invoke",
+			toolName:      "my-auth-list-fhir-stores-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-list-fhir-stores-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-list-fhir-stores-tool/invoke",
+			toolName:      "my-list-fhir-stores-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-list-fhir-stores-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-list-fhir-stores-tool/invoke",
+			toolName:      "my-auth-list-fhir-stores-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-list-fhir-stores-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-list-fhir-stores-tool/invoke",
+			toolName:      "my-auth-list-fhir-stores-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-list-fhir-stores-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-list-fhir-stores-tool/invoke",
+			toolName:      "my-client-auth-list-fhir-stores-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-list-fhir-stores-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-list-fhir-stores-tool/invoke",
+			toolName:      "my-client-auth-list-fhir-stores-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-list-fhir-stores-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-list-fhir-stores-tool/invoke",
+			toolName:      "my-client-auth-list-fhir-stores-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         true,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK {
-					t.Errorf("expected error but got success")
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runListDICOMStoresToolInvokeTest(t *testing.T) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runListDICOMStoresToolInvokeTest(t *testing.T, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	// Does not check result due to 100 item limit per page.
+	// TODO: Add check result once pagination is supported.
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-list-dicom-stores-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-list-dicom-stores-tool/invoke",
+			toolName:      "my-list-dicom-stores-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-list-dicom-stores-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-list-dicom-stores-tool/invoke",
+			toolName:      "my-auth-list-dicom-stores-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-list-dicom-stores-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-list-dicom-stores-tool/invoke",
+			toolName:      "my-list-dicom-stores-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-list-dicom-stores-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-list-dicom-stores-tool/invoke",
+			toolName:      "my-auth-list-dicom-stores-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-list-dicom-stores-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-list-dicom-stores-tool/invoke",
+			toolName:      "my-auth-list-dicom-stores-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-list-dicom-stores-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-list-dicom-stores-tool/invoke",
+			toolName:      "my-client-auth-list-dicom-stores-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-list-dicom-stores-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-list-dicom-stores-tool/invoke",
+			toolName:      "my-client-auth-list-dicom-stores-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-list-dicom-stores-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-list-dicom-stores-tool/invoke",
+			toolName:      "my-client-auth-list-dicom-stores-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{}`)),
+			args:          map[string]any{},
 			isErr:         true,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			// Does not check result due to 100 item limit per page.
-			// TODO: Add check result once pagination is supported.
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runGetFHIRStoreToolInvokeTest(t *testing.T, fhirStoreID, want string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runGetFHIRStoreToolInvokeTest(t *testing.T, fhirStoreID, want string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-get-fhir-store-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-fhir-store-tool/invoke",
+			toolName:      "my-get-fhir-store-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-store-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-fhir-store-tool/invoke",
+			toolName:      "my-auth-get-fhir-store-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-store-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-fhir-store-tool/invoke",
+			toolName:      "my-get-fhir-store-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-store-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-fhir-store-tool/invoke",
+			toolName:      "my-auth-get-fhir-store-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-store-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-fhir-store-tool/invoke",
+			toolName:      "my-auth-get-fhir-store-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-get-fhir-store-tool with invalid storeID",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-fhir-store-tool/invoke",
+			toolName:      "my-get-fhir-store-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"invalid-store"}`)),
+			args:          map[string]any{"storeID": "invalid-store"},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-fhir-store-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-fhir-store-tool/invoke",
+			toolName:      "my-client-auth-get-fhir-store-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-get-fhir-store-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-fhir-store-tool/invoke",
+			toolName:      "my-client-auth-get-fhir-store-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-fhir-store-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-fhir-store-tool/invoke",
+			toolName:      "my-client-auth-get-fhir-store-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			isErr:         true,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runGetFHIRStoreMetricsToolInvokeTest(t *testing.T, fhirStoreID, want string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runGetFHIRStoreMetricsToolInvokeTest(t *testing.T, fhirStoreID, want string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-get-fhir-store-metrics-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-fhir-store-metrics-tool/invoke",
+			toolName:      "my-get-fhir-store-metrics-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-store-metrics-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-fhir-store-metrics-tool/invoke",
+			toolName:      "my-auth-get-fhir-store-metrics-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-store-metrics-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-fhir-store-metrics-tool/invoke",
+			toolName:      "my-get-fhir-store-metrics-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-store-metrics-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-fhir-store-metrics-tool/invoke",
+			toolName:      "my-auth-get-fhir-store-metrics-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-store-metrics-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-fhir-store-metrics-tool/invoke",
+			toolName:      "my-auth-get-fhir-store-metrics-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-get-fhir-store-metrics-tool with invalid storeID",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-fhir-store-metrics-tool/invoke",
+			toolName:      "my-get-fhir-store-metrics-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"invalid-store"}`)),
+			args:          map[string]any{"storeID": "invalid-store"},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-fhir-store-metrics-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-fhir-store-metrics-tool/invoke",
+			toolName:      "my-client-auth-get-fhir-store-metrics-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-get-fhir-store-metrics-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-fhir-store-metrics-tool/invoke",
+			toolName:      "my-client-auth-get-fhir-store-metrics-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-fhir-store-metrics-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-fhir-store-metrics-tool/invoke",
+			toolName:      "my-client-auth-get-fhir-store-metrics-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          map[string]any{"storeID": fhirStoreID},
 			isErr:         true,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runGetFHIRResourceToolInvokeTest(t *testing.T, storeID, resType, resID, want string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runGetFHIRResourceToolInvokeTest(t *testing.T, storeID, resType, resID, want string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	defaultArgs := map[string]any{"storeID": storeID, "resourceType": resType, "resourceID": resID}
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-get-fhir-resource-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-fhir-resource-tool/invoke",
+			toolName:      "my-get-fhir-resource-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + storeID + `", "resourceType":"` + resType + `", "resourceID":"` + resID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-resource-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-fhir-resource-tool/invoke",
+			toolName:      "my-auth-get-fhir-resource-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + storeID + `", "resourceType":"` + resType + `", "resourceID":"` + resID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-resource-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-fhir-resource-tool/invoke",
+			toolName:      "my-get-fhir-resource-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + storeID + `", "resourceType":"` + resType + `", "resourceID":"` + resID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-resource-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-fhir-resource-tool/invoke",
+			toolName:      "my-auth-get-fhir-resource-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + storeID + `", "resourceType":"` + resType + `", "resourceID":"` + resID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-resource-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-fhir-resource-tool/invoke",
+			toolName:      "my-auth-get-fhir-resource-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + storeID + `", "resourceType":"` + resType + `", "resourceID":"` + resID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-get-fhir-resource-tool with non-existent resource",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-fhir-resource-tool/invoke",
+			toolName:      "my-get-fhir-resource-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + storeID + `", "resourceType":"` + resType + `", "resourceID":"foo"}`)),
+			args:          map[string]any{"storeID": storeID, "resourceType": resType, "resourceID": "foo"},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-get-fhir-resource-tool with missing required id parameter",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-fhir-resource-tool/invoke",
+			toolName:      "my-get-fhir-resource-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + storeID + `", "resourceType":"` + resType + `"}`)),
+			args:          map[string]any{"storeID": storeID, "resourceType": resType},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-fhir-resource-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-fhir-resource-tool/invoke",
+			toolName:      "my-client-auth-get-fhir-resource-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + storeID + `", "resourceType":"` + resType + `", "resourceID":"` + resID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-get-fhir-resource-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-fhir-resource-tool/invoke",
+			toolName:      "my-client-auth-get-fhir-resource-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + storeID + `", "resourceType":"` + resType + `", "resourceID":"` + resID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-fhir-resource-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-fhir-resource-tool/invoke",
+			toolName:      "my-client-auth-get-fhir-resource-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + storeID + `", "resourceType":"` + resType + `", "resourceID":"` + resID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runFHIRPatientSearchToolInvokeTest(t *testing.T, fhirStoreID string, patientIDs ...string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runFHIRPatientSearchToolInvokeTest(t *testing.T, fhirStoreID string, patientIDs []string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
+	want := fmt.Sprintf(`"total":%d`, len(patientIDs))
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-	want := `"total":` + fmt.Sprintf(`%d`, len(patientIDs))
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	storeArgs := map[string]any{"storeID": fhirStoreID}
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-fhir-patient-search-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-search-tool/invoke",
+			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          storeArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-fhir-patient-search-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-fhir-patient-search-tool/invoke",
+			toolName:      "my-auth-fhir-patient-search-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          storeArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-fhir-patient-search-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-search-tool/invoke",
+			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          storeArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-fhir-patient-search-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-fhir-patient-search-tool/invoke",
+			toolName:      "my-auth-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          storeArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-fhir-patient-search-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-fhir-patient-search-tool/invoke",
+			toolName:      "my-auth-fhir-patient-search-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
-			isErr:         true,
-		},
-		{
-			name:          "invoke my-auth-fhir-patient-search-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-fhir-patient-search-tool/invoke",
-			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          storeArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-fhir-patient-search-tool wrong parameter type",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-search-tool/invoke",
+			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "name":true}`)),
+			args:          map[string]any{"storeID": fhirStoreID, "name": true},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-fhir-patient-search-tool filters",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-search-tool/invoke",
+			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "name":"john","gender":"male","state":"CA","active":"true","birthDateRange":"1970-01-01/2000-12-31"}`)),
-			want:          patientIDs[0],
-			isErr:         false,
+			args: map[string]any{
+				"storeID":        fhirStoreID,
+				"name":           "john",
+				"gender":         "male",
+				"state":          "CA",
+				"active":         "true",
+				"birthDateRange": "1970-01-01/2000-12-31",
+			},
+			want:  patientIDs[0],
+			isErr: false,
 		},
 		{
 			name:          "invoke my-fhir-patient-search-tool filters 2",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-search-tool/invoke",
+			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "givenName":"john","addressSubstring":"main st","email":"john@foo.com","phone":"555-1234","language":"en","deceased":"false"}`)),
-			want:          patientIDs[0],
-			isErr:         false,
+			args: map[string]any{
+				"storeID":          fhirStoreID,
+				"givenName":        "john",
+				"addressSubstring": "main st",
+				"email":            "john@foo.com",
+				"phone":            "555-1234",
+				"language":         "en",
+				"deceased":         "false",
+			},
+			want:  patientIDs[0],
+			isErr: false,
 		},
 		{
 			name:          "invoke my-fhir-patient-search-tool filters 3",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-search-tool/invoke",
+			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "familyName":"smith","country":"USA","addressUse":"home","postalCode":"12345","identifier":"1234567"}`)),
-			want:          patientIDs[0],
-			isErr:         false,
+			args: map[string]any{
+				"storeID":    fhirStoreID,
+				"familyName": "smith",
+				"country":    "USA",
+				"addressUse": "home",
+				"postalCode": "12345",
+				"identifier": "1234567",
+			},
+			want:  patientIDs[0],
+			isErr: false,
 		},
 		{
 			name:          "invoke my-fhir-patient-search-tool zero matches",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-search-tool/invoke",
+			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "gender":"unknown"}`)),
+			args:          map[string]any{"storeID": fhirStoreID, "gender": "unknown"},
 			want:          `"total":0`,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-fhir-patient-search-tool match second patient only",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-search-tool/invoke",
+			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `","familyName":"Doe"}`)),
+			args:          map[string]any{"storeID": fhirStoreID, "familyName": "Doe"},
 			want:          patientIDs[1],
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-patient-search-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-fhir-patient-search-tool/invoke",
+			toolName:      "my-client-auth-fhir-patient-search-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          storeArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-patient-search-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-fhir-patient-search-tool/invoke",
+			toolName:      "my-client-auth-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          storeArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-patient-search-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-fhir-patient-search-tool/invoke",
+			toolName:      "my-client-auth-fhir-patient-search-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `"}`)),
+			args:          storeArgs,
 			isErr:         true,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runFHIRPatientEverythingToolInvokeTest(t *testing.T, fhirStoreID, patientID, want string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runFHIRPatientEverythingToolInvokeTest(t *testing.T, fhirStoreID, patientID, want string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	defaultArgs := map[string]any{"storeID": fhirStoreID, "patientID": patientID}
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-fhir-patient-everything-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-everything-tool/invoke",
+			toolName:      "my-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"` + patientID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-fhir-patient-everything-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-fhir-patient-everything-tool/invoke",
+			toolName:      "my-auth-fhir-patient-everything-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"` + patientID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-fhir-patient-everything-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-everything-tool/invoke",
+			toolName:      "my-fhir-patient-everything-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"` + patientID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-fhir-patient-everything-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-fhir-patient-everything-tool/invoke",
+			toolName:      "my-auth-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"` + patientID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-fhir-patient-everything-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-fhir-patient-everything-tool/invoke",
+			toolName:      "my-auth-fhir-patient-everything-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"` + patientID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-fhir-patient-everything-tool with non-existent patient",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-everything-tool/invoke",
+			toolName:      "my-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"foo"`)),
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": "foo"},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-fhir-patient-everything-tool with invalid since filter format",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-everything-tool/invoke",
+			toolName:      "my-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"` + patientID + `","sinceFilter":"October 10th, 2023"}`)),
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": patientID, "sinceFilter": "October 10th, 2023"},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-fhir-patient-everything-tool with type and since filters",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-everything-tool/invoke",
+			toolName:      "my-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"` + patientID + `","sinceFilter":"2023-01-01T00:00:00Z","resourceTypesFilter":["Observation"]}`)),
-			want:          `"total":2`,
-			isErr:         false,
+			args: map[string]any{
+				"storeID":             fhirStoreID,
+				"patientID":           patientID,
+				"sinceFilter":         "2023-01-01T00:00:00Z",
+				"resourceTypesFilter": []string{"Observation"},
+			},
+			want:  `"total":2`,
+			isErr: false,
 		},
 		{
 			name:          "invoke my-fhir-patient-everything-tool with type and since keeps only patient",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-everything-tool/invoke",
+			toolName:      "my-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"` + patientID + `","sinceFilter":"` + time.Now().Format(time.RFC3339) + `","resourceTypesFilter":["Observation","Encounter"]}`)),
-			want:          `"total":1`,
-			isErr:         false,
+			args: map[string]any{
+				"storeID":             fhirStoreID,
+				"patientID":           patientID,
+				"sinceFilter":         time.Now().Format(time.RFC3339),
+				"resourceTypesFilter": []string{"Observation", "Encounter"},
+			},
+			want:  `"total":1`,
+			isErr: false,
 		},
 		{
 			name:          "invoke my-fhir-patient-everything-tool with type keeps only patient",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-everything-tool/invoke",
+			toolName:      "my-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"` + patientID + `","resourceTypesFilter":["Encounter","Claim"]}`)),
-			want:          `"total":1`,
-			isErr:         false,
+			args: map[string]any{
+				"storeID":             fhirStoreID,
+				"patientID":           patientID,
+				"resourceTypesFilter": []string{"Encounter", "Claim"},
+			},
+			want:  `"total":1`,
+			isErr: false,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-patient-everything-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-fhir-patient-everything-tool/invoke",
+			toolName:      "my-client-auth-fhir-patient-everything-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"` + patientID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-patient-everything-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-fhir-patient-everything-tool/invoke",
+			toolName:      "my-client-auth-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"` + patientID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-patient-everything-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-fhir-patient-everything-tool/invoke",
+			toolName:      "my-client-auth-fhir-patient-everything-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "patientID":"` + patientID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runFHIRFetchPageToolInvokeTest(t *testing.T, pageURL, want string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runFHIRFetchPageToolInvokeTest(t *testing.T, pageURL, want string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	defaultArgs := map[string]any{"pageURL": pageURL}
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-fhir-fetch-page-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-fetch-page-tool/invoke",
+			toolName:      "my-fhir-fetch-page-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"pageURL":"` + pageURL + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-fhir-fetch-page-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-fhir-fetch-page-tool/invoke",
+			toolName:      "my-auth-fhir-fetch-page-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"pageURL":"` + pageURL + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-fhir-fetch-page-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-fetch-page-tool/invoke",
+			toolName:      "my-fhir-fetch-page-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"pageURL":"` + pageURL + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-fhir-fetch-page-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-fhir-fetch-page-tool/invoke",
+			toolName:      "my-auth-fhir-fetch-page-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"pageURL":"` + pageURL + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-fhir-fetch-page-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-fhir-fetch-page-tool/invoke",
+			toolName:      "my-auth-fhir-fetch-page-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"pageURL":"` + pageURL + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-fhir-fetch-page-tool with invalid url",
-			api:           "http://127.0.0.1:5000/api/tool/my-fhir-fetch-page-tool/invoke",
+			toolName:      "my-fhir-fetch-page-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"pageURL":"google.com"}`)),
+			args:          map[string]any{"pageURL": "google.com"},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-fetch-page-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-fhir-fetch-page-tool/invoke",
+			toolName:      "my-client-auth-fhir-fetch-page-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"pageURL":"` + pageURL + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-fetch-page-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-fhir-fetch-page-tool/invoke",
+			toolName:      "my-client-auth-fhir-fetch-page-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"pageURL":"` + pageURL + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-fetch-page-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-fhir-fetch-page-tool/invoke",
+			toolName:      "my-client-auth-fhir-fetch-page-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"pageURL":"` + pageURL + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func getNextPageURLForPatientEverything(t *testing.T, fhirStoreID, patientID string) string {
-	api := "http://127.0.0.1:5000/api/tool/my-fhir-patient-everything-tool/invoke"
-	reqBody := fmt.Sprintf(`{"storeID": "%s", "patientID": "%s"}`, fhirStoreID, patientID)
-	resp, bodyBytes := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(reqBody)), map[string]string{"Content-type": "application/json"})
-	defer resp.Body.Close()
+func getNextPageURLForPatientEverything(t *testing.T, fhirStoreID, patientID string, opts ...chcExecOption) string {
+	config := resolveExecConfig(opts...)
 
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-	}
+	var resultStr string
+	if config.isMCP {
+		statusCode, mcpResp, err := tests.InvokeMCPTool(t, "my-fhir-patient-everything-tool", map[string]any{"storeID": fhirStoreID, "patientID": patientID}, nil)
+		if err != nil || statusCode != http.StatusOK || mcpResp == nil || mcpResp.Error != nil || mcpResp.Result.IsError || len(mcpResp.Result.Content) == 0 {
+			t.Fatalf("MCP my-fhir-patient-everything-tool failed: status=%d err=%v resp=%+v", statusCode, err, mcpResp)
+		}
+		resultStr = mcpResp.Result.Content[0].Text
+	} else {
+		api := "http://127.0.0.1:5000/api/tool/my-fhir-patient-everything-tool/invoke"
+		reqBody := fmt.Sprintf(`{"storeID": "%s", "patientID": "%s"}`, fhirStoreID, patientID)
+		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(reqBody)), map[string]string{"Content-type": "application/json"})
+		defer resp.Body.Close()
 
-	var body map[string]interface{}
-	err := json.Unmarshal(bodyBytes, &body)
-	if err != nil {
-		t.Fatalf("error parsing response body")
-	}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+		}
 
-	resultStr, ok := body["result"].(string)
-	if !ok {
-		t.Fatalf("unable to find result in response body")
+		var body map[string]interface{}
+		err := json.Unmarshal(bodyBytes, &body)
+		if err != nil {
+			t.Fatalf("error parsing response body")
+		}
+
+		ok := false
+		resultStr, ok = body["result"].(string)
+		if !ok {
+			t.Fatalf("unable to find result in response body")
+		}
 	}
 
 	var resultJSON map[string]interface{}
@@ -1793,16 +1660,53 @@ func getNextPageURLForPatientEverything(t *testing.T, fhirStoreID, patientID str
 	return ""
 }
 
-func runTest(t *testing.T, api string, requestHeader map[string]string, requestBody io.Reader) (string, int) {
-	resp, bodyBytes := tests.RunRequest(t, http.MethodPost, api, requestBody, requestHeader)
+// runTest invokes one tool by name with typed arguments and returns its result
+// string, HTTP status, and whether the tool returned an error. By default it
+// uses the legacy /api endpoint; pass a config built from withMCPExec() to run
+// the same case over MCP.
+func runTest(t *testing.T, config *chcExecConfig, toolName string, requestHeader map[string]string, args map[string]any) (string, int, bool) {
+	t.Helper()
+	if args == nil {
+		args = map[string]any{}
+	}
+	if config.isMCP {
+		statusCode, mcpResp, err := tests.InvokeMCPTool(t, toolName, args, requestHeader)
+		if err != nil || mcpResp == nil {
+			t.Fatalf("MCP invocation of %s failed unexpectedly: status=%d err=%v", toolName, statusCode, err)
+		}
+		if mcpResp.Error != nil {
+			return mcpResp.Error.Message, statusCode, true
+		}
+		if statusCode != http.StatusOK {
+			t.Fatalf("MCP invocation of %s returned HTTP %d without JSON-RPC error: %+v", toolName, statusCode, mcpResp)
+		}
+		if mcpResp.Result.IsError {
+			if len(mcpResp.Result.Content) == 0 {
+				t.Fatalf("MCP invocation of %s returned isError=true with empty content", toolName)
+			}
+			var sb strings.Builder
+			for _, content := range mcpResp.Result.Content {
+				sb.WriteString(content.Text)
+			}
+			return sb.String(), http.StatusOK, true
+		}
+		return getMCPResultJSON(t, mcpResp), http.StatusOK, false
+	}
+
+	reqBytes, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("error marshalling request args: %v", err)
+	}
+	api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
+	resp, bodyBytes := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer(reqBytes), requestHeader)
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", resp.StatusCode
+		return string(bodyBytes), resp.StatusCode, true
 	}
 
 	var body map[string]interface{}
-	err := json.Unmarshal(bodyBytes, &body)
+	err = json.Unmarshal(bodyBytes, &body)
 	if err != nil {
 		t.Fatalf("error parsing response body")
 	}
@@ -1810,18 +1714,25 @@ func runTest(t *testing.T, api string, requestHeader map[string]string, requestB
 	got, ok := body["result"].(string)
 	if !ok {
 		if errMsg, ok := body["error"].(string); ok {
-			return errMsg, http.StatusOK
+			return errMsg, http.StatusOK, true
 		}
 		t.Fatalf("unable to find result in response body")
 	}
-	return got, http.StatusOK
+	var resObj map[string]any
+	if err := json.Unmarshal([]byte(got), &resObj); err == nil {
+		if _, hasErr := resObj["error"]; hasErr {
+			return got, http.StatusOK, true
+		}
+	}
+	return got, http.StatusOK, false
 }
 
-func runListFHIRStoresWithRestriction(t *testing.T, allowedFHIRStore, disallowedFHIRStore string) {
-	api := "http://127.0.0.1:5000/api/tool/list-fhir-stores-restricted/invoke"
-	got, status := runTest(t, api, map[string]string{"Content-type": "application/json"}, bytes.NewBuffer([]byte(`{}`)))
-	if status != http.StatusOK {
-		t.Fatalf("expected status OK but got %d", status)
+func runListFHIRStoresWithRestriction(t *testing.T, allowedFHIRStore, disallowedFHIRStore string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+
+	got, status, isToolErr := runTest(t, config, "list-fhir-stores-restricted", map[string]string{"Content-type": "application/json"}, nil)
+	if status != http.StatusOK || isToolErr {
+		t.Fatalf("expected status OK without error, got status=%d isErr=%v body=%q", status, isToolErr, got)
 	}
 
 	if !strings.Contains(got, allowedFHIRStore) {
@@ -1832,11 +1743,12 @@ func runListFHIRStoresWithRestriction(t *testing.T, allowedFHIRStore, disallowed
 	}
 }
 
-func runListDICOMStoresWithRestriction(t *testing.T, allowedDICOMStore, disallowedDICOMStore string) {
-	api := "http://127.0.0.1:5000/api/tool/list-dicom-stores-restricted/invoke"
-	got, status := runTest(t, api, map[string]string{"Content-type": "application/json"}, bytes.NewBuffer([]byte(`{}`)))
-	if status != http.StatusOK {
-		t.Fatalf("expected status OK but got %d", status)
+func runListDICOMStoresWithRestriction(t *testing.T, allowedDICOMStore, disallowedDICOMStore string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+
+	got, status, isToolErr := runTest(t, config, "list-dicom-stores-restricted", map[string]string{"Content-type": "application/json"}, nil)
+	if status != http.StatusOK || isToolErr {
+		t.Fatalf("expected status OK without error, got status=%d isErr=%v body=%q", status, isToolErr, got)
 	}
 
 	if !strings.Contains(got, allowedDICOMStore) {
@@ -1847,693 +1759,551 @@ func runListDICOMStoresWithRestriction(t *testing.T, allowedDICOMStore, disallow
 	}
 }
 
-func runGetDICOMStoreToolInvokeTest(t *testing.T, dicomStoreID, want string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runGetDICOMStoreToolInvokeTest(t *testing.T, dicomStoreID, want string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	defaultArgs := map[string]any{"storeID": dicomStoreID}
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-get-dicom-store-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-dicom-store-tool/invoke",
+			toolName:      "my-get-dicom-store-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-dicom-store-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-dicom-store-tool/invoke",
+			toolName:      "my-auth-get-dicom-store-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-dicom-store-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-dicom-store-tool/invoke",
+			toolName:      "my-get-dicom-store-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-dicom-store-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-dicom-store-tool/invoke",
+			toolName:      "my-auth-get-dicom-store-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-get-dicom-store-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-dicom-store-tool/invoke",
+			toolName:      "my-auth-get-dicom-store-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-get-dicom-store-tool with invalid storeID",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-dicom-store-tool/invoke",
+			toolName:      "my-get-dicom-store-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"invalid-store"}`)),
+			args:          map[string]any{"storeID": "invalid-store"},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-dicom-store-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-dicom-store-tool/invoke",
+			toolName:      "my-client-auth-get-dicom-store-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-get-dicom-store-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-dicom-store-tool/invoke",
+			toolName:      "my-client-auth-get-dicom-store-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-dicom-store-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-dicom-store-tool/invoke",
+			toolName:      "my-client-auth-get-dicom-store-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runGetDICOMStoreMetricsToolInvokeTest(t *testing.T, dicomStoreID, want string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runGetDICOMStoreMetricsToolInvokeTest(t *testing.T, dicomStoreID, want string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	defaultArgs := map[string]any{"storeID": dicomStoreID}
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-get-dicom-store-metrics-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-dicom-store-metrics-tool/invoke",
+			toolName:      "my-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-dicom-store-metrics-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-dicom-store-metrics-tool/invoke",
+			toolName:      "my-auth-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-dicom-store-metrics-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-dicom-store-metrics-tool/invoke",
+			toolName:      "my-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-get-dicom-store-metrics-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-dicom-store-metrics-tool/invoke",
+			toolName:      "my-auth-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-get-dicom-store-metrics-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-get-dicom-store-metrics-tool/invoke",
+			toolName:      "my-auth-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-get-dicom-store-metrics-tool with invalid storeID",
-			api:           "http://127.0.0.1:5000/api/tool/my-get-dicom-store-metrics-tool/invoke",
+			toolName:      "my-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"invalid-store"}`)),
+			args:          map[string]any{"storeID": "invalid-store"},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-dicom-store-metrics-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-dicom-store-metrics-tool/invoke",
+			toolName:      "my-client-auth-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          want,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-get-dicom-store-metrics-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-dicom-store-metrics-tool/invoke",
+			toolName:      "my-client-auth-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-dicom-store-metrics-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-get-dicom-store-metrics-tool/invoke",
+			toolName:      "my-client-auth-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runSearchDICOMStudiesToolInvokeTest(t *testing.T, dicomStoreID string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runSearchDICOMStudiesToolInvokeTest(t *testing.T, dicomStoreID string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	defaultArgs := map[string]any{"storeID": dicomStoreID}
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-search-dicom-studies-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-studies-tool/invoke",
+			toolName:      "my-search-dicom-studies-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          singleFrameDICOMInstance.study,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-studies-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-search-dicom-studies-tool/invoke",
+			toolName:      "my-auth-search-dicom-studies-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          multiFrameDICOMInstance.study,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-studies-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-studies-tool/invoke",
+			toolName:      "my-search-dicom-studies-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          multiFrameDICOMInstance.study,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-studies-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-search-dicom-studies-tool/invoke",
+			toolName:      "my-auth-search-dicom-studies-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-studies-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-search-dicom-studies-tool/invoke",
+			toolName:      "my-auth-search-dicom-studies-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-search-dicom-studies-tool with invalid storeID",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-studies-tool/invoke",
+			toolName:      "my-search-dicom-studies-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"invalid-store"}`)),
+			args:          map[string]any{"storeID": "invalid-store"},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-search-dicom-studies-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-search-dicom-studies-tool/invoke",
+			toolName:      "my-client-auth-search-dicom-studies-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          singleFrameDICOMInstance.study,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-search-dicom-studies-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-search-dicom-studies-tool/invoke",
+			toolName:      "my-client-auth-search-dicom-studies-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-search-dicom-studies-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-search-dicom-studies-tool/invoke",
+			toolName:      "my-client-auth-search-dicom-studies-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-search-dicom-studies-tool with patient name and fuzzy matching",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-studies-tool/invoke",
+			toolName:      "my-search-dicom-studies-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "PatientName":"Andrew", "fuzzymatching":true}`)),
+			args:          map[string]any{"storeID": dicomStoreID, "PatientName": "Andrew", "fuzzymatching": true},
 			want:          multiFrameDICOMInstance.study,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-search-dicom-studies-tool with patient id filter",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-studies-tool/invoke",
+			toolName:      "my-search-dicom-studies-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "PatientID":"Joelle-del"}`)),
+			args:          map[string]any{"storeID": dicomStoreID, "PatientID": "Joelle-del"},
 			want:          singleFrameDICOMInstance.study,
 			isErr:         false,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runSearchDICOMSeriesToolInvokeTest(t *testing.T, dicomStoreID string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runSearchDICOMSeriesToolInvokeTest(t *testing.T, dicomStoreID string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	defaultArgs := map[string]any{"storeID": dicomStoreID}
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-search-dicom-series-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-series-tool/invoke",
+			toolName:      "my-search-dicom-series-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          singleFrameDICOMInstance.series,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-series-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-search-dicom-series-tool/invoke",
+			toolName:      "my-auth-search-dicom-series-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          multiFrameDICOMInstance.series,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-series-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-series-tool/invoke",
+			toolName:      "my-search-dicom-series-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          multiFrameDICOMInstance.series,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-series-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-search-dicom-series-tool/invoke",
+			toolName:      "my-auth-search-dicom-series-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-series-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-search-dicom-series-tool/invoke",
+			toolName:      "my-auth-search-dicom-series-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-search-dicom-series-tool with invalid storeID",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-series-tool/invoke",
+			toolName:      "my-search-dicom-series-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"invalid-store"}`)),
+			args:          map[string]any{"storeID": "invalid-store"},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-search-dicom-series-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-search-dicom-series-tool/invoke",
+			toolName:      "my-client-auth-search-dicom-series-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          singleFrameDICOMInstance.series,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-search-dicom-series-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-search-dicom-series-tool/invoke",
+			toolName:      "my-client-auth-search-dicom-series-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-search-dicom-series-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-search-dicom-series-tool/invoke",
+			toolName:      "my-client-auth-search-dicom-series-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-search-dicom-series-tool with study date and referring physician name filters",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-series-tool/invoke",
+			toolName:      "my-search-dicom-series-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "StudyDate":"20170101-20171231", "ReferringPhysicianName":"Frederick^Bryant^^Ph.D."}`)),
-			want:          multiFrameDICOMInstance.series,
-			isErr:         false,
+			args: map[string]any{
+				"storeID":                dicomStoreID,
+				"StudyDate":              "20170101-20171231",
+				"ReferringPhysicianName": "Frederick^Bryant^^Ph.D.",
+			},
+			want:  multiFrameDICOMInstance.series,
+			isErr: false,
 		},
 		{
 			name:          "invoke my-search-dicom-series-tool with series instance uid",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-series-tool/invoke",
+			toolName:      "my-search-dicom-series-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "SeriesInstanceUID":"1.2.840.113619.2.176.3596.3364818.7819.1259708454.108"}`)),
-			want:          singleFrameDICOMInstance.series,
-			isErr:         false,
+			args: map[string]any{
+				"storeID":           dicomStoreID,
+				"SeriesInstanceUID": "1.2.840.113619.2.176.3596.3364818.7819.1259708454.108",
+			},
+			want:  singleFrameDICOMInstance.series,
+			isErr: false,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runSearchDICOMInstancesToolInvokeTest(t *testing.T, dicomStoreID string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runSearchDICOMInstancesToolInvokeTest(t *testing.T, dicomStoreID string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
-	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		want          string
-		isErr         bool
-	}{
+	defaultArgs := map[string]any{"storeID": dicomStoreID}
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-search-dicom-instances-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-instances-tool/invoke",
+			toolName:      "my-search-dicom-instances-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          singleFrameDICOMInstance.instance,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-instances-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-search-dicom-instances-tool/invoke",
+			toolName:      "my-auth-search-dicom-instances-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          multiFrameDICOMInstance.instance,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-instances-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-instances-tool/invoke",
+			toolName:      "my-search-dicom-instances-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          multiFrameDICOMInstance.instance,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-instances-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-search-dicom-instances-tool/invoke",
+			toolName:      "my-auth-search-dicom-instances-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-instances-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-search-dicom-instances-tool/invoke",
+			toolName:      "my-auth-search-dicom-instances-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-search-dicom-instances-tool with invalid storeID",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-instances-tool/invoke",
+			toolName:      "my-search-dicom-instances-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"invalid-store"}`)),
+			args:          map[string]any{"storeID": "invalid-store"},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-search-dicom-instances-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-search-dicom-instances-tool/invoke",
+			toolName:      "my-client-auth-search-dicom-instances-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			want:          singleFrameDICOMInstance.instance,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-search-dicom-instances-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-search-dicom-instances-tool/invoke",
+			toolName:      "my-client-auth-search-dicom-instances-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-search-dicom-instances-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-search-dicom-instances-tool/invoke",
+			toolName:      "my-client-auth-search-dicom-instances-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `"}`)),
+			args:          defaultArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-search-dicom-instances-tool with modality filter",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-instances-tool/invoke",
+			toolName:      "my-search-dicom-instances-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "modality":"SM"}`)),
+			args:          map[string]any{"storeID": dicomStoreID, "modality": "SM"},
 			want:          multiFrameDICOMInstance.instance,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-search-dicom-instances-tool with include attribute",
-			api:           "http://127.0.0.1:5000/api/tool/my-search-dicom-instances-tool/invoke",
+			toolName:      "my-search-dicom-instances-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "includefield":["52009230"]}`)),
+			args:          map[string]any{"storeID": dicomStoreID, "includefield": []string{"52009230"}},
 			want:          `52009230`,
 			isErr:         false,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			} else if !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
 
-func runRetrieveRenderedDICOMInstanceToolInvokeTest(t *testing.T, dicomStoreID string) {
-	idToken, err := tests.GetGoogleIdToken(t)
-	if err != nil {
-		t.Fatalf("error getting Google ID token: %s", err)
-	}
+func runRetrieveRenderedDICOMInstanceToolInvokeTest(t *testing.T, dicomStoreID string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
+	idToken, accessToken := getHealthcareAuthTokens(t)
 
-	accessToken, err := sources.GetIAMAccessToken(t.Context())
-	if err != nil {
-		t.Fatalf("error getting access token from ADC: %s", err)
+	singleFrameArgs := map[string]any{
+		"storeID":           dicomStoreID,
+		"StudyInstanceUID":  singleFrameDICOMInstance.study,
+		"SeriesInstanceUID": singleFrameDICOMInstance.series,
+		"SOPInstanceUID":    singleFrameDICOMInstance.instance,
 	}
-	accessToken = "Bearer " + accessToken
-
-	invokeTcs := []struct {
-		name          string
-		api           string
-		requestHeader map[string]string
-		requestBody   io.Reader
-		isErr         bool
-	}{
+	invokeTcs := []healthcareInvokeTestCase{
 		{
 			name:          "invoke my-retrieve-rendered-dicom-instance-tool",
-			api:           "http://127.0.0.1:5000/api/tool/my-retrieve-rendered-dicom-instance-tool/invoke",
+			toolName:      "my-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "StudyInstanceUID":"` + singleFrameDICOMInstance.study + `", "SeriesInstanceUID":"` + singleFrameDICOMInstance.series + `", "SOPInstanceUID":"` + singleFrameDICOMInstance.instance + `"}`)),
+			args:          singleFrameArgs,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-retrieve-rendered-dicom-instance-tool with auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-retrieve-rendered-dicom-instance-tool/invoke",
+			toolName:      "my-auth-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "StudyInstanceUID":"` + singleFrameDICOMInstance.study + `", "SeriesInstanceUID":"` + singleFrameDICOMInstance.series + `", "SOPInstanceUID":"` + singleFrameDICOMInstance.instance + `"}`)),
+			args:          singleFrameArgs,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-retrieve-rendered-dicom-instance-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-retrieve-rendered-dicom-instance-tool/invoke",
+			toolName:      "my-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "StudyInstanceUID":"` + singleFrameDICOMInstance.study + `", "SeriesInstanceUID":"` + singleFrameDICOMInstance.series + `", "SOPInstanceUID":"` + singleFrameDICOMInstance.instance + `"}`)),
+			args:          singleFrameArgs,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-retrieve-rendered-dicom-instance-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-retrieve-rendered-dicom-instance-tool/invoke",
+			toolName:      "my-auth-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "StudyInstanceUID":"` + singleFrameDICOMInstance.study + `", "SeriesInstanceUID":"` + singleFrameDICOMInstance.series + `", "SOPInstanceUID":"` + singleFrameDICOMInstance.instance + `"}`)),
+			args:          singleFrameArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-retrieve-rendered-dicom-instance-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-retrieve-rendered-dicom-instance-tool/invoke",
+			toolName:      "my-auth-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "StudyInstanceUID":"` + singleFrameDICOMInstance.study + `", "SeriesInstanceUID":"` + singleFrameDICOMInstance.series + `", "SOPInstanceUID":"` + singleFrameDICOMInstance.instance + `"}`)),
+			args:          singleFrameArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-retrieve-rendered-dicom-instance-tool with invalid storeID",
-			api:           "http://127.0.0.1:5000/api/tool/my-retrieve-rendered-dicom-instance-tool/invoke",
+			toolName:      "my-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"invalid-store", "StudyInstanceUID":"` + singleFrameDICOMInstance.study + `", "SeriesInstanceUID":"` + singleFrameDICOMInstance.series + `", "SOPInstanceUID":"` + singleFrameDICOMInstance.instance + `"}`)),
-			isErr:         true,
+			args: map[string]any{
+				"storeID":           "invalid-store",
+				"StudyInstanceUID":  singleFrameDICOMInstance.study,
+				"SeriesInstanceUID": singleFrameDICOMInstance.series,
+				"SOPInstanceUID":    singleFrameDICOMInstance.instance,
+			},
+			isErr: true,
 		},
 		{
 			name:          "invoke my-client-auth-retrieve-rendered-dicom-instance-tool with client auth",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-retrieve-rendered-dicom-instance-tool/invoke",
+			toolName:      "my-client-auth-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "StudyInstanceUID":"` + singleFrameDICOMInstance.study + `", "SeriesInstanceUID":"` + singleFrameDICOMInstance.series + `", "SOPInstanceUID":"` + singleFrameDICOMInstance.instance + `"}`)),
+			args:          singleFrameArgs,
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-retrieve-rendered-dicom-instance-tool without auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-retrieve-rendered-dicom-instance-tool/invoke",
+			toolName:      "my-client-auth-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "StudyInstanceUID":"` + singleFrameDICOMInstance.study + `", "SeriesInstanceUID":"` + singleFrameDICOMInstance.series + `", "SOPInstanceUID":"` + singleFrameDICOMInstance.instance + `"}`)),
+			args:          singleFrameArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-retrieve-rendered-dicom-instance-tool with invalid auth token",
-			api:           "http://127.0.0.1:5000/api/tool/my-client-auth-retrieve-rendered-dicom-instance-tool/invoke",
+			toolName:      "my-client-auth-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + dicomStoreID + `", "StudyInstanceUID":"` + singleFrameDICOMInstance.study + `", "SeriesInstanceUID":"` + singleFrameDICOMInstance.series + `", "SOPInstanceUID":"` + singleFrameDICOMInstance.instance + `"}`)),
+			args:          singleFrameArgs,
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-retrieve-rendered-dicom-instance-tool second frame on single-frame instance",
-			api:           "http://127.0.0.1:5000/api/tool/my-retrieve-rendered-dicom-instance-tool/invoke",
+			toolName:      "my-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"FrameNumber": 2, "storeID":"` + dicomStoreID + `", "StudyInstanceUID":"` + singleFrameDICOMInstance.study + `", "SeriesInstanceUID":"` + singleFrameDICOMInstance.series + `", "SOPInstanceUID":"` + singleFrameDICOMInstance.instance + `"}`)),
-			isErr:         true,
+			args: map[string]any{
+				"FrameNumber":       2,
+				"storeID":           dicomStoreID,
+				"StudyInstanceUID":  singleFrameDICOMInstance.study,
+				"SeriesInstanceUID": singleFrameDICOMInstance.series,
+				"SOPInstanceUID":    singleFrameDICOMInstance.instance,
+			},
+			isErr: true,
 		},
 		{
 			name:          "invoke my-retrieve-rendered-dicom-instance-tool second frame on multi-frame instance",
-			api:           "http://127.0.0.1:5000/api/tool/my-retrieve-rendered-dicom-instance-tool/invoke",
+			toolName:      "my-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"FrameNumber": 2, "storeID":"` + dicomStoreID + `", "StudyInstanceUID":"` + multiFrameDICOMInstance.study + `", "SeriesInstanceUID":"` + multiFrameDICOMInstance.series + `", "SOPInstanceUID":"` + multiFrameDICOMInstance.instance + `"}`)),
-			isErr:         true,
+			args: map[string]any{
+				"FrameNumber":       2,
+				"storeID":           dicomStoreID,
+				"StudyInstanceUID":  multiFrameDICOMInstance.study,
+				"SeriesInstanceUID": multiFrameDICOMInstance.series,
+				"SOPInstanceUID":    multiFrameDICOMInstance.instance,
+			},
+			isErr: true,
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status := runTest(t, tc.api, tc.requestHeader, tc.requestBody)
-			if tc.isErr {
-				if status == http.StatusOK && !strings.Contains(got, "error") {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK {
-				t.Errorf("expected status OK but got %d", status)
-			}
-		})
-	}
+	runInvokeTestCases(t, config, invokeTcs)
 }
