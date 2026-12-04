@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.19.0](https://github.com/googleapis/mcp-toolbox/compare/v1.18.0...v1.19.0) (2026-12-04)
+
+
+### Features
+
+* Add workflow for automated triage system ([#4579](https://github.com/googleapis/mcp-toolbox/issues/4579)) ([e53787c](https://github.com/googleapis/mcp-toolbox/commit/e53787c5227f161476a07495f6d5fd05ecf9597d))
+
+
+### Bug Fixes
+
+* **ci:** Harden publish-mcp and nightly tier assessment workflows ([#4663](https://github.com/googleapis/mcp-toolbox/issues/4663)) ([27ab7ec](https://github.com/googleapis/mcp-toolbox/commit/27ab7ecbb0eeb5d08d586f1b18e9c1cd3b5cea30))
+* **ci:** Pin @dataform/cli to 3.1.10 for dataform integration tests ([#4665](https://github.com/googleapis/mcp-toolbox/issues/4665)) ([3149474](https://github.com/googleapis/mcp-toolbox/commit/31494746887a2166ce5a406409b2d1276859064e))
+* **ci:** Remove replaced type label before adding new labels ([#4641](https://github.com/googleapis/mcp-toolbox/issues/4641)) ([02b5ddc](https://github.com/googleapis/mcp-toolbox/commit/02b5ddca2d2bdb7280fe803cc9f4225d494567fd))
+* **config:** Treat empty value as missing for required ${VAR} ([#3966](https://github.com/googleapis/mcp-toolbox/issues/3966)) ([b90bc33](https://github.com/googleapis/mcp-toolbox/commit/b90bc333792362c7dade1cbfa316f01150b5bc84))
+* **prebuilt/postgres:** Return autovacuum settings on PostgreSQL 18 in list_autovacuum_configurations ([#4449](https://github.com/googleapis/mcp-toolbox/issues/4449)) ([fd4d52a](https://github.com/googleapis/mcp-toolbox/commit/fd4d52aea550ff1dcb3235729de75b5f978ec4f4))
+* **server:** Don't close stdio read channels while the reader can still send ([#4575](https://github.com/googleapis/mcp-toolbox/issues/4575)) ([b1bf3e5](https://github.com/googleapis/mcp-toolbox/commit/b1bf3e507069d3cb2b8dbeaf0eaba970c5c41718))
+* **source/cockroachdb:** Enforce readOnlyMode with read-only sessions ([#4551](https://github.com/googleapis/mcp-toolbox/issues/4551)) ([02a5052](https://github.com/googleapis/mcp-toolbox/commit/02a505202a71cf503d64e6f66985e27462875aea))
+* **sources/cassandra,sources/neo4j:** Return empty slice instead of nil for empty query results ([#3446](https://github.com/googleapis/mcp-toolbox/issues/3446)) ([a57806c](https://github.com/googleapis/mcp-toolbox/commit/a57806c3f2804437682490923d7daa31b3e8fa1f))
+* **tool/postgres-list-stored-procedure:** Delegate query execution to source.RunSQL to check rows.Err() ([#4520](https://github.com/googleapis/mcp-toolbox/issues/4520)) ([86df414](https://github.com/googleapis/mcp-toolbox/commit/86df414d9c6c381e9945d73799dcc15a82cb0b6f))
+* **tools/dgraph-dql:** Set default annotations based on isQuery ([#4652](https://github.com/googleapis/mcp-toolbox/issues/4652)) ([a60ed45](https://github.com/googleapis/mcp-toolbox/commit/a60ed45b1f09e08817a1d0a121bb0b1414ab8e47))
+* **tools/falkordb-cypher:** Default annotations to destructive instead of read-only ([#4655](https://github.com/googleapis/mcp-toolbox/issues/4655)) ([fc6c726](https://github.com/googleapis/mcp-toolbox/commit/fc6c7263b478e830b4465270e45ef15774437b75))
+* **tools/firestore:** Validate collection path in firestore-query ([#4147](https://github.com/googleapis/mcp-toolbox/issues/4147)) ([5e4b968](https://github.com/googleapis/mcp-toolbox/commit/5e4b968b08ab43e698085576b78dc48fb6606536))
+* **tools/looker-dev-mode:** Use WriteAnnotations instead of ReadOnlyAnnotations ([#4656](https://github.com/googleapis/mcp-toolbox/issues/4656)) ([8ef9daf](https://github.com/googleapis/mcp-toolbox/commit/8ef9daf67e1df4af9577dab3a1fdafb06b3cb432))
+* **tools/mongodb-aggregate:** Set default annotations based on readOnly ([#4653](https://github.com/googleapis/mcp-toolbox/issues/4653)) ([c130a6e](https://github.com/googleapis/mcp-toolbox/commit/c130a6e13cc54c27b531fba319b5888a82cedf47))
+* **tools/neo4j-cypher:** Default annotations to destructive instead of read-only ([#4654](https://github.com/googleapis/mcp-toolbox/issues/4654)) ([62421af](https://github.com/googleapis/mcp-toolbox/commit/62421afc360e2cdc61b3da62ca30391c2ee5ea0b))
+
 ## [1.18.0](https://github.com/googleapis/mcp-toolbox/compare/v1.17.0...v1.18.0) (2026-11-20)
 
 

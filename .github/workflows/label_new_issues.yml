@@ -32,7 +32,7 @@ on:
 permissions: {}
 
 env:
-  DRY_RUN: "true"
+  DRY_RUN: "false"
   ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
 
 jobs:
