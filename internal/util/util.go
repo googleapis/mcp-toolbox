@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -252,6 +253,24 @@ func WithAuthTokenClaims(ctx context.Context, claims map[string]any) context.Con
 func AuthTokenClaimsFromContext(ctx context.Context) map[string]any {
 	if claims, ok := ctx.Value(authTokenClaimsKey).(map[string]any); ok {
 		return claims
+	}
+	return nil
+}
+
+const verifiedAuthServicesKey contextKey = "verifiedAuthServices"
+
+// WithVerifiedAuthServices adds verified auth service names into the context.
+func WithVerifiedAuthServices(ctx context.Context, services []string) context.Context {
+	return context.WithValue(ctx, verifiedAuthServicesKey, slices.Clone(services))
+}
+
+// VerifiedAuthServicesFromContext retrieves verified auth service names from context.
+func VerifiedAuthServicesFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	if services, ok := ctx.Value(verifiedAuthServicesKey).([]string); ok {
+		return slices.Clone(services)
 	}
 	return nil
 }

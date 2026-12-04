@@ -29,10 +29,25 @@ import (
 //go:embed all:static
 var staticContent embed.FS
 
+const uiContentSecurityPolicy = "default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com/gsi/style; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://accounts.google.com https://oauth2.googleapis.com; frame-src 'self' https://accounts.google.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+
+func setUISecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Security-Policy", uiContentSecurityPolicy)
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+}
+
 // webRouter creates a router that represents the routes under /ui
 func webRouter() (chi.Router, error) {
 	r := chi.NewRouter()
 	r.Use(middleware.StripSlashes)
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			setUISecurityHeaders(w)
+			next.ServeHTTP(w, r)
+		})
+	})
 
 	// direct routes for html pages to provide clean URLs
 	r.Get("/", func(w http.ResponseWriter, r *http.Request) { serveHTML(w, r, "static/index.html") })
@@ -47,6 +62,7 @@ func webRouter() (chi.Router, error) {
 }
 
 func serveHTML(w http.ResponseWriter, r *http.Request, filepath string) {
+	setUISecurityHeaders(w)
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Expires", "0")

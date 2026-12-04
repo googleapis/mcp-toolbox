@@ -16,9 +16,13 @@ package resources_test
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/resources"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 )
 
 func TestDynamicUIResource(t *testing.T) {
@@ -112,4 +116,63 @@ func TestDynamicUIResource_CSPConcurrency(t *testing.T) {
 		_ = res.GetResourceUIMetadata()
 	}
 	<-done
+}
+
+func TestDynamicUIResource_AuthRequired(t *testing.T) {
+	called := false
+	res := resources.NewDynamicUIResource(
+		"auth_ui",
+		"ui://test/auth.html",
+		"Authenticated dynamic UI resource",
+		nil,
+		nil,
+		func(ctx context.Context) (string, error) {
+			called = true
+			return "<html>secret</html>", nil
+		},
+	)
+
+	if got := res.GetAuthRequired(); len(got) != 0 {
+		t.Fatalf("expected empty default AuthRequired, got %v", got)
+	}
+
+	input := []string{"my-google-auth"}
+	res.SetAuthRequired(input)
+	input[0] = "mutated"
+
+	if diff := cmp.Diff([]string{"my-google-auth"}, res.GetAuthRequired()); diff != "" {
+		t.Fatalf("GetAuthRequired() mismatch (-want +got):\n%s", diff)
+	}
+
+	// Reading without verified auth services in context fails closed.
+	_, err := res.Read(context.Background(), nil)
+	if err == nil {
+		t.Fatal("expected unauthorized error when AuthRequired is non-empty")
+	}
+	var csErr *util.ClientServerError
+	if !errors.As(err, &csErr) || csErr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 ClientServerError, got %T: %v", err, err)
+	}
+	if called {
+		t.Fatal("expected ReadFunc not to be invoked when unauthorized")
+	}
+
+	// Wrong verified auth service still fails.
+	wrongCtx := util.WithVerifiedAuthServices(context.Background(), []string{"other-auth"})
+	if _, err := res.Read(wrongCtx, nil); err == nil {
+		t.Fatal("expected error for non-matching verified auth service")
+	}
+	if called {
+		t.Fatal("expected ReadFunc not to be invoked for wrong auth service")
+	}
+
+	// Matching verified auth service succeeds.
+	authCtx := util.WithVerifiedAuthServices(context.Background(), []string{"my-google-auth"})
+	content, err := res.Read(authCtx, nil)
+	if err != nil {
+		t.Fatalf("expected authorized Read to succeed, got %v", err)
+	}
+	if !called || content != "<html>secret</html>" {
+		t.Fatalf("unexpected Read result: called=%v content=%v", called, content)
+	}
 }

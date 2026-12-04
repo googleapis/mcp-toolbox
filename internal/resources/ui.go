@@ -16,8 +16,11 @@ package resources
 
 import (
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
+	"unicode"
 
 	yaml "github.com/goccy/go-yaml"
 )
@@ -52,15 +55,65 @@ func (c *CSPConfig) Clone() *CSPConfig {
 	}
 }
 
-// validateHTTPOrigin checks that a string is a valid absolute URI with an http or https scheme and a host.
+// validateHTTPOrigin checks that a string is a strict http or https origin without
+// userinfo, paths, queries, fragments, whitespace, control characters, or CSP delimiters.
 func validateHTTPOrigin(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if raw == "" {
 		return fmt.Errorf("must be a valid absolute URI with scheme and host")
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return fmt.Errorf("origin must not contain whitespace or control characters")
+		}
+	}
+	if strings.ContainsAny(raw, ";,'\"<>\\?#") {
+		return fmt.Errorf("origin contains disallowed characters")
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.Opaque != "" {
+		return fmt.Errorf("must be a valid absolute URI with scheme and host")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("scheme must be http or https")
+	}
+	if u.User != nil {
+		return fmt.Errorf("origin must not contain userinfo")
+	}
+	if u.Path != "" || u.RawPath != "" {
+		return fmt.Errorf("origin must not contain a path")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("origin must not contain a query")
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return fmt.Errorf("origin must not contain a fragment")
+	}
+	hostname := u.Hostname()
+	if hostname == "" || strings.ContainsAny(u.Host, ";,'\"<>\\/@%") {
+		return fmt.Errorf("must have a valid host")
+	}
+	if strings.Contains(hostname, "*") {
+		if !strings.HasPrefix(hostname, "*.") || len(hostname) <= 2 || hostname[2] == '.' || strings.Contains(hostname[2:], "*") {
+			return fmt.Errorf("invalid wildcard host %q", hostname)
+		}
+	}
+	if strings.Contains(u.Host, ":") {
+		if !strings.HasPrefix(u.Host, "[") || !strings.HasSuffix(u.Host, "]") {
+			host, port, splitErr := net.SplitHostPort(u.Host)
+			if splitErr != nil || host == "" || port == "" {
+				return fmt.Errorf("must have a valid host and port")
+			}
+			for i := 0; i < len(port); i++ {
+				if port[i] < '0' || port[i] > '9' {
+					return fmt.Errorf("invalid port %q", port)
+				}
+			}
+			p, convErr := strconv.Atoi(port)
+			if convErr != nil || p < 1 || p > 65535 {
+				return fmt.Errorf("invalid port %q: must be between 1 and 65535", port)
+			}
+		}
 	}
 	return nil
 }

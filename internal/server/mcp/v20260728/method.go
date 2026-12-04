@@ -1120,6 +1120,11 @@ func resourcesReadHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMg
 		return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
 	}
 
+	ctx, err = mcputil.AuthorizeResourceRead(ctx, primitiveMgr, res, resTmpl, header, logger)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
+	}
+
 	var content any
 	var mimeType string
 

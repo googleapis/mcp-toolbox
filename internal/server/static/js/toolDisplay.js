@@ -832,24 +832,72 @@ function getOrResetDiagnostics(toolId, cspHeader = '') {
 }
 
 /**
+ * Validates and normalizes an origin from `_meta.ui.csp` to a strict http/https origin.
+ * Returns null if the entry is malformed or contains paths, queries, fragments,
+ * userinfo, whitespace, control characters, or CSP delimiters.
+ */
+function sanitizeCspOrigin(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || /[\s\x00-\x1f\x7f;,'"<>\\?#@%]/.test(trimmed)) {
+        return null;
+    }
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return null;
+        }
+        if (parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/') {
+            return null;
+        }
+        if (!parsed.hostname || !parsed.origin || parsed.origin === 'null') {
+            return null;
+        }
+        if (/[\s\x00-\x1f\x7f;,'"<>\\?#@%]/.test(parsed.origin)) {
+            return null;
+        }
+        return parsed.origin;
+    } catch {
+        return null;
+    }
+}
+
+function sanitizeCspOriginList(domains) {
+    if (!Array.isArray(domains)) return [];
+    const sanitized = new Set();
+    for (const entry of domains) {
+        const origin = sanitizeCspOrigin(entry);
+        if (origin) {
+            sanitized.add(origin);
+        }
+    }
+    return Array.from(sanitized);
+}
+
+/**
  * Constructs a standard Content Security Policy string according to SEP-1865.
- * Relies strictly on the server-provided `_meta.ui.csp` domains.
+ * Relies strictly on sanitized server-provided `_meta.ui.csp` origins.
  */
 function constructCsp(csp) {
-    const connectList = new Set(Array.isArray(csp?.connectDomains) ? csp.connectDomains : []);
-    const resourceList = new Set(Array.isArray(csp?.resourceDomains) ? csp.resourceDomains : []);
+    const connectOrigins = sanitizeCspOriginList(csp?.connectDomains);
+    const resourceOrigins = sanitizeCspOriginList(csp?.resourceDomains);
+    const frameOrigins = sanitizeCspOriginList(csp?.frameDomains);
+    const baseUriOrigins = sanitizeCspOriginList(csp?.baseUriDomains);
 
-    const connect = Array.from(connectList).join(' ');
-    const resource = Array.from(resourceList).join(' ');
-    const frame = (Array.isArray(csp?.frameDomains) && csp.frameDomains.length > 0) ? csp.frameDomains.join(' ') : "'none'";
-    const baseUri = (Array.isArray(csp?.baseUriDomains) && csp.baseUriDomains.length > 0) ? csp.baseUriDomains.join(' ') : "'self'";
+    const connect = connectOrigins.join(' ');
+    const resource = resourceOrigins.join(' ');
+    const frame = frameOrigins.length > 0 ? frameOrigins.join(' ') : "'none'";
+    const baseUri = baseUriOrigins.length > 0 ? baseUriOrigins.join(' ') : "'self'";
 
-    const isLocalDev = (window.location.hostname === 'localhost' ||
-                        window.location.hostname === '127.0.0.1' ||
-                        window.location.hostname.endsWith('.googlers.com')) &&
-                       !window.__MCP_STRICT_NO_EVAL__;
+    const hostname = (typeof window !== 'undefined' && window.location && window.location.hostname) ? window.location.hostname : '';
+    const strictNoEval = (typeof window !== 'undefined') && Boolean(window.__MCP_STRICT_NO_EVAL__);
+    const strictNoInline = (typeof window !== 'undefined') && Boolean(window.__MCP_STRICT_NO_INLINE_SCRIPT__);
+    const isLocalDev = (hostname === 'localhost' ||
+                        hostname === '127.0.0.1' ||
+                        hostname.endsWith('.googlers.com')) &&
+                       !strictNoEval;
     const scriptEvalDirective = isLocalDev ? " 'unsafe-eval'" : '';
-    const scriptInlineDirective = window.__MCP_STRICT_NO_INLINE_SCRIPT__ ? '' : " 'unsafe-inline'";
+    const scriptInlineDirective = strictNoInline ? '' : " 'unsafe-inline'";
 
     return `default-src 'none'; script-src 'self'${scriptInlineDirective}${scriptEvalDirective} ${resource}; style-src 'self' 'unsafe-inline' ${resource}; connect-src 'self' ${connect}; img-src 'self' data: ${resource}; font-src 'self' ${resource}; media-src 'self' data: ${resource}; frame-src ${frame}; object-src 'none'; base-uri ${baseUri};`.replace(/\s+/g, ' ').trim();
 }
@@ -861,9 +909,9 @@ function constructCsp(csp) {
  * is omitted from script-src.
  */
 function injectCspIntoHtml(html, cspHeader) {
-    // Only escape & and " so that single-quoted CSP keywords ('self', 'unsafe-inline') are preserved literally
-    const safeCspHeader = cspHeader.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-    const diagnosticScript = `<script>(function(){
+    const rawHtml = String(html || '');
+    const policy = String(cspHeader || '');
+    const diagnosticScriptBody = `(function(){
   var telemetry = window.__MCP_SANDBOX_TELEMETRY__ = { cspViolations: [], runtimeErrors: [] };
   function report(kind, detail) {
     try {
@@ -945,20 +993,60 @@ function injectCspIntoHtml(html, cspHeader) {
     };
     window.Worker.prototype = OrigWorker.prototype;
   }
-})();</script>`;
-    const metaTag = `${diagnosticScript}<meta http-equiv="Content-Security-Policy" content="${safeCspHeader}">`;
-    
-    const headMatch = html.match(/<head\b[^>]*>/i);
-    if (headMatch) {
+})();`;
+
+    if (typeof DOMParser === 'function') {
+        try {
+            const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+            if (doc && doc.documentElement) {
+                let head = doc.head;
+                if (!head) {
+                    head = doc.createElement('head');
+                    doc.documentElement.insertBefore(head, doc.body || doc.documentElement.firstChild);
+                } else if (doc.documentElement.firstElementChild !== head) {
+                    doc.documentElement.insertBefore(head, doc.documentElement.firstChild);
+                }
+
+                const scriptEl = doc.createElement('script');
+                scriptEl.textContent = diagnosticScriptBody;
+
+                const metaEl = doc.createElement('meta');
+                metaEl.setAttribute('http-equiv', 'Content-Security-Policy');
+                metaEl.setAttribute('content', policy);
+
+                const firstChild = head.firstChild;
+                head.insertBefore(metaEl, firstChild);
+                head.insertBefore(scriptEl, metaEl);
+
+                return '<!DOCTYPE html>\n' + doc.documentElement.outerHTML;
+            }
+        } catch {
+            // Fall back to comment-stripped structural injection below.
+        }
+    }
+
+    // Only escape & and " so that single-quoted CSP keywords ('self', 'unsafe-inline') are preserved literally.
+    const safeCspHeader = policy.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    const metaTag = `<script>${diagnosticScriptBody}</script><meta http-equiv="Content-Security-Policy" content="${safeCspHeader}">`;
+    const cleaned = rawHtml.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+    const headMatch = cleaned.match(/<head\b[^>]*>/i);
+    const earlyTagMatch = cleaned.match(/<(?:script|link|style|meta|base|iframe|object|embed|svg|img|video|audio)\b/i);
+
+    if (headMatch && (!earlyTagMatch || headMatch.index < earlyTagMatch.index)) {
         const index = headMatch.index + headMatch[0].length;
-        return html.slice(0, index) + '\n  ' + metaTag + html.slice(index);
+        return cleaned.slice(0, index) + '\n  ' + metaTag + cleaned.slice(index);
     }
-    const htmlMatch = html.match(/<html\b[^>]*>/i);
-    if (htmlMatch) {
+    const htmlMatch = cleaned.match(/<html\b[^>]*>/i);
+    if (htmlMatch && (!earlyTagMatch || htmlMatch.index < earlyTagMatch.index)) {
         const index = htmlMatch.index + htmlMatch[0].length;
-        return html.slice(0, index) + '\n<head>' + metaTag + '</head>' + html.slice(index);
+        return cleaned.slice(0, index) + '\n<head>' + metaTag + '</head>' + cleaned.slice(index);
     }
-    return '<head>' + metaTag + '</head>\n' + html;
+    const doctypeMatch = cleaned.match(/^\s*<!doctype\b[^>]*>/i);
+    if (doctypeMatch && (!earlyTagMatch || doctypeMatch[0].length <= earlyTagMatch.index)) {
+        const index = doctypeMatch[0].length;
+        return cleaned.slice(0, index) + '\n<head>' + metaTag + '</head>' + cleaned.slice(index);
+    }
+    return '<head>' + metaTag + '</head>\n' + cleaned;
 }
 
 /**

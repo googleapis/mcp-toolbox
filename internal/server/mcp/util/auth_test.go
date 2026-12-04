@@ -20,13 +20,18 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/auth"
+	"github.com/googleapis/mcp-toolbox/internal/resources"
+	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 )
 
 type mockAuthService struct {
 	name       string
 	mcpEnabled bool
+	claims     map[string]any
+	headerErr  error
 }
 
 func (aS mockAuthService) AuthServiceType() string {
@@ -37,7 +42,13 @@ func (aS mockAuthService) GetName() string {
 	return aS.name
 }
 
-func (aS mockAuthService) GetClaimsFromHeader(context.Context, http.Header) (map[string]any, error) {
+func (aS mockAuthService) GetClaimsFromHeader(_ context.Context, h http.Header) (map[string]any, error) {
+	if aS.headerErr != nil {
+		return nil, aS.headerErr
+	}
+	if aS.claims != nil && h.Get(aS.name+"_token") == "valid-token" {
+		return aS.claims, nil
+	}
 	return nil, nil
 }
 
@@ -174,6 +185,114 @@ func TestValidateScopes(t *testing.T) {
 			} else {
 				if err != nil {
 					t.Fatalf("expected no error, got: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestAuthorizeResourceRead(t *testing.T) {
+	authServices := map[string]auth.AuthService{
+		"header-auth": mockAuthService{
+			name:   "header-auth",
+			claims: map[string]any{"sub": "user-1"},
+		},
+		"mcp-auth": mockAuthService{
+			name:       "mcp-auth",
+			mcpEnabled: true,
+		},
+		"err-auth": mockAuthService{
+			name:      "err-auth",
+			headerErr: errors.New("invalid token"),
+		},
+	}
+	pm := primitives.NewPrimitiveManager(nil, authServices, nil, nil, nil, nil, nil, nil)
+
+	unprotected := resources.NewDynamicUIResource("public", "ui://public", "public", nil, nil, nil)
+	headerProtected := resources.NewDynamicUIResource("priv", "ui://priv", "priv", nil, nil, nil)
+	headerProtected.SetAuthRequired([]string{"header-auth"})
+	mcpProtected := resources.NewDynamicUIResource("mcp", "ui://mcp", "mcp", nil, nil, nil)
+	mcpProtected.SetAuthRequired([]string{"mcp-auth"})
+
+	tests := []struct {
+		name     string
+		res      resources.Resource
+		header   http.Header
+		setupCtx func(context.Context) context.Context
+		wantErr  bool
+		wantAuth []string
+	}{
+		{
+			name:     "unprotected resource succeeds without headers",
+			res:      unprotected,
+			header:   nil,
+			setupCtx: func(ctx context.Context) context.Context { return ctx },
+			wantErr:  false,
+		},
+		{
+			name:     "protected resource fails over stdio (nil header)",
+			res:      headerProtected,
+			header:   nil,
+			setupCtx: func(ctx context.Context) context.Context { return ctx },
+			wantErr:  true,
+		},
+		{
+			name:     "protected resource fails without matching auth header",
+			res:      headerProtected,
+			header:   http.Header{"Header-Auth_token": {"wrong-token"}},
+			setupCtx: func(ctx context.Context) context.Context { return ctx },
+			wantErr:  true,
+		},
+		{
+			name:     "protected resource succeeds with valid auth header",
+			res:      headerProtected,
+			header:   http.Header{"Header-Auth_token": {"valid-token"}},
+			setupCtx: func(ctx context.Context) context.Context { return ctx },
+			wantErr:  false,
+			wantAuth: []string{"header-auth"},
+		},
+		{
+			name:   "mcp-auth protected resource fails without context claims",
+			res:    mcpProtected,
+			header: http.Header{},
+			setupCtx: func(ctx context.Context) context.Context {
+				return ctx
+			},
+			wantErr: true,
+		},
+		{
+			name:   "mcp-auth protected resource succeeds with context claims",
+			res:    mcpProtected,
+			header: http.Header{},
+			setupCtx: func(ctx context.Context) context.Context {
+				return util.WithAuthTokenClaims(ctx, map[string]any{"sub": "mcp-user"})
+			},
+			wantErr:  false,
+			wantAuth: []string{"mcp-auth"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := tc.setupCtx(context.Background())
+			newCtx, err := AuthorizeResourceRead(ctx, pm, tc.res, nil, tc.header, nil)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected unauthorized error, got nil")
+				}
+				var csErr *util.ClientServerError
+				if !errors.As(err, &csErr) || csErr.Code != http.StatusUnauthorized {
+					t.Fatalf("expected 401 ClientServerError, got %T: %v", err, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(tc.wantAuth) > 0 {
+				gotAuth := util.VerifiedAuthServicesFromContext(newCtx)
+				if diff := cmp.Diff(tc.wantAuth, gotAuth); diff != "" {
+					t.Fatalf("VerifiedAuthServices mismatch (-want +got):\n%s", diff)
 				}
 			}
 		})

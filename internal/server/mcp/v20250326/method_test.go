@@ -17,10 +17,12 @@ package v20250326
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/googleapis/mcp-toolbox/internal/auth"
 	"github.com/googleapis/mcp-toolbox/internal/group"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/resources"
@@ -983,7 +985,7 @@ func TestResourcesReadHandler(t *testing.T) {
 				}
 			}
 
-			got, err := resourcesReadHandler(ctx, dummyID, primitiveMgr, mustGroup(t, primitiveMgr), body)
+			got, err := resourcesReadHandler(ctx, dummyID, primitiveMgr, mustGroup(t, primitiveMgr), body, nil)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got nil")
@@ -1016,7 +1018,7 @@ func TestResourcesReadHandler(t *testing.T) {
 		if err != nil {
 			t.Fatalf("failed to marshal request: %v", err)
 		}
-		got, err := resourcesReadHandler(ctx, dummyID, pm, mustGroup(t, pm), reqBody)
+		got, err := resourcesReadHandler(ctx, dummyID, pm, mustGroup(t, pm), reqBody, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1031,7 +1033,64 @@ func TestResourcesReadHandler(t *testing.T) {
 			t.Errorf("expected Contents[0].Metadata to contain ui, got %+v", resp.Contents[0].Metadata)
 		}
 	})
+
+	t.Run("dynamic UI resource enforces authRequired", func(t *testing.T) {
+		called := false
+		dynRes := resources.NewDynamicUIResource("dyn_auth_ui", "ui://dyn-auth", "Auth UI", nil, nil, func(context.Context) (string, error) {
+			called = true
+			return "<html>authorized</html>", nil
+		})
+		dynRes.SetAuthRequired([]string{"my-auth"})
+		authServices := map[string]auth.AuthService{
+			"my-auth": testResourceAuthService{name: "my-auth"},
+		}
+		pm := primitives.NewPrimitiveManager(nil, authServices, nil, nil, nil, map[string]resources.Resource{dynRes.GetName(): dynRes}, nil, groups)
+		reqBody, err := json.Marshal(ReadResourceRequest{
+			Request: jsonrpc.Request{Method: "resources/read"},
+			Params: struct {
+				Uri string `json:"uri"`
+			}{Uri: "ui://dyn-auth"},
+		})
+		if err != nil {
+			t.Fatalf("failed to marshal request: %v", err)
+		}
+
+		if _, err := resourcesReadHandler(ctx, dummyID, pm, mustGroup(t, pm), reqBody, nil); err == nil {
+			t.Fatal("expected unauthorized error for unauthenticated resources/read")
+		}
+		if called {
+			t.Fatal("expected ReadFunc not to be invoked when unauthorized")
+		}
+
+		headers := http.Header{}
+		headers.Set("my-auth_token", "valid")
+		got, err := resourcesReadHandler(ctx, dummyID, pm, mustGroup(t, pm), reqBody, headers)
+		if err != nil {
+			t.Fatalf("expected authorized resources/read to succeed, got %v", err)
+		}
+		if !called {
+			t.Fatal("expected ReadFunc to be invoked when authorized")
+		}
+		resp := got.(jsonrpc.JSONRPCResponse).Result.(*ReadResourceResult)
+		if len(resp.Contents) != 1 || resp.Contents[0].Text != "<html>authorized</html>" {
+			t.Fatalf("unexpected response contents: %+v", resp.Contents)
+		}
+	})
 }
+
+type testResourceAuthService struct {
+	name string
+}
+
+func (s testResourceAuthService) AuthServiceType() string { return "mock" }
+func (s testResourceAuthService) GetName() string         { return s.name }
+func (s testResourceAuthService) GetClaimsFromHeader(_ context.Context, h http.Header) (map[string]any, error) {
+	if h.Get(s.name+"_token") == "valid" {
+		return map[string]any{"sub": "user"}, nil
+	}
+	return nil, nil
+}
+func (s testResourceAuthService) ToConfig() auth.AuthServiceConfig { return nil }
 
 func TestGetResourceOrTemplateByURI(t *testing.T) {
 	resourcesMap := map[string]resources.Resource{
