@@ -346,11 +346,14 @@ func (s *Source) CreateInstance(ctx context.Context, project, name, dbVersion, r
 }
 
 func (s *Source) GetWaitForOperations(ctx context.Context, service *sqladmin.Service, project, operation, connectionMessageTemplate string, delay time.Duration) (any, error) {
+	if service == nil {
+		return nil, fmt.Errorf("sqladmin service cannot be nil")
+	}
 	logger, err := util.LoggerFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	op, err := service.Operations.Get(project, operation).Do()
+	op, err := service.Operations.Get(project, operation).Context(ctx).Do()
 	if err != nil {
 		logger.DebugContext(ctx, fmt.Sprintf("error getting operation: %s, retrying in %v", err, delay))
 	} else {
@@ -375,7 +378,7 @@ func (s *Source) GetWaitForOperations(ctx context.Context, service *sqladmin.Ser
 				return nil, fmt.Errorf("could not unmarshal operation: %w", err)
 			}
 
-			if msg, ok := generateCloudSQLConnectionMessage(ctx, s, logger, data, connectionMessageTemplate); ok {
+			if msg, ok := generateCloudSQLConnectionMessage(ctx, service, logger, data, connectionMessageTemplate); ok {
 				return msg, nil
 			}
 			return string(opBytes), nil
@@ -449,7 +452,7 @@ func (s *Source) RestoreBackup(ctx context.Context, targetProject, targetInstanc
 	return resp, nil
 }
 
-func generateCloudSQLConnectionMessage(ctx context.Context, source *Source, logger log.Logger, opResponse map[string]any, connectionMessageTemplate string) (string, bool) {
+func generateCloudSQLConnectionMessage(ctx context.Context, service *sqladmin.Service, logger log.Logger, opResponse map[string]any, connectionMessageTemplate string) (string, bool) {
 	operationType, ok := opResponse["operationType"].(string)
 	if !ok || operationType != "CREATE_DATABASE" {
 		return "", false
@@ -468,7 +471,7 @@ func generateCloudSQLConnectionMessage(ctx context.Context, source *Source, logg
 	instance := matches[2]
 	database := matches[3]
 
-	dbInstance, err := fetchInstanceData(ctx, source, project, instance)
+	dbInstance, err := fetchInstanceData(ctx, service, project, instance)
 	if err != nil {
 		logger.DebugContext(ctx, fmt.Sprintf("error fetching instance data: %v", err))
 		return "", false
@@ -524,13 +527,12 @@ func generateCloudSQLConnectionMessage(ctx context.Context, source *Source, logg
 	return b.String(), true
 }
 
-func fetchInstanceData(ctx context.Context, source *Source, project, instance string) (*sqladmin.DatabaseInstance, error) {
-	service, err := source.GetService(ctx, "")
-	if err != nil {
-		return nil, err
+func fetchInstanceData(ctx context.Context, service *sqladmin.Service, project, instance string) (*sqladmin.DatabaseInstance, error) {
+	if service == nil {
+		return nil, fmt.Errorf("sqladmin service cannot be nil")
 	}
 
-	resp, err := service.Instances.Get(project, instance).Do()
+	resp, err := service.Instances.Get(project, instance).Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("error getting instance: %w", err)
 	}
