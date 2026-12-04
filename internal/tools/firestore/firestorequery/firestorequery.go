@@ -414,9 +414,9 @@ func populateFiltersTemplate(templateString string, data map[string]any) (string
 
 	visited := make(map[*parse.Tree]bool)
 	for _, sub := range parsedTmpl.Templates() {
-		if sub.Tree != nil && sub.Tree.Root != nil && !visited[sub.Tree] {
+		if sub.Tree != nil && sub.Root != nil && !visited[sub.Tree] {
 			visited[sub.Tree] = true
-			wrapActionsWithJSONEscape(sub.Tree.Root)
+			wrapActionsWithJSONEscape(sub.Root)
 		}
 	}
 
