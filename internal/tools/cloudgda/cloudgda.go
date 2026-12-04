@@ -17,8 +17,10 @@ package cloudgda
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
 	"github.com/goccy/go-yaml"
@@ -26,6 +28,8 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
+	grpccodes "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -190,6 +194,9 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		if err != nil {
 			return nil, util.NewClientServerError("error parsing access token", http.StatusUnauthorized, err)
 		}
+		if strings.TrimSpace(tokenStr) == "" {
+			return nil, util.NewClientServerError("error parsing access token: empty bearer token", http.StatusUnauthorized, nil)
+		}
 	}
 
 	// The parent in the request payload uses the tool's configured location.
@@ -210,9 +217,55 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	resp, err := source.RunQuery(ctx, tokenStr, req)
 	if err != nil {
-		return nil, util.ProcessGcpError(err)
+		return nil, sanitizeQueryDataError(err)
 	}
 	return resp, nil
+}
+
+func extractGRPCStatus(err error) *status.Status {
+	var grpcErr interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &grpcErr) {
+		if st := grpcErr.GRPCStatus(); st != nil {
+			return st
+		}
+	}
+	return nil
+}
+
+// sanitizeQueryDataError extracts the clean gRPC status message via errors.As
+// (stripping google.rpc.DebugInfo and backend stack traces even for wrapped
+// errors), maps agent-recoverable query errors to AgentError with the gRPC
+// code preserved, and maps auth and infrastructure failures to sanitized
+// ClientServerErrors.
+func sanitizeQueryDataError(err error) util.ToolboxError {
+	if st := extractGRPCStatus(err); st != nil {
+		msg := strings.TrimSpace(st.Message())
+		if msg == "" {
+			msg = st.Code().String()
+		}
+		switch st.Code() {
+		case grpccodes.Unauthenticated:
+			return util.NewClientServerError(fmt.Sprintf("failed to authenticate with Gemini Data Analytics API (%s): %s", st.Code(), msg), http.StatusUnauthorized, nil)
+		case grpccodes.PermissionDenied:
+			return util.NewClientServerError(fmt.Sprintf("permission denied calling Gemini Data Analytics API (%s): %s", st.Code(), msg), http.StatusForbidden, nil)
+		case grpccodes.ResourceExhausted:
+			return util.NewAgentError(fmt.Sprintf("Gemini Data Analytics rate limit or quota exceeded (%s): %s; wait briefly and retry or simplify the query", st.Code(), msg), nil)
+		case grpccodes.InvalidArgument, grpccodes.NotFound, grpccodes.FailedPrecondition, grpccodes.AlreadyExists, grpccodes.OutOfRange:
+			return util.NewAgentError(fmt.Sprintf("Gemini Data Analytics query error (%s): %s", st.Code(), msg), nil)
+		case grpccodes.DeadlineExceeded:
+			return util.NewClientServerError(fmt.Sprintf("Gemini Data Analytics request timed out (%s)", st.Code()), http.StatusGatewayTimeout, nil)
+		case grpccodes.Unavailable:
+			return util.NewClientServerError(fmt.Sprintf("Gemini Data Analytics service unavailable (%s)", st.Code()), http.StatusServiceUnavailable, nil)
+		case grpccodes.Canceled:
+			return util.NewClientServerError(fmt.Sprintf("Gemini Data Analytics request canceled (%s)", st.Code()), http.StatusServiceUnavailable, nil)
+		default:
+			return util.NewClientServerError(fmt.Sprintf("Gemini Data Analytics backend error (%s)", st.Code()), http.StatusInternalServerError, nil)
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return util.NewClientServerError("Gemini Data Analytics request timed out", http.StatusGatewayTimeout, nil)
+	}
+	return util.NewClientServerError("Gemini Data Analytics backend connection failed", http.StatusBadGateway, nil)
 }
 
 func (t Tool) RequiresClientAuthorization(source sources.Source) (bool, error) {
