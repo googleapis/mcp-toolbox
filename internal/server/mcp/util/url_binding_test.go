@@ -17,6 +17,7 @@ package util
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"reflect"
 	"strings"
@@ -28,8 +29,11 @@ import (
 )
 
 type mockParameter struct {
-	name string
-	typ  string
+	name           string
+	typ            string
+	secure         bool
+	authServices   []parameters.ParamAuthService
+	valueFromParam string
 }
 
 func (m mockParameter) GetName() string                                { return m.name }
@@ -37,10 +41,10 @@ func (m mockParameter) GetDesc() string                                { return 
 func (m mockParameter) GetType() string                                { return m.typ }
 func (m mockParameter) GetDefault() any                                { return nil }
 func (m mockParameter) GetRequired() bool                              { return false }
-func (m mockParameter) GetAuthServices() []parameters.ParamAuthService { return nil }
+func (m mockParameter) GetAuthServices() []parameters.ParamAuthService { return m.authServices }
 func (m mockParameter) GetEmbeddedBy() string                          { return "" }
-func (m mockParameter) GetValueFromParam() string                      { return "" }
-func (m mockParameter) GetSecure() bool                                { return false }
+func (m mockParameter) GetValueFromParam() string                      { return m.valueFromParam }
+func (m mockParameter) GetSecure() bool                                { return m.secure }
 func (m mockParameter) Parse(any) (any, error)                         { return nil, nil }
 func (m mockParameter) Manifest() parameters.ParameterManifest         { return parameters.ParameterManifest{} }
 func (m mockParameter) McpManifest() (parameters.ParameterMcpManifest, []string) {
@@ -476,6 +480,94 @@ func TestPopulateUrlParams(t *testing.T) {
 				t.Errorf("PopulateUrlParams() = %v, want %v", actual, tc.expected)
 			}
 			assertLogs(t, tc.expectedLogs, logger.logs)
+		})
+	}
+}
+
+func TestPopulateUrlParamsRedactsSensitiveLogs(t *testing.T) {
+	const secretVal = "super-secret-url-val-99"
+	authSvcs := []parameters.ParamAuthService{{Name: "oidc", Field: "sub"}}
+
+	tcs := []struct {
+		name       string
+		paramName  string
+		toolParams parameters.Parameters
+	}{
+		{
+			name:      "secure integer",
+			paramName: "sec_int",
+			toolParams: parameters.Parameters{
+				mockParameter{name: "sec_int", typ: "integer", secure: true},
+			},
+		},
+		{
+			name:      "secure boolean",
+			paramName: "sec_bool",
+			toolParams: parameters.Parameters{
+				mockParameter{name: "sec_bool", typ: "boolean", secure: true},
+			},
+		},
+		{
+			name:      "secure float",
+			paramName: "sec_float",
+			toolParams: parameters.Parameters{
+				mockParameter{name: "sec_float", typ: "float", secure: true},
+			},
+		},
+		{
+			name:      "secure array",
+			paramName: "sec_arr",
+			toolParams: parameters.Parameters{
+				mockParameter{name: "sec_arr", typ: "array", secure: true},
+			},
+		},
+		{
+			name:      "authServices map",
+			paramName: "auth_map",
+			toolParams: parameters.Parameters{
+				mockParameter{name: "auth_map", typ: "map", authServices: authSvcs},
+			},
+		},
+		{
+			name:      "transitive valueFromParam integer",
+			paramName: "derived_int",
+			toolParams: parameters.Parameters{
+				mockParameter{name: "sec_src", typ: "string", secure: true},
+				mockParameter{name: "derived_int", typ: "integer", valueFromParam: "sec_src"},
+			},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := &mockLogger{}
+			ctx := util.WithLogger(context.Background(), logger)
+			ctx = util.WithUrlParams(ctx, map[string]string{tc.paramName: secretVal})
+
+			if _, err := PopulateUrlParams(ctx, map[string]any{}, tc.toolParams); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(logger.logs) != 1 {
+				t.Fatalf("expected 1 WARN log, got %d: %+v", len(logger.logs), logger.logs)
+			}
+			entry := logger.logs[0]
+			if entry.level != "WARN" {
+				t.Fatalf("expected WARN level, got %s", entry.level)
+			}
+			var gotVal string
+			for i := 0; i < len(entry.params); i += 2 {
+				k := fmt.Sprint(entry.params[i])
+				v := fmt.Sprint(entry.params[i+1])
+				if strings.Contains(v, secretVal) {
+					t.Fatalf("WARN log key %q leaked secret value %q: %q", k, secretVal, v)
+				}
+				if k == "value" {
+					gotVal = v
+				}
+			}
+			if gotVal != "<REDACTED>" {
+				t.Fatalf("expected value=<REDACTED>, got %q (params=%+v)", gotVal, entry.params)
+			}
 		})
 	}
 }

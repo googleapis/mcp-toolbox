@@ -63,11 +63,16 @@ func (args *Arguments) UnmarshalYAML(ctx context.Context, unmarshal func(interfa
 	return nil
 }
 
+// Parameters returns the prompt arguments as a parameters.Parameters slice.
+func (args Arguments) Parameters() parameters.Parameters {
+	params := make(parameters.Parameters, len(args))
+	for i, arg := range args {
+		params[i] = arg.Parameter
+	}
+	return params
+}
+
 // ParseArguments validates and processes the user-provided arguments against the prompt's requirements.
 func ParseArguments(arguments Arguments, args map[string]any, data map[string]map[string]any) (parameters.ParamValues, error) {
-	var params parameters.Parameters
-	for _, arg := range arguments {
-		params = append(params, arg.Parameter)
-	}
-	return parameters.ParseParams(params, args, data)
+	return parameters.ParseParams(arguments.Parameters(), args, data)
 }

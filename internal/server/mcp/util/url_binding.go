@@ -16,13 +16,34 @@ package util
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
+	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
+
+func sanitizeUrlConversionError(err error) string {
+	var numErr *strconv.NumError
+	if errors.As(err, &numErr) && numErr.Err != nil {
+		return numErr.Err.Error()
+	}
+	return "invalid format"
+}
+
+func logUrlParamConversionError(ctx context.Context, logger log.Logger, msg, name, val string, err error, isSensitive bool) {
+	if logger == nil {
+		return
+	}
+	if isSensitive {
+		logger.WarnContext(ctx, msg, "parameter", name, "value", "<REDACTED>", "error", sanitizeUrlConversionError(err))
+		return
+	}
+	logger.WarnContext(ctx, msg, "parameter", name, "value", val, "error", err)
+}
 
 // PopulateUrlParams injects bound URL query parameters into the data arguments
 // and performs automatic type conversion for integer, boolean, and float parameters.
@@ -35,6 +56,7 @@ func PopulateUrlParams(ctx context.Context, data map[string]any, toolParams para
 		data = make(map[string]any)
 	}
 	logger, _ := util.LoggerFromContext(ctx)
+	sensitive := parameters.SensitiveParamNames(toolParams)
 
 	for name, val := range urlParams {
 		// Reject if client supplied a parameter bound to URL.
@@ -48,38 +70,39 @@ func PopulateUrlParams(ctx context.Context, data map[string]any, toolParams para
 		for _, p := range toolParams {
 			if p.GetName() == name {
 				found = true
+				isSensitive := sensitive[name]
 				switch p.GetType() {
 				case "integer":
 					if i, err := strconv.Atoi(val); err == nil {
 						data[name] = i
-					} else if logger != nil {
-						logger.WarnContext(ctx, "failed to convert URL parameter to integer", "parameter", name, "value", val, "error", err)
+					} else {
+						logUrlParamConversionError(ctx, logger, "failed to convert URL parameter to integer", name, val, err, isSensitive)
 					}
 				case "boolean":
 					if b, err := strconv.ParseBool(val); err == nil {
 						data[name] = b
-					} else if logger != nil {
-						logger.WarnContext(ctx, "failed to convert URL parameter to boolean", "parameter", name, "value", val, "error", err)
+					} else {
+						logUrlParamConversionError(ctx, logger, "failed to convert URL parameter to boolean", name, val, err, isSensitive)
 					}
 				case "float":
 					if f, err := strconv.ParseFloat(val, 64); err == nil {
 						data[name] = f
-					} else if logger != nil {
-						logger.WarnContext(ctx, "failed to convert URL parameter to float", "parameter", name, "value", val, "error", err)
+					} else {
+						logUrlParamConversionError(ctx, logger, "failed to convert URL parameter to float", name, val, err, isSensitive)
 					}
 				case "array":
 					var arr []any
 					if err := util.DecodeJSON(strings.NewReader(val), &arr); err == nil {
 						data[name] = arr
-					} else if logger != nil {
-						logger.WarnContext(ctx, "failed to convert URL parameter to array", "parameter", name, "value", val, "error", err)
+					} else {
+						logUrlParamConversionError(ctx, logger, "failed to convert URL parameter to array", name, val, err, isSensitive)
 					}
 				case "map":
 					var m map[string]any
 					if err := util.DecodeJSON(strings.NewReader(val), &m); err == nil {
 						data[name] = m
-					} else if logger != nil {
-						logger.WarnContext(ctx, "failed to convert URL parameter to map", "parameter", name, "value", val, "error", err)
+					} else {
+						logUrlParamConversionError(ctx, logger, "failed to convert URL parameter to map", name, val, err, isSensitive)
 					}
 				}
 				break

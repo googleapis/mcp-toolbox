@@ -56,6 +56,91 @@ type ParamValue struct {
 	Value any
 }
 
+func sensitiveAndKnownParams(ps Parameters) (sensitive, authSensitive, known map[string]bool) {
+	known = make(map[string]bool, len(ps))
+	sensitive = make(map[string]bool)
+	authSensitive = make(map[string]bool)
+	var sourceOf map[string]string
+	for _, p := range ps {
+		if p == nil {
+			continue
+		}
+		name := p.GetName()
+		known[name] = true
+		if len(p.GetAuthServices()) > 0 {
+			sensitive[name] = true
+			authSensitive[name] = true
+		} else if p.GetSecure() {
+			sensitive[name] = true
+		}
+		if src := p.GetValueFromParam(); src != "" {
+			if sourceOf == nil {
+				sourceOf = make(map[string]string)
+			}
+			sourceOf[name] = src
+		}
+	}
+	// Propagate sensitivity transitively across valueFromParam chains.
+	for i := 0; i < len(sourceOf); i++ {
+		changed := false
+		for dst, src := range sourceOf {
+			if sensitive[src] && !sensitive[dst] {
+				sensitive[dst] = true
+				changed = true
+			}
+			if authSensitive[src] && !authSensitive[dst] {
+				authSensitive[dst] = true
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return sensitive, authSensitive, known
+}
+
+// SensitiveParamNames returns the set of parameter names in ps that are
+// sensitive (secure: true, authServices-bound, or transitively derived via
+// valueFromParam from a sensitive parameter).
+func SensitiveParamNames(ps Parameters) map[string]bool {
+	sensitive, _, _ := sensitiveAndKnownParams(ps)
+	return sensitive
+}
+
+// FormatRedacted formats parameter values for debug logging, replacing the
+// values of sensitive parameters (secure: true, authServices-bound, or
+// transitively derived via valueFromParam from a sensitive parameter) and any
+// parameter names not present in ps with "<REDACTED>".
+func FormatRedacted(ps Parameters, vals ParamValues) string {
+	if len(vals) == 0 {
+		return "[]"
+	}
+	sensitive, _, known := sensitiveAndKnownParams(ps)
+
+	parts := make([]string, len(vals))
+	for i, pv := range vals {
+		if !known[pv.Name] || sensitive[pv.Name] {
+			parts[i] = fmt.Sprintf("{%s:<REDACTED>}", pv.Name)
+		} else {
+			parts[i] = fmt.Sprintf("{%s:%v}", pv.Name, pv.Value)
+		}
+	}
+	return "[" + strings.Join(parts, " ") + "]"
+}
+
+func sensitiveParamParseError(name, paramType string, isAuth bool) error {
+	code := http.StatusBadRequest
+	if isAuth {
+		code = http.StatusUnauthorized
+	}
+	return util.NewClientServerError(
+		fmt.Sprintf("invalid value for sensitive parameter %q (expected type %q)", name, paramType),
+		code,
+		nil,
+	)
+}
+
 // AsSlice returns a slice of the Param's values (in order).
 func (p ParamValues) AsSlice() []any {
 	params := []any{}
@@ -129,6 +214,7 @@ func CheckParamRequired(required bool, defaultV any) bool {
 
 // ParseParams is a helper function for parsing Parameters from an arbitraryJSON object.
 func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[string]any) (ParamValues, error) {
+	sensitive, authSensitive, _ := sensitiveAndKnownParams(ps)
 	params := make([]ParamValue, 0, len(ps))
 	// resolved holds each parameter's value before parsing, so valueFromParam
 	// copies the resolved source value instead of the raw client arguments.
@@ -166,6 +252,9 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 		if v != nil {
 			newV, err = p.Parse(v)
 			if err != nil {
+				if sensitive[name] {
+					return nil, sensitiveParamParseError(name, p.GetType(), authSensitive[name])
+				}
 				return nil, util.NewAgentError(fmt.Sprintf("unable to parse value for %q", name), err)
 			}
 		}
@@ -178,7 +267,11 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 		}
 		newV, err := p.Parse(resolved[sourceParamName])
 		if err != nil {
-			return nil, util.NewAgentError(fmt.Sprintf("unable to parse value for %q", p.GetName()), err)
+			name := p.GetName()
+			if sensitive[name] {
+				return nil, sensitiveParamParseError(name, p.GetType(), authSensitive[name])
+			}
+			return nil, util.NewAgentError(fmt.Sprintf("unable to parse value for %q", name), err)
 		}
 		params[i].Value = newV
 	}

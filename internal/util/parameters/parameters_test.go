@@ -17,7 +17,9 @@ package parameters_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"math"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -26,6 +28,7 @@ import (
 	"github.com/goccy/go-yaml"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
@@ -2706,4 +2709,350 @@ func TestProcessParametersValidation(t *testing.T) {
 
 func ptr[T any](v T) *T {
 	return &v
+}
+
+func TestFormatRedacted(t *testing.T) {
+	t.Parallel()
+	authSvcs := []parameters.ParamAuthService{{Name: "oidc", Field: "sub"}}
+
+	tcs := []struct {
+		name      string
+		ps        parameters.Parameters
+		vals      parameters.ParamValues
+		want      string
+		forbidden []string
+	}{
+		{
+			name: "authServices, secure, transitive valueFromParam, and non-sensitive",
+			ps: parameters.Parameters{
+				parameters.NewStringParameter("query", "user question"),
+				parameters.NewStringParameter("app_user_id", "auth bound user id", parameters.WithStringAuth(authSvcs)),
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:     "api_key",
+						Type:     parameters.TypeString,
+						Desc:     "secure key",
+						Required: ptr(true),
+						Secure:   true,
+					},
+				},
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:           "derived_user_1",
+						Type:           parameters.TypeString,
+						Desc:           "direct copy from auth param",
+						ValueFromParam: "app_user_id",
+					},
+				},
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:           "derived_user_2",
+						Type:           parameters.TypeString,
+						Desc:           "transitive copy from derived_user_1",
+						ValueFromParam: "derived_user_1",
+					},
+				},
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:           "derived_secure",
+						Type:           parameters.TypeString,
+						Desc:           "copy from secure param",
+						ValueFromParam: "api_key",
+					},
+				},
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:           "derived_public",
+						Type:           parameters.TypeString,
+						Desc:           "copy from non-sensitive query",
+						ValueFromParam: "query",
+					},
+				},
+			},
+			vals: parameters.ParamValues{
+				{Name: "query", Value: "total sales"},
+				{Name: "app_user_id", Value: "super-secret-user-99"},
+				{Name: "api_key", Value: "super-secret-key-42"},
+				{Name: "derived_user_1", Value: "super-secret-user-99"},
+				{Name: "derived_user_2", Value: "super-secret-user-99"},
+				{Name: "derived_secure", Value: "super-secret-key-42"},
+				{Name: "derived_public", Value: "total sales"},
+			},
+			want:      "[{query:total sales} {app_user_id:<REDACTED>} {api_key:<REDACTED>} {derived_user_1:<REDACTED>} {derived_user_2:<REDACTED>} {derived_secure:<REDACTED>} {derived_public:total sales}]",
+			forbidden: []string{"super-secret-user-99", "super-secret-key-42"},
+		},
+		{
+			name: "reverse declaration order valueFromParam",
+			ps: parameters.Parameters{
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:           "derived_first",
+						Type:           parameters.TypeString,
+						Desc:           "declared before source",
+						ValueFromParam: "secret_src",
+					},
+				},
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:     "secret_src",
+						Type:     parameters.TypeString,
+						Desc:     "secure source",
+						Required: ptr(true),
+						Secure:   true,
+					},
+				},
+			},
+			vals: parameters.ParamValues{
+				{Name: "derived_first", Value: "secret-val"},
+				{Name: "secret_src", Value: "secret-val"},
+			},
+			want:      "[{derived_first:<REDACTED>} {secret_src:<REDACTED>}]",
+			forbidden: []string{"secret-val"},
+		},
+		{
+			name: "cyclic valueFromParam terminates without infinite loop",
+			ps: parameters.Parameters{
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:           "a",
+						Type:           parameters.TypeString,
+						ValueFromParam: "b",
+					},
+				},
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:           "b",
+						Type:           parameters.TypeString,
+						ValueFromParam: "a",
+					},
+				},
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:           "s1",
+						Type:           parameters.TypeString,
+						Secure:         true,
+						ValueFromParam: "s2",
+					},
+				},
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:           "s2",
+						Type:           parameters.TypeString,
+						ValueFromParam: "s1",
+					},
+				},
+			},
+			vals: parameters.ParamValues{
+				{Name: "a", Value: "pub"},
+				{Name: "b", Value: "pub"},
+				{Name: "s1", Value: "top-secret"},
+				{Name: "s2", Value: "top-secret"},
+			},
+			want:      "[{a:pub} {b:pub} {s1:<REDACTED>} {s2:<REDACTED>}]",
+			forbidden: []string{"top-secret"},
+		},
+		{
+			name: "nil entries in ps and non-string values",
+			ps: parameters.Parameters{
+				nil,
+				parameters.NewIntParameter("count", "count"),
+				parameters.NewBooleanParameter("flag", "flag"),
+				parameters.NewStringParameter("empty", "empty"),
+				&parameters.IntParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:     "secret_id",
+						Type:     parameters.TypeInt,
+						Required: ptr(true),
+						Secure:   true,
+					},
+				},
+			},
+			vals: parameters.ParamValues{
+				{Name: "count", Value: 7},
+				{Name: "flag", Value: true},
+				{Name: "empty", Value: nil},
+				{Name: "secret_id", Value: 987654},
+			},
+			want:      "[{count:7} {flag:true} {empty:<nil>} {secret_id:<REDACTED>}]",
+			forbidden: []string{"987654"},
+		},
+		{
+			name: "empty vals",
+			ps:   parameters.Parameters{parameters.NewStringParameter("q", "q")},
+			vals: parameters.ParamValues{},
+			want: "[]",
+		},
+		{
+			name: "nil vals",
+			ps:   nil,
+			vals: nil,
+			want: "[]",
+		},
+		{
+			name: "unknown param fails closed",
+			ps:   parameters.Parameters{parameters.NewStringParameter("query", "q")},
+			vals: parameters.ParamValues{
+				{Name: "query", Value: "hello"},
+				{Name: "undeclared_secret", Value: "must-not-leak"},
+			},
+			want:      "[{query:hello} {undeclared_secret:<REDACTED>}]",
+			forbidden: []string{"must-not-leak"},
+		},
+		{
+			name: "nil ps fails closed for all values",
+			ps:   nil,
+			vals: parameters.ParamValues{
+				{Name: "any_param", Value: "must-not-leak"},
+			},
+			want:      "[{any_param:<REDACTED>}]",
+			forbidden: []string{"must-not-leak"},
+		},
+	}
+
+	for _, tc := range tcs {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := parameters.FormatRedacted(tc.ps, tc.vals)
+			if got != tc.want {
+				t.Fatalf("FormatRedacted mismatch:\ngot:  %s\nwant: %s", got, tc.want)
+			}
+			for _, secret := range tc.forbidden {
+				if strings.Contains(got, secret) {
+					t.Fatalf("FormatRedacted leaked secret %q: %s", secret, got)
+				}
+			}
+		})
+	}
+}
+
+func TestParseParamsRedactsSensitiveParseErrors(t *testing.T) {
+	t.Parallel()
+	authSvcs := []parameters.ParamAuthService{{Name: "oidc", Field: "secret_claim"}}
+
+	tcs := []struct {
+		name       string
+		ps         parameters.Parameters
+		data       map[string]any
+		claims     map[string]map[string]any
+		secret     string
+		wantStatus int
+		wantAgent  bool
+	}{
+		{
+			name: "authServices type mismatch does not leak raw claim",
+			ps: parameters.Parameters{
+				parameters.NewIntParameter("org_id", "org id", parameters.WithIntAuth(authSvcs)),
+			},
+			claims:     map[string]map[string]any{"oidc": {"secret_claim": "secret-token-value-123"}},
+			secret:     "secret-token-value-123",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "authServices allowedValues mismatch does not leak raw claim",
+			ps: parameters.Parameters{
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:          "tenant",
+						Type:          parameters.TypeString,
+						Required:      ptr(true),
+						AuthServices:  authSvcs,
+						AllowedValues: []any{"allowed-a", "allowed-b"},
+					},
+				},
+			},
+			claims:     map[string]map[string]any{"oidc": {"secret_claim": "secret-tenant-xyz"}},
+			secret:     "secret-tenant-xyz",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "secure true type mismatch does not leak raw secure argument",
+			ps: parameters.Parameters{
+				&parameters.IntParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:     "secure_account",
+						Type:     parameters.TypeInt,
+						Required: ptr(true),
+						Secure:   true,
+					},
+				},
+			},
+			data:       map[string]any{"secure_account": "super-secret-acct-99"},
+			secret:     "super-secret-acct-99",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "transitive valueFromParam from authServices does not leak raw claim",
+			ps: parameters.Parameters{
+				parameters.NewStringParameter("raw_claim", "claim", parameters.WithStringAuth(authSvcs)),
+				&parameters.IntParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:           "derived_int",
+						Type:           parameters.TypeInt,
+						ValueFromParam: "raw_claim",
+					},
+				},
+			},
+			claims:     map[string]map[string]any{"oidc": {"secret_claim": "secret-derived-456"}},
+			secret:     "secret-derived-456",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "transitive valueFromParam from secure true does not leak raw value",
+			ps: parameters.Parameters{
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:     "raw_secure",
+						Type:     parameters.TypeString,
+						Required: ptr(true),
+						Secure:   true,
+					},
+				},
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:           "derived_secure",
+						Type:           parameters.TypeString,
+						ValueFromParam: "raw_secure",
+						AllowedValues:  []any{"prod"},
+					},
+				},
+			},
+			data:       map[string]any{"raw_secure": "secret-env-789"},
+			secret:     "secret-env-789",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "non-sensitive parameter keeps AgentError with parse detail",
+			ps: parameters.Parameters{
+				parameters.NewIntParameter("limit", "limit"),
+			},
+			data:      map[string]any{"limit": "not-an-int"},
+			wantAgent: true,
+		},
+	}
+
+	for _, tc := range tcs {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := parameters.ParseParams(tc.ps, tc.data, tc.claims)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
+				t.Fatalf("error leaked sensitive value %q: %v", tc.secret, err)
+			}
+			if tc.wantAgent {
+				var agentErr *util.AgentError
+				if !errors.As(err, &agentErr) {
+					t.Fatalf("expected *util.AgentError, got %T (%v)", err, err)
+				}
+				return
+			}
+			var csErr *util.ClientServerError
+			if !errors.As(err, &csErr) || csErr.Code != tc.wantStatus {
+				t.Fatalf("expected *util.ClientServerError(%d), got %T (%v)", tc.wantStatus, err, err)
+			}
+		})
+	}
 }
