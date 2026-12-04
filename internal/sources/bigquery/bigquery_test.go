@@ -16,6 +16,7 @@ package bigquery_test
 
 import (
 	"context"
+	"math"
 	"math/big"
 	"reflect"
 	"testing"
@@ -514,6 +515,36 @@ func TestNormalizeValue(t *testing.T) {
 			name:     "string",
 			input:    "hello",
 			expected: "hello",
+		},
+		{
+			name:     "float64 finite",
+			input:    1.5,
+			expected: 1.5,
+		},
+		{
+			name:     "float64 NaN",
+			input:    math.NaN(),
+			expected: "NaN",
+		},
+		{
+			name:     "float64 +Infinity",
+			input:    math.Inf(1),
+			expected: "Infinity",
+		},
+		{
+			name:     "float64 -Infinity",
+			input:    math.Inf(-1),
+			expected: "-Infinity",
+		},
+		{
+			name:     "slice with NaN and Infinity (ARRAY or STRUCT values)",
+			input:    []any{1.0, math.NaN(), math.Inf(1), math.Inf(-1)},
+			expected: []any{1.0, "NaN", "Infinity", "-Infinity"},
+		},
+		{
+			name:     "nested slice with NaN (STRUCT inside ARRAY)",
+			input:    []any{[]any{math.NaN(), "a"}},
+			expected: []any{[]any{"NaN", "a"}},
 		},
 		{
 			name:     "int",
