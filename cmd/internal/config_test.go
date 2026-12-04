@@ -1911,8 +1911,10 @@ func TestPrebuiltTools(t *testing.T) {
 	alloydb_admin_config, _ := prebuiltconfigs.Get("alloydb-postgres-admin")
 	alloydb_config, _ := prebuiltconfigs.Get("alloydb-postgres")
 	alloydbobsvconfig, _ := prebuiltconfigs.Get("alloydb-postgres-observability")
+	alloydb_querydata_config, _ := prebuiltconfigs.Get("alloydb-postgres-querydata")
 	bigquery_config, _ := prebuiltconfigs.Get("bigquery")
 	bigtable_config, _ := prebuiltconfigs.Get("bigtable")
+	bigtable_querydata_config, _ := prebuiltconfigs.Get("bigtable-querydata")
 	clickhouse_config, _ := prebuiltconfigs.Get("clickhouse")
 	cloudhealthcare_config, _ := prebuiltconfigs.Get("cloud-healthcare")
 	cloudsqlmssql_config, _ := prebuiltconfigs.Get("cloud-sql-mssql")
@@ -1921,14 +1923,17 @@ func TestPrebuiltTools(t *testing.T) {
 	cloudsqlmysql_config, _ := prebuiltconfigs.Get("cloud-sql-mysql")
 	cloudsqlmysql_admin_config, _ := prebuiltconfigs.Get("cloud-sql-mysql-admin")
 	cloudsqlmysqlobsvconfig, _ := prebuiltconfigs.Get("cloud-sql-mysql-observability")
+	cloudsqlmysql_querydata_config, _ := prebuiltconfigs.Get("cloud-sql-mysql-querydata")
 	cloudsqlpg_config, _ := prebuiltconfigs.Get("cloud-sql-postgres")
 	cloudsqlpg_admin_config, _ := prebuiltconfigs.Get("cloud-sql-postgres-admin")
 	cloudsqlpgobsvconfig, _ := prebuiltconfigs.Get("cloud-sql-postgres-observability")
+	cloudsqlpg_querydata_config, _ := prebuiltconfigs.Get("cloud-sql-postgres-querydata")
 	conversationalanalytics_config, _ := prebuiltconfigs.Get("conversational-analytics-with-data-agent")
 	dataplex_config, _ := prebuiltconfigs.Get("dataplex")
 	dataproc_config, _ := prebuiltconfigs.Get("dataproc")
 	elasticsearch_config, _ := prebuiltconfigs.Get("elasticsearch")
 	firestoreconfig, _ := prebuiltconfigs.Get("firestore")
+	firestore_querydata_config, _ := prebuiltconfigs.Get("firestore-querydata")
 	looker_config, _ := prebuiltconfigs.Get("looker")
 	looker_dev_config, _ := prebuiltconfigs.Get("looker-dev")
 	lookerca_config, _ := prebuiltconfigs.Get("looker-conversational-analytics")
@@ -1945,6 +1950,7 @@ func TestPrebuiltTools(t *testing.T) {
 	snowflake_config, _ := prebuiltconfigs.Get("snowflake")
 	spanner_config, _ := prebuiltconfigs.Get("spanner")
 	spannerpg_config, _ := prebuiltconfigs.Get("spanner-postgres")
+	spanner_querydata_config, _ := prebuiltconfigs.Get("spanner-querydata")
 	sqlite_config, _ := prebuiltconfigs.Get("sqlite")
 
 	// Set environment variables
@@ -2704,6 +2710,72 @@ func TestPrebuiltTools(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "AlloyDB QueryData prebuilt tools",
+			in:   alloydb_querydata_config,
+			wantGroups: server.GroupConfigs{
+				"alloydb_postgres_querydata_tools": group.GroupConfig{
+					Name:        "alloydb_postgres_querydata_tools",
+					Description: "Natural-language QueryData tool for AlloyDB for PostgreSQL.",
+					ToolNames:   []string{"alloydb_query_data"},
+				},
+			},
+		},
+		{
+			name: "Bigtable QueryData prebuilt tools",
+			in:   bigtable_querydata_config,
+			wantGroups: server.GroupConfigs{
+				"bigtable_querydata_tools": group.GroupConfig{
+					Name:        "bigtable_querydata_tools",
+					Description: "Natural-language QueryData tool for Bigtable.",
+					ToolNames:   []string{"bigtable_query_data"},
+				},
+			},
+		},
+		{
+			name: "Cloud SQL PostgreSQL QueryData prebuilt tools",
+			in:   cloudsqlpg_querydata_config,
+			wantGroups: server.GroupConfigs{
+				"cloud_sql_postgres_querydata_tools": group.GroupConfig{
+					Name:        "cloud_sql_postgres_querydata_tools",
+					Description: "Natural-language QueryData tool for Cloud SQL for PostgreSQL.",
+					ToolNames:   []string{"cloud_sql_postgres_query_data"},
+				},
+			},
+		},
+		{
+			name: "Cloud SQL MySQL QueryData prebuilt tools",
+			in:   cloudsqlmysql_querydata_config,
+			wantGroups: server.GroupConfigs{
+				"cloud_sql_mysql_querydata_tools": group.GroupConfig{
+					Name:        "cloud_sql_mysql_querydata_tools",
+					Description: "Natural-language QueryData tool for Cloud SQL for MySQL.",
+					ToolNames:   []string{"cloud_sql_mysql_query_data"},
+				},
+			},
+		},
+		{
+			name: "Firestore QueryData prebuilt tools",
+			in:   firestore_querydata_config,
+			wantGroups: server.GroupConfigs{
+				"firestore_querydata_tools": group.GroupConfig{
+					Name:        "firestore_querydata_tools",
+					Description: "Natural-language QueryData tool for Firestore.",
+					ToolNames:   []string{"firestore_query_data"},
+				},
+			},
+		},
+		{
+			name: "Spanner QueryData prebuilt tools",
+			in:   spanner_querydata_config,
+			wantGroups: server.GroupConfigs{
+				"spanner_querydata_tools": group.GroupConfig{
+					Name:        "spanner_querydata_tools",
+					Description: "Natural-language QueryData tool for Spanner.",
+					ToolNames:   []string{"spanner_query_data"},
+				},
+			},
+		},
 	}
 
 	for _, tc := range tcs {
@@ -2744,6 +2816,77 @@ func TestPrebuiltTools(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestMergeQueryDataPrebuiltConfigs(t *testing.T) {
+	t.Setenv("CLOUD_GDA_PROJECT", "your_gcp_project_id")
+	t.Setenv("ALLOYDB_POSTGRES_PROJECT", "your_gcp_project_id")
+	t.Setenv("ALLOYDB_POSTGRES_REGION", "us-central1")
+	t.Setenv("ALLOYDB_POSTGRES_CLUSTER", "your_cluster")
+	t.Setenv("ALLOYDB_POSTGRES_INSTANCE", "your_instance")
+	t.Setenv("ALLOYDB_POSTGRES_DATABASE", "your_db")
+	t.Setenv("BIGTABLE_PROJECT", "your_gcp_project_id")
+	t.Setenv("BIGTABLE_INSTANCE", "your_bt_instance")
+	t.Setenv("CLOUD_SQL_POSTGRES_PROJECT", "your_gcp_project_id")
+	t.Setenv("CLOUD_SQL_POSTGRES_REGION", "us-central1")
+	t.Setenv("CLOUD_SQL_POSTGRES_INSTANCE", "your_pg_instance")
+	t.Setenv("CLOUD_SQL_POSTGRES_DATABASE", "your_pg_db")
+	t.Setenv("CLOUD_SQL_MYSQL_PROJECT", "your_gcp_project_id")
+	t.Setenv("CLOUD_SQL_MYSQL_REGION", "us-central1")
+	t.Setenv("CLOUD_SQL_MYSQL_INSTANCE", "your_mysql_instance")
+	t.Setenv("CLOUD_SQL_MYSQL_DATABASE", "your_mysql_db")
+	t.Setenv("FIRESTORE_PROJECT", "your_gcp_project_id")
+	t.Setenv("SPANNER_PROJECT", "your_gcp_project_id")
+	t.Setenv("SPANNER_INSTANCE", "your_spanner_instance")
+	t.Setenv("SPANNER_DATABASE", "your_spanner_db")
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	names := []string{
+		"alloydb-postgres-querydata",
+		"bigtable-querydata",
+		"cloud-sql-postgres-querydata",
+		"cloud-sql-mysql-querydata",
+		"firestore-querydata",
+		"spanner-querydata",
+	}
+
+	parsed := make([]Config, 0, len(names))
+	for _, name := range names {
+		raw, err := prebuiltconfigs.Get(name)
+		if err != nil {
+			t.Fatalf("prebuiltconfigs.Get(%q): %v", name, err)
+		}
+		parser := ConfigParser{}
+		cfg, err := parser.ParseConfig(ctx, raw)
+		if err != nil {
+			t.Fatalf("ParseConfig(%q): %v", name, err)
+		}
+		parsed = append(parsed, cfg)
+	}
+
+	merged, err := mergeConfigs(parsed...)
+	if err != nil {
+		t.Fatalf("expected all 6 QueryData prebuilt configs to merge without duplicate resource conflicts, got: %v", err)
+	}
+	if len(merged.Sources) != 1 || len(merged.Tools) != 6 || len(merged.Groups) != 6 {
+		t.Fatalf("expected 1 deduplicated source, 6 tools, 6 groups after merge; got sources=%d tools=%d groups=%d", len(merged.Sources), len(merged.Tools), len(merged.Groups))
+	}
+	gdaSrc, ok := merged.Sources["cloud-gda-querydata-source"].(cloudgdasrc.Config)
+	if !ok {
+		t.Fatalf("expected deduplicated cloud-gda-querydata-source of type cloudgda.Config, got %T", merged.Sources["cloud-gda-querydata-source"])
+	}
+	if !gdaSrc.ReadOnly {
+		t.Fatalf("expected cloud-gda-querydata-source to have readOnly: true")
+	}
+	for tName, tCfg := range merged.Tools {
+		if _, err := tCfg.Initialize(ctx); err != nil {
+			t.Fatalf("failed to initialize merged tool %q: %v", tName, err)
+		}
 	}
 }
 
