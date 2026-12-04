@@ -104,13 +104,11 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 		opts.Logger.ErrorContext(ctx, err.Error())
 		return err
 	}
-	cmd.name = name
-
-	if err := os.MkdirAll(cmd.outputDir, 0755); err != nil {
-		errMsg := fmt.Errorf("error creating output directory: %w", err)
-		opts.Logger.ErrorContext(ctx, errMsg.Error())
-		return errMsg
+	if err := validatePathSegment("skill name", name); err != nil {
+		opts.Logger.ErrorContext(ctx, err.Error())
+		return err
 	}
+	cmd.name = name
 
 	opts.Logger.InfoContext(ctx, "Generating skillagent skills...")
 
@@ -134,6 +132,18 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 	}
 	sort.Strings(skillNames)
 
+	// Validate all generated path segments and asset basenames before creating directories.
+	if err := validateSkillOutputs(skillNames, skillsToContents, opts); err != nil {
+		opts.Logger.ErrorContext(ctx, err.Error())
+		return err
+	}
+
+	if err := os.MkdirAll(cmd.outputDir, 0755); err != nil {
+		errMsg := fmt.Errorf("error creating output directory: %w", err)
+		opts.Logger.ErrorContext(ctx, errMsg.Error())
+		return errMsg
+	}
+
 	for _, skillName := range skillNames {
 		content := skillsToContents[skillName]
 		allTools := content.tools
@@ -143,7 +153,12 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 		}
 
 		// Generate the combined skill directory
-		skillPath := filepath.Join(cmd.outputDir, skillName)
+		skillPath, err := safeJoinWithin(cmd.outputDir, skillName)
+		if err != nil {
+			errMsg := fmt.Errorf("invalid skill path: %w", err)
+			opts.Logger.ErrorContext(ctx, errMsg.Error())
+			return errMsg
+		}
 		if err := os.MkdirAll(skillPath, 0755); err != nil {
 			errMsg := fmt.Errorf("error creating skill directory: %w", err)
 			opts.Logger.ErrorContext(ctx, errMsg.Error())
@@ -151,7 +166,12 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 		}
 
 		// Generate assets directory
-		assetsPath := filepath.Join(skillPath, "assets")
+		assetsPath, err := safeJoinWithin(skillPath, "assets")
+		if err != nil {
+			errMsg := fmt.Errorf("invalid assets path: %w", err)
+			opts.Logger.ErrorContext(ctx, errMsg.Error())
+			return errMsg
+		}
 		if err := os.MkdirAll(assetsPath, 0755); err != nil {
 			errMsg := fmt.Errorf("error creating assets dir: %w", err)
 			opts.Logger.ErrorContext(ctx, errMsg.Error())
@@ -159,7 +179,12 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 		}
 
 		// Generate scripts directory
-		scriptsPath := filepath.Join(skillPath, "scripts")
+		scriptsPath, err := safeJoinWithin(skillPath, "scripts")
+		if err != nil {
+			errMsg := fmt.Errorf("invalid scripts path: %w", err)
+			opts.Logger.ErrorContext(ctx, errMsg.Error())
+			return errMsg
+		}
 		if err := os.MkdirAll(scriptsPath, 0755); err != nil {
 			errMsg := fmt.Errorf("error creating scripts dir: %w", err)
 			opts.Logger.ErrorContext(ctx, errMsg.Error())
@@ -169,13 +194,16 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 		var jsConfigArgs []string
 		if len(opts.PrebuiltConfigs) > 0 {
 			for _, pc := range opts.PrebuiltConfigs {
-				jsConfigArgs = append(jsConfigArgs, `"--prebuilt"`, fmt.Sprintf(`"%s"`, pc))
+				jsConfigArgs = append(jsConfigArgs, `"--prebuilt"`, fmt.Sprintf("%q", pc))
 			}
 		}
 
 		if opts.ConfigFolder != "" {
 			folderName := filepath.Base(opts.ConfigFolder)
-			destFolder := filepath.Join(assetsPath, folderName)
+			destFolder, err := safeJoinWithin(assetsPath, folderName)
+			if err != nil {
+				return err
+			}
 			if err := copyDir(opts.ConfigFolder, destFolder); err != nil {
 				return err
 			}
@@ -183,7 +211,10 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 		} else if len(opts.Configs) > 0 {
 			for _, f := range opts.Configs {
 				baseName := filepath.Base(f)
-				destPath := filepath.Join(assetsPath, baseName)
+				destPath, err := safeJoinWithin(assetsPath, baseName)
+				if err != nil {
+					return err
+				}
 				if err := copyFile(f, destPath); err != nil {
 					return err
 				}
@@ -191,7 +222,10 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 			}
 		} else if opts.Config != "" {
 			baseName := filepath.Base(opts.Config)
-			destPath := filepath.Join(assetsPath, baseName)
+			destPath, err := safeJoinWithin(assetsPath, baseName)
+			if err != nil {
+				return err
+			}
 			if err := copyFile(opts.Config, destPath); err != nil {
 				return err
 			}
@@ -216,7 +250,12 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 				return errMsg
 			}
 
-			scriptFilename := filepath.Join(scriptsPath, fmt.Sprintf("%s.js", toolName))
+			scriptFilename, err := safeJoinWithin(scriptsPath, fmt.Sprintf("%s.js", toolName))
+			if err != nil {
+				errMsg := fmt.Errorf("invalid script path for %s: %w", toolName, err)
+				opts.Logger.ErrorContext(ctx, errMsg.Error())
+				return errMsg
+			}
 			if err := os.WriteFile(scriptFilename, []byte(scriptContent), 0755); err != nil {
 				errMsg := fmt.Errorf("error writing script %s: %w", scriptFilename, err)
 				opts.Logger.ErrorContext(ctx, errMsg.Error())
@@ -231,7 +270,12 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 			opts.Logger.ErrorContext(ctx, errMsg.Error())
 			return errMsg
 		}
-		skillMdPath := filepath.Join(skillPath, "SKILL.md")
+		skillMdPath, err := safeJoinWithin(skillPath, "SKILL.md")
+		if err != nil {
+			errMsg := fmt.Errorf("invalid SKILL.md path: %w", err)
+			opts.Logger.ErrorContext(ctx, errMsg.Error())
+			return errMsg
+		}
 		if err := os.WriteFile(skillMdPath, []byte(skillContent), 0644); err != nil {
 			errMsg := fmt.Errorf("error writing SKILL.md: %w", err)
 			opts.Logger.ErrorContext(ctx, errMsg.Error())
@@ -358,10 +402,74 @@ func copyDir(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		destPath := filepath.Join(dst, relPath)
+		destPath := dst
+		if relPath != "." {
+			destPath, err = safeJoinWithin(dst, relPath)
+			if err != nil {
+				return err
+			}
+		}
 		if info.IsDir() {
 			return os.MkdirAll(destPath, 0755)
 		}
 		return copyFile(path, destPath)
 	})
+}
+
+func validateSkillOutputs(skillNames []string, skillsToContents map[string]skillContent, opts *internal.ToolboxOptions) error {
+	for _, skillName := range skillNames {
+		if err := validatePathSegment("skill name", skillName); err != nil {
+			return err
+		}
+		for toolName := range skillsToContents[skillName].tools {
+			if err := validatePathSegment("tool name", toolName); err != nil {
+				return err
+			}
+		}
+	}
+	if opts.ConfigFolder != "" {
+		return validatePathSegment("config folder", filepath.Base(opts.ConfigFolder))
+	}
+	for _, f := range opts.Configs {
+		if err := validatePathSegment("config file", filepath.Base(f)); err != nil {
+			return err
+		}
+	}
+	if opts.Config != "" {
+		return validatePathSegment("config file", filepath.Base(opts.Config))
+	}
+	return nil
+}
+
+func validatePathSegment(kind, name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid %s %q: must be a non-empty path segment", kind, name)
+	}
+	if strings.ContainsAny(name, "/\\") || strings.IndexFunc(name, func(r rune) bool { return r < 0x20 || r == 0x7f }) != -1 {
+		return fmt.Errorf("invalid %s %q: must not contain path separators or control characters", kind, name)
+	}
+	if !filepath.IsLocal(name) {
+		return fmt.Errorf("invalid %s %q: must be a local path segment", kind, name)
+	}
+	return nil
+}
+
+func safeJoinWithin(baseDir string, elem ...string) (string, error) {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", fmt.Errorf("resolving base directory %q: %w", baseDir, err)
+	}
+	joined := filepath.Join(append([]string{absBase}, elem...)...)
+	absTarget, err := filepath.Abs(joined)
+	if err != nil {
+		return "", fmt.Errorf("resolving target path %q: %w", joined, err)
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return "", fmt.Errorf("checking containment for %q: %w", absTarget, err)
+	}
+	if rel == "." || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("path %q escapes base directory %q", filepath.Join(elem...), baseDir)
+	}
+	return absTarget, nil
 }

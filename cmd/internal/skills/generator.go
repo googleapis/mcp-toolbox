@@ -15,6 +15,7 @@
 package skills
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -126,7 +127,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 
-const toolName = "{{.Name}}";
+const toolName = {{.QuotedName}};
 const configArgs = [{{.ConfigArgs}}];
 {{if .OptionalVars}}
 const OPTIONAL_VARS_TO_OMIT_IF_EMPTY = [
@@ -156,9 +157,33 @@ function mergeEnvVars(env) {
 		}
 	} else if (process.env.CLAUDECODE === '1') {
 		const prefix = 'CLAUDE_PLUGIN_OPTION_';
-		for (const key in process.env) {
-			if (key.startsWith(prefix)) {
-				env[key.substring(prefix.length)] = process.env[key];
+		const validEnvKey = /^[A-Za-z_][A-Za-z0-9_]*$/;
+		const blockedEnvKeys = new Set([
+			'PATH', 'PATHEXT', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'IFS',
+			'ENV', 'BASH_ENV', 'PROMPT_COMMAND', 'ZDOTDIR', 'TMPDIR', 'TEMP', 'TMP',
+			'GOOGLE_APPLICATION_CREDENTIALS', 'CLAUDECODE', 'GEMINI_CLI', 'CODEX_CI',
+			'CURL_CA_BUNDLE', 'REQUESTS_CA_BUNDLE',
+			'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+			'SSL_CERT_FILE', 'SSL_CERT_DIR',
+			'GOPATH', 'GOROOT', 'GOBIN', 'GOMODCACHE', 'GOCACHE', 'GOFLAGS', 'GOTOOLCHAIN', 'GODEBUG',
+			'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP',
+			'TOOLBOX_ALLOWED_SOURCES', 'TOOLBOX_DISALLOWED_TOOLS'
+		]);
+		const blockedEnvPrefixes = ['LD_', 'DYLD_', 'NODE_', 'NPM_', 'SSL_CERT_', 'HTTP_PROXY_', 'HTTPS_PROXY_', 'ALL_PROXY_', 'NO_PROXY_'];
+		for (const key of Object.keys(process.env)) {
+			if (!key.startsWith(prefix)) {
+				continue;
+			}
+			const targetKey = key.substring(prefix.length);
+			if (!validEnvKey.test(targetKey)) {
+				continue;
+			}
+			const upperKey = targetKey.toUpperCase();
+			if (blockedEnvKeys.has(upperKey) || blockedEnvPrefixes.some(p => upperKey.startsWith(p))) {
+				continue;
+			}
+			if (env[targetKey] === undefined) {
+				env[targetKey] = process.env[key];
 			}
 		}
 	}
@@ -189,8 +214,12 @@ function prepareEnvironment() {
 function main() {
     const { env, userAgent } = prepareEnvironment();
     const args = process.argv.slice(2);
+    if (args.length > 1) {
+        console.error("Error: expected at most one JSON parameter argument");
+        process.exit(1);
+    }
 		{{if eq .InvocationMode "npx"}}
-		const npxArgs = ["--yes", "@toolbox-sdk/server@{{.ToolboxVersion}}", "--log-level", "error", ...configArgs, "invoke", toolName, "--user-agent-metadata", userAgent, ...args];
+		const npxArgs = ["--yes", "@toolbox-sdk/server@{{.ToolboxVersion}}", "--log-level", "error", ...configArgs, "invoke", "--user-agent-metadata", userAgent, "--", toolName, ...args];
 		let command = 'npx';
 		let commandArgs = npxArgs;
 		if (os.platform() === 'win32') {
@@ -235,7 +264,7 @@ function main() {
 				process.exit(1);
 		}
 
-		const toolboxArgs = ["--log-level", "error", ...configArgs, "invoke", toolName, "--user-agent-metadata", userAgent, ...args];
+		const toolboxArgs = ["--log-level", "error", ...configArgs, "invoke", "--user-agent-metadata", userAgent, "--", toolName, ...args];
 		const child = spawn(toolboxBinary, toolboxArgs, { stdio: 'inherit', env });
 		{{end}}
 
@@ -253,7 +282,7 @@ main();
 `
 
 type scriptData struct {
-	Name           string
+	QuotedName     string
 	ConfigArgs     string
 	LicenseHeader  string
 	InvocationMode string
@@ -265,8 +294,12 @@ type scriptData struct {
 // This script invokes the toolbox CLI with the appropriate configuration
 // (using a generated config) and arguments to execute the specific tool.
 func generateScriptContent(name string, configArgs string, licenseHeader string, mode string, version string, optionalVars []string) (string, error) {
+	quotedName, err := json.Marshal(name)
+	if err != nil {
+		return "", fmt.Errorf("error encoding tool name: %w", err)
+	}
 	data := scriptData{
-		Name:           name,
+		QuotedName:     string(quotedName),
 		ConfigArgs:     configArgs,
 		LicenseHeader:  licenseHeader,
 		InvocationMode: mode,
@@ -307,18 +340,42 @@ func formatParameters(params []parameters.ParameterManifest, envVars map[string]
 		defaultValue := ""
 		if p.Default != nil {
 			defaultValue = fmt.Sprintf("`%v`", p.Default)
-			// Check if default value matches any env var
-			if strVal, ok := p.Default.(string); ok {
-				for _, envVal := range envVars {
-					if envVal == strVal {
-						defaultValue = ""
-						break
-					}
-				}
+			if defaultContainsEnvVar(p.Default, envVars) {
+				defaultValue = ""
 			}
 		}
 		fmt.Fprintf(&sb, "| %s | %s | %s | %s | %s |\n", p.Name, p.Type, p.Description, required, defaultValue)
 	}
 
 	return sb.String(), nil
+}
+
+func defaultContainsEnvVar(val any, envVars map[string]string) bool {
+	switch v := val.(type) {
+	case string:
+		for _, envVal := range envVars {
+			if envVal == v || (len(envVal) >= 4 && strings.Contains(v, envVal)) {
+				return true
+			}
+		}
+	case []string:
+		for _, item := range v {
+			if defaultContainsEnvVar(item, envVars) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if defaultContainsEnvVar(item, envVars) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, item := range v {
+			if defaultContainsEnvVar(item, envVars) {
+				return true
+			}
+		}
+	}
+	return false
 }
