@@ -2717,14 +2717,13 @@ func TestParamValueRedaction(t *testing.T) {
 	sec := parameters.ParamValue{Name: "api_key", Value: secret, Secure: true}
 
 	t.Run("non-secure formatting", func(t *testing.T) {
-		if got := fmt.Sprintf("%s", pub); got != "{public_arg visible-val}" {
-			t.Errorf("%%s = %q, want %q", got, "{public_arg visible-val}")
+		if got := pub.String(); got != "{public_arg visible-val}" {
+			t.Errorf("String() = %q, want %q", got, "{public_arg visible-val}")
 		}
-		if got := fmt.Sprintf("%v", pub); got != "{public_arg visible-val}" {
-			t.Errorf("%%v = %q, want %q", got, "{public_arg visible-val}")
-		}
-		if got := fmt.Sprintf("%+v", pub); got != "{public_arg visible-val}" {
-			t.Errorf("%%+v = %q, want %q", got, "{public_arg visible-val}")
+		for _, verb := range []string{"%s", "%v", "%+v"} {
+			if got := fmt.Sprintf(verb, pub); got != "{public_arg visible-val}" {
+				t.Errorf("%s = %q, want %q", verb, got, "{public_arg visible-val}")
+			}
 		}
 		if got := fmt.Sprintf("%#v", pub); got != `parameters.ParamValue{Name:"public_arg", Value:"visible-val", Secure:false}` {
 			t.Errorf("%%#v = %q", got)
