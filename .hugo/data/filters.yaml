@@ -16,6 +16,7 @@ data_sources:
   - AlloyDB
   - BigQuery
   - FalkorDB
+  - Gemini Data Analytics (QueryData)
   - Looker
   - Neo4j
   - Snowflake

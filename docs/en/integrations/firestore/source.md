@@ -28,6 +28,10 @@ basics][firestore-quickstart].
 
 {{< list-tools >}}
 
+### Natural Language Queries (QueryData)
+
+For managed natural-language querying over **Firestore Enterprise edition** databases (with MongoDB compatibility) and collections (`collectionIds`) with optional **Knowledge Catalog context sets**, use [`cloud-gemini-data-analytics-query`](../cloudgda/tools/cloud-gda-query.md) (`firestoreReference`) on a [`cloud-gemini-data-analytics`](../cloudgda/source.md) source, or start directly with `--prebuilt firestore-querydata` (see [QueryData Prebuilt Configurations](../cloudgda/prebuilt-configs/querydata.md)). QueryData requires Firestore Enterprise edition (`(default)` works only if it is Enterprise edition; Standard edition databases are not supported).
+
 ## Requirements
 
 ### IAM Permissions

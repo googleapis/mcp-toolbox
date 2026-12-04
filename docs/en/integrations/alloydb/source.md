@@ -34,6 +34,13 @@ Connect your IDE to AlloyDB using Toolbox.
 - [AlloyDB Admin API using MCP](../../documentation/connect-to/ides/alloydb_pg_admin_mcp.md)
 Create your AlloyDB database with MCP Toolbox.
 
+- [AlloyDB QueryData (`--prebuilt alloydb-postgres-querydata`)](../cloudgda/prebuilt-configs/querydata.md)
+Query AlloyDB in natural language using Gemini Data Analytics QueryData.
+
+### Natural Language Queries (QueryData)
+
+For managed natural-language-to-SQL analytics over AlloyDB with **Knowledge Catalog context sets** and per-user **Parameterized Secure Views (PSV)**, use the [`cloud-gemini-data-analytics-query`](../cloudgda/tools/cloud-gda-query.md) tool on a [`cloud-gemini-data-analytics`](../cloudgda/source.md) source (or start immediately with `--prebuilt alloydb-postgres-querydata`). You can pair QueryData alongside deterministic `postgres-sql` read/write tools on this source in the same `tools.yaml`.
+
 ## Requirements
 
 ### IAM Permissions

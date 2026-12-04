@@ -25,6 +25,7 @@ description: "Details of the AlloyDB Postgres prebuilt configuration."
     *   Database-level permissions (e.g., `SELECT`, `INSERT`) are required to
         execute queries.
 *   **Tools:**
+    *   *Looking for natural-language analytics?* Use [`--prebuilt alloydb-postgres-querydata`](../../cloudgda/prebuilt-configs/querydata.md) or configure [`cloud-gemini-data-analytics-query`](../../cloudgda/tools/cloud-gda-query.md) alongside this source.
     *   `execute_sql`: Executes a SQL query.
     *   `list_tables`: Lists tables in the database.
     *   `list_active_queries`: Lists ongoing queries.
