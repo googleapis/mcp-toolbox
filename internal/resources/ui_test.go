@@ -142,7 +142,7 @@ func TestUIConfig_Validation(t *testing.T) {
 			cfg: resources.ConfigBase{
 				Name: "test", Type: "mock", UI: true,
 				CSP: &resources.CSPConfig{
-					ConnectDomains:  []string{"https://api.example.com", "https://api.example.com:8443", "http://localhost:3000", "https://[::1]:8443"},
+					ConnectDomains:  []string{"https://api.example.com", "https://api.example.com:8443", "http://localhost:3000", "https://[::1]:8443", "HTTPS://upper.example.com"},
 					ResourceDomains: []string{"https://cdn.example.com", "http://localhost:8080", "https://*.cloudflare.com"},
 					FrameDomains:    []string{"https://frame.example.com"},
 				},

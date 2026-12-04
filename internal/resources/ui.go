@@ -74,8 +74,7 @@ func validateHTTPOrigin(raw string) error {
 	if err != nil || u.Scheme == "" || u.Host == "" || u.Opaque != "" {
 		return fmt.Errorf("must be a valid absolute URI with scheme and host")
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
+	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("scheme must be http or https")
 	}
 	if u.User != nil {
