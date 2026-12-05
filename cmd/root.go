@@ -180,13 +180,17 @@ func validateReloadEdits(
 	return sourcesMap, authServicesMap, embeddingModelsMap, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groupsMap, nil
 }
 
-// Helper to check if a file has a newer ModTime than stored in the map
+// checkModTime reports whether path's modification time differs from lastSeen.
+// An earlier timestamp still counts: restoring a backup or copying a file
+// while preserving timestamps can make mTime older than the last observed
+// value. lastSeen is updated to mTime so a later unchanged scan stays quiet.
 func checkModTime(path string, mTime time.Time, lastSeen map[string]time.Time) bool {
-	if mTime.After(lastSeen[path]) {
-		lastSeen[path] = mTime
-		return true
+	prev, ok := lastSeen[path]
+	if ok && mTime.Equal(prev) {
+		return false
 	}
-	return false
+	lastSeen[path] = mTime
+	return true
 }
 
 // Helper to scan watched files and check their modification times in polling system
