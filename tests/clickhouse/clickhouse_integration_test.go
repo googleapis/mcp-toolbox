@@ -32,6 +32,14 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/googleapis/mcp-toolbox/tests"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/log"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+const (
+	// clickHouseImage is the image used for the ephemeral test container.
+	clickHouseImage = "clickhouse/clickhouse-server:25.7"
 )
 
 var (
@@ -101,10 +109,77 @@ func initClickHouseConnectionPool(host, port, user, pass, dbname, protocol strin
 	return pool, nil
 }
 
+// setupClickHouseContainer starts an ephemeral ClickHouse container and
+// returns its connection parameters.
+func setupClickHouseContainer(ctx context.Context, t *testing.T) (host, port, user, pass, database, protocol string) {
+	t.Helper()
+
+	user = "default"
+	pass = strings.ReplaceAll(uuid.New().String(), "-", "")
+	database = "default"
+	protocol = "http"
+
+	req := testcontainers.ContainerRequest{
+		Image:        clickHouseImage,
+		ExposedPorts: []string{"8123/tcp"},
+		Env: map[string]string{
+			"CLICKHOUSE_PASSWORD":                  pass,
+			"CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT": "1",
+		},
+		WaitingFor: wait.ForHTTP("/ping").WithPort("8123/tcp").WithStartupTimeout(120 * time.Second),
+	}
+
+	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: req,
+		Started:          true,
+		Logger:           log.TestLogger(t),
+	})
+	testcontainers.CleanupContainer(t, container)
+	if err != nil {
+		t.Fatalf("failed to start ClickHouse container: %s", err)
+	}
+
+	host, err = container.Host(ctx)
+	if err != nil {
+		t.Fatalf("failed to get ClickHouse container host: %s", err)
+	}
+
+	mappedPort, err := container.MappedPort(ctx, "8123/tcp")
+	if err != nil {
+		t.Fatalf("failed to get ClickHouse container mapped port 8123: %s", err)
+	}
+
+	return host, mappedPort.Port(), user, pass, database, protocol
+}
+
+// setupClickHouseInstance points the suite at a ClickHouse instance. It
+// defaults to an ephemeral container; the CLICKHOUSE_* environment variables
+// take precedence when pointing the suite at an external instance. The
+// package-level connection variables are restored on cleanup so each test gets
+// its own container.
+func setupClickHouseInstance(ctx context.Context, t *testing.T) {
+	t.Helper()
+	if ClickHouseHost != "" {
+		return
+	}
+	t.Logf("CLICKHOUSE_HOST not set; starting ephemeral %s container", clickHouseImage)
+	host, port, user, pass, database, protocol := setupClickHouseContainer(ctx, t)
+	origHost, origPort, origUser, origPass := ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass
+	origDatabase, origProtocol := ClickHouseDatabase, ClickHouseProtocol
+	t.Cleanup(func() {
+		ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass = origHost, origPort, origUser, origPass
+		ClickHouseDatabase, ClickHouseProtocol = origDatabase, origProtocol
+	})
+	ClickHouseHost, ClickHousePort = host, port
+	ClickHouseUser, ClickHousePass = user, pass
+	ClickHouseDatabase, ClickHouseProtocol = database, protocol
+}
+
 func TestClickHouse(t *testing.T) {
-	sourceConfig := getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	sourceConfig := getClickHouseVars(t)
 
 	args := []string{"--enable-api"}
 
@@ -264,9 +339,10 @@ func addClickHouseTemplateParamConfig(t *testing.T, config map[string]any, toolT
 }
 
 func TestClickHouseBasicConnection(t *testing.T) {
-	sourceConfig := getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	sourceConfig := getClickHouseVars(t)
 
 	args := []string{"--enable-api"}
 
@@ -346,9 +422,10 @@ func getClickHouseWants() (string, string, string, string, string) {
 }
 
 func TestClickHouseSQLTool(t *testing.T) {
-	_ = getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	_ = getClickHouseVars(t)
 
 	pool, err := initClickHouseConnectionPool(ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass, ClickHouseDatabase, ClickHouseProtocol)
 	if err != nil {
@@ -504,9 +581,10 @@ func TestClickHouseSQLTool(t *testing.T) {
 }
 
 func TestClickHouseExecuteSQLTool(t *testing.T) {
-	_ = getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	_ = getClickHouseVars(t)
 
 	pool, err := initClickHouseConnectionPool(ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass, ClickHouseDatabase, ClickHouseProtocol)
 	if err != nil {
@@ -627,9 +705,10 @@ func TestClickHouseExecuteSQLTool(t *testing.T) {
 }
 
 func TestClickHouseEdgeCases(t *testing.T) {
-	_ = getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	_ = getClickHouseVars(t)
 
 	pool, err := initClickHouseConnectionPool(ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass, ClickHouseDatabase, ClickHouseProtocol)
 	if err != nil {
@@ -880,9 +959,10 @@ func setupClickHouseSQLTable(t *testing.T, ctx context.Context, pool *sql.DB, cr
 }
 
 func TestClickHouseListDatabasesTool(t *testing.T) {
-	_ = getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	_ = getClickHouseVars(t)
 
 	pool, err := initClickHouseConnectionPool(ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass, ClickHouseDatabase, ClickHouseProtocol)
 	if err != nil {
@@ -983,9 +1063,10 @@ func TestClickHouseListDatabasesTool(t *testing.T) {
 }
 
 func TestClickHouseListTablesTool(t *testing.T) {
-	_ = getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	_ = getClickHouseVars(t)
 
 	pool, err := initClickHouseConnectionPool(ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass, ClickHouseDatabase, ClickHouseProtocol)
 	if err != nil {
@@ -1114,18 +1195,16 @@ func TestClickHouseListTablesTool(t *testing.T) {
 
 // TestClickHouseSQLToolWithEmbedding verifies that the clickhouse-sql tool can
 // embed a string parameter via an embedding model and store/query an
-// Array(Float32) column. Skips when ClickHouse infra is not configured;
-// requires API_KEY (gemini) when it is.
+// Array(Float32) column. Starts an ephemeral ClickHouse container when
+// CLICKHOUSE_HOST is unset; requires API_KEY (gemini).
 func TestClickHouseSQLToolWithEmbedding(t *testing.T) {
-	// Skip if ClickHouse infra isn't configured (matches the rest of this
-	// suite). If it is, a missing API_KEY is a real misconfiguration (e.g. the
-	// CI secret was dropped) — fail loudly rather than skip silently.
-	sourceConfig := getClickHouseVars(t)
 	if os.Getenv("API_KEY") == "" {
 		t.Fatal("'API_KEY' not set; required for the embedding integration test")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	sourceConfig := getClickHouseVars(t)
 
 	args := []string{"--enable-api"}
 

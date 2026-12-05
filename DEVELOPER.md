@@ -568,6 +568,10 @@ variables for each source.
   * The Cloud Build service account is a user
 * BigQuery - setup in the test project
   * The Cloud Build service account is a user
+* ClickHouse - ephemeral `clickhouse/clickhouse-server:25.7` container via
+  testcontainers (set `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT`, `CLICKHOUSE_USER`,
+  `CLICKHOUSE_PASS`, `CLICKHOUSE_DATABASE`, and `CLICKHOUSE_PROTOCOL` to use an
+  existing instance)
 * Cloud SQL Postgres - setup in the test project
   * The Cloud Build service account is a user
 * Cloud SQL MySQL - setup in the test project
