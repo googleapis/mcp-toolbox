@@ -591,7 +591,8 @@ variables for each source.
   * The Cloud Build service account is a user
 * MySQL - ephemeral `mysql:8.4` container via testcontainers (set
   `MYSQL_HOST` to use an existing instance)
-* Neo4j - setup in the test project on a GCE VM
+* Neo4j - ephemeral `neo4j:5.26` container via testcontainers (set `NEO4J_URI`,
+  `NEO4J_USER`, `NEO4J_PASS`, and `NEO4J_DATABASE` to use an existing instance)
 * OceanBase - ephemeral `oceanbase/oceanbase-ce:4.4.2.1-101000022026050611`
   container via testcontainers (set `OCEANBASE_HOST`, `OCEANBASE_PORT`,
   `OCEANBASE_USER`, `OCEANBASE_PASSWORD`, and `OCEANBASE_DATABASE` to use an

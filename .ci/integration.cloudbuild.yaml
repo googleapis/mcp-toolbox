@@ -654,9 +654,7 @@ steps:
     entrypoint: /bin/bash
     env:
       - "GOPATH=/gopath"
-      - "NEO4J_DATABASE=$_NEO4J_DATABASE"
-      - "NEO4J_URI=$_NEO4J_URI"
-    secretEnv: ["NEO4J_USER", "NEO4J_PASS", "API_KEY"]
+    secretEnv: ["API_KEY"]
     volumes:
       - name: "go"
         path: "/gopath"
@@ -1715,10 +1713,6 @@ availableSecrets:
       env: POSTGRES_USER
     - versionName: projects/$PROJECT_ID/secrets/postgres_pass/versions/latest
       env: POSTGRES_PASS
-    - versionName: projects/$PROJECT_ID/secrets/neo4j_user/versions/latest
-      env: NEO4J_USER
-    - versionName: projects/$PROJECT_ID/secrets/neo4j_pass/versions/latest
-      env: NEO4J_PASS
     - versionName: projects/$PROJECT_ID/secrets/cloud_sql_mssql_user/versions/latest
       env: CLOUD_SQL_MSSQL_USER
     - versionName: projects/$PROJECT_ID/secrets/cloud_sql_mssql_pass/versions/latest
@@ -1801,7 +1795,6 @@ substitutions:
   _POSTGRES_HOST: 127.0.0.1
   _POSTGRES_PORT: "5432"
   _SPANNER_INSTANCE: "spanner-testing"
-  _NEO4J_DATABASE: "neo4j"
   _CLOUD_SQL_MSSQL_INSTANCE: "cloud-sql-mssql-testing"
   _CLOUD_SQL_MYSQL_INSTANCE: "cloud-sql-mysql-testing"
   _MSSQL_HOST: 127.0.0.1
