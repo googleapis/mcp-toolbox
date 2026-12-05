@@ -1605,6 +1605,33 @@ steps:
           exit 0
         fi
 
+  - id: "qdrant"
+    name: golang:1
+    waitFor: ["compile-test-binary", "detect-changes"]
+    entrypoint: /bin/bash
+    env:
+      - "GOPATH=/gopath"
+      - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
+    secretEnv: ["CLIENT_ID", "API_KEY"]
+    volumes:
+      - name: "go"
+        path: "/gopath"
+    args:
+      - -c
+      - |
+        PATTERN="(^|/)qdrant/|$$(cat .ci/core_pattern.txt)"
+
+        if grep -qE "$$PATTERN" /workspace/changed_files.txt; then
+          echo "Changes detected. Running Qdrant tests..."
+          .ci/test_with_coverage.sh \
+            "Qdrant" \
+            qdrant \
+            qdrant
+        else
+          echo "No relevant changes for Qdrant. Skipping shard."
+          exit 0
+        fi
+
   - id: "mariadb"
     name: golang:1
     waitFor: ["compile-test-binary", "detect-changes"]
