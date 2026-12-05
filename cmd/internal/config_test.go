@@ -3257,3 +3257,63 @@ authServices:
 		t.Fatalf("expected error containing %q, got: %v", want, err)
 	}
 }
+
+func createConfigFolderTestFiles(t *testing.T) string {
+	t.Helper()
+	folder := t.TempDir()
+	relativeFiles := []string{
+		"root.yaml",
+		"root.YML",
+		"tools-a/tool-a.yml",
+		"tools-a/nested/tool-b.yaml",
+		"tools-b/tool-c.yaml",
+		"tools-c/tool-d.YAML",
+		"tools-d/tool-e.YML",
+		"ignored.txt",
+	}
+	for _, relativePath := range relativeFiles {
+		path := filepath.Join(folder, relativePath)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatalf("failed to create config directory: %v", err)
+		}
+		if err := os.WriteFile(path, []byte("kind: source\n"), 0644); err != nil {
+			t.Fatalf("failed to create config file %q: %v", path, err)
+		}
+	}
+	return folder
+}
+
+func TestGetPathsFromConfigFolder(t *testing.T) {
+	folder := createConfigFolderTestFiles(t)
+	got, err := GetPathsFromConfigFolder(context.Background(), folder)
+	if err != nil {
+		t.Fatalf("GetPathsFromConfigFolder() returned error: %v", err)
+	}
+	want := []string{
+		filepath.Join(folder, "root.YML"),
+		filepath.Join(folder, "root.yaml"),
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("GetPathsFromConfigFolder() mismatch (-want +got): %s", diff)
+	}
+}
+
+func TestGetPathsFromRecursiveConfigFolder(t *testing.T) {
+	folder := createConfigFolderTestFiles(t)
+	got, err := GetPathsFromRecursiveConfigFolder(context.Background(), folder)
+	if err != nil {
+		t.Fatalf("GetPathsFromRecursiveConfigFolder() returned error: %v", err)
+	}
+	want := []string{
+		filepath.Join(folder, "root.YML"),
+		filepath.Join(folder, "root.yaml"),
+		filepath.Join(folder, "tools-a/nested/tool-b.yaml"),
+		filepath.Join(folder, "tools-a/tool-a.yml"),
+		filepath.Join(folder, "tools-b/tool-c.yaml"),
+		filepath.Join(folder, "tools-c/tool-d.YAML"),
+		filepath.Join(folder, "tools-d/tool-e.YML"),
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("GetPathsFromRecursiveConfigFolder() mismatch (-want +got): %s", diff)
+	}
+}
