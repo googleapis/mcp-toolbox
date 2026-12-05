@@ -3284,6 +3284,104 @@ func RunMySQLListTablesTest(t *testing.T, databaseName, tableNameParam, tableNam
 	}
 }
 
+// RunMySQLListTablesKeyOrderTest checks that list_tables reports the columns of
+// composite keys and indexes in key order, not in table column order.
+func RunMySQLListTablesKeyOrderTest(t *testing.T, ctx context.Context, pool *sql.DB) {
+	suffix := strings.ReplaceAll(uuid.New().String(), "-", "")
+	parentTable := "key_order_parent_" + suffix
+	childTable := "key_order_child_" + suffix
+	fkName := "fk_key_order_" + suffix
+
+	// Every key lists its columns in a different order than the table does.
+	createStmts := []string{
+		fmt.Sprintf("CREATE TABLE %s (a INT NOT NULL, b INT NOT NULL, c INT NOT NULL, PRIMARY KEY (c, a), UNIQUE KEY uq_bca (b, c, a))", parentTable),
+		fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, a INT, c INT, KEY idx_ca (c, a), CONSTRAINT %s FOREIGN KEY (c, a) REFERENCES %s (c, a))", childTable, fkName, parentTable),
+	}
+	defer func() {
+		for _, table := range []string{childTable, parentTable} {
+			if _, err := pool.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", table)); err != nil {
+				t.Errorf("unable to drop table %s: %s", table, err)
+			}
+		}
+	}()
+	for _, stmt := range createStmts {
+		if _, err := pool.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("unable to create table: %s", err)
+		}
+	}
+
+	const api = "http://127.0.0.1:5000/api/tool/list_tables/invoke"
+	reqBody := bytes.NewBufferString(fmt.Sprintf(`{"table_names": "%s,%s"}`, parentTable, childTable))
+	resp, body := RunRequest(t, http.MethodPost, api, reqBody, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, http.StatusOK, string(body))
+	}
+
+	var bodyWrapper struct {
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(body, &bodyWrapper); err != nil {
+		t.Fatalf("error decoding response wrapper: %v", err)
+	}
+	var resultString string
+	if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
+		resultString = string(bodyWrapper.Result)
+	}
+
+	var tables []struct {
+		ObjectName    string `json:"object_name"`
+		ObjectDetails string `json:"object_details"`
+	}
+	if err := json.Unmarshal([]byte(resultString), &tables); err != nil {
+		t.Fatalf("failed to unmarshal result: %v", err)
+	}
+
+	type keyInfo struct {
+		ConstraintName              string   `json:"constraint_name"`
+		ConstraintColumns           []string `json:"constraint_columns"`
+		ForeignKeyReferencedColumns []string `json:"foreign_key_referenced_columns"`
+		IndexName                   string   `json:"index_name"`
+		IndexColumns                []string `json:"index_columns"`
+	}
+	type details struct {
+		Constraints []keyInfo `json:"constraints"`
+		Indexes     []keyInfo `json:"indexes"`
+	}
+
+	// got maps "table/constraint|index/name" to the reported column lists.
+	got := map[string][]string{}
+	for _, table := range tables {
+		var d details
+		if err := json.Unmarshal([]byte(table.ObjectDetails), &d); err != nil {
+			t.Fatalf("failed to unmarshal object_details of %s: %v", table.ObjectName, err)
+		}
+		for _, c := range d.Constraints {
+			got[table.ObjectName+"/constraint/"+c.ConstraintName] = c.ConstraintColumns
+			if c.ForeignKeyReferencedColumns != nil {
+				got[table.ObjectName+"/referenced/"+c.ConstraintName] = c.ForeignKeyReferencedColumns
+			}
+		}
+		for _, i := range d.Indexes {
+			got[table.ObjectName+"/index/"+i.IndexName] = i.IndexColumns
+		}
+	}
+
+	want := map[string][]string{
+		parentTable + "/constraint/PRIMARY":  {"c", "a"},
+		parentTable + "/constraint/uq_bca":   {"b", "c", "a"},
+		parentTable + "/index/PRIMARY":       {"c", "a"},
+		parentTable + "/index/uq_bca":        {"b", "c", "a"},
+		childTable + "/constraint/PRIMARY":   {"id"},
+		childTable + "/constraint/" + fkName: {"c", "a"},
+		childTable + "/referenced/" + fkName: {"c", "a"},
+		childTable + "/index/PRIMARY":        {"id"},
+		childTable + "/index/idx_ca":         {"c", "a"},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("unexpected key columns (-want +got):\n%s", diff)
+	}
+}
+
 func RunMySQLListActiveQueriesTest(t *testing.T, ctx context.Context, pool *sql.DB, opts ...ToolExecOption) {
 	config := &ToolExecConfig{}
 	for _, opt := range opts {
