@@ -142,6 +142,9 @@
 - name: 'product: mysql'
   color: 5065c7
   description: 'MySQL'
+- name: 'product: pinot'
+  color: 5065c7
+  description: 'Apache Pinot'
 - name: 'product: postgres'
   color: 5065c7
   description: 'PostgreSQL'
