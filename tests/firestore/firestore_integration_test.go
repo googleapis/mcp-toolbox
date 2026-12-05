@@ -278,6 +278,10 @@ func runFirestoreValidateRulesTest(t *testing.T) {
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
+			if tc.isErr {
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				t.Fatalf("expected invocation to fail, but it succeeded: %s", string(bodyBytes))
+			}
 
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
@@ -345,6 +349,10 @@ func runFirestoreGetRulesTest(t *testing.T) {
 					return
 				}
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+			}
+			if tc.isErr {
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				t.Fatalf("expected invocation to fail, but it succeeded: %s", string(bodyBytes))
 			}
 
 			var body map[string]interface{}
@@ -798,7 +806,7 @@ func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID s
 			isErr:    false,
 		},
 		{
-			name: "invalid field in updateMask",
+			name: "updateMask field missing from documentData deletes it",
 			api:  "http://127.0.0.1:5000/api/tool/firestore-update-doc/invoke",
 			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(`{
 				"documentPath": "%s",
@@ -807,7 +815,8 @@ func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID s
 				},
 				"updateMask": ["field1", "nonExistentField"]
 			}`, docPath))),
-			isErr: true, // Should fail because nonExistentField is not in documentData
+			wantKeys: []string{"documentPath", "updateTime"},
+			isErr:    false,
 		},
 	}
 
@@ -831,6 +840,10 @@ func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID s
 				}
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+			}
+			if tc.isErr {
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				t.Fatalf("expected invocation to fail, but it succeeded: %s", string(bodyBytes))
 			}
 
 			var body map[string]interface{}
@@ -1042,6 +1055,10 @@ func runFirestoreAddDocumentsTest(t *testing.T, collectionName string) {
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
+			if tc.isErr {
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				t.Fatalf("expected invocation to fail, but it succeeded: %s", string(bodyBytes))
+			}
 
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
@@ -1243,6 +1260,10 @@ func runFirestoreGetDocumentsTest(t *testing.T, docPath1, docPath2 string) {
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
+			if tc.isErr {
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				t.Fatalf("expected invocation to fail, but it succeeded: %s", string(bodyBytes))
+			}
 
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
@@ -1320,6 +1341,10 @@ func runFirestoreListCollectionsTest(t *testing.T, collectionName, subCollection
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
+			if tc.isErr {
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				t.Fatalf("expected invocation to fail, but it succeeded: %s", string(bodyBytes))
+			}
 
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
@@ -1395,6 +1420,10 @@ func runFirestoreDeleteDocumentsTest(t *testing.T, docPath string) {
 				}
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+			}
+			if tc.isErr {
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				t.Fatalf("expected invocation to fail, but it succeeded: %s", string(bodyBytes))
 			}
 
 			var body map[string]interface{}
@@ -1520,6 +1549,10 @@ func runFirestoreQueryTest(t *testing.T, collectionName string) {
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
+			if tc.isErr {
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				t.Fatalf("expected invocation to fail, but it succeeded: %s", string(bodyBytes))
+			}
 
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
@@ -1614,6 +1647,10 @@ func runFirestoreQuerySelectArrayTest(t *testing.T, collectionName string) {
 				}
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+			}
+			if tc.isErr {
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				t.Fatalf("expected invocation to fail, but it succeeded: %s", string(bodyBytes))
 			}
 
 			var body map[string]interface{}
@@ -1801,6 +1838,10 @@ func runFirestoreQueryCollectionTest(t *testing.T, collectionName string) {
 				}
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+			}
+			if tc.isErr {
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				t.Fatalf("expected invocation to fail, but it succeeded: %s", string(bodyBytes))
 			}
 
 			var body map[string]interface{}
