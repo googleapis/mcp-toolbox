@@ -24,7 +24,6 @@ import (
 	"net/http"
 	"os"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -428,12 +427,7 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 		if !ok || apiErr.Code != 404 {
 			t.Fatalf("Failed to check dataset %q existence: %v", datasetName, err)
 		}
-		metadataToCreate := &bigqueryapi.DatasetMetadata{
-			Name: datasetName,
-			Labels: map[string]string{
-				"created_at": strconv.FormatInt(time.Now().Unix(), 10),
-			},
-		}
+		metadataToCreate := &bigqueryapi.DatasetMetadata{Name: datasetName}
 		if err := dataset.Create(ctx, metadataToCreate); err != nil {
 			t.Fatalf("Failed to create dataset %q: %v", datasetName, err)
 		}
@@ -1445,7 +1439,7 @@ func cleanupOldDatasets(t *testing.T, ctx context.Context, client *bigqueryapi.C
 	t.Helper()
 	it := client.Datasets(ctx)
 	oneHourAgo := time.Now().Add(-1 * time.Hour)
-	
+
 	for {
 		dataset, err := it.Next()
 		if err == iterator.Done {
@@ -1455,20 +1449,20 @@ func cleanupOldDatasets(t *testing.T, ctx context.Context, client *bigqueryapi.C
 			t.Logf("Failed to list datasets during cleanup: %v", err)
 			return
 		}
-		
+
 		if !strings.HasPrefix(dataset.DatasetID, "data_agent_test_") {
 			continue
 		}
-		
+
 		md, err := dataset.Metadata(ctx)
 		if err != nil {
 			continue
 		}
-		
+
 		if md.CreationTime.After(oneHourAgo) {
 			continue
 		}
-		
+
 		// Delete the dataset and all its contents
 		if err := dataset.DeleteWithContents(ctx); err != nil {
 			t.Logf("Failed to delete dataset %s: %v", dataset.DatasetID, err)
@@ -1486,29 +1480,29 @@ func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
 		t.Logf("failed to create GDA client for cleanup: %v", err)
 		return
 	}
-	
+
 	parent := fmt.Sprintf("projects/%s/locations/global", projectID)
 	url := fmt.Sprintf("%s/v1/%s/dataAgents", util.GetGDAEndpoint(), parent)
-	
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		t.Logf("failed to build data agents list request: %v", err)
 		return
 	}
-	
+
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		t.Logf("failed to list data agents: %v", err)
 		return
 	}
 	defer resp.Body.Close()
-	
+
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		t.Logf("failed to list data agents, status %d: %s", resp.StatusCode, string(body))
 		return
 	}
-	
+
 	body, _ := io.ReadAll(resp.Body)
 	var listResp struct {
 		DataAgents []struct {
@@ -1520,24 +1514,24 @@ func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
 		t.Logf("failed to unmarshal data agents list: %v", err)
 		return
 	}
-	
+
 	oneHourAgo := time.Now().Add(-1 * time.Hour)
-	
+
 	for _, agent := range listResp.DataAgents {
 		nameParts := strings.Split(agent.Name, "/")
 		if len(nameParts) == 0 {
 			continue
 		}
 		agentId := nameParts[len(nameParts)-1]
-		
+
 		if !strings.HasPrefix(agentId, "test") {
 			continue
 		}
-		
+
 		if agent.CreateTime == "" {
 			continue
 		}
-		
+
 		createdAt, err := time.Parse(time.RFC3339Nano, agent.CreateTime)
 		if err != nil {
 			// fallback for basic RFC3339
@@ -1546,8 +1540,40 @@ func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
 		if err != nil || createdAt.After(oneHourAgo) {
 			continue
 		}
-		
+
 		// It's old, delete it.
-		deleteDataAgent(t, ctx, httpClient, agent.Name)
+		deleteDataAgentBestEffort(t, ctx, httpClient, agent.Name)
+	}
+}
+
+// deleteDataAgentBestEffort deletes a data agent without failing the test on error.
+func deleteDataAgentBestEffort(t *testing.T, ctx context.Context, client *http.Client, agentName string) {
+	t.Helper()
+	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	deleteUrl := fmt.Sprintf("%s/v1/%s", util.GetGDAEndpoint(), agentName)
+	delReq, err := http.NewRequestWithContext(deleteCtx, http.MethodDelete, deleteUrl, nil)
+	if err != nil {
+		t.Logf("failed to build delete request for old data agent %s: %v", agentName, err)
+		return
+	}
+
+	delResp, err := client.Do(delReq)
+	if err != nil {
+		t.Logf("failed to delete old data agent %s: %v", agentName, err)
+		return
+	}
+	defer delResp.Body.Close()
+
+	if delResp.StatusCode == http.StatusNotFound {
+		return
+	}
+	if delResp.StatusCode < 200 || delResp.StatusCode >= 300 {
+		body, _ := io.ReadAll(delResp.Body)
+		if isAlreadySoftDeleted(delResp.StatusCode, body) {
+			return
+		}
+		t.Logf("failed to delete old data agent %s, status: %d, body: %s", agentName, delResp.StatusCode, string(body))
 	}
 }
