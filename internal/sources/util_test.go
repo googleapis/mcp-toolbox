@@ -28,9 +28,55 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
+
+func TestNormalizeValueRange(t *testing.T) {
+	int4range := pgtype.Range[any]{Lower: int32(1), Upper: int32(10), LowerType: pgtype.Inclusive, UpperType: pgtype.Exclusive, Valid: true}
+	daterange := pgtype.Range[any]{
+		Lower:     time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Upper:     time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC),
+		LowerType: pgtype.Inclusive,
+		UpperType: pgtype.Exclusive,
+		Valid:     true,
+	}
+	unbounded := pgtype.Range[any]{Lower: int64(5), LowerType: pgtype.Inclusive, UpperType: pgtype.Unbounded, Valid: true}
+	empty := pgtype.Range[any]{LowerType: pgtype.Empty, UpperType: pgtype.Empty, Valid: true}
+	multirange := pgtype.Multirange[pgtype.Range[any]]{
+		{Lower: int32(1), Upper: int32(3), LowerType: pgtype.Inclusive, UpperType: pgtype.Exclusive, Valid: true},
+		{Lower: int32(5), Upper: int32(7), LowerType: pgtype.Inclusive, UpperType: pgtype.Exclusive, Valid: true},
+	}
+
+	tcs := []struct {
+		name string
+		val  any
+		oid  uint32
+		want any
+	}{
+		{name: "int4range", val: int4range, oid: 3904, want: "[1,10)"},
+		{name: "daterange", val: daterange, oid: 3912, want: "[2026-01-01,2026-02-01)"},
+		{name: "unbounded int8range", val: unbounded, oid: 3926, want: "[5,)"},
+		{name: "empty range", val: empty, oid: 3904, want: "empty"},
+		{name: "int4multirange", val: multirange, oid: 4451, want: "{[1,3),[5,7)}"},
+		{name: "NULL range", val: nil, oid: 3904, want: nil},
+		{name: "range OID with other type", val: "[1,10)", oid: 3904, want: "[1,10)"},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeValue(tc.val, tc.oid); got != tc.want {
+				t.Errorf("NormalizeValue(%v, %d) = %#v, want %#v", tc.val, tc.oid, got, tc.want)
+			}
+		})
+	}
+
+	// int4range array OID (3905) with []any
+	result := NormalizeValue([]any{int4range, nil}, 3905)
+	if arr, ok := result.([]any); !ok || len(arr) != 2 || arr[0] != "[1,10)" || arr[1] != nil {
+		t.Errorf("Expected []any with normalized int4range, got %#v", result)
+	}
+}
 
 func TestNormalizeValue(t *testing.T) {
 	// Test case 1: UUID OID (2950) with [16]byte
