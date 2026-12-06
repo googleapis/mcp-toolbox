@@ -50,13 +50,11 @@ func setupSnowflakeMCPServer(t *testing.T, ctx context.Context) string {
 
 	// set up data for param tool
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getSnowflakeParamToolInfo(tableNameParam)
-	teardownTable1 := setupSnowflakeTable(t, ctx, db, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
-	t.Cleanup(func() { teardownTable1(t) })
+	setupSnowflakeTable(t, ctx, db, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
 
 	// set up data for auth tool
 	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := getSnowflakeAuthToolInfo(tableNameAuth)
-	teardownTable2 := setupSnowflakeTable(t, ctx, db, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
-	t.Cleanup(func() { teardownTable2(t) })
+	setupSnowflakeTable(t, ctx, db, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, SnowflakeToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
@@ -108,7 +106,7 @@ func TestSnowflakeMCPCallTool(t *testing.T) {
 
 	tableNameTemplateParam := setupSnowflakeMCPServer(t, ctx)
 
-	select1Want, failInvocationWant, createTableStatement, mcpSelect1Want := getSnowflakeWants()
+	select1Want, failInvocationWant, mcpSelect1Want := getSnowflakeWants()
 
 	// Snowflake returns upper-case column names and numeric columns as strings,
 	// so the row expectations from the legacy test are carried over unchanged.
@@ -137,10 +135,11 @@ func TestSnowflakeMCPCallTool(t *testing.T) {
 		tests.WithMcpMyToolId3NameAliceWant(`{"jsonrpc":"2.0","id":"my-tool","result":{"content":[{"type":"text","text":"{\"ID\":\"1\",\"NAME\":\"Alice\"}"},{"type":"text","text":"{\"ID\":\"3\",\"NAME\":\"Sid\"}"}]}}`),
 		tests.WithMcpMySecureToolWant(`[{"ID":"1","NAME":"Alice"},{"ID":"3","NAME":"Sid"}]`),
 	)
-	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want,
-		tests.WithExecuteCreateWant(`[{"status":"Table T successfully created."}]`),
-		tests.WithExecuteDropWant(`[{"status":"T successfully dropped."}]`),
-		tests.WithMCPSql(),
-	)
+	tableNameExecute := "execute_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	tableNameExecuteUpper := strings.ToUpper(tableNameExecute)
+
+	// Run execute sql test locally with a UUID table to prevent CI concurrency conflicts
+	runSnowflakeExecuteSqlToolInvokeTest(t, tableNameExecute, tableNameExecuteUpper, select1Want, true)
+
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithMCPTemplate())
 }

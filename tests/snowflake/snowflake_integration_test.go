@@ -15,8 +15,11 @@
 package snowflake
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"regexp"
 	"strings"
@@ -60,9 +63,6 @@ func getSnowflakeVars(t *testing.T) map[string]any {
 	if SnowflakeWarehouse == "" {
 		SnowflakeWarehouse = "COMPUTE_WH"
 	}
-	if SnowflakeRole == "" {
-		SnowflakeRole = "ACCOUNTADMIN"
-	}
 
 	return map[string]any{
 		"type":      SnowflakeSourceType,
@@ -82,12 +82,14 @@ func initSnowflakeConnectionPool(ctx context.Context, account, user, password, d
 	if warehouse == "" {
 		warehouse = "COMPUTE_WH"
 	}
-	if role == "" {
-		role = "ACCOUNTADMIN"
+
+	dsnParams := fmt.Sprintf("warehouse=%s", warehouse)
+	if role != "" {
+		dsnParams += fmt.Sprintf("&role=%s", role)
 	}
 
-	// Snowflake DSN format: user:password@account/database/schema?warehouse=warehouse&role=role
-	dsn := fmt.Sprintf("%s:%s@%s/%s/%s?warehouse=%s&role=%s", user, password, account, database, schema, warehouse, role)
+	// Snowflake DSN format: user:password@account/database/schema?warehouse=warehouse[&role=role]
+	dsn := fmt.Sprintf("%s:%s@%s/%s/%s?%s", user, password, account, database, schema, dsnParams)
 	db, err := sqlx.ConnectContext(ctx, "snowflake", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create connection: %w", err)
@@ -107,6 +109,7 @@ func TestSnowflake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create snowflake connection pool: %s", err)
 	}
+	defer db.Close()
 
 	// create table name with UUID
 	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -115,13 +118,11 @@ func TestSnowflake(t *testing.T) {
 
 	// set up data for param tool
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getSnowflakeParamToolInfo(tableNameParam)
-	teardownTable1 := setupSnowflakeTable(t, ctx, db, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
-	defer teardownTable1(t)
+	setupSnowflakeTable(t, ctx, db, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
 
 	// set up data for auth tool
 	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := getSnowflakeAuthToolInfo(tableNameAuth)
-	teardownTable2 := setupSnowflakeTable(t, ctx, db, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
-	defer teardownTable2(t)
+	setupSnowflakeTable(t, ctx, db, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
 	t.Logf("Test table setup complete.")
 
 	// Write config into a file and pass it to command
@@ -146,10 +147,9 @@ func TestSnowflake(t *testing.T) {
 
 	tests.RunToolGetTest(t)
 
-	select1Want, failInvocationWant, createTableStatement, mcpSelect1Want := getSnowflakeWants()
+	select1Want, failInvocationWant, mcpSelect1Want := getSnowflakeWants()
 
 	// Run tests
-	tests.RunToolGetTest(t)
 	tests.RunToolInvokeTest(t, select1Want,
 		tests.DisableArrayTest(),
 		tests.WithMyToolId3NameAliceWant(`[{"ID":"1","NAME":"Alice"},{"ID":"3","NAME":"Sid"}]`),
@@ -160,10 +160,100 @@ func TestSnowflake(t *testing.T) {
 		tests.WithMcpMySecureToolWant(`[{"ID":"1","NAME":"Alice"},{"ID":"3","NAME":"Sid"}]`),
 	)
 
-	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want,
-		tests.WithExecuteCreateWant(`[{"status":"Table T successfully created."}]`),
-		tests.WithExecuteDropWant(`[{"status":"T successfully dropped."}]`))
+	tableNameExecute := "execute_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	tableNameExecuteUpper := strings.ToUpper(tableNameExecute)
+
+	tests.RunToolInvokeTest(t, select1Want,
+		tests.DisableArrayTest(),
+		tests.WithMyToolId3NameAliceWant(`[{"ID":"1","NAME":"Alice"},{"ID":"3","NAME":"Sid"}]`),
+		tests.WithMyToolById4Want(`[{"ID":"4","NAME":null}]`),
+	)
+	tests.RunMCPToolCallMethod(t, failInvocationWant, mcpSelect1Want,
+		tests.WithMcpMyToolId3NameAliceWant(`{"jsonrpc":"2.0","id":"my-tool","result":{"content":[{"type":"text","text":"{\"ID\":\"1\",\"NAME\":\"Alice\"}"},{"type":"text","text":"{\"ID\":\"3\",\"NAME\":\"Sid\"}"}]}}`),
+		tests.WithMcpMySecureToolWant(`[{"ID":"1","NAME":"Alice"},{"ID":"3","NAME":"Sid"}]`),
+	)
+
+	// Run execute sql test locally with a UUID table to prevent CI concurrency conflicts
+	runSnowflakeExecuteSqlToolInvokeTest(t, tableNameExecute, tableNameExecuteUpper, select1Want, false)
+
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam)
+}
+
+func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableNameExecuteUpper, select1Want string, isMCP bool) {
+	createTableStatementExecute := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (id INTEGER AUTOINCREMENT PRIMARY KEY, name STRING)`, tableNameExecute)
+
+	invokeTcs := []struct {
+		name     string
+		toolName string
+		args     map[string]any
+		want     string
+	}{
+		{
+			name:     "invoke my-exec-sql-tool select 1",
+			toolName: "my-exec-sql-tool",
+			args:     map[string]any{"sql": "SELECT 1"},
+			want:     select1Want,
+		},
+		{
+			name:     "invoke my-exec-sql-tool create table",
+			toolName: "my-exec-sql-tool",
+			args:     map[string]any{"sql": createTableStatementExecute},
+			want:     fmt.Sprintf(`[{"status":"Table %s successfully created."}]`, tableNameExecuteUpper),
+		},
+		{
+			name:     "invoke my-exec-sql-tool select table",
+			toolName: "my-exec-sql-tool",
+			args:     map[string]any{"sql": "SELECT * FROM " + tableNameExecute},
+			want:     "[]",
+		},
+		{
+			name:     "invoke my-exec-sql-tool drop table",
+			toolName: "my-exec-sql-tool",
+			args:     map[string]any{"sql": "DROP TABLE " + tableNameExecute},
+			want:     fmt.Sprintf(`[{"status":"%s successfully dropped."}]`, tableNameExecuteUpper),
+		},
+	}
+
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if isMCP {
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
+				if statusCode != http.StatusOK {
+					t.Fatalf("response status code is not 200, got %d: %v", statusCode, err)
+				}
+				if mcpResp.Result.IsError {
+					t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
+				}
+				
+				if len(mcpResp.Result.Content) == 0 {
+					t.Fatalf("empty content in result")
+				}
+				got := mcpResp.Result.Content[0].Text
+				if got != tc.want {
+					t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
+				}
+			} else {
+				api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
+				reqBytes, _ := json.Marshal(tc.args)
+				resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer(reqBytes), nil)
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
+				}
+				var body map[string]interface{}
+				if err := json.Unmarshal(respBody, &body); err != nil {
+					t.Fatalf("error parsing response body")
+				}
+				got, ok := body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
+				
+				if got != tc.want {
+					t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
+				}
+			}
+		})
+	}
 }
 
 // addSnowflakeExecuteSqlConfig gets the tools config for `snowflake-execute-sql`
@@ -221,39 +311,38 @@ func getSnowflakeTmplToolStatement() (string, string) {
 }
 
 // getSnowflakeWants return the expected wants for snowflake
-func getSnowflakeWants() (string, string, string, string) {
+func getSnowflakeWants() (string, string, string) {
 	select1Want := `[{"1":"1"}]`
 	failInvocationWant := `unexpected 'SELEC'`
-	createTableStatement := `"CREATE TABLE IF NOT EXISTS t (id INTEGER AUTOINCREMENT PRIMARY KEY, name STRING)"`
 	mcpSelect1Want := `{"jsonrpc":"2.0","id":"invoke my-auth-required-tool","result":{"content":[{"type":"text","text":"{\"1\":\"1\"}"}]}}`
-	return select1Want, failInvocationWant, createTableStatement, mcpSelect1Want
+	return select1Want, failInvocationWant, mcpSelect1Want
 }
 
 // setupSnowflakeTable creates and inserts data into a table of tool
 // compatible with snowflake-sql tool
-func setupSnowflakeTable(t *testing.T, ctx context.Context, db *sqlx.DB, createStatement, insertStatement, tableName string, params []any) func(*testing.T) {
+func setupSnowflakeTable(t *testing.T, ctx context.Context, db *sqlx.DB, createStatement, insertStatement, tableName string, params []any) {
 	err := db.PingContext(ctx)
 	if err != nil {
 		t.Fatalf("unable to connect to test database: %s", err)
 	}
 
 	// Create table
-	_, err = db.QueryxContext(ctx, createStatement)
+	_, err = db.ExecContext(ctx, createStatement)
 	if err != nil {
 		t.Fatalf("unable to create test table %s: %s", tableName, err)
 	}
 
-	// Insert test data
-	_, err = db.QueryxContext(ctx, insertStatement, params...)
-	if err != nil {
-		t.Fatalf("unable to insert test data: %s", err)
-	}
-
-	return func(t *testing.T) {
+	t.Cleanup(func() {
 		// tear down test
-		_, err = db.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s;", tableName))
+		_, err = db.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName))
 		if err != nil {
 			t.Errorf("Teardown failed: %s", err)
 		}
+	})
+
+	// Insert test data
+	_, err = db.ExecContext(ctx, insertStatement, params...)
+	if err != nil {
+		t.Fatalf("unable to insert test data: %s", err)
 	}
 }
