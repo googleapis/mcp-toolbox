@@ -470,7 +470,7 @@ func setupDataAgent(t *testing.T, ctx context.Context, projectID, datasetID, tab
 
 	dataAgentId := fmt.Sprintf("test-%d-%s", time.Now().Unix(), strings.ReplaceAll(uuid.New().String(), "-", "")[:8])
 	parent := fmt.Sprintf("projects/%s/locations/global", url.PathEscape(projectID))
-	url := fmt.Sprintf("%s/v1/%s/dataAgents?dataAgentId=%s", util.GetGDAEndpoint(), parent, dataAgentId)
+	reqURL := fmt.Sprintf("%s/v1/%s/dataAgents?dataAgentId=%s", util.GetGDAEndpoint(), parent, dataAgentId)
 
 	requestBody := map[string]any{
 		"displayName": dataAgentDisplayName,
@@ -496,7 +496,7 @@ func setupDataAgent(t *testing.T, ctx context.Context, projectID, datasetID, tab
 		t.Fatalf("failed to marshal create data agent request: %v", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(bodyBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewBuffer(bodyBytes))
 	if err != nil {
 		t.Fatalf("failed to create request: %v", err)
 	}
