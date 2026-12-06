@@ -27,6 +27,7 @@ import (
 	"testing"
 
 	"github.com/goccy/go-yaml"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
@@ -1738,6 +1739,165 @@ func TestAuthParametersParse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAuthIntParameterJWTFloat64Claims(t *testing.T) {
+	key := []byte("test-signing-key")
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub":       "u1",
+		"tenant_id": 42,
+		"org_ids":   []int{1, 2, 3},
+		"quotas":    map[string]int{"reads": 100, "writes": 10},
+	}).SignedString(key)
+	if err != nil {
+		t.Fatalf("failed to sign JWT: %v", err)
+	}
+	tok, err := jwt.Parse(signed, func(*jwt.Token) (any, error) {
+		return key, nil
+	})
+	if err != nil {
+		t.Fatalf("failed to parse JWT: %v", err)
+	}
+	claims, ok := tok.Claims.(jwt.MapClaims)
+	if !ok {
+		t.Fatalf("expected jwt.MapClaims, got %T", tok.Claims)
+	}
+	if _, isFloat := claims["tenant_id"].(float64); !isFloat {
+		t.Fatalf("expected JWT numeric claim to decode as float64, got %T", claims["tenant_id"])
+	}
+
+	ps := parameters.Parameters{
+		parameters.NewIntParameter("tenant_id", "tenant", parameters.WithIntAuth([]parameters.ParamAuthService{{Name: "my-auth", Field: "tenant_id"}})),
+		parameters.NewArrayParameter("org_ids", "orgs", parameters.NewIntParameter("org_id", "org"), parameters.WithArrayAuth([]parameters.ParamAuthService{{Name: "my-auth", Field: "org_ids"}})),
+		parameters.NewMapParameter("quotas", "quotas", "integer", parameters.WithMapAuth([]parameters.ParamAuthService{{Name: "my-auth", Field: "quotas"}})),
+	}
+	got, err := parameters.ParseParams(ps, map[string]any{}, map[string]map[string]any{"my-auth": claims})
+	if err != nil {
+		t.Fatalf("ParseParams() unexpected error: %v", err)
+	}
+	want := parameters.ParamValues{
+		{Name: "tenant_id", Value: 42},
+		{Name: "org_ids", Value: []any{1, 2, 3}},
+		{Name: "quotas", Value: map[string]any{"reads": 100, "writes": 10}},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("ParseParams() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestIntParameterParseFloat64(t *testing.T) {
+	authServices := []parameters.ParamAuthService{{Name: "my-auth", Field: "claim_val"}}
+	minIntFloat := float64(math.MinInt)
+	maxExactIntFloat := math.Nextafter(-minIntFloat, 0)
+	belowMinIntFloat := math.Nextafter(minIntFloat, math.Inf(-1))
+
+	t.Run("accepts integral float64 values", func(t *testing.T) {
+		tcs := []struct {
+			name string
+			in   float64
+			want int
+		}{
+			{name: "positive", in: 42.0, want: 42},
+			{name: "zero", in: 0.0, want: 0},
+			{name: "negative zero", in: math.Copysign(0, -1), want: 0},
+			{name: "negative", in: -7.0, want: -7},
+			{name: "max safe JS integer 2^53", in: float64(1 << 53), want: 1 << 53},
+			{name: "min int boundary", in: minIntFloat, want: math.MinInt},
+			{name: "largest float64 below 2^63", in: maxExactIntFloat, want: int(maxExactIntFloat)},
+		}
+		for _, tc := range tcs {
+			t.Run(tc.name, func(t *testing.T) {
+				ps := parameters.Parameters{
+					parameters.NewIntParameter("val", "int param", parameters.WithIntAuth(authServices)),
+				}
+				got, err := parameters.ParseParams(ps, map[string]any{}, map[string]map[string]any{
+					"my-auth": {"claim_val": tc.in},
+				})
+				if err != nil {
+					t.Fatalf("ParseParams(%v) unexpected error: %v", tc.in, err)
+				}
+				want := parameters.ParamValues{{Name: "val", Value: tc.want}}
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Fatalf("ParseParams(%v) mismatch (-want +got):\n%s", tc.in, diff)
+				}
+			})
+		}
+	})
+
+	t.Run("accepts float64 array claims for int array parameter", func(t *testing.T) {
+		ps := parameters.Parameters{
+			parameters.NewArrayParameter(
+				"ids",
+				"int array param",
+				parameters.NewIntParameter("id", "int item"),
+				parameters.WithArrayAuth(authServices),
+			),
+		}
+		got, err := parameters.ParseParams(ps, map[string]any{}, map[string]map[string]any{
+			"my-auth": {"claim_val": []any{float64(1), float64(2), float64(-3), float64(0)}},
+		})
+		if err != nil {
+			t.Fatalf("ParseParams() unexpected error: %v", err)
+		}
+		want := parameters.ParamValues{{Name: "ids", Value: []any{1, 2, -3, 0}}}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("ParseParams() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("enforces int constraints on integral float64 claims", func(t *testing.T) {
+		minVal := 10
+		maxVal := 50
+		p := parameters.NewIntParameter(
+			"val",
+			"constrained int",
+			parameters.WithIntMinValue(&minVal),
+			parameters.WithIntMaxValue(&maxVal),
+			parameters.WithIntExcludedValues([]any{25}),
+		)
+		if got, err := p.Parse(float64(42)); err != nil || got != 42 {
+			t.Fatalf("Parse(42.0) = (%v, %v), want (42, nil)", got, err)
+		}
+		if _, err := p.Parse(float64(5)); err == nil {
+			t.Fatalf("Parse(5.0) expected minValue error, got nil")
+		}
+		if _, err := p.Parse(float64(60)); err == nil {
+			t.Fatalf("Parse(60.0) expected maxValue error, got nil")
+		}
+		if _, err := p.Parse(float64(25)); err == nil {
+			t.Fatalf("Parse(25.0) expected excludedValue error, got nil")
+		}
+	})
+
+	t.Run("rejects non-integral, non-finite, and out-of-range float64 values", func(t *testing.T) {
+		tcs := []struct {
+			name string
+			in   float64
+		}{
+			{name: "positive fractional", in: 42.5},
+			{name: "negative fractional", in: -0.1},
+			{name: "NaN", in: math.NaN()},
+			{name: "positive infinity", in: math.Inf(1)},
+			{name: "negative infinity", in: math.Inf(-1)},
+			{name: "exact 2^63 overflow", in: -minIntFloat},
+			{name: "below min int overflow", in: belowMinIntFloat},
+			{name: "large positive overflow", in: 1e20},
+			{name: "large negative overflow", in: -1e20},
+		}
+		p := parameters.NewIntParameter("val", "int param")
+		for _, tc := range tcs {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := p.Parse(tc.in)
+				if err == nil {
+					t.Fatalf("Parse(%v) = %v, want ParseTypeError", tc.in, got)
+				}
+				var typeErr *parameters.ParseTypeError
+				if !errors.As(err, &typeErr) {
+					t.Fatalf("Parse(%v) error = %T (%v), want *parameters.ParseTypeError", tc.in, err, err)
+				}
+			})
+		}
+	})
 }
 
 func TestParamValues(t *testing.T) {
