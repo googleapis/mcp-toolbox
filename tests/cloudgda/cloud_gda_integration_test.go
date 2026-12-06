@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -468,7 +469,7 @@ func setupDataAgent(t *testing.T, ctx context.Context, projectID, datasetID, tab
 	t.Logf("Setting up data agent with ProjectID: %q, DatasetID: %q, TableID: %q, DisplayName: %q", projectID, datasetID, tableID, dataAgentDisplayName)
 
 	dataAgentId := fmt.Sprintf("test-%d-%s", time.Now().Unix(), strings.ReplaceAll(uuid.New().String(), "-", "")[:8])
-	parent := fmt.Sprintf("projects/%s/locations/global", projectID)
+	parent := fmt.Sprintf("projects/%s/locations/global", url.PathEscape(projectID))
 	url := fmt.Sprintf("%s/v1/%s/dataAgents?dataAgentId=%s", util.GetGDAEndpoint(), parent, dataAgentId)
 
 	requestBody := map[string]any{
@@ -1481,68 +1482,78 @@ func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
 		return
 	}
 
-	parent := fmt.Sprintf("projects/%s/locations/global", projectID)
-	url := fmt.Sprintf("%s/v1/%s/dataAgents", util.GetGDAEndpoint(), parent)
+	parent := fmt.Sprintf("projects/%s/locations/global", url.PathEscape(projectID))
+	baseURL := fmt.Sprintf("%s/v1/%s/dataAgents", util.GetGDAEndpoint(), parent)
+	pageToken := ""
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		t.Logf("failed to build data agents list request: %v", err)
-		return
-	}
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		t.Logf("failed to list data agents: %v", err)
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		t.Logf("failed to list data agents, status %d: %s", resp.StatusCode, string(body))
-		return
-	}
-
-	body, _ := io.ReadAll(resp.Body)
-	var listResp struct {
-		DataAgents []struct {
-			Name       string `json:"name"`
-			CreateTime string `json:"createTime"`
-		} `json:"dataAgents"`
-	}
-	if err := json.Unmarshal(body, &listResp); err != nil {
-		t.Logf("failed to unmarshal data agents list: %v", err)
-		return
-	}
-
-	oneHourAgo := time.Now().Add(-1 * time.Hour)
-
-	for _, agent := range listResp.DataAgents {
-		nameParts := strings.Split(agent.Name, "/")
-		if len(nameParts) == 0 {
-			continue
-		}
-		agentId := nameParts[len(nameParts)-1]
-
-		if !strings.HasPrefix(agentId, "test") {
-			continue
+	for {
+		reqURL := baseURL
+		if pageToken != "" {
+			reqURL = fmt.Sprintf("%s?pageToken=%s", baseURL, url.QueryEscape(pageToken))
 		}
 
-		if agent.CreateTime == "" {
-			continue
-		}
-
-		createdAt, err := time.Parse(time.RFC3339Nano, agent.CreateTime)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
-			// fallback for basic RFC3339
-			createdAt, err = time.Parse(time.RFC3339, agent.CreateTime)
-		}
-		if err != nil || createdAt.After(oneHourAgo) {
-			continue
+			t.Logf("failed to build data agents list request: %v", err)
+			return
 		}
 
-		// It's old, delete it.
-		deleteDataAgentBestEffort(t, ctx, httpClient, agent.Name)
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Logf("failed to list data agents: %v", err)
+			return
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			t.Logf("failed to list data agents, status %d: %s", resp.StatusCode, string(body))
+			return
+		}
+
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		var listResp struct {
+			DataAgents []struct {
+				Name       string `json:"name"`
+				CreateTime string `json:"createTime"`
+			} `json:"dataAgents"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if err := json.Unmarshal(body, &listResp); err != nil {
+			t.Logf("failed to unmarshal data agents list: %v", err)
+			return
+		}
+
+		oneHourAgo := time.Now().Add(-1 * time.Hour)
+		for _, agent := range listResp.DataAgents {
+			nameParts := strings.Split(agent.Name, "/")
+			agentId := nameParts[len(nameParts)-1]
+
+			if !strings.HasPrefix(agentId, "test") {
+				continue
+			}
+
+			if agent.CreateTime == "" {
+				continue
+			}
+
+			createdAt, err := time.Parse(time.RFC3339Nano, agent.CreateTime)
+			if err != nil {
+				createdAt, err = time.Parse(time.RFC3339, agent.CreateTime)
+			}
+			if err != nil || createdAt.After(oneHourAgo) {
+				continue
+			}
+
+			deleteDataAgentBestEffort(t, ctx, httpClient, agent.Name)
+		}
+
+		pageToken = listResp.NextPageToken
+		if pageToken == "" {
+			break
+		}
 	}
 }
 
