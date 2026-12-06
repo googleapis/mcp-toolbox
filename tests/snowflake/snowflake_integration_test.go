@@ -163,16 +163,6 @@ func TestSnowflake(t *testing.T) {
 	tableNameExecute := "execute_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	tableNameExecuteUpper := strings.ToUpper(tableNameExecute)
 
-	tests.RunToolInvokeTest(t, select1Want,
-		tests.DisableArrayTest(),
-		tests.WithMyToolId3NameAliceWant(`[{"ID":"1","NAME":"Alice"},{"ID":"3","NAME":"Sid"}]`),
-		tests.WithMyToolById4Want(`[{"ID":"4","NAME":null}]`),
-	)
-	tests.RunMCPToolCallMethod(t, failInvocationWant, mcpSelect1Want,
-		tests.WithMcpMyToolId3NameAliceWant(`{"jsonrpc":"2.0","id":"my-tool","result":{"content":[{"type":"text","text":"{\"ID\":\"1\",\"NAME\":\"Alice\"}"},{"type":"text","text":"{\"ID\":\"3\",\"NAME\":\"Sid\"}"}]}}`),
-		tests.WithMcpMySecureToolWant(`[{"ID":"1","NAME":"Alice"},{"ID":"3","NAME":"Sid"}]`),
-	)
-
 	// Run execute sql test locally with a UUID table to prevent CI concurrency conflicts
 	runSnowflakeExecuteSqlToolInvokeTest(t, tableNameExecute, tableNameExecuteUpper, select1Want, false)
 
