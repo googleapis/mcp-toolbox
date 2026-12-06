@@ -245,11 +245,11 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableN
 				}
 				var body map[string]interface{}
 				if err := json.Unmarshal(respBody, &body); err != nil {
-					t.Fatalf("error parsing response body")
+					t.Fatalf("error parsing response body: %v, body: %s", err, string(respBody))
 				}
 				got, ok := body["result"].(string)
 				if !ok {
-					t.Fatalf("unable to find result in response body")
+					t.Fatalf("unable to find result in response body: %s", string(respBody))
 				}
 
 				if got != tc.want {
@@ -340,8 +340,7 @@ func setupSnowflakeTable(t *testing.T, ctx context.Context, db *sqlx.DB, createS
 		// tear down test
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		_, err = db.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName))
-		if err != nil {
+		if _, err := db.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName)); err != nil {
 			t.Errorf("Teardown failed: %s", err)
 		}
 	})
