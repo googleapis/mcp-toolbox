@@ -170,6 +170,17 @@ func TestSnowflake(t *testing.T) {
 }
 
 func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableNameExecuteUpper, select1Want string, isMCP bool) {
+	t.Cleanup(func() {
+		dropSQL := "DROP TABLE IF EXISTS " + tableNameExecute
+		if isMCP {
+			_, _, _ = tests.InvokeMCPTool(t, "my-exec-sql-tool", map[string]any{"sql": dropSQL}, nil)
+		} else {
+			api := "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke"
+			reqBytes, _ := json.Marshal(map[string]any{"sql": dropSQL})
+			_, _ = tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer(reqBytes), nil)
+		}
+	})
+
 	createTableStatementExecute := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (id INTEGER AUTOINCREMENT PRIMARY KEY, name STRING)`, tableNameExecute)
 
 	invokeTcs := []struct {
@@ -208,7 +219,7 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableN
 		t.Run(tc.name, func(t *testing.T) {
 			if isMCP {
 				statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
-				if statusCode != http.StatusOK {
+				if err != nil || statusCode != http.StatusOK {
 					t.Fatalf("response status code is not 200, got %d: %v", statusCode, err)
 				}
 				if mcpResp.Result.IsError {
