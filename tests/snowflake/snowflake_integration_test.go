@@ -338,7 +338,9 @@ func setupSnowflakeTable(t *testing.T, ctx context.Context, db *sqlx.DB, createS
 
 	t.Cleanup(func() {
 		// tear down test
-		_, err = db.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName))
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_, err = db.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName))
 		if err != nil {
 			t.Errorf("Teardown failed: %s", err)
 		}
