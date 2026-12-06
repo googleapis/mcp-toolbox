@@ -109,7 +109,7 @@ func TestSnowflake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create snowflake connection pool: %s", err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { db.Close() })
 
 	// create table name with UUID
 	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -135,7 +135,10 @@ func TestSnowflake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	defer cleanup()
+	t.Cleanup(func() {
+		cmd.Close()
+		cleanup()
+	})
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
