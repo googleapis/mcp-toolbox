@@ -33,6 +33,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -59,6 +60,30 @@ func NormalizeValue(val any, oid uint32) any {
 			for i, item := range arr {
 				if b, ok := item.([16]byte); ok {
 					strs[i] = uuid.UUID(b).String()
+				} else {
+					strs[i] = item
+				}
+			}
+			return strs
+		}
+	}
+	// PostgreSQL range and multirange types (e.g. int4range, daterange,
+	// tstzrange, int4multirange). pgx decodes them into pgtype.Range and
+	// pgtype.Multirange, which have no JSON encoding of their own, so without
+	// this they would be returned as
+	// {"Lower":1,"Upper":10,"LowerType":105,"UpperType":101,"Valid":true}.
+	// Return PostgreSQL's text form instead, e.g. "[1,10)" or "{[1,3),[5,7)}".
+	if pgRangeOIDs[oid] {
+		if s, ok := pgRangeText(val, oid); ok {
+			return s
+		}
+	}
+	if elemOID, ok := pgRangeArrayElemOIDs[oid]; ok {
+		if arr, ok := val.([]any); ok {
+			strs := make([]any, len(arr))
+			for i, item := range arr {
+				if s, ok := pgRangeText(item, elemOID); ok {
+					strs[i] = s
 				} else {
 					strs[i] = item
 				}
@@ -416,4 +441,48 @@ func adcQuotaProjectFromJSON(credJSON []byte) string {
 		return ""
 	}
 	return f.QuotaProjectID
+}
+
+// pgRangeOIDs are the OIDs of the built-in PostgreSQL range and multirange types.
+var pgRangeOIDs = map[uint32]bool{
+	3904: true, // int4range
+	3906: true, // numrange
+	3908: true, // tsrange
+	3910: true, // tstzrange
+	3912: true, // daterange
+	3926: true, // int8range
+	4451: true, // int4multirange
+	4532: true, // nummultirange
+	4533: true, // tsmultirange
+	4534: true, // tstzmultirange
+	4535: true, // datemultirange
+	4536: true, // int8multirange
+}
+
+// pgRangeArrayElemOIDs maps the OIDs of the built-in PostgreSQL range array
+// types to the OIDs of their element range types.
+var pgRangeArrayElemOIDs = map[uint32]uint32{
+	3905: 3904, // _int4range
+	3907: 3906, // _numrange
+	3909: 3908, // _tsrange
+	3911: 3910, // _tstzrange
+	3913: 3912, // _daterange
+	3927: 3926, // _int8range
+}
+
+// pgRangeText returns the PostgreSQL text form of a range or multirange value
+// decoded by pgx (e.g. "[1,10)", "empty" or "{[1,3),[5,7)}"), using pgx's own
+// text encoding for the given type OID. It reports false if val is not a range
+// or multirange value (e.g. nil for NULL).
+func pgRangeText(val any, oid uint32) (string, bool) {
+	switch val.(type) {
+	case pgtype.Range[any], pgtype.Multirange[pgtype.Range[any]]:
+	default:
+		return "", false
+	}
+	buf, err := pgtype.NewMap().Encode(oid, pgtype.TextFormatCode, val, nil)
+	if err != nil || buf == nil {
+		return "", false
+	}
+	return string(buf), true
 }
