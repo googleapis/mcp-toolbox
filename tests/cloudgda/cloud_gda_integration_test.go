@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -468,8 +469,8 @@ func setupDataAgent(t *testing.T, ctx context.Context, projectID, datasetID, tab
 	t.Logf("Setting up data agent with ProjectID: %q, DatasetID: %q, TableID: %q, DisplayName: %q", projectID, datasetID, tableID, dataAgentDisplayName)
 
 	dataAgentId := fmt.Sprintf("test-%d-%s", time.Now().Unix(), strings.ReplaceAll(uuid.New().String(), "-", "")[:8])
-	parent := fmt.Sprintf("projects/%s/locations/global", projectID)
-	url := fmt.Sprintf("%s/v1/%s/dataAgents?dataAgentId=%s", util.GetGDAEndpoint(), parent, dataAgentId)
+	parent := fmt.Sprintf("projects/%s/locations/global", url.PathEscape(projectID))
+	reqURL := fmt.Sprintf("%s/v1/%s/dataAgents?dataAgentId=%s", util.GetGDAEndpoint(), parent, dataAgentId)
 
 	requestBody := map[string]any{
 		"displayName": dataAgentDisplayName,
@@ -495,7 +496,7 @@ func setupDataAgent(t *testing.T, ctx context.Context, projectID, datasetID, tab
 		t.Fatalf("failed to marshal create data agent request: %v", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(bodyBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewBuffer(bodyBytes))
 	if err != nil {
 		t.Fatalf("failed to create request: %v", err)
 	}
@@ -1481,17 +1482,17 @@ func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
 		return
 	}
 
-	parent := fmt.Sprintf("projects/%s/locations/global", projectID)
+	parent := fmt.Sprintf("projects/%s/locations/global", url.PathEscape(projectID))
 	baseURL := fmt.Sprintf("%s/v1/%s/dataAgents", util.GetGDAEndpoint(), parent)
 	pageToken := ""
 
 	for {
-		url := baseURL
+		reqURL := baseURL
 		if pageToken != "" {
-			url = fmt.Sprintf("%s?pageToken=%s", baseURL, pageToken)
+			reqURL = fmt.Sprintf("%s?pageToken=%s", baseURL, url.QueryEscape(pageToken))
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
 			t.Logf("failed to build data agents list request: %v", err)
 			return
@@ -1528,9 +1529,6 @@ func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
 		oneHourAgo := time.Now().Add(-1 * time.Hour)
 		for _, agent := range listResp.DataAgents {
 			nameParts := strings.Split(agent.Name, "/")
-			if len(nameParts) == 0 {
-				continue
-			}
 			agentId := nameParts[len(nameParts)-1]
 
 			if !strings.HasPrefix(agentId, "test") {
