@@ -24,7 +24,6 @@ import (
 	"net/http"
 	"os"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -428,12 +427,7 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 		if !ok || apiErr.Code != 404 {
 			t.Fatalf("Failed to check dataset %q existence: %v", datasetName, err)
 		}
-		metadataToCreate := &bigqueryapi.DatasetMetadata{
-			Name: datasetName,
-			Labels: map[string]string{
-				"created_at": strconv.FormatInt(time.Now().Unix(), 10),
-			},
-		}
+		metadataToCreate := &bigqueryapi.DatasetMetadata{Name: datasetName}
 		if err := dataset.Create(ctx, metadataToCreate); err != nil {
 			t.Fatalf("Failed to create dataset %q: %v", datasetName, err)
 		}
@@ -1548,6 +1542,38 @@ func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
 		}
 		
 		// It's old, delete it.
-		deleteDataAgent(t, ctx, httpClient, agent.Name)
+		deleteDataAgentBestEffort(t, ctx, httpClient, agent.Name)
+	}
+}
+
+// deleteDataAgentBestEffort deletes a data agent without failing the test on error.
+func deleteDataAgentBestEffort(t *testing.T, ctx context.Context, client *http.Client, agentName string) {
+	t.Helper()
+	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	deleteUrl := fmt.Sprintf("%s/v1/%s", util.GetGDAEndpoint(), agentName)
+	delReq, err := http.NewRequestWithContext(deleteCtx, http.MethodDelete, deleteUrl, nil)
+	if err != nil {
+		t.Logf("failed to build delete request for old data agent %s: %v", agentName, err)
+		return
+	}
+
+	delResp, err := client.Do(delReq)
+	if err != nil {
+		t.Logf("failed to delete old data agent %s: %v", agentName, err)
+		return
+	}
+	defer delResp.Body.Close()
+
+	if delResp.StatusCode == http.StatusNotFound {
+		return
+	}
+	if delResp.StatusCode < 200 || delResp.StatusCode >= 300 {
+		body, _ := io.ReadAll(delResp.Body)
+		if isAlreadySoftDeleted(delResp.StatusCode, body) {
+			return
+		}
+		t.Logf("failed to delete old data agent %s, status: %d, body: %s", agentName, delResp.StatusCode, string(body))
 	}
 }
