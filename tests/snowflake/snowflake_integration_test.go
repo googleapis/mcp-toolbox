@@ -214,7 +214,7 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableN
 				if mcpResp.Result.IsError {
 					t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
 				}
-				
+
 				if len(mcpResp.Result.Content) == 0 {
 					t.Fatalf("empty content in result")
 				}
@@ -237,7 +237,7 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableN
 				if !ok {
 					t.Fatalf("unable to find result in response body")
 				}
-				
+
 				if got != tc.want {
 					t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
 				}
