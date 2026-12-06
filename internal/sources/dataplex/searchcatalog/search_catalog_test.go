@@ -202,11 +202,11 @@ func TestConvertAnySliceToTyped(t *testing.T) {
 			wantErr:  true,
 		},
 		{
-			name:     "unknown type returns nil and no error",
+			name:     "unknown type is rejected",
 			s:        []any{"a"},
 			itemType: "unknown",
 			want:     nil,
-			wantErr:  false,
+			wantErr:  true,
 		},
 	}
 
