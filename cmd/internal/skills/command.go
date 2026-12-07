@@ -17,7 +17,6 @@ package skills
 import (
 	"context"
 	_ "embed"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -145,24 +144,6 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 		return errMsg
 	}
 
-	var copySkipDirs []string
-	if opts.ConfigFolder != "" {
-		copySkipDirs = make([]string, 0, len(skillNames)+1)
-		copySkipDirs = append(copySkipDirs, cmd.outputDir)
-		for _, skillName := range skillNames {
-			if len(skillsToContents[skillName].tools) == 0 {
-				continue
-			}
-			skillPath, err := safeJoinWithin(cmd.outputDir, skillName)
-			if err != nil {
-				errMsg := fmt.Errorf("invalid skill path: %w", err)
-				opts.Logger.ErrorContext(ctx, errMsg.Error())
-				return errMsg
-			}
-			copySkipDirs = append(copySkipDirs, skillPath)
-		}
-	}
-
 	for _, skillName := range skillNames {
 		content := skillsToContents[skillName]
 		allTools := content.tools
@@ -226,7 +207,7 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 			if err != nil {
 				return err
 			}
-			if err := copyDir(opts.ConfigFolder, destFolder, copySkipDirs...); err != nil {
+			if err := copyConfigFolder(ctx, opts.ConfigFolder, destFolder); err != nil {
 				return err
 			}
 			jsConfigArgs = append(jsConfigArgs, `"--config-folder"`, fmt.Sprintf(`path.join(__dirname, "..", "assets", %q)`, folderName))
@@ -252,6 +233,19 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 				return err
 			}
 			jsConfigArgs = append(jsConfigArgs, `"--config"`, fmt.Sprintf(`path.join(__dirname, "..", "assets", %q)`, baseName))
+		} else if len(opts.PrebuiltConfigs) == 0 {
+			// No config flag was set, so the default tools.yaml in the current
+			// directory was loaded. Bundle it like an explicit --config so the
+			// generated scripts do not depend on the directory they are run from.
+			const defaultConfig = "tools.yaml"
+			destPath, err := safeJoinWithin(assetsPath, defaultConfig)
+			if err != nil {
+				return err
+			}
+			if err := copyFile(defaultConfig, destPath); err != nil {
+				return err
+			}
+			jsConfigArgs = append(jsConfigArgs, `"--config"`, fmt.Sprintf(`path.join(__dirname, "..", "assets", %q)`, defaultConfig))
 		}
 
 		configArgsStr := strings.Join(jsConfigArgs, ", ")
@@ -415,59 +409,41 @@ func copyFile(src, dst string) error {
 	return os.WriteFile(dst, data, 0644)
 }
 
-func copyDir(src, dst string, skipDirs ...string) error {
-	skipInfos := make([]os.FileInfo, 0, len(skipDirs)+1)
-	for _, dir := range skipDirs {
-		if dir == "" {
-			continue
-		}
-		info, err := os.Stat(dir)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return err
-		}
-		skipInfos = append(skipInfos, info)
+// copyConfigFolder copies only the files that --config-folder loads (see
+// internal.GetPathsFromConfigFolder), so other files in the folder are not
+// bundled into the skill assets.
+func copyConfigFolder(ctx context.Context, src, dst string) error {
+	paths, err := internal.GetPathsFromConfigFolder(ctx, src)
+	if err != nil {
+		return err
 	}
-
-	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+	if err := os.MkdirAll(dst, 0755); err != nil {
+		return err
+	}
+	for _, p := range paths {
+		info, err := os.Stat(p)
 		if err != nil {
 			return err
-		}
-		relPath, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		if info.IsDir() && relPath != "." {
-			for _, skipInfo := range skipInfos {
-				if os.SameFile(info, skipInfo) {
-					return filepath.SkipDir
-				}
-			}
-		}
-		destPath := dst
-		if relPath != "." {
-			destPath, err = safeJoinWithin(dst, relPath)
-			if err != nil {
-				return err
-			}
 		}
 		if info.IsDir() {
-			if err := os.MkdirAll(destPath, 0755); err != nil {
-				return err
-			}
-			if relPath == "." {
-				dstInfo, err := os.Stat(dst)
-				if err != nil {
-					return err
-				}
-				skipInfos = append(skipInfos, dstInfo)
-			}
-			return nil
+			continue
 		}
-		return copyFile(path, destPath)
-	})
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		destPath, err := safeJoinWithin(dst, rel)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+			return err
+		}
+		if err := copyFile(p, destPath); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateSkillOutputs(skillNames []string, skillsToContents map[string]skillContent, opts *internal.ToolboxOptions) error {
