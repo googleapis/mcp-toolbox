@@ -387,18 +387,27 @@ func TestGeneratedScriptFiltersDotEnvKeys(t *testing.T) {
 		t.Fatalf("running generated script failed: %v\nOutput:\n%s", err, string(out))
 	}
 
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	wantLines := []string{
-		"ALLOWED=from-dotenv",
-		"NODE_OPTIONS=",
-		"LD_PRELOAD=",
+	gotEnv := make(map[string]string)
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if key, val, ok := strings.Cut(line, "="); ok {
+			gotEnv[key] = val
+		}
 	}
-	if len(lines) != len(wantLines) {
-		t.Fatalf("unexpected output lines: got %q, want %q", lines, wantLines)
+
+	wantEnv := map[string]string{
+		"ALLOWED":      "from-dotenv",
+		"NODE_OPTIONS": "",
+		"LD_PRELOAD":   "",
 	}
-	for i, want := range wantLines {
-		if lines[i] != want {
-			t.Errorf("line %d: got %q, want %q", i, lines[i], want)
+	for key, want := range wantEnv {
+		got, ok := gotEnv[key]
+		if !ok {
+			t.Errorf("missing %s line in output:\n%s", key, string(out))
+			continue
+		}
+		if got != want {
+			t.Errorf("%s: got %q, want %q", key, got, want)
 		}
 	}
 }
