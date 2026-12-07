@@ -230,10 +230,9 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableN
 					t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
 				}
 
-				if len(mcpResp.Result.Content) == 0 {
-					t.Fatalf("empty content in result")
-				}
-				got := mcpResp.Result.Content[0].Text
+				gotObj := tests.GetMCPResultText(t, mcpResp)
+				gotBytes, _ := json.Marshal(gotObj)
+				got := string(gotBytes)
 				if got != tc.want {
 					var gotJSON, wantJSON any
 					errGot := json.Unmarshal([]byte(got), &gotJSON)

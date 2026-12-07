@@ -136,11 +136,11 @@ func InvokeMCPTool(t *testing.T, toolName string, arguments map[string]any, requ
 	return resp.StatusCode, &mcpResp, nil
 }
 
-// getMCPResultText safely extracts the text from content blocks, unmarshaling them if they are valid JSON.
+// GetMCPResultText safely extracts the text from content blocks, unmarshaling them if they are valid JSON.
 //
 // TODO: For tests that need to strictly validate the exact schema or structure of the output,
 // consider avoiding this helper and instead unmarshal the raw JSON directly into expected Go structs for comparison.
-func getMCPResultText(t *testing.T, resp *MCPCallToolResponse) []any {
+func GetMCPResultText(t *testing.T, resp *MCPCallToolResponse) []any {
 	if len(resp.Result.Content) == 0 {
 		return []any{}
 	}
@@ -280,7 +280,7 @@ func RunMCPCustomToolCallMethod(t *testing.T, toolName string, arguments map[str
 	if mcpResp.Result.IsError {
 		t.Fatalf("%s returned error result: %v", toolName, mcpResp.Result)
 	}
-	got := getMCPResultText(t, mcpResp)
+	got := GetMCPResultText(t, mcpResp)
 	gotBytes, _ := json.Marshal(got)
 	gotStr := string(gotBytes)
 	if !strings.Contains(gotStr, want) {
@@ -380,7 +380,7 @@ func RunMCPToolInvokeTest(t *testing.T, select1Want string, options ...InvokeTes
 			if mcpResp.Result.IsError {
 				t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
 			}
-			got := getMCPResultText(t, mcpResp)
+			got := GetMCPResultText(t, mcpResp)
 			gotBytes, _ := json.Marshal(got)
 			gotStr := string(gotBytes)
 			if !strings.Contains(gotStr, tc.wantResult) {
@@ -752,7 +752,7 @@ func RunMCPSecureToolInvokeTest(t *testing.T, options ...McpTestOption) {
 			if mcpResp.Result.IsError {
 				t.Fatalf("expected successful execution, got error: %v", mcpResp.Result)
 			}
-			got := getMCPResultText(t, mcpResp)
+			got := GetMCPResultText(t, mcpResp)
 			gotBytes, _ := json.Marshal(got)
 			gotStr := string(gotBytes)
 			if !strings.Contains(gotStr, tc.wantBodyMatch) {
