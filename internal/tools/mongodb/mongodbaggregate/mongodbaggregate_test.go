@@ -97,26 +97,60 @@ func TestParseFromYamlMongoQuery(t *testing.T) {
 }
 
 func TestAnnotations(t *testing.T) {
-	// Test default annotations for read-only tool
-	t.Run("default annotations", func(t *testing.T) {
-		annotations := tools.GetAnnotationsOrDefault(nil, tools.NewReadOnlyAnnotations)
-		if annotations == nil {
-			t.Fatal("expected non-nil annotations")
-		}
-		if annotations.ReadOnlyHint == nil || *annotations.ReadOnlyHint != true {
-			t.Error("expected readOnlyHint to be true")
-		}
-	})
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
 
-	// Test custom annotations override default
-	t.Run("custom annotations", func(t *testing.T) {
-		customReadOnly := false
-		custom := &tools.ToolAnnotations{ReadOnlyHint: &customReadOnly}
-		annotations := tools.GetAnnotationsOrDefault(custom, tools.NewReadOnlyAnnotations)
-		if annotations.ReadOnlyHint == nil || *annotations.ReadOnlyHint != false {
-			t.Error("expected custom readOnlyHint to be false")
-		}
-	})
+	boolTrue := true
+	boolFalse := false
+	tcs := []struct {
+		desc string
+		cfg  mongodbaggregate.Config
+		want *tools.ToolAnnotations
+	}{
+		{
+			desc: "default annotations with readOnly false",
+			cfg: mongodbaggregate.Config{
+				ConfigBase: tools.ConfigBase{Name: "example_tool", Description: "some description"},
+				Collection: "test_coll",
+			},
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolFalse, DestructiveHint: &boolTrue},
+		},
+		{
+			desc: "default annotations with readOnly true",
+			cfg: mongodbaggregate.Config{
+				ConfigBase: tools.ConfigBase{Name: "example_tool", Description: "some description"},
+				Collection: "test_coll",
+				ReadOnly:   true,
+			},
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolTrue},
+		},
+		{
+			desc: "custom annotations override default",
+			cfg: mongodbaggregate.Config{
+				ConfigBase: tools.ConfigBase{
+					Name:        "example_tool",
+					Description: "some description",
+					Annotations: &tools.ToolAnnotations{ReadOnlyHint: &boolTrue},
+				},
+				Collection: "test_coll",
+			},
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolTrue},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			tl, err := tc.cfg.Initialize(ctx)
+			if err != nil {
+				t.Fatalf("failed to initialize tool: %s", err)
+			}
+			if diff := cmp.Diff(tc.want, tl.GetAnnotations(nil)); diff != "" {
+				t.Fatalf("unexpected annotations (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 func TestFailParseFromYamlMongoQuery(t *testing.T) {
