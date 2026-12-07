@@ -90,6 +90,10 @@ func (s *Source) ToConfig() sources.SourceConfig {
 }
 
 // SourceType implements sources.Source.
+func (s *Source) IsReadOnly() bool {
+	return false
+}
+
 func (s *Source) SourceType() string {
 	return SourceType
 }
@@ -99,7 +103,7 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params parameters
 	iter := s.CassandraSession().Query(statement, sliceParams...).IterContext(ctx)
 
 	// Create a slice to store the out
-	var out []map[string]interface{}
+	out := []map[string]interface{}{}
 
 	// Scan results into a map and append to the slice
 	for {

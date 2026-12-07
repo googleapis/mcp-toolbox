@@ -24,7 +24,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"text/template"
+	"text/template" // NOLINT: renders statement templates, not YAML
 
 	embeddingmodels "github.com/googleapis/mcp-toolbox/internal/embeddingmodels"
 	"github.com/googleapis/mcp-toolbox/internal/util"
@@ -130,6 +130,9 @@ func CheckParamRequired(required bool, defaultV any) bool {
 // ParseParams is a helper function for parsing Parameters from an arbitraryJSON object.
 func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[string]any) (ParamValues, error) {
 	params := make([]ParamValue, 0, len(ps))
+	// resolved holds each parameter's value before parsing, so valueFromParam
+	// copies the resolved source value instead of the raw client arguments.
+	resolved := make(map[string]any, len(ps))
 	for _, p := range ps {
 		var v, newV any
 		var err error
@@ -138,8 +141,9 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 
 		sourceParamName := p.GetValueFromParam()
 		if sourceParamName != "" {
-			v = data[sourceParamName]
-
+			// Set below, after every source parameter is resolved.
+			params = append(params, ParamValue{Name: name})
+			continue
 		} else if len(paramAuthServices) == 0 {
 			// parse non auth-required parameter
 			var ok bool
@@ -158,6 +162,7 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 				return nil, util.NewClientServerError(fmt.Sprintf("error parsing authenticated parameter %q", name), http.StatusUnauthorized, err)
 			}
 		}
+		resolved[name] = v
 		if v != nil {
 			newV, err = p.Parse(v)
 			if err != nil {
@@ -165,6 +170,17 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 			}
 		}
 		params = append(params, ParamValue{Name: name, Value: newV})
+	}
+	for i, p := range ps {
+		sourceParamName := p.GetValueFromParam()
+		if sourceParamName == "" || resolved[sourceParamName] == nil {
+			continue
+		}
+		newV, err := p.Parse(resolved[sourceParamName])
+		if err != nil {
+			return nil, util.NewAgentError(fmt.Sprintf("unable to parse value for %q", p.GetName()), err)
+		}
+		params[i].Value = newV
 	}
 	return params, nil
 }
@@ -311,6 +327,13 @@ func ProcessParameters(templateParams Parameters, params Parameters) (Parameters
 		return nil, nil, err
 	}
 
+	// verify parameter restrictions
+	for _, p := range allParameters {
+		if err := validateParameter(p); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	// create Toolbox manifest
 	paramManifest := allParameters.Manifest()
 	if paramManifest == nil {
@@ -318,6 +341,22 @@ func ProcessParameters(templateParams Parameters, params Parameters) (Parameters
 	}
 
 	return allParameters, paramManifest, nil
+}
+
+// validateParameter validates that parameter configuration adheres to system constraints.
+func validateParameter(p Parameter) error {
+	if p.GetSecure() {
+		if len(p.GetAuthServices()) > 0 {
+			return fmt.Errorf("parameter %q cannot have both 'secure' set to true and 'authServices' specified", p.GetName())
+		}
+		if p.GetDefault() != nil {
+			return fmt.Errorf("parameter %q cannot have both 'secure' set to true and 'default' specified", p.GetName())
+		}
+		if !p.GetRequired() {
+			return fmt.Errorf("parameter %q cannot have both 'secure' set to true and 'required' set to false", p.GetName())
+		}
+	}
+	return nil
 }
 
 type Parameter interface {
@@ -334,6 +373,7 @@ type Parameter interface {
 	Parse(any) (any, error)
 	Manifest() ParameterManifest
 	McpManifest() (ParameterMcpManifest, []string)
+	GetSecure() bool
 }
 
 // Parameters is a type used to allow unmarshal a list of parameters
@@ -374,7 +414,16 @@ func parseParamFromDelayedUnmarshaler(ctx context.Context, u *util.DelayedUnmars
 		return nil, fmt.Errorf("parameter 'type' field must be a string, got %T", t)
 	}
 
-	return ParseParameter(ctx, p, typeStr)
+	param, err := ParseParameter(ctx, p, typeStr)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := validateParameter(param); err != nil {
+		return nil, err
+	}
+
+	return param, nil
 }
 
 // ParseParameter parses a raw map into a Parameter object based on its "type" field.
@@ -484,11 +533,17 @@ type CommonParameter struct {
 	AuthServices   []ParamAuthService `yaml:"authServices"`
 	EmbeddedBy     string             `yaml:"embeddedBy"`
 	ValueFromParam string             `yaml:"valueFromParam"`
+	Secure         bool               `yaml:"secure"`
 }
 
 // GetName returns the name specified for the Parameter.
 func (p *CommonParameter) GetName() string {
 	return p.Name
+}
+
+// GetSecure returns whether the parameter is secure.
+func (p *CommonParameter) GetSecure() bool {
+	return p.Secure
 }
 
 // GetDesc returns the description specified for the Parameter.
@@ -556,15 +611,18 @@ func (p *CommonParameter) GetValueFromParam() string {
 	return p.ValueFromParam
 }
 
-// MatchStringOrRegex checks if the input matches the target
+// MatchStringOrRegex checks if the entire input matches the target value or regex pattern.
 func MatchStringOrRegex(input, target any) bool {
 	targetS, ok := target.(string)
 	if !ok {
 		return input == target
 	}
-	re, err := regexp.Compile(targetS)
+	if _, err := regexp.Compile(targetS); err != nil {
+		// if target is not a valid regex, run direct comparison
+		return input == target
+	}
+	re, err := regexp.Compile(`\A(?:` + targetS + `)\z`)
 	if err != nil {
-		// if target is not regex, run direct comparison
 		return input == target
 	}
 	inputS := fmt.Sprintf("%v", input)
@@ -653,8 +711,12 @@ type StringParameter struct {
 
 // Parse casts the value "v" as a "string".
 func (p *StringParameter) Parse(v any) (any, error) {
-	newV, ok := v.(string)
-	if !ok {
+	var newV string
+	if str, ok := v.(string); ok {
+		newV = str
+	} else if bytes, err := json.Marshal(v); err == nil && len(bytes) > 0 && (bytes[0] == '{' || bytes[0] == '[') {
+		newV = string(bytes)
+	} else {
 		return nil, &ParseTypeError{p.Name, p.Type, v}
 	}
 	if !p.IsAllowedValues(newV) {
@@ -670,19 +732,32 @@ func (p *StringParameter) Parse(v any) (any, error) {
 }
 
 func applyEscape(escape, v string) (any, error) {
+	if strings.ContainsAny(v, "\\\x00") {
+		return nil, fmt.Errorf("cannot escape value containing backslash or null byte")
+	}
 	switch escape {
 	case escapeBackticks:
-		escaped := strings.ReplaceAll(v, "`", "``")
-		return fmt.Sprintf("`%s`", escaped), nil
+		if strings.ContainsRune(v, '`') {
+			return nil, fmt.Errorf("cannot backtick-escape value containing backtick")
+		}
+		return fmt.Sprintf("`%s`", v), nil
 	case escapeDoubleQuotes:
+		if strings.ContainsRune(v, '"') {
+			return nil, fmt.Errorf("cannot double-quote-escape value containing double quote")
+		}
 		escaped := strings.ReplaceAll(v, `"`, `""`)
 		return fmt.Sprintf(`"%s"`, escaped), nil
 	case escapeSingleQuotes:
+		if strings.ContainsRune(v, '\'') {
+			return nil, fmt.Errorf("cannot single-quote-escape value containing single quote")
+		}
 		escaped := strings.ReplaceAll(v, `'`, `''`)
 		return fmt.Sprintf(`'%s'`, escaped), nil
 	case escapeSquareBrackets:
-		escaped := strings.ReplaceAll(v, "]", "]]")
-		return fmt.Sprintf("[%s]", escaped), nil
+		if strings.ContainsAny(v, "[]") {
+			return nil, fmt.Errorf("cannot square-bracket-escape value containing square bracket")
+		}
+		return fmt.Sprintf("[%s]", v), nil
 	default:
 		return nil, fmt.Errorf("%s is not an allowed escaping delimiter", escape)
 	}

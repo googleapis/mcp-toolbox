@@ -142,11 +142,10 @@ func TestElasticsearchToolEndpoints(t *testing.T) {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	esClient, err := elasticsearch.NewBaseClient(elasticsearch.Config{
-		Addresses: []string{EsAddress},
-		Username:  EsUser,
-		Password:  EsPass,
-	})
+	esClient, err := elasticsearch.NewBase(
+		elasticsearch.WithAddresses(EsAddress),
+		elasticsearch.WithBasicAuth(EsUser, EsPass),
+	)
 	if err != nil {
 		t.Fatalf("error creating the Elasticsearch client: %s", err)
 	}
@@ -305,6 +304,25 @@ func getElasticsearchToolsConfig(sourceConfig map[string]any, toolType, paramToo
 						"name":        "name",
 						"type":        "string",
 						"description": "user name",
+					},
+				},
+			},
+			"my-secure-tool": map[string]any{
+				"type":        toolType,
+				"source":      "my-instance",
+				"description": "Tool to test secure parameters.",
+				"query":       "FROM test-index | WHERE id == ?id OR name == ?name | SORT id ASC | KEEP id, name",
+				"parameters": []any{
+					map[string]any{
+						"name":        "id",
+						"type":        "integer",
+						"description": "user ID",
+					},
+					map[string]any{
+						"name":        "name",
+						"type":        "string",
+						"description": "user name",
+						"secure":      true,
 					},
 				},
 			},

@@ -63,10 +63,9 @@ type compatibleSource interface {
 // These settings are typically read from a YAML file.
 type Config struct {
 	tools.ConfigBase   `yaml:",inline"`
-	Type               string                 `yaml:"type" validate:"required"`
-	Source             string                 `yaml:"source" validate:"required"`
-	CacheExpireMinutes *int                   `yaml:"cacheExpireMinutes,omitempty"` // Cache expiration time in minutes.
-	Annotations        *tools.ToolAnnotations `yaml:"annotations,omitempty"`
+	Type               string `yaml:"type" validate:"required"`
+	Source             string `yaml:"source" validate:"required"`
+	CacheExpireMinutes *int   `yaml:"cacheExpireMinutes,omitempty"` // Cache expiration time in minutes.
 }
 
 // Statically verify that Config implements the tools.ToolConfig interface.
@@ -75,6 +74,11 @@ var _ tools.ToolConfig = Config{}
 // ToolConfigType returns the type of this tool configuration.
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+// GetSourceName returns the name of the source the tool is configured to use.
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 // Initialize sets up the tool with its dependencies and returns a ready-to-use Tool instance.
@@ -110,10 +114,6 @@ var _ tools.Tool = Tool{}
 type Tool struct {
 	tools.BaseTool[Config]
 	cache *cache.Cache
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {

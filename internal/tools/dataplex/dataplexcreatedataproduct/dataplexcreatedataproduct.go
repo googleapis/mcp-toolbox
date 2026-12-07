@@ -57,15 +57,18 @@ type compatibleSource interface {
 
 type Config struct {
 	tools.ConfigBase `yaml:",inline"`
-	Type             string                 `yaml:"type" validate:"required"`
-	Source           string                 `yaml:"source" validate:"required"`
-	Annotations      *tools.ToolAnnotations `yaml:"annotations,omitempty"`
+	Type             string `yaml:"type" validate:"required"`
+	Source           string `yaml:"source" validate:"required"`
 }
 
 var _ tools.ToolConfig = Config{}
 
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 func (cfg Config) Initialize(ctx context.Context) (tools.Tool, error) {
@@ -115,10 +118,6 @@ type Tool struct {
 }
 
 var _ tools.Tool = Tool{}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
-}
 
 func (t Tool) ToConfig() tools.ToolConfig {
 	return t.Cfg
