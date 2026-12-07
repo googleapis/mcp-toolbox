@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: Label Issue Script Tests
+name: Triage Issue Script Tests
 
 on:
   pull_request:
     paths:
-      - '.ci/label_issue*.py'
+      - '.ci/triage_issue*.py'
       - '.github/labels.yaml'
-      - '.github/workflows/label_issue_test.yml'
+      - '.github/workflows/triage_issue_test.yml'
 
 permissions:
   contents: read
@@ -38,4 +38,4 @@ jobs:
         with:
           python-version: '3.x'
       - name: Run unit tests
-        run: python3 -m unittest discover -s .ci -p 'label_issue_test.py' -v
+        run: python3 -m unittest discover -s .ci -p 'triage_issue_test.py' -v
