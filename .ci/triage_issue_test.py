@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for label_issue.py. Run: python3 -m unittest discover -s .ci -p 'label_issue_test.py'"""
+"""Unit tests for triage_issue.py. Run: python3 -m unittest discover -s .ci -p 'triage_issue_test.py'"""
 
 import io
 import json
@@ -21,7 +21,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
-import label_issue
+import triage_issue
 
 ALLOWED = {
     "type": ["type: bug", "type: cleanup", "type: feature request"],
@@ -36,8 +36,8 @@ def answer(type_, priority, product):
 
 class AllowedLabelsTest(unittest.TestCase):
     def test_repo_labels_file_has_all_groups(self):
-        allowed = label_issue.allowed_labels()
-        for group in label_issue.GROUPS:
+        allowed = triage_issue.allowed_labels()
+        for group in triage_issue.GROUPS:
             self.assertTrue(allowed[group])
             self.assertTrue(all(name.startswith(f"{group}: ") for name in allowed[group]))
 
@@ -53,20 +53,20 @@ class AllowedLabelsTest(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
             f.write(text)
         self.addCleanup(os.unlink, f.name)
-        with mock.patch.object(label_issue, "LABELS_FILE", f.name):
-            return label_issue.allowed_labels()
+        with mock.patch.object(triage_issue, "LABELS_FILE", f.name):
+            return triage_issue.allowed_labels()
 
 
 class CheckedLabelsTest(unittest.TestCase):
     def test_returns_the_three_labels(self):
         text = answer("type: bug", "priority: p1", "product: postgres")
         self.assertEqual(
-            label_issue.checked_labels(ALLOWED, text), ["type: bug", "priority: p1", "product: postgres"]
+            triage_issue.checked_labels(ALLOWED, text), ["type: bug", "priority: p1", "product: postgres"]
         )
 
     def test_none_means_no_product_label(self):
         text = answer("type: bug", "priority: p1", "none")
-        self.assertEqual(label_issue.checked_labels(ALLOWED, text), ["type: bug", "priority: p1"])
+        self.assertEqual(triage_issue.checked_labels(ALLOWED, text), ["type: bug", "priority: p1"])
 
     def test_rejects_anything_else(self):
         rejected = {
@@ -82,18 +82,18 @@ class CheckedLabelsTest(unittest.TestCase):
         }
         for name, text in rejected.items():
             with self.subTest(name), self.assertRaises(ValueError):
-                label_issue.checked_labels(ALLOWED, text)
+                triage_issue.checked_labels(ALLOWED, text)
 
 
-class PlanTest(unittest.TestCase):
+class PlanLabelsTest(unittest.TestCase):
     def test_adds_everything_to_an_unlabelled_issue(self):
         proposed = ["priority: p1", "product: postgres", "type: bug"]
-        add, remove, skipped = label_issue.plan([], proposed)
+        add, remove, skipped = triage_issue.plan_labels([], proposed)
         self.assertEqual(add, ["type: bug", "priority: p1", "product: postgres"])
         self.assertEqual((remove, skipped), ([], []))
 
     def test_replaces_the_type_when_allowed(self):
-        add, remove, skipped = label_issue.plan(
+        add, remove, skipped = triage_issue.plan_labels(
             ["type: feature request"], ["type: cleanup", "priority: p2"], replace_type=True
         )
         self.assertEqual(add, ["type: cleanup", "priority: p2"])
@@ -101,14 +101,14 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(skipped, [])
 
     def test_priority_follows_the_replaced_type(self):
-        add, remove, _ = label_issue.plan(
+        add, remove, _ = triage_issue.plan_labels(
             ["type: bug"], ["type: feature request", "priority: p3"], replace_type=True
         )
         self.assertEqual(add, ["type: feature request", "priority: p3"])
         self.assertEqual(remove, ["type: bug"])
 
     def test_keeps_the_type_by_default_and_skips_the_mismatched_priority(self):
-        add, remove, skipped = label_issue.plan(
+        add, remove, skipped = triage_issue.plan_labels(
             ["type: feature request"], ["type: bug", "priority: p0", "product: postgres"]
         )
         self.assertEqual(add, ["product: postgres"])
@@ -116,12 +116,12 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([label for label, _ in skipped], ["type: bug", "priority: p0"])
 
     def test_same_type_is_left_alone(self):
-        add, remove, skipped = label_issue.plan(["type: bug"], ["type: bug", "priority: p1"], replace_type=True)
+        add, remove, skipped = triage_issue.plan_labels(["type: bug"], ["type: bug", "priority: p1"], replace_type=True)
         self.assertEqual((add, remove), (["priority: p1"], []))
         self.assertEqual([label for label, _ in skipped], ["type: bug"])
 
     def test_never_replaces_priority_or_product(self):
-        add, remove, skipped = label_issue.plan(
+        add, remove, skipped = triage_issue.plan_labels(
             ["type: bug", "priority: p0", "product: postgres"],
             ["type: bug", "priority: p1", "product: postgres"],
             replace_type=True,
@@ -132,12 +132,12 @@ class PlanTest(unittest.TestCase):
     def test_bug_never_gets_p2_or_p3(self):
         for priority in ("priority: p2", "priority: p3"):
             with self.subTest(priority):
-                add, _, skipped = label_issue.plan([], ["type: bug", priority])
+                add, _, skipped = triage_issue.plan_labels([], ["type: bug", priority])
                 self.assertEqual(add, ["type: bug"])
                 self.assertEqual([label for label, _ in skipped], [priority])
 
 
-class ApplyTest(unittest.TestCase):
+class ApplyLabelsTest(unittest.TestCase):
     def test_only_the_first_run_for_a_new_issue_may_replace_the_type(self):
         runs = [
             ({"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1"}, True),
@@ -151,26 +151,26 @@ class ApplyTest(unittest.TestCase):
             with (
                 self.subTest(env),
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(label_issue, "github", return_value=existing) as github,
-                mock.patch.object(label_issue, "plan", return_value=([], [], [])) as plan,
-                mock.patch.object(label_issue, "report"),
+                mock.patch.object(triage_issue, "github", return_value=existing) as github,
+                mock.patch.object(triage_issue, "plan_labels", return_value=([], [], [])) as plan,
+                mock.patch.object(triage_issue, "report"),
             ):
-                label_issue.apply(args)
+                triage_issue.apply_labels(args)
                 plan.assert_called_once_with(
                     ["type: feature request"], ["type: cleanup"], replace_type=replace_type
                 )
-                github.assert_called_once()  # DRY_RUN is unset, so only the read happens.
+                github.assert_called_once()  # APPLY_LABELS is unset, so only the read happens.
 
-    def test_removes_before_adding_when_dry_run_is_false(self):
-        env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"}
+    def test_removes_before_adding_when_apply_labels_is_true(self):
+        env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "APPLY_LABELS": "true"}
         args = mock.Mock(issue=7, labels='["type: cleanup", "priority: p2"]')
         existing = [{"name": "type: feature request"}]
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(label_issue, "github", side_effect=[existing, [], []]) as github,
-            mock.patch.object(label_issue, "report") as report,
+            mock.patch.object(triage_issue, "github", side_effect=[existing, [], []]) as github,
+            mock.patch.object(triage_issue, "report") as report,
         ):
-            label_issue.apply(args)
+            triage_issue.apply_labels(args)
             self.assertEqual(
                 github.call_args_list,
                 [
@@ -204,29 +204,29 @@ class ApplyTest(unittest.TestCase):
             raise AssertionError(f"unexpected call: {method} {path}")
 
         with (
-            mock.patch.object(label_issue, "github", side_effect=fake_github),
-            mock.patch.object(label_issue, "report"),
+            mock.patch.object(triage_issue, "github", side_effect=fake_github),
+            mock.patch.object(triage_issue, "report"),
         ):
-            env1 = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"}
+            env1 = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "APPLY_LABELS": "true"}
             with mock.patch.dict(os.environ, env1, clear=True), self.assertRaises(OSError):
-                label_issue.apply(args)
+                triage_issue.apply_labels(args)
             self.assertEqual(labels, [])
 
-            env2 = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "2", "DRY_RUN": "false"}
+            env2 = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "2", "APPLY_LABELS": "true"}
             with mock.patch.dict(os.environ, env2, clear=True):
-                label_issue.apply(args)
+                triage_issue.apply_labels(args)
             self.assertEqual(labels, ["type: feature request", "priority: p3"])
 
     def test_dry_run_skips_writes_and_reports_planned_add_and_remove(self):
-        env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "true"}
+        env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "APPLY_LABELS": "false"}
         args = mock.Mock(issue=7, labels='["type: cleanup", "priority: p2"]')
         existing = [{"name": "type: feature request"}]
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(label_issue, "github", return_value=existing) as github,
-            mock.patch.object(label_issue, "report") as report,
+            mock.patch.object(triage_issue, "github", return_value=existing) as github,
+            mock.patch.object(triage_issue, "report") as report,
         ):
-            label_issue.apply(args)
+            triage_issue.apply_labels(args)
             github.assert_called_once_with("GET", "issues/7/labels?per_page=100")
             report.assert_called_once_with(
                 [
@@ -236,15 +236,15 @@ class ApplyTest(unittest.TestCase):
             )
 
     def test_skips_post_and_delete_when_nothing_changes(self):
-        env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"}
+        env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "APPLY_LABELS": "true"}
         args = mock.Mock(issue=7, labels='["type: bug"]')
         existing = [{"name": "type: bug"}]
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(label_issue, "github", return_value=existing) as github,
-            mock.patch.object(label_issue, "report") as report,
+            mock.patch.object(triage_issue, "github", return_value=existing) as github,
+            mock.patch.object(triage_issue, "report") as report,
         ):
-            label_issue.apply(args)
+            triage_issue.apply_labels(args)
             github.assert_called_once_with("GET", "issues/7/labels?per_page=100")
             report.assert_called_once_with(
                 [
@@ -267,15 +267,15 @@ class SendTest(unittest.TestCase):
                 opener = mock.Mock()
                 opener.open.side_effect = [err, self.fake_response({"ok": True})]
                 with (
-                    mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
-                    mock.patch.object(label_issue.time, "sleep") as sleep,
+                    mock.patch.object(triage_issue.urllib.request, "build_opener", return_value=opener),
+                    mock.patch.object(triage_issue.time, "sleep") as sleep,
                 ):
-                    result = label_issue.send("POST", "https://example.test/api", {}, {"a": 1})
+                    result = triage_issue.send("POST", "https://example.test/api", {}, {"a": 1})
                 self.assertEqual(result, {"ok": True})
                 self.assertEqual(opener.open.call_count, 2)
                 for call in opener.open.call_args_list:
-                    self.assertEqual(call.kwargs["timeout"], label_issue.REQUEST_TIMEOUT_SECONDS)
-                sleep.assert_called_once_with(label_issue.RETRY_DELAY_SECONDS)
+                    self.assertEqual(call.kwargs["timeout"], triage_issue.REQUEST_TIMEOUT_SECONDS)
+                sleep.assert_called_once_with(triage_issue.RETRY_DELAY_SECONDS)
 
     def test_retries_once_on_transient_http_error(self):
         for code in (429, 503):
@@ -284,12 +284,12 @@ class SendTest(unittest.TestCase):
                 opener = mock.Mock()
                 opener.open.side_effect = [err, self.fake_response({"ok": True})]
                 with (
-                    mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
-                    mock.patch.object(label_issue.time, "sleep") as sleep,
+                    mock.patch.object(triage_issue.urllib.request, "build_opener", return_value=opener),
+                    mock.patch.object(triage_issue.time, "sleep") as sleep,
                 ):
-                    self.assertEqual(label_issue.send("POST", "https://example.test/api", {}), {"ok": True})
+                    self.assertEqual(triage_issue.send("POST", "https://example.test/api", {}), {"ok": True})
                 self.assertEqual(opener.open.call_count, 2)
-                sleep.assert_called_once_with(label_issue.RETRY_DELAY_SECONDS)
+                sleep.assert_called_once_with(triage_issue.RETRY_DELAY_SECONDS)
 
     def test_does_not_retry_non_retryable_http_error(self):
         for code in (400, 403, 404):
@@ -299,11 +299,11 @@ class SendTest(unittest.TestCase):
                 opener = mock.Mock()
                 opener.open.side_effect = err
                 with (
-                    mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
-                    mock.patch.object(label_issue.time, "sleep") as sleep,
+                    mock.patch.object(triage_issue.urllib.request, "build_opener", return_value=opener),
+                    mock.patch.object(triage_issue.time, "sleep") as sleep,
                     self.assertRaises(urllib.error.HTTPError),
                 ):
-                    label_issue.send("POST", "https://example.test/api", {})
+                    triage_issue.send("POST", "https://example.test/api", {})
                 self.assertEqual(opener.open.call_count, 1)
                 sleep.assert_not_called()
 
@@ -311,13 +311,13 @@ class SendTest(unittest.TestCase):
         opener = mock.Mock()
         opener.open.side_effect = [TimeoutError("first"), TimeoutError("second")]
         with (
-            mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
-            mock.patch.object(label_issue.time, "sleep") as sleep,
+            mock.patch.object(triage_issue.urllib.request, "build_opener", return_value=opener),
+            mock.patch.object(triage_issue.time, "sleep") as sleep,
             self.assertRaises(TimeoutError),
         ):
-            label_issue.send("POST", "https://example.test/api", {})
+            triage_issue.send("POST", "https://example.test/api", {})
         self.assertEqual(opener.open.call_count, 2)
-        sleep.assert_called_once_with(label_issue.RETRY_DELAY_SECONDS)
+        sleep.assert_called_once_with(triage_issue.RETRY_DELAY_SECONDS)
 
 
 def findings(**changes):
@@ -346,17 +346,17 @@ def reported_bug(**changes):
 class FetchCandidatesTest(unittest.TestCase):
     def test_excerpt_drops_comments_and_link_targets(self):
         text = "See <!-- ignore\nthis --> [the docs](https://example.com/x)\n  and   retry"
-        self.assertEqual(label_issue.excerpt(text, 100), "See the docs and retry")
-        self.assertEqual(label_issue.excerpt("abcdef", 3), "abc")
-        self.assertEqual(label_issue.excerpt(None, 3), "")
+        self.assertEqual(triage_issue.excerpt(text, 100), "See the docs and retry")
+        self.assertEqual(triage_issue.excerpt("abcdef", 3), "abc")
+        self.assertEqual(triage_issue.excerpt(None, 3), "")
 
     def test_search_reads_pages_until_the_limit_or_the_last_page(self):
         pages = [{"items": [{"number": n} for n in range(100)]}, {"items": [{"number": n} for n in range(30)]}]
-        with mock.patch.object(label_issue, "send", side_effect=pages) as send:
-            self.assertEqual(len(label_issue.search_issues("is:open", 300)), 130)
+        with mock.patch.object(triage_issue, "send", side_effect=pages) as send:
+            self.assertEqual(len(triage_issue.search_issues("is:open", 300)), 130)
         self.assertEqual([call.args[1].rsplit("&page=", 1)[1] for call in send.call_args_list], ["1", "2"])
-        with mock.patch.object(label_issue, "send", side_effect=pages) as send:
-            self.assertEqual(len(label_issue.search_issues("is:open", 50)), 50)
+        with mock.patch.object(triage_issue, "send", side_effect=pages) as send:
+            self.assertEqual(len(triage_issue.search_issues("is:open", 50)), 50)
         send.assert_called_once()
 
     def test_snippet_skips_the_template_sections_that_say_little(self):
@@ -366,8 +366,8 @@ class FetchCandidatesTest(unittest.TestCase):
             "### Current Behavior\n\nIt fails with a timeout.\n"
         )
         found = [{"number": 3, "state": "open", "title": "t", "body": body, "user": {"type": "User"}}]
-        with mock.patch.object(label_issue, "search_issues", side_effect=[found, []]):
-            self.assertEqual(label_issue.fetch_candidates(7)[0]["snippet"], "Rows come back. It fails with a timeout.")
+        with mock.patch.object(triage_issue, "search_issues", side_effect=[found, []]):
+            self.assertEqual(triage_issue.fetch_candidates(7)[0]["snippet"], "Rows come back. It fails with a timeout.")
 
     def test_keeps_older_issues_opened_by_people(self):
         def found(number, **changes):
@@ -382,8 +382,8 @@ class FetchCandidatesTest(unittest.TestCase):
 
         open_issues = [found(7), found(9), found(5, user={"type": "Bot"}), found(4, pull_request={}), found(3)]
         closed_issues = [found(2, state="closed", body="fixed in [#1](https://example.com)")]
-        with mock.patch.object(label_issue, "search_issues", side_effect=[open_issues, closed_issues]) as search:
-            candidates = label_issue.fetch_candidates(7)
+        with mock.patch.object(triage_issue, "search_issues", side_effect=[open_issues, closed_issues]) as search:
+            candidates = triage_issue.fetch_candidates(7)
         self.assertEqual(
             candidates,
             [
@@ -392,13 +392,13 @@ class FetchCandidatesTest(unittest.TestCase):
             ],
         )
         open_query, closed_query = (call.args[0] for call in search.call_args_list)
-        self.assertEqual(open_query, f"repo:{label_issue.REPO} is:issue is:open")
+        self.assertEqual(open_query, f"repo:{triage_issue.REPO} is:issue is:open")
         self.assertRegex(closed_query, r" is:issue is:closed closed:>=\d{4}-\d{2}-\d{2}$")
 
 
-class TriageRequestTest(unittest.TestCase):
+class CommentRequestTest(unittest.TestCase):
     def related_schema(self, candidates):
-        request = label_issue.build_triage_request({"title": "t", "body": "b"}, candidates)
+        request = triage_issue.build_comment_request({"title": "t", "body": "b"}, candidates)
         return request["generationConfig"]["responseFormat"]["text"]["schema"]["properties"]["related_issues"]
 
     def test_related_issues_are_limited_to_the_candidates(self):
@@ -412,14 +412,14 @@ class TriageRequestTest(unittest.TestCase):
 
     def test_sends_the_issue_and_the_candidates_as_data(self):
         issue, candidates = {"title": "t", "body": "b"}, [{"number": 10, "title": "older"}]
-        request = label_issue.build_triage_request(issue, candidates)
-        self.assertEqual(request["system_instruction"]["parts"][0]["text"], label_issue.TRIAGE_INSTRUCTIONS)
+        request = triage_issue.build_comment_request(issue, candidates)
+        self.assertEqual(request["system_instruction"]["parts"][0]["text"], triage_issue.COMMENT_INSTRUCTIONS)
         self.assertEqual(
             json.loads(request["contents"][0]["parts"][0]["text"]), {"issue": issue, "candidates": candidates}
         )
 
 
-class CheckedTriageTest(unittest.TestCase):
+class CheckedFindingsTest(unittest.TestCase):
     def test_returns_the_findings_without_repeats(self):
         text = json.dumps(
             findings(
@@ -429,7 +429,7 @@ class CheckedTriageTest(unittest.TestCase):
                 missing_info=["repro_steps", "toolbox_version", "repro_steps"],
             )
         )
-        checked = label_issue.checked_triage(text, [10, 12])
+        checked = triage_issue.checked_findings(text, [10, 12])
         self.assertEqual(
             checked,
             findings(
@@ -440,7 +440,7 @@ class CheckedTriageTest(unittest.TestCase):
             ),
         )
         # The comment job checks the same findings again, without the candidates.
-        self.assertEqual(label_issue.checked_triage(json.dumps(checked)), checked)
+        self.assertEqual(triage_issue.checked_findings(json.dumps(checked)), checked)
 
     def test_rejects_anything_else(self):
         rejected = {
@@ -460,9 +460,9 @@ class CheckedTriageTest(unittest.TestCase):
         }
         for name, value in rejected.items():
             with self.subTest(name), self.assertRaises(ValueError):
-                label_issue.checked_triage(json.dumps(value), [10, 12])
+                triage_issue.checked_findings(json.dumps(value), [10, 12])
         with self.assertRaises(ValueError):
-            label_issue.checked_triage("high", [10, 12])
+            triage_issue.checked_findings("high", [10, 12])
 
 
 class ConfirmedRelatedTest(unittest.TestCase):
@@ -472,14 +472,14 @@ class ConfirmedRelatedTest(unittest.TestCase):
                 raise urllib.error.HTTPError("https://api.github.com", 404, "Not Found", {}, io.BytesIO())
             return {"number": 6, "pull_request": {}} if path == "issues/6" else {"number": 5}
 
-        with mock.patch.object(label_issue, "github", side_effect=github) as called:
-            self.assertEqual(label_issue.confirmed_related(10, ["10", "12", "6", "4", "5"]), [5])
+        with mock.patch.object(triage_issue, "github", side_effect=github) as called:
+            self.assertEqual(triage_issue.confirmed_related(10, ["10", "12", "6", "4", "5"]), [5])
         self.assertEqual([call.args[1] for call in called.call_args_list], ["issues/6", "issues/4", "issues/5"])
 
     def test_does_not_hide_other_errors(self):
         error = urllib.error.HTTPError("https://api.github.com", 403, "Forbidden", {}, io.BytesIO())
-        with mock.patch.object(label_issue, "github", side_effect=error), self.assertRaises(urllib.error.HTTPError):
-            label_issue.confirmed_related(10, ["5"])
+        with mock.patch.object(triage_issue, "github", side_effect=error), self.assertRaises(urllib.error.HTTPError):
+            triage_issue.confirmed_related(10, ["5"])
 
 
 class BuildCommentTest(unittest.TestCase):
@@ -490,7 +490,7 @@ class BuildCommentTest(unittest.TestCase):
             needs_info_confidence="high",
             missing_info=["toolbox_version", "environment"],
         )
-        body, asks_for_info = label_issue.build_comment(True, found, [12, 10])
+        body, asks_for_info = triage_issue.build_comment(True, found, [12, 10])
         self.assertTrue(asks_for_info)
         self.assertEqual(
             body,
@@ -516,7 +516,7 @@ class BuildCommentTest(unittest.TestCase):
 
     def test_names_a_single_related_issue(self):
         found = findings(duplicate_confidence="high", related_issues=["12"])
-        body, asks_for_info = label_issue.build_comment(False, found, [12])
+        body, asks_for_info = triage_issue.build_comment(False, found, [12])
         self.assertFalse(asks_for_info)
         self.assertIn("This existing issue may be related to your report: #12.\nIf it already covers", body)
 
@@ -527,54 +527,54 @@ class BuildCommentTest(unittest.TestCase):
         ]
         for found in uncertain:
             with self.subTest(found):
-                self.assertEqual(label_issue.build_comment(True, found, [12]), (None, False))
+                self.assertEqual(triage_issue.build_comment(True, found, [12]), (None, False))
 
     def test_no_comment_when_no_related_issue_was_confirmed(self):
         found = findings(duplicate_confidence="high", related_issues=["12"])
-        self.assertEqual(label_issue.build_comment(True, found, []), (None, False))
+        self.assertEqual(triage_issue.build_comment(True, found, []), (None, False))
 
     def test_asks_for_one_detail_only_when_it_is_critical(self):
         optional = findings(needs_info_confidence="high", missing_info=["environment"])
-        self.assertEqual(label_issue.build_comment(True, optional, []), (None, False))
+        self.assertEqual(triage_issue.build_comment(True, optional, []), (None, False))
         critical = findings(needs_info_confidence="high", missing_info=["repro_steps"])
-        body, asks_for_info = label_issue.build_comment(True, critical, [])
+        body, asks_for_info = triage_issue.build_comment(True, critical, [])
         self.assertTrue(asks_for_info)
         self.assertIn("\n- Minimal steps to reproduce the issue.\n", body)
 
     def test_asks_for_details_only_on_a_bug(self):
         found = findings(needs_info_confidence="high", missing_info=["repro_steps", "error_or_logs"])
-        self.assertEqual(label_issue.build_comment(False, found, []), (None, False))
+        self.assertEqual(triage_issue.build_comment(False, found, []), (None, False))
 
 
-class TriageTest(unittest.TestCase):
-    def run_triage(self, answer_text):
+class ProposeCommentTest(unittest.TestCase):
+    def run_propose_comment(self, answer_text):
         reply = {"candidates": [{"content": {"parts": [{"text": answer_text}]}}], "usageMetadata": {}}
         candidates = [{"number": 12, "state": "open", "title": "older", "snippet": ""}]
         with (
             tempfile.NamedTemporaryFile("r", suffix=".txt") as output,
             mock.patch.dict(os.environ, {"GEMINI_API_KEY": "key", "GITHUB_OUTPUT": output.name}, clear=True),
-            mock.patch.object(label_issue, "github", return_value={"title": "t", "body": "b"}),
-            mock.patch.object(label_issue, "fetch_candidates", return_value=candidates),
-            mock.patch.object(label_issue, "send", return_value=reply) as send,
-            mock.patch.object(label_issue, "report") as report,
+            mock.patch.object(triage_issue, "github", return_value={"title": "t", "body": "b"}),
+            mock.patch.object(triage_issue, "fetch_candidates", return_value=candidates),
+            mock.patch.object(triage_issue, "send", return_value=reply) as send,
+            mock.patch.object(triage_issue, "report") as report,
             mock.patch("builtins.print"),
         ):
             try:
-                label_issue.triage(mock.Mock(issue=50))
+                triage_issue.propose_comment(mock.Mock(issue=50))
             finally:
                 self.output = output.read()
-        request = label_issue.build_triage_request({"title": "t", "body": "b"}, candidates)
+        request = triage_issue.build_comment_request({"title": "t", "body": "b"}, candidates)
         self.assertEqual(send.call_args.args[3], request)
         return report.call_args.args[0]
 
     def test_writes_the_checked_findings_to_the_output(self):
         found = findings(duplicate_confidence="high", related_issues=["12"])
-        lines = self.run_triage(json.dumps(found))
-        self.assertEqual(self.output, f"triage={json.dumps(found)}\n")
+        lines = self.run_propose_comment(json.dumps(found))
+        self.assertEqual(self.output, f"findings={json.dumps(found)}\n")
         self.assertEqual(
             lines,
             [
-                f"Issue #50: `{label_issue.MODEL}` compared it with 1 older issues",
+                f"Issue #50: `{triage_issue.MODEL}` compared it with 1 older issues",
                 "- related issues: #12 (confidence: high)",
                 "- missing info: none (confidence: none)",
             ],
@@ -582,17 +582,17 @@ class TriageTest(unittest.TestCase):
 
     def test_exits_without_output_when_the_answer_is_rejected(self):
         with self.assertRaises(SystemExit):
-            self.run_triage(json.dumps(findings(duplicate_confidence="high", related_issues=["13"])))
+            self.run_propose_comment(json.dumps(findings(duplicate_confidence="high", related_issues=["13"])))
         self.assertEqual(self.output, "")
 
 
-class CommentTest(unittest.TestCase):
+class PostCommentTest(unittest.TestCase):
     ASKS_FOR_INFO = json.dumps(findings(needs_info_confidence="high", missing_info=["repro_steps"]))
     GET_ISSUE = ("GET", "issues/50")
     GET_COMMENTS = ("GET", "issues/50/comments?per_page=100")
     GET_PERMISSION = ("GET", "collaborators/reporter/permission")
 
-    def run_comment(self, env, triage, issue, comments=(), permission="read"):
+    def run_post_comment(self, env, findings_json, issue, comments=(), permission="read"):
         """Runs the comment command and returns (GitHub calls, reported lines)."""
         calls = []
 
@@ -608,16 +608,16 @@ class CommentTest(unittest.TestCase):
 
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(label_issue, "github", side_effect=github),
-            mock.patch.object(label_issue, "report") as report,
+            mock.patch.object(triage_issue, "github", side_effect=github),
+            mock.patch.object(triage_issue, "report") as report,
         ):
-            label_issue.comment(mock.Mock(issue=50, triage=triage))
+            triage_issue.post_comment(mock.Mock(issue=50, findings=findings_json))
         return calls, report.call_args.args[0]
 
     def test_only_previews_unless_post_comments_is_true(self):
-        for env in ({}, {"POST_COMMENTS": "false"}, {"POST_COMMENTS": "yes"}, {"DRY_RUN": "false"}):
+        for env in ({}, {"POST_COMMENTS": "false"}, {"POST_COMMENTS": "yes"}, {"APPLY_LABELS": "true"}):
             with self.subTest(env):
-                calls, lines = self.run_comment(env, self.ASKS_FOR_INFO, reported_bug())
+                calls, lines = self.run_post_comment(env, self.ASKS_FOR_INFO, reported_bug())
                 self.assertEqual(calls, [self.GET_ISSUE, self.GET_COMMENTS])
                 self.assertEqual(
                     lines[:3],
@@ -630,8 +630,8 @@ class CommentTest(unittest.TestCase):
                 self.assertIn("- Minimal steps to reproduce the issue.", lines[4])
 
     def test_posts_the_label_and_then_the_comment(self):
-        calls, lines = self.run_comment({"POST_COMMENTS": "true"}, self.ASKS_FOR_INFO, reported_bug())
-        body = label_issue.build_comment(True, json.loads(self.ASKS_FOR_INFO), [])[0]
+        calls, lines = self.run_post_comment({"POST_COMMENTS": "true"}, self.ASKS_FOR_INFO, reported_bug())
+        body = triage_issue.build_comment(True, json.loads(self.ASKS_FOR_INFO), [])[0]
         self.assertEqual(
             calls,
             [
@@ -644,8 +644,8 @@ class CommentTest(unittest.TestCase):
         self.assertEqual(lines, ["- comment posted, added `status: waiting for response`"])
 
     def test_confirms_a_related_issue_before_naming_it(self):
-        triage = json.dumps(findings(duplicate_confidence="high", related_issues=["12"]))
-        calls, lines = self.run_comment({"POST_COMMENTS": "true"}, triage, reported_bug())
+        findings_json = json.dumps(findings(duplicate_confidence="high", related_issues=["12"]))
+        calls, lines = self.run_post_comment({"POST_COMMENTS": "true"}, findings_json, reported_bug())
         self.assertEqual(calls[:3], [self.GET_ISSUE, ("GET", "issues/12"), self.GET_COMMENTS])
         self.assertEqual(calls[3][:2], ("POST", "issues/50/comments"))
         self.assertIn("may be related to your report: #12.", calls[3][2]["body"])
@@ -653,12 +653,12 @@ class CommentTest(unittest.TestCase):
 
     def test_keeps_a_status_label_that_is_already_there(self):
         issue = reported_bug(labels=[{"name": "type: bug"}, {"name": "status: help wanted"}])
-        calls, lines = self.run_comment({"POST_COMMENTS": "true"}, self.ASKS_FOR_INFO, issue)
+        calls, lines = self.run_post_comment({"POST_COMMENTS": "true"}, self.ASKS_FOR_INFO, issue)
         self.assertEqual([call[:2] for call in calls[2:]], [("POST", "issues/50/comments")])
         self.assertEqual(lines, ["- comment posted"])
 
     def test_does_not_post_when_the_issue_should_not_get_a_comment(self):
-        marked = [{"body": "unrelated"}, {"body": label_issue.COMMENT_MARKER + "\nThanks for opening this issue!"}]
+        marked = [{"body": "unrelated"}, {"body": triage_issue.COMMENT_MARKER + "\nThanks for opening this issue!"}]
         skipped = [
             (reported_bug(state="closed"), (), "the issue is closed"),
             (reported_bug(user={"type": "Bot"}), (), "the issue was opened by a bot"),
@@ -667,7 +667,7 @@ class CommentTest(unittest.TestCase):
         ]
         for issue, comments, reason in skipped:
             with self.subTest(reason):
-                calls, lines = self.run_comment({"POST_COMMENTS": "true"}, self.ASKS_FOR_INFO, issue, comments)
+                calls, lines = self.run_post_comment({"POST_COMMENTS": "true"}, self.ASKS_FOR_INFO, issue, comments)
                 self.assertTrue(all(call[0] == "GET" for call in calls), calls)
                 self.assertEqual(lines[0], f"- comment not posted: {reason}")
                 self.assertIn("<details><summary>Comment preview</summary>", lines)
@@ -675,34 +675,34 @@ class CommentTest(unittest.TestCase):
     def test_asks_for_the_permission_of_an_author_who_is_not_shown_as_a_member(self):
         env = {"POST_COMMENTS": "true", "GH_TOKEN": "token"}
         issue = reported_bug(author_association="CONTRIBUTOR")
-        calls, lines = self.run_comment(env, self.ASKS_FOR_INFO, issue, permission="write")
+        calls, lines = self.run_post_comment(env, self.ASKS_FOR_INFO, issue, permission="write")
         self.assertEqual(calls, [self.GET_ISSUE, self.GET_PERMISSION])
         self.assertEqual(lines[0], "- comment not posted: the issue was opened by a maintainer")
-        calls, lines = self.run_comment(env, self.ASKS_FOR_INFO, issue, permission="read")
+        calls, lines = self.run_post_comment(env, self.ASKS_FOR_INFO, issue, permission="read")
         self.assertEqual(calls[:3], [self.GET_ISSUE, self.GET_PERMISSION, self.GET_COMMENTS])
         self.assertEqual(lines, ["- comment posted, added `status: waiting for response`"])
 
     def test_no_comment_when_nothing_was_found(self):
-        calls, lines = self.run_comment({"POST_COMMENTS": "true"}, json.dumps(findings()), reported_bug())
+        calls, lines = self.run_post_comment({"POST_COMMENTS": "true"}, json.dumps(findings()), reported_bug())
         self.assertEqual(calls, [self.GET_ISSUE])
         self.assertEqual(lines, ["- no comment needed"])
 
     def test_possible_duplicates_are_reported_but_not_posted(self):
-        triage = json.dumps(findings(duplicate_confidence="possible", related_issues=["12", "10"]))
-        calls, lines = self.run_comment({"POST_COMMENTS": "true"}, triage, reported_bug())
+        findings_json = json.dumps(findings(duplicate_confidence="possible", related_issues=["12", "10"]))
+        calls, lines = self.run_post_comment({"POST_COMMENTS": "true"}, findings_json, reported_bug())
         self.assertEqual(calls, [self.GET_ISSUE])
         self.assertEqual(lines, ["- possibly related, too uncertain for a comment: #12, #10", "- no comment needed"])
 
     def test_does_not_ask_for_details_when_the_issue_is_not_labelled_a_bug(self):
         issue = reported_bug(labels=[{"name": "type: feature request"}])
-        calls, lines = self.run_comment({"POST_COMMENTS": "true"}, self.ASKS_FOR_INFO, issue)
+        calls, lines = self.run_post_comment({"POST_COMMENTS": "true"}, self.ASKS_FOR_INFO, issue)
         self.assertEqual(calls, [self.GET_ISSUE])
         self.assertEqual(lines, ["- no comment needed"])
 
     def test_rejects_findings_that_are_not_valid_before_reading_the_issue(self):
-        triage = json.dumps(findings(duplicate_confidence="high", related_issues=["12; echo"]))
-        with mock.patch.object(label_issue, "github") as github, self.assertRaises(ValueError):
-            label_issue.comment(mock.Mock(issue=50, triage=triage))
+        findings_json = json.dumps(findings(duplicate_confidence="high", related_issues=["12; echo"]))
+        with mock.patch.object(triage_issue, "github") as github, self.assertRaises(ValueError):
+            triage_issue.post_comment(mock.Mock(issue=50, findings=findings_json))
         github.assert_not_called()
 
 
