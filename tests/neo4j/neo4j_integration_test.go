@@ -472,6 +472,11 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 				if err != nil {
 					t.Fatalf("failed to create neo4j driver: %v", err)
 				}
+				t.Cleanup(func() {
+					if err := driver.Close(ctx); err != nil {
+						t.Errorf("failed to close driver during cleanup: %v", err)
+					}
+				})
 
 				// Helper to execute queries for setup and teardown.
 				execute := func(query string) {
@@ -489,15 +494,12 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 					}
 				}
 
-				// Teardown logic is deferred to ensure it runs even if the test fails.
-				// The driver will be closed at the end of this block.
+				// Teardown logic is registered in t.Cleanup (LIFO) so it runs before
+				// driver.Close even if the test or cleanup queries fail.
 				t.Cleanup(func() {
 					execute("DROP CONSTRAINT PersonNameUnique IF EXISTS")
 					execute("DROP INDEX MovieTitleIndex IF EXISTS")
 					execute("MATCH (n) DETACH DELETE n")
-					if err := driver.Close(ctx); err != nil {
-						t.Errorf("failed to close driver during cleanup: %v", err)
-					}
 				})
 
 				// Setup: Create constraints, indexes, and data.
