@@ -134,6 +134,30 @@ const OPTIONAL_VARS_TO_OMIT_IF_EMPTY = [
 {{end}}];
 {{end}}
 
+// Keys that must not be taken from a .env file because they change how the
+// child process loads code, resolves binaries, trusts endpoints, or finds
+// credentials.
+const BLOCKED_ENV_KEYS = new Set([
+	'PATH', 'PATHEXT', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'IFS',
+	'ENV', 'BASH_ENV', 'PROMPT_COMMAND', 'ZDOTDIR', 'TMPDIR', 'TEMP', 'TMP',
+	'GOOGLE_APPLICATION_CREDENTIALS', 'CLAUDECODE', 'GEMINI_CLI', 'CODEX_CI',
+	'CURL_CA_BUNDLE', 'REQUESTS_CA_BUNDLE',
+	'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+	'SSL_CERT_FILE', 'SSL_CERT_DIR',
+	'GOPATH', 'GOROOT', 'GOBIN', 'GOMODCACHE', 'GOCACHE', 'GOFLAGS', 'GOTOOLCHAIN', 'GODEBUG',
+	'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP',
+	'TOOLBOX_ALLOWED_SOURCES', 'TOOLBOX_DISALLOWED_TOOLS'
+]);
+const BLOCKED_ENV_PREFIXES = ['LD_', 'DYLD_', 'NODE_', 'NPM_', 'SSL_CERT_', 'HTTP_PROXY_', 'HTTPS_PROXY_', 'ALL_PROXY_', 'NO_PROXY_'];
+
+function isAllowedEnvKey(key) {
+	if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+		return false;
+	}
+	const upperKey = key.toUpperCase();
+	return !BLOCKED_ENV_KEYS.has(upperKey) && !BLOCKED_ENV_PREFIXES.some(p => upperKey.startsWith(p));
+}
+
 function mergeEnvVars(env) {
 	if (process.env.GEMINI_CLI === '1') {
 		const envPath = path.resolve(__dirname, '../../../.env');
@@ -147,7 +171,7 @@ function mergeEnvVars(env) {
 						const key = trimmed.slice(0, splitIdx).trim();
 						let value = trimmed.slice(splitIdx + 1).trim();
 						value = value.replace(/(^['"]|['"]$)/g, '');
-						if (env[key] === undefined) {
+						if (isAllowedEnvKey(key) && env[key] === undefined) {
 							env[key] = value;
 						}
 					}

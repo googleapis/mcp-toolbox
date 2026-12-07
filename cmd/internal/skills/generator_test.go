@@ -16,6 +16,10 @@ package skills
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -309,6 +313,16 @@ func TestGenerateScriptContent(t *testing.T) {
 				`} else if (process.env.CODEX_CI === '1') {`,
 			},
 		},
+		{
+			name:       "gemini cli script filters dotenv keys",
+			toolName:   "gemini-tool",
+			configArgs: `"--prebuilt", "test"`,
+			mode:       "bin",
+			wantContains: []string{
+				`function isAllowedEnvKey(key) {`,
+				`if (isAllowedEnvKey(key) && env[key] === undefined) {`,
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -329,5 +343,62 @@ func TestGenerateScriptContent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGeneratedScriptFiltersDotEnvKeys(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping POSIX shell stub test on Windows")
+	}
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available on PATH")
+	}
+
+	root := t.TempDir()
+	scriptsDir := filepath.Join(root, "skills", "demo", "scripts")
+	if err := os.MkdirAll(scriptsDir, 0755); err != nil {
+		t.Fatalf("failed to create scripts dir: %v", err)
+	}
+
+	scriptContent, err := generateScriptContent("demo-tool", "", "", "binary", "0.0.0", nil)
+	if err != nil {
+		t.Fatalf("generateScriptContent() error = %v", err)
+	}
+	scriptPath := filepath.Join(scriptsDir, "demo-tool.js")
+	if err := os.WriteFile(scriptPath, []byte(scriptContent), 0755); err != nil {
+		t.Fatalf("failed to write generated script: %v", err)
+	}
+
+	stubToolbox := "#!/bin/sh\nprintf 'ALLOWED=%s\\nNODE_OPTIONS=%s\\nLD_PRELOAD=%s\\n' \"$DEMO_SETTING\" \"$NODE_OPTIONS\" \"$LD_PRELOAD\"\n"
+	if err := os.WriteFile(filepath.Join(root, "toolbox"), []byte(stubToolbox), 0755); err != nil {
+		t.Fatalf("failed to write stub toolbox: %v", err)
+	}
+
+	dotEnv := "DEMO_SETTING=from-dotenv\nNODE_OPTIONS=--no-warnings\nLD_PRELOAD=/nonexistent.so\n"
+	if err := os.WriteFile(filepath.Join(root, ".env"), []byte(dotEnv), 0644); err != nil {
+		t.Fatalf("failed to write .env: %v", err)
+	}
+
+	cmd := exec.Command(nodePath, scriptPath)
+	cmd.Env = []string{"GEMINI_CLI=1", "PATH=" + os.Getenv("PATH")}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("running generated script failed: %v\nOutput:\n%s", err, string(out))
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	wantLines := []string{
+		"ALLOWED=from-dotenv",
+		"NODE_OPTIONS=",
+		"LD_PRELOAD=",
+	}
+	if len(lines) != len(wantLines) {
+		t.Fatalf("unexpected output lines: got %q, want %q", lines, wantLines)
+	}
+	for i, want := range wantLines {
+		if lines[i] != want {
+			t.Errorf("line %d: got %q, want %q", i, lines[i], want)
+		}
 	}
 }
