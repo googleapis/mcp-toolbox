@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -448,20 +449,20 @@ func sseHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 	s.sseManager.add(sessionId, session)
 	defer s.sseManager.remove(sessionId)
 
-	// https scheme formatting if (forwarded) request is a TLS request
-	proto := r.Header.Get("X-Forwarded-Proto")
-	if proto == "" {
-		if r.TLS == nil {
-			proto = "http"
-		} else {
-			proto = "https"
-		}
+	// https scheme formatting if (forwarded) request is a TLS request. Only an
+	// https X-Forwarded-Proto value is honored, so the header cannot inject
+	// arbitrary content into the endpoint URL or downgrade a TLS request.
+	proto := "http"
+	forwardedProto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(forwardedProto), "https") {
+		proto = "https"
 	}
 
 	// send initial endpoint event
 	toolsetURL := ""
 	if groupName != "" {
-		toolsetURL = fmt.Sprintf("/%s", groupName)
+		// Escape the toolset name so it cannot break out of the endpoint event.
+		toolsetURL = "/" + url.PathEscape(groupName)
 	}
 	// attach url query params to message endpoint
 	q := r.URL.Query()
