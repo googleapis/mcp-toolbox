@@ -87,6 +87,26 @@ func TestParseFromYaml(t *testing.T) {
 			},
 		},
 		{
+			desc: "filterToolsByScopes, mcpEnabled true",
+			in: `
+			kind: authService
+			name: my-google-auth
+			type: google
+			audience: my-audience
+			filterToolsByScopes: true
+			mcpEnabled: true
+			`,
+			want: map[string]auth.AuthServiceConfig{
+				"my-google-auth": google.Config{
+					Name:                "my-google-auth",
+					Type:                "google",
+					Audience:            "my-audience",
+					FilterToolsByScopes: true,
+					McpEnabled:          true,
+				},
+			},
+		},
+		{
 			desc: "both clientId and audience, mcpEnabled true",
 			in: `
 			kind: authService

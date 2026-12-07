@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/googleapis/mcp-toolbox/internal/auth"
 	"github.com/googleapis/mcp-toolbox/internal/auth/generic"
 	"github.com/googleapis/mcp-toolbox/internal/embeddingmodels"
@@ -1379,6 +1380,168 @@ func TestMCPAuthMiddleware(t *testing.T) {
 	}
 }
 
+func TestMCPAuthFiltersToolsByScopes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	defer func() {
+		if err := otelShutdown(ctx); err != nil {
+			t.Fatalf("unexpected error shutting down otel: %s", err)
+		}
+	}()
+
+	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	ctx = util.WithLogger(ctx, testLogger)
+
+	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	ctx = util.WithInstrumentation(ctx, instrumentation)
+
+	mockOIDC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"issuer": "http://%s", "jwks_uri": "http://%s/jwks", "introspection_endpoint": "http://%s/introspect"}`, r.Host, r.Host, r.Host)
+		case "/jwks":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"keys": []}`)
+		case "/introspect":
+			if err := r.ParseForm(); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			scopesByToken := map[string]string{
+				"reader-token": "mcp read",
+				"writer-token": "mcp read write",
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"active": true,
+				"iss":    "http://" + r.Host,
+				"scope":  scopesByToken[r.PostForm.Get("token")],
+				"exp":    time.Now().Add(time.Hour).Unix(),
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockOIDC.Close()
+
+	addr, port := "127.0.0.1", 5006
+	cfg := server.ServerConfig{
+		Version:      "0.0.0",
+		Address:      addr,
+		Port:         port,
+		ToolboxUrl:   "https://my-toolbox.example.com",
+		AllowedHosts: []string{"*"},
+		AuthServiceConfigs: map[string]auth.AuthServiceConfig{
+			"generic1": generic.Config{
+				Name:                "generic1",
+				Type:                generic.AuthServiceType,
+				McpEnabled:          true,
+				AuthorizationServer: mockOIDC.URL,
+				ScopesRequired:      []string{"mcp"},
+				FilterToolsByScopes: true,
+			},
+		},
+		ToolConfigs: server.ToolConfigs{
+			"unscoped_tool": testutils.MockToolConfig{
+				ConfigBase: tools.ConfigBase{Name: "unscoped_tool"},
+				Type:       "mock-tool",
+			},
+			"write_tool": testutils.MockToolConfig{
+				ConfigBase: tools.ConfigBase{Name: "write_tool", ScopesRequired: []string{"write"}},
+				Type:       "mock-tool",
+			},
+		},
+	}
+
+	s, err := server.NewServer(ctx, cfg)
+	if err != nil {
+		t.Fatalf("unable to initialize server: %v", err)
+	}
+	if err := s.Listen(ctx, "", ""); err != nil {
+		t.Fatalf("unable to start server: %v", err)
+	}
+	go func() {
+		_ = s.Serve(ctx)
+	}()
+	defer func() {
+		if err := s.Shutdown(ctx); err != nil {
+			t.Errorf("failed to cleanly shutdown server: %v", err)
+		}
+	}()
+
+	url := fmt.Sprintf("http://%s:%d/mcp", addr, port)
+
+	t.Run("reader token does not see write tool", func(t *testing.T) {
+		req, _ := http.NewRequest("POST", url, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		req.Header.Set("Authorization", "Bearer reader-token")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		var got struct {
+			Result struct {
+				Tools []struct {
+					Name string `json:"name"`
+				} `json:"tools"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatalf("unable to decode response: %v", err)
+		}
+		gotNames := []string{}
+		for _, tool := range got.Result.Tools {
+			gotNames = append(gotNames, tool.Name)
+		}
+		if diff := cmp.Diff([]string{"unscoped_tool"}, gotNames, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+			t.Errorf("unexpected tools (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("writer token sees all tools", func(t *testing.T) {
+		req, _ := http.NewRequest("POST", url, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		req.Header.Set("Authorization", "Bearer writer-token")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		var got struct {
+			Result struct {
+				Tools []struct {
+					Name string `json:"name"`
+				} `json:"tools"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatalf("unable to decode response: %v", err)
+		}
+		gotNames := []string{}
+		for _, tool := range got.Result.Tools {
+			gotNames = append(gotNames, tool.Name)
+		}
+		if diff := cmp.Diff([]string{"unscoped_tool", "write_tool"}, gotNames, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+			t.Errorf("unexpected tools (-want +got):\n%s", diff)
+		}
+	})
+}
+
 func TestDuplicateResourceConfig(t *testing.T) {
 	ctx := context.Background()
 
@@ -1865,6 +2028,7 @@ func (s mockClashAuthService) GetClaimsFromHeader(ctx context.Context, h http.He
 func (s mockClashAuthService) ToConfig() auth.AuthServiceConfig { return mockClashAuthConfig{} }
 func (s mockClashAuthService) IsMCPEnabled() bool               { return true }
 func (s mockClashAuthService) GetScopesRequired() []string      { return nil }
+func (s mockClashAuthService) FiltersToolsByScopes() bool       { return false }
 func (s mockClashAuthService) GetAuthorizationServer() string   { return "mock-auth-server" }
 func (s mockClashAuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[string]any, error) {
 	return nil, nil

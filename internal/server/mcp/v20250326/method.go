@@ -140,7 +140,7 @@ func toolsListHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *p
 
 	urlParams, _ := util.UrlParamsFromContext(ctx)
 	supportsUI := util.DisableExtensionCheckFromContext(ctx) || mcputil.CheckUISupportFromRequest(body)
-	listToolsResult, err := GenerateListToolsResult(primitiveMgr, g, urlParams, supportsUI)
+	listToolsResult, err := GenerateListToolsResult(primitiveMgr, mcputil.FilterToolsByScopes(ctx, primitiveMgr, g), urlParams, supportsUI)
 	if err != nil {
 		err = fmt.Errorf("error generating manifest: %w", err)
 		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err

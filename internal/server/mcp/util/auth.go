@@ -16,11 +16,14 @@ package util
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/googleapis/mcp-toolbox/internal/auth"
+	"github.com/googleapis/mcp-toolbox/internal/group"
+	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 )
 
@@ -61,4 +64,24 @@ func ValidateScopes(ctx context.Context, toolScopes []string, authServices map[s
 	}
 
 	return nil
+}
+
+// FilterToolsByScopes returns g without the tools whose required scopes the request token lacks,
+// if an MCP enabled auth service turns filtering on.
+func FilterToolsByScopes(ctx context.Context, pMgr *primitives.PrimitiveManager, g group.Group) group.Group {
+	authServices := pMgr.AuthServices()
+	filteringEnabled := slices.ContainsFunc(slices.Collect(maps.Values(authServices)), func(aS auth.AuthService) bool {
+		mSvc, ok := aS.(auth.MCPAuthService)
+		return ok && mSvc.IsMCPEnabled() && mSvc.FiltersToolsByScopes()
+	})
+	if !filteringEnabled {
+		return g
+	}
+	filteredConfig := g.GroupConfig
+	filteredConfig.ToolNames = slices.DeleteFunc(slices.Clone(g.ToolNames), func(toolName string) bool {
+		tool, ok := pMgr.GetTool(toolName)
+		return ok && ValidateScopes(ctx, tool.GetScopesRequired(), authServices) != nil
+	})
+	filteredConfig.CacheScope = group.CacheScopePrivate
+	return group.NewGroup(filteredConfig)
 }

@@ -277,7 +277,7 @@ func toolsListHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *p
 	supportedExts := ParseSupportedExtensions(clientExts)
 	_, hasSecureParamsSupport := supportedExts[ToolboxExtensionURI]
 	supportsUI := CheckUISupport(supportedExts)
-	listToolsResult, err := GenerateListToolsResult(primitiveMgr, g, urlParams, hasSecureParamsSupport, supportsUI)
+	listToolsResult, err := GenerateListToolsResult(primitiveMgr, mcputil.FilterToolsByScopes(ctx, primitiveMgr, g), urlParams, hasSecureParamsSupport, supportsUI)
 	if err != nil {
 		err = fmt.Errorf("error generating manifest: %w", err)
 		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
@@ -941,7 +941,7 @@ func groupsGetHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *p
 	supportsUI := CheckUISupport(supportedExts)
 	// validateExtension above already established that the client
 	// declared the extension, so secure params are always supported here.
-	result, err := GenerateGetGroupResult(primitiveMgr, g, urlParams, true, supportsUI)
+	result, err := GenerateGetGroupResult(primitiveMgr, mcputil.FilterToolsByScopes(ctx, primitiveMgr, g), urlParams, true, supportsUI)
 	if err != nil {
 		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
 	}
