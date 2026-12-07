@@ -16,7 +16,6 @@ package util
 
 import (
 	"context"
-	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -70,10 +69,13 @@ func ValidateScopes(ctx context.Context, toolScopes []string, authServices map[s
 // if an MCP enabled auth service turns filtering on.
 func FilterToolsByScopes(ctx context.Context, pMgr *primitives.PrimitiveManager, g group.Group) group.Group {
 	authServices := pMgr.AuthServices()
-	filteringEnabled := slices.ContainsFunc(slices.Collect(maps.Values(authServices)), func(aS auth.AuthService) bool {
-		mSvc, ok := aS.(auth.MCPAuthService)
-		return ok && mSvc.IsMCPEnabled() && mSvc.FiltersToolsByScopes()
-	})
+	var filteringEnabled bool
+	for _, aS := range authServices {
+		if mSvc, ok := aS.(auth.MCPAuthService); ok && mSvc.IsMCPEnabled() && mSvc.FiltersToolsByScopes() {
+			filteringEnabled = true
+			break
+		}
+	}
 	if !filteringEnabled {
 		return g
 	}
