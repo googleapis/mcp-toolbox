@@ -32,26 +32,19 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func createPostgresExtension(t *testing.T, ctx context.Context, pool *pgxpool.Pool, extensionName string) func() {
+func createPostgresExtension(t *testing.T, ctx context.Context, pool *pgxpool.Pool, extensionName string) {
 	createExtensionCmd := fmt.Sprintf("CREATE EXTENSION IF NOT EXISTS %s", extensionName)
 	_, err := pool.Exec(ctx, createExtensionCmd)
 	if err != nil {
 		t.Fatalf("failed to create extension: %v", err)
 	}
-	return func() {
-		dropExtensionCmd := fmt.Sprintf("DROP EXTENSION IF EXISTS %s", extensionName)
-		_, err := pool.Exec(ctx, dropExtensionCmd)
-		if err != nil {
-			t.Fatalf("failed to drop extension: %v", err)
-		}
-	}
 }
 
 // setupVectorAssistTable prepares the database extensions and test data needed
 // to test the definespec, modifyspec, applyspec, and generatequery tools.
-func setupVectorAssistTable(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (string, func(t *testing.T), func()) {
+func setupVectorAssistTable(t *testing.T, ctx context.Context, pool *pgxpool.Pool) string {
 	// Install necessary extensions for VectorAssist
-	dropExtensionFunc := createPostgresExtension(t, ctx, pool, "vector_assist")
+	createPostgresExtension(t, ctx, pool, "vector_assist")
 
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
 	uniqueID = uniqueID[:10]
@@ -71,6 +64,14 @@ func setupVectorAssistTable(t *testing.T, ctx context.Context, pool *pgxpool.Poo
 	if err != nil {
 		t.Fatalf("failed to create vector assist test table: %v", err)
 	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanupCancel()
+		_, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName))
+		if err != nil {
+			t.Errorf("failed to drop vector assist table %s: %v", tableName, err)
+		}
+	})
 
 	// Insert sample data to generate queries against
 	insertDataStmt := fmt.Sprintf(`
@@ -85,15 +86,7 @@ func setupVectorAssistTable(t *testing.T, ctx context.Context, pool *pgxpool.Poo
 		t.Fatalf("failed to insert data into vector assist table: %v", err)
 	}
 
-	// Return teardown function
-	teardown := func(t *testing.T) {
-		_, err := pool.Exec(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName))
-		if err != nil {
-			t.Errorf("failed to drop vector assist table %s: %v", tableName, err)
-		}
-	}
-
-	return tableName, teardown, dropExtensionFunc
+	return tableName
 }
 
 // TODO: Remove the test from this file and follow the existing test pattern
@@ -138,9 +131,7 @@ func TestVectorAssistIntegration(t *testing.T) {
 	defer teardownTable2(t)
 
 	// // Set up data for vector assist tools
-	vectorAssistTableName, teardownVectorAssistTable, dropExtension := setupVectorAssistTable(t, ctx, pool)
-	defer teardownVectorAssistTable(t)
-	defer dropExtension()
+	vectorAssistTableName := setupVectorAssistTable(t, ctx, pool)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, CloudSQLPostgresToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
@@ -167,13 +158,20 @@ func TestVectorAssistIntegration(t *testing.T) {
 	}
 
 	// Run vectorassist tool tests
-	specID := "va_spec_001"
+	specID := "va_spec_" + uniqueID[:10]
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanupCancel()
+		if _, err := pool.Exec(cleanupCtx, "SELECT vector_assist.delete_spec(spec_id => $1::TEXT)", specID); err != nil {
+			t.Logf("vector assist spec %s was not deleted during cleanup: %v", specID, err)
+		}
+	})
 	RunVectorAssistDefineSpecToolInvokeTest(t, ctx, pool, vectorAssistTableName, specID)
 	RunVectorAssistModifySpecToolInvokeTest(t, ctx, pool, specID)
 	RunVectorAssistApplySpecToolInvokeTest(t, ctx, pool, specID)
 	RunVectorAssistGenerateQueryToolInvokeTest(t, ctx, pool, specID)
 	RunVectorAssistImproveQueryRecallToolInvokeTest(t, ctx, pool, vectorAssistTableName)
-	RunVectorAssistListSpecsToolInvokeTest(t, ctx, pool, vectorAssistTableName)
+	RunVectorAssistListSpecsToolInvokeTest(t, ctx, pool, vectorAssistTableName, specID)
 	RunVectorAssistGetSpecToolInvokeTest(t, ctx, pool, specID)
 	RunVectorAssistDeleteSpecToolInvokeTest(t, ctx, pool, specID)
 }
@@ -265,7 +263,7 @@ func RunVectorAssistImproveQueryRecallToolInvokeTest(t *testing.T, ctx context.C
 	}
 }
 
-func RunVectorAssistListSpecsToolInvokeTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tableName string) {
+func RunVectorAssistListSpecsToolInvokeTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tableName string, specID string) {
 	validPayload := fmt.Sprintf(`{
     "table_name": "%s",
     "column_name": "content"
@@ -285,7 +283,7 @@ func RunVectorAssistListSpecsToolInvokeTest(t *testing.T, ctx context.Context, p
 			api:            "http://127.0.0.1:5000/api/tool/list_specs/invoke",
 			wantStatusCode: http.StatusOK,
 			wantContains: []string{
-				`va_spec_001`,
+				specID,
 			},
 		},
 		{
@@ -415,7 +413,7 @@ func RunVectorAssistDefineSpecToolInvokeTest(t *testing.T, ctx context.Context, 
 			wantStatusCode: http.StatusOK,
 			// Check for key identifiers instead of the entire JSON string
 			wantContains: []string{
-				`"vector_spec_id":"va_spec_001"`,
+				fmt.Sprintf(`"vector_spec_id":"%s"`, specID),
 				fmt.Sprintf(`"table_name":"%s"`, tableName),
 				`"recommendation_id"`, // Ensure a recommendation was generated
 			},
