@@ -426,8 +426,9 @@ steps:
 
         if grep -qE "$$PATTERN" /workspace/changed_files.txt; then
           echo "Changes detected. Running Dataform tests..."
+          # TODO: unpin once golang:1 ships Node.js >= 22.12.0 (@dataform/cli >= 3.2.0 requires Node 22+).
           apt-get update && apt-get install -y npm && \
-          npm install -g @dataform/cli && \
+          npm install -g @dataform/cli@3.1.10 && \
           .ci/test_with_coverage.sh \
             "Dataform" \
             dataform \
@@ -1489,7 +1490,7 @@ steps:
           # Install the C compiler and Oracle SDK headers needed for cgo
           dnf install -y gcc oracle-instantclient-devel
           # Install Go
-          curl -L -o go.tar.gz "https://go.dev/dl/go1.27.3.linux-amd64.tar.gz"
+          curl -L -o go.tar.gz "https://go.dev/dl/go1.27.4.linux-amd64.tar.gz"
           tar -C /usr/local -xzf go.tar.gz
           export PATH="/usr/local/go/bin:$$PATH"
 
