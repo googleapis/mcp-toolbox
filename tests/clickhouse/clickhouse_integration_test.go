@@ -56,11 +56,11 @@ var (
 func getClickHouseVars(t *testing.T) map[string]any {
 	switch "" {
 	case ClickHouseHost:
-		t.Skip("'CLICKHOUSE_HOST' not set")
+		t.Fatal("'CLICKHOUSE_HOST' not set")
 	case ClickHousePort:
-		t.Skip("'CLICKHOUSE_PORT' not set")
+		t.Fatal("'CLICKHOUSE_PORT' not set")
 	case ClickHouseUser:
-		t.Skip("'CLICKHOUSE_USER' not set")
+		t.Fatal("'CLICKHOUSE_USER' not set")
 	}
 
 	// Set defaults for optional parameters
@@ -107,6 +107,18 @@ func initClickHouseConnectionPool(host, port, user, pass, dbname, protocol strin
 	}
 
 	return pool, nil
+}
+
+// execClickHouseCleanup runs a teardown DDL statement with a fresh bounded
+// context so cleanup still executes and reports errors even if the test's own
+// context has expired.
+func execClickHouseCleanup(t *testing.T, pool *sql.DB, query string) {
+	t.Helper()
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := pool.ExecContext(cleanupCtx, query); err != nil {
+		t.Errorf("ClickHouse cleanup failed (%s): %v", query, err)
+	}
 }
 
 // setupClickHouseContainer starts an ephemeral ClickHouse container and
@@ -192,6 +204,8 @@ func TestClickHouse(t *testing.T) {
 	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	tableNameAuth := "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	tableNameTemplateParam := "template_param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameTemplateParam))
+	defer execClickHouseCleanup(t, pool, "DROP TABLE IF EXISTS t")
 
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getClickHouseSQLParamToolInfo(tableNameParam)
 	teardownTable1 := setupClickHouseSQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
@@ -447,9 +461,7 @@ func TestClickHouseSQLTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create test table: %v", err)
 	}
-	defer func() {
-		_, _ = pool.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
-	}()
+	defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
 
 	insertSQL := fmt.Sprintf("INSERT INTO %s (id, name, age) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?)", tableName)
 	_, err = pool.ExecContext(ctx, insertSQL, 1, "Alice", 25, 2, "Bob", 30, 3, "Charlie", 35)
@@ -593,6 +605,7 @@ func TestClickHouseExecuteSQLTool(t *testing.T) {
 	defer pool.Close()
 
 	tableName := "test_exec_sql_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
 
 	toolsFile := map[string]any{
 		"sources": map[string]any{
@@ -809,9 +822,7 @@ func TestClickHouseEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Failed to create table: %v", err)
 		}
-		defer func() {
-			_, _ = pool.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
-		}()
+		defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
 
 		// Insert null value
 		insertSQL := fmt.Sprintf("INSERT INTO %s (id, nullable_field) VALUES (1, NULL), (2, 'not null')", tableName)
@@ -946,15 +957,12 @@ func setupClickHouseSQLTable(t *testing.T, ctx context.Context, pool *sql.DB, cr
 	// Insert test data
 	_, err = pool.ExecContext(ctx, insertStatement, params...)
 	if err != nil {
+		execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
 		t.Fatalf("unable to insert test data: %s", err)
 	}
 
 	return func(t *testing.T) {
-		// tear down test
-		_, err = pool.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s", tableName))
-		if err != nil {
-			t.Errorf("Teardown failed: %s", err)
-		}
+		execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
 	}
 }
 
@@ -976,9 +984,7 @@ func TestClickHouseListDatabasesTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create test database: %v", err)
 	}
-	defer func() {
-		_, _ = pool.ExecContext(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS %s", testDBName))
-	}()
+	defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP DATABASE IF EXISTS %s", testDBName))
 
 	toolsFile := map[string]any{
 		"sources": map[string]any{
@@ -1080,9 +1086,7 @@ func TestClickHouseListTablesTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create test database: %v", err)
 	}
-	defer func() {
-		_, _ = pool.ExecContext(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS %s", testDBName))
-	}()
+	defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP DATABASE IF EXISTS %s", testDBName))
 
 	// Create test tables in the test database
 	testTable1 := "test_table_1"
@@ -1262,9 +1266,7 @@ func setupClickHouseVectorTable(t *testing.T, ctx context.Context, pool *sql.DB)
 	}
 
 	return tableName, func(t *testing.T) {
-		if _, err := pool.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName)); err != nil {
-			t.Errorf("failed to drop table %s: %v", tableName, err)
-		}
+		execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
 	}
 }
 
