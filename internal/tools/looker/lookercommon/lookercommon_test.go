@@ -891,3 +891,108 @@ func TestEnsureDataAppMeta(t *testing.T) {
 		t.Fatalf("expected EnsureDataAppMeta to be idempotent, got %q", again)
 	}
 }
+
+// TestWriteQueryFromSavedQueryPreservesOptions is the regression for saved
+// query options being dropped when a Look or a dashboard tile is re-run. The
+// fields below are what make the result match Looker's own output: without
+// them a saved query loses its custom measures and dimensions, its table
+// calculations (dynamic_fields) and its custom filter expression.
+func TestWriteQueryFromSavedQueryPreservesOptions(t *testing.T) {
+	str := func(s string) *string { return &s }
+	strs := func(s ...string) *[]string { return &s }
+	b := func(v bool) *bool { return &v }
+
+	filters := map[string]any{"orders.status": "complete"}
+	visConfig := map[string]any{"type": "looker_column"}
+	filterConfig := map[string]any{"orders.status": []any{"ui-state"}}
+
+	q := v4.Query{
+		Model:            "thelook",
+		View:             "orders",
+		Fields:           strs("orders.count", "calc_1"),
+		Pivots:           strs("orders.status"),
+		FillFields:       strs("orders.created_date"),
+		Filters:          &filters,
+		FilterExpression: str(`${orders.count} > 10 OR ${users.age} < 30`),
+		Sorts:            strs("orders.count desc"),
+		Limit:            str("500"),
+		ColumnLimit:      str("50"),
+		Total:            b(true),
+		RowTotal:         str("right"),
+		Subtotals:        strs("orders.status"),
+		VisConfig:        &visConfig,
+		DynamicFields:    str(`[{"table_calculation":"calc_1","expression":"${orders.count}*2"}]`),
+		QueryTimezone:    str("America/Los_Angeles"),
+
+		// Not part of a runnable query; see the helper's doc comment.
+		FilterConfig:      &filterConfig,
+		ClientId:          str("abcdefghijklmnopqrstuv"),
+		VisibleUiSections: str("data,visualization"),
+
+		// Read-only metadata on the saved query.
+		Id:                   str("42"),
+		Slug:                 str("abc123"),
+		ShareUrl:             str("https://looker.example.com/x/abc123"),
+		HasTableCalculations: b(true),
+	}
+
+	want := v4.WriteQuery{
+		Model:            "thelook",
+		View:             "orders",
+		Fields:           strs("orders.count", "calc_1"),
+		Pivots:           strs("orders.status"),
+		FillFields:       strs("orders.created_date"),
+		Filters:          &filters,
+		FilterExpression: str(`${orders.count} > 10 OR ${users.age} < 30`),
+		Sorts:            strs("orders.count desc"),
+		Limit:            str("500"),
+		ColumnLimit:      str("50"),
+		Total:            b(true),
+		RowTotal:         str("right"),
+		Subtotals:        strs("orders.status"),
+		VisConfig:        &visConfig,
+		DynamicFields:    str(`[{"table_calculation":"calc_1","expression":"${orders.count}*2"}]`),
+		QueryTimezone:    str("America/Los_Angeles"),
+	}
+
+	got := lookercommon.WriteQueryFromSavedQuery(q)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("WriteQueryFromSavedQuery mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestWriteQueryFromSavedQueryOmitsNonRunnableFields states the three
+// omissions separately, so a later change that starts copying them fails here
+// with the reason rather than inside an unrelated diff.
+func TestWriteQueryFromSavedQueryOmitsNonRunnableFields(t *testing.T) {
+	str := func(s string) *string { return &s }
+	filterConfig := map[string]any{"orders.status": []any{"ui-state"}}
+
+	got := lookercommon.WriteQueryFromSavedQuery(v4.Query{
+		Model:             "thelook",
+		View:              "orders",
+		FilterConfig:      &filterConfig,
+		ClientId:          str("abcdefghijklmnopqrstuv"),
+		VisibleUiSections: str("data,visualization"),
+	})
+
+	if got.FilterConfig != nil {
+		t.Errorf("FilterConfig = %v, want nil: the API requires it to be null on a new query", *got.FilterConfig)
+	}
+	if got.ClientId != nil {
+		t.Errorf("ClientId = %q, want nil: it must be unique per query", *got.ClientId)
+	}
+	if got.VisibleUiSections != nil {
+		t.Errorf("VisibleUiSections = %q, want nil: it does not affect the rows returned", *got.VisibleUiSections)
+	}
+}
+
+// TestWriteQueryFromSavedQueryEmpty checks that an unset saved query maps to an
+// unset WriteQuery rather than to zero values the API would treat as filters.
+func TestWriteQueryFromSavedQueryEmpty(t *testing.T) {
+	got := lookercommon.WriteQueryFromSavedQuery(v4.Query{Model: "m", View: "v"})
+	want := v4.WriteQuery{Model: "m", View: "v"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("WriteQueryFromSavedQuery mismatch (-want +got):\n%s", diff)
+	}
+}
