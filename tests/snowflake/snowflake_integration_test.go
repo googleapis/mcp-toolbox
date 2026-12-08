@@ -176,6 +176,8 @@ func TestSnowflake(t *testing.T) {
 func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableNameExecuteUpper, select1Want string, isMCP bool) {
 	t.Cleanup(func() {
 		dropSQL := "DROP TABLE IF EXISTS " + tableNameExecute
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		if isMCP {
 			req := map[string]any{
 				"jsonrpc": "2.0",
@@ -183,11 +185,13 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableN
 				"method":  "tools/call",
 				"params": map[string]any{
 					"name":      "my-exec-sql-tool",
-					"arguments": map[string]any{"sql": dropSQL},
+					"arguments": map[string]any{
+						"sql": dropSQL,
+					},
 				},
 			}
 			mcpReqBytes, _ := json.Marshal(req)
-			if req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(mcpReqBytes)); err == nil {
+			if req, err := http.NewRequestWithContext(cleanupCtx, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(mcpReqBytes)); err == nil {
 				req.Header.Set("Content-Type", "application/json")
 				req.Header.Set("MCP-Protocol-Version", "2025-11-25")
 				if resp, err := http.DefaultClient.Do(req); err == nil {
@@ -196,8 +200,11 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableN
 			}
 		} else {
 			reqBytes, _ := json.Marshal(map[string]any{"sql": dropSQL})
-			if resp, err := http.Post("http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke", "application/json", bytes.NewBuffer(reqBytes)); err == nil {
-				resp.Body.Close()
+			if req, err := http.NewRequestWithContext(cleanupCtx, http.MethodPost, "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke", bytes.NewBuffer(reqBytes)); err == nil {
+				req.Header.Set("Content-Type", "application/json")
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					resp.Body.Close()
+				}
 			}
 		}
 	})
