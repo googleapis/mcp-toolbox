@@ -36,10 +36,6 @@ import (
 
 const resourceType string = "bigquery-conversational-analytics"
 
-func getGDAURLFormat() string {
-	return util.GetGDAEndpoint() + "/v1/projects/%s/locations/%s:chat"
-}
-
 const instructions = `**INSTRUCTIONS - FOLLOW THESE RULES:**
 1. **CONTENT:** Your answer should present the supporting data and then provide a conclusion based on that data.
 2. **OUTPUT FORMAT:** Your entire response MUST be in plain text format ONLY.
@@ -148,6 +144,8 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
+	endpoint   string
+	httpClient *http.Client
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -221,11 +219,19 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if location == "" {
 		location = "us"
 	}
-	caURL := fmt.Sprintf(getGDAURLFormat(), projectID, location)
+	endpoint := t.endpoint
+	if endpoint == "" {
+		endpoint = util.GetGDAEndpoint()
+	}
+	caURL := fmt.Sprintf("%s/v1/projects/%s/locations/%s:chat", endpoint, projectID, location)
 
+	apiClientHeader, tbErr := util.GDAAPIClientHeader(resourceType)
+	if tbErr != nil {
+		return nil, tbErr
+	}
 	headers := map[string]string{
 		"Content-Type":      "application/json",
-		"X-Goog-API-Client": util.GDAClientID,
+		"X-Goog-API-Client": apiClientHeader,
 	}
 	if quotaProject := source.BigQueryQuotaProject(); quotaProject != "" {
 		headers["X-Goog-User-Project"] = quotaProject
@@ -241,11 +247,14 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		ClientIdEnum: util.GDAClientID,
 	}
 
-	client, err := util.NewGDAClient(ctx, option.WithTokenSource(tokenSource))
-	if err != nil {
-		return nil, util.NewClientServerError("failed to create GDA client", http.StatusInternalServerError, err)
+	client := t.httpClient
+	if client == nil {
+		client, err = util.NewGDAClient(ctx, option.WithTokenSource(tokenSource))
+		if err != nil {
+			return nil, util.NewClientServerError("failed to create GDA client", http.StatusInternalServerError, err)
+		}
+		client.Timeout = 330 * time.Second
 	}
-	client.Timeout = 330 * time.Second
 
 	logger, err := util.LoggerFromContext(ctx)
 	if err != nil {

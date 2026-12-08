@@ -214,12 +214,12 @@ func updateDataAgent(
 		url.QueryEscape(normalizedMask),
 	)
 
-	result, tbErr := conversationalanalytics.DoGDARequest(ctx, client, http.MethodPatch, caURL, agentConfigBytes)
+	result, tbErr := conversationalanalytics.DoGDARequest(ctx, client, http.MethodPatch, caURL, agentConfigBytes, toolType)
 	if tbErr != nil {
 		return nil, tbErr
 	}
 
-	return util.AwaitGDAOperation(ctx, client, endpoint, result, "update", pollInterval, pollTimeout)
+	return util.AwaitGDAOperation(ctx, client, endpoint, result, "update", pollInterval, pollTimeout, toolType)
 }
 
 func (t Tool) RequiresClientAuthorization(s sources.Source) (bool, error) {
