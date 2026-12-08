@@ -360,8 +360,8 @@ func TestHealthcareMCPCallTool(t *testing.T) {
 		disallowedFHIRStoreID := "fhir-store-disallowed-" + uuid.New().String()
 		disallowedDICOMStoreID := "dicom-store-disallowed-" + uuid.New().String()
 
-		setupHealthcareStoresOnly(t, healthcareService, healthcareDataset, allowedFHIRStoreID, allowedDICOMStoreID)
-		setupHealthcareStoresOnly(t, healthcareService, healthcareDataset, disallowedFHIRStoreID, disallowedDICOMStoreID)
+		setupHealthcareResources(t, healthcareService, healthcareDataset, allowedFHIRStoreID, allowedDICOMStoreID)
+		setupHealthcareResources(t, healthcareService, healthcareDataset, disallowedFHIRStoreID, disallowedDICOMStoreID)
 
 		sourceConfig["allowedFhirStores"] = []string{allowedFHIRStoreID}
 		sourceConfig["allowedDicomStores"] = []string{allowedDICOMStoreID}

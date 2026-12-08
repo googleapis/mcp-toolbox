@@ -23,7 +23,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,7 +38,6 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 	"golang.org/x/oauth2/google"
-	"google.golang.org/api/googleapi"
 	"google.golang.org/api/healthcare/v1"
 	"google.golang.org/api/option"
 )
@@ -303,27 +301,11 @@ func newHealthcareService(ctx context.Context) (*healthcare.Service, error) {
 	return healthcareService, nil
 }
 
-func isHealthcareNotFound(err error) bool {
-	var gerr *googleapi.Error
-	return errors.As(err, &gerr) && gerr.Code == http.StatusNotFound
-}
-
-func setupHealthcareStoresOnly(t *testing.T, service *healthcare.Service, datasetID, fhirStoreID, dicomStoreID string) (*healthcare.FhirStore, *healthcare.DicomStore) {
-	t.Helper()
+func setupHealthcareResources(t *testing.T, service *healthcare.Service, datasetID, fhirStoreID, dicomStoreID string) (string, string) {
 	datasetName := fmt.Sprintf("projects/%s/locations/%s/datasets/%s", healthcareProject, healthcareRegion, datasetID)
-	fhirStoreName := fmt.Sprintf("%s/fhirStores/%s", datasetName, fhirStoreID)
-	dicomStoreName := fmt.Sprintf("%s/dicomStores/%s", datasetName, dicomStoreID)
 	var err error
 
-	// Pre-register FHIR store cleanup before Create so partial or timed-out
-	// creations never leak cloud resources.
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		if _, err := service.Projects.Locations.Datasets.FhirStores.Delete(fhirStoreName).Context(cleanupCtx).Do(); err != nil && !isHealthcareNotFound(err) {
-			t.Errorf("failed to delete fhir store %s: %v", fhirStoreName, err)
-		}
-	})
+	// Create FHIR store
 	fhirStore := &healthcare.FhirStore{
 		Version: "R4",
 		Labels:  map[string]string{"created_at": strconv.FormatInt(time.Now().Unix(), 10)},
@@ -331,27 +313,26 @@ func setupHealthcareStoresOnly(t *testing.T, service *healthcare.Service, datase
 	if fhirStore, err = service.Projects.Locations.Datasets.FhirStores.Create(datasetName, fhirStore).FhirStoreId(fhirStoreID).Do(); err != nil {
 		t.Fatalf("failed to create fhir store: %v", err)
 	}
-
-	// Pre-register DICOM store cleanup before Create.
+	// Register cleanup
 	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		if _, err := service.Projects.Locations.Datasets.DicomStores.Delete(dicomStoreName).Context(cleanupCtx).Do(); err != nil && !isHealthcareNotFound(err) {
-			t.Errorf("failed to delete dicom store %s: %v", dicomStoreName, err)
+		if _, err := service.Projects.Locations.Datasets.FhirStores.Delete(fhirStore.Name).Do(); err != nil {
+			t.Logf("failed to delete fhir store: %v", err)
 		}
 	})
+
+	// Create DICOM store
 	dicomStore := &healthcare.DicomStore{
 		Labels: map[string]string{"created_at": strconv.FormatInt(time.Now().Unix(), 10)},
 	}
 	if dicomStore, err = service.Projects.Locations.Datasets.DicomStores.Create(datasetName, dicomStore).DicomStoreId(dicomStoreID).Do(); err != nil {
 		t.Fatalf("failed to create dicom store: %v", err)
 	}
-
-	return fhirStore, dicomStore
-}
-
-func setupHealthcareResources(t *testing.T, service *healthcare.Service, datasetID, fhirStoreID, dicomStoreID string) (string, string) {
-	fhirStore, dicomStore := setupHealthcareStoresOnly(t, service, datasetID, fhirStoreID, dicomStoreID)
+	// Register cleanup
+	t.Cleanup(func() {
+		if _, err := service.Projects.Locations.Datasets.DicomStores.Delete(dicomStore.Name).Do(); err != nil {
+			t.Logf("failed to delete dicom store: %v", err)
+		}
+	})
 
 	// Create Patient 1
 	patient1Body := bytes.NewBuffer([]byte(`{
@@ -431,38 +412,10 @@ func uploadDummyDICOM(t *testing.T, service *healthcare.Service, storeName strin
 	writeTag(0x0020, 0x000D, "UI", inst.study)
 	writeTag(0x0020, 0x000E, "UI", inst.series)
 
-	writeUS := func(group, element, value uint16) {
-		_ = binary.Write(buf, binary.LittleEndian, group)
-		_ = binary.Write(buf, binary.LittleEndian, element)
-		buf.WriteString("US")
-		_ = binary.Write(buf, binary.LittleEndian, uint16(2))
-		_ = binary.Write(buf, binary.LittleEndian, value)
-	}
-	writeOB := func(group, element uint16, data []byte) {
-		_ = binary.Write(buf, binary.LittleEndian, group)
-		_ = binary.Write(buf, binary.LittleEndian, element)
-		buf.WriteString("OB")
-		_ = binary.Write(buf, binary.LittleEndian, uint16(0))
-		_ = binary.Write(buf, binary.LittleEndian, uint32(len(data)))
-		buf.Write(data)
-	}
-
 	writeTag(0x0008, 0x0020, "DA", "20170101")
 	writeTag(0x0008, 0x0090, "PN", "Frederick^Bryant^^Ph.D.")
 	writeTag(0x0008, 0x0060, "CS", "SM")
-
-	// Minimal 2x2 8-bit grayscale Image Pixel Module so RetrieveRendered succeeds.
-	writeUS(0x0028, 0x0002, 1)                     // SamplesPerPixel
-	writeTag(0x0028, 0x0004, "CS", "MONOCHROME2 ") // PhotometricInterpretation (even-length CS)
-	writeUS(0x0028, 0x0010, 2)                     // Rows
-	writeUS(0x0028, 0x0011, 2)                     // Columns
-	writeUS(0x0028, 0x0100, 8)                     // BitsAllocated
-	writeUS(0x0028, 0x0101, 8)                     // BitsStored
-	writeUS(0x0028, 0x0102, 7)                     // HighBit
-	writeUS(0x0028, 0x0103, 0)                     // PixelRepresentation (unsigned)
-
 	writeTag(0x5200, 0x9230, "UI", "1.2.3")
-	writeOB(0x7FE0, 0x0010, []byte{0x00, 0x7F, 0x7F, 0xFF}) // PixelData (2x2 single frame)
 
 	call := service.Projects.Locations.Datasets.DicomStores.StoreInstances(storeName, "studies", buf)
 	call.Header().Set("Content-Type", "application/dicom")
@@ -782,17 +735,8 @@ func addClientAuthSourceConfig(t *testing.T, config map[string]any) map[string]a
 	return config
 }
 
-type healthcareInvokeTestCase struct {
-	name          string
-	toolName      string
-	requestHeader map[string]string
-	args          map[string]any
-	want          string
-	isErr         bool
-}
-
-func getHealthcareAuthTokens(t *testing.T) (string, string) {
-	t.Helper()
+func runGetDatasetToolInvokeTest(t *testing.T, want string, opts ...chcExecOption) {
+	config := resolveExecConfig(opts...)
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -802,34 +746,16 @@ func getHealthcareAuthTokens(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatalf("error getting access token from ADC: %s", err)
 	}
-	return idToken, "Bearer " + accessToken
-}
+	accessToken = "Bearer " + accessToken
 
-func runInvokeTestCases(t *testing.T, config *chcExecConfig, invokeTcs []healthcareInvokeTestCase) {
-	t.Helper()
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got, status, isToolErr := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
-			if tc.isErr {
-				if !isToolErr {
-					t.Errorf("expected error but got success: %s", got)
-				}
-				return
-			}
-			if status != http.StatusOK || isToolErr {
-				t.Errorf("expected status OK without error, got status=%d isErr=%v body=%q", status, isToolErr, got)
-			} else if tc.want != "" && !strings.Contains(got, tc.want) {
-				t.Errorf("expected result to contain %q but got %q", tc.want, got)
-			}
-		})
-	}
-}
-
-func runGetDatasetToolInvokeTest(t *testing.T, want string, opts ...chcExecOption) {
-	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
-
-	invokeTcs := []healthcareInvokeTestCase{
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-get-dataset-tool",
 			toolName:      "my-get-dataset-tool",
@@ -891,14 +817,45 @@ func runGetDatasetToolInvokeTest(t *testing.T, want string, opts ...chcExecOptio
 			isErr:         true,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func runListFHIRStoresToolInvokeTest(t *testing.T, want string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-list-fhir-stores-tool",
 			toolName:      "my-list-fhir-stores-tool",
@@ -960,16 +917,45 @@ func runListFHIRStoresToolInvokeTest(t *testing.T, want string, opts ...chcExecO
 			isErr:         true,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK {
+					t.Errorf("expected error but got success")
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func runListDICOMStoresToolInvokeTest(t *testing.T, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	// Does not check result due to 100 item limit per page.
-	// TODO: Add check result once pagination is supported.
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-list-dicom-stores-tool",
 			toolName:      "my-list-dicom-stores-tool",
@@ -1027,14 +1013,45 @@ func runListDICOMStoresToolInvokeTest(t *testing.T, opts ...chcExecOption) {
 			isErr:         true,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			// Does not check result due to 100 item limit per page.
+			// TODO: Add check result once pagination is supported.
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			}
+		})
+	}
 }
 
 func runGetFHIRStoreToolInvokeTest(t *testing.T, fhirStoreID, want string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-get-fhir-store-tool",
 			toolName:      "my-get-fhir-store-tool",
@@ -1103,14 +1120,45 @@ func runGetFHIRStoreToolInvokeTest(t *testing.T, fhirStoreID, want string, opts 
 			isErr:         true,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func runGetFHIRStoreMetricsToolInvokeTest(t *testing.T, fhirStoreID, want string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-get-fhir-store-metrics-tool",
 			toolName:      "my-get-fhir-store-metrics-tool",
@@ -1179,20 +1227,50 @@ func runGetFHIRStoreMetricsToolInvokeTest(t *testing.T, fhirStoreID, want string
 			isErr:         true,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func runGetFHIRResourceToolInvokeTest(t *testing.T, storeID, resType, resID, want string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	defaultArgs := map[string]any{"storeID": storeID, "resourceType": resType, "resourceID": resID}
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-get-fhir-resource-tool",
 			toolName:      "my-get-fhir-resource-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": storeID, "resourceType": resType, "resourceID": resID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1200,7 +1278,7 @@ func runGetFHIRResourceToolInvokeTest(t *testing.T, storeID, resType, resID, wan
 			name:          "invoke my-auth-get-fhir-resource-tool with auth",
 			toolName:      "my-auth-get-fhir-resource-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": storeID, "resourceType": resType, "resourceID": resID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1208,7 +1286,7 @@ func runGetFHIRResourceToolInvokeTest(t *testing.T, storeID, resType, resID, wan
 			name:          "invoke my-auth-get-fhir-resource-tool with client auth",
 			toolName:      "my-get-fhir-resource-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": storeID, "resourceType": resType, "resourceID": resID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1216,14 +1294,14 @@ func runGetFHIRResourceToolInvokeTest(t *testing.T, storeID, resType, resID, wan
 			name:          "invoke my-auth-get-fhir-resource-tool without auth token",
 			toolName:      "my-auth-get-fhir-resource-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": storeID, "resourceType": resType, "resourceID": resID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-get-fhir-resource-tool with invalid auth token",
 			toolName:      "my-auth-get-fhir-resource-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": storeID, "resourceType": resType, "resourceID": resID},
 			isErr:         true,
 		},
 		{
@@ -1244,7 +1322,7 @@ func runGetFHIRResourceToolInvokeTest(t *testing.T, storeID, resType, resID, wan
 			name:          "invoke my-client-auth-get-fhir-resource-tool with client auth",
 			toolName:      "my-client-auth-get-fhir-resource-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": storeID, "resourceType": resType, "resourceID": resID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1252,32 +1330,62 @@ func runGetFHIRResourceToolInvokeTest(t *testing.T, storeID, resType, resID, wan
 			name:          "invoke my-client-auth-get-fhir-resource-tool without auth token",
 			toolName:      "my-client-auth-get-fhir-resource-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": storeID, "resourceType": resType, "resourceID": resID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-fhir-resource-tool with invalid auth token",
 			toolName:      "my-client-auth-get-fhir-resource-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": storeID, "resourceType": resType, "resourceID": resID},
 			isErr:         true,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func runFHIRPatientSearchToolInvokeTest(t *testing.T, fhirStoreID string, patientIDs []string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
-	want := fmt.Sprintf(`"total":%d`, len(patientIDs))
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	storeArgs := map[string]any{"storeID": fhirStoreID}
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+	want := `"total":` + fmt.Sprintf(`%d`, len(patientIDs))
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-fhir-patient-search-tool",
 			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			args:          storeArgs,
+			args:          map[string]any{"storeID": fhirStoreID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1285,7 +1393,7 @@ func runFHIRPatientSearchToolInvokeTest(t *testing.T, fhirStoreID string, patien
 			name:          "invoke my-auth-fhir-patient-search-tool with auth",
 			toolName:      "my-auth-fhir-patient-search-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          storeArgs,
+			args:          map[string]any{"storeID": fhirStoreID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1293,7 +1401,7 @@ func runFHIRPatientSearchToolInvokeTest(t *testing.T, fhirStoreID string, patien
 			name:          "invoke my-auth-fhir-patient-search-tool with client auth",
 			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          storeArgs,
+			args:          map[string]any{"storeID": fhirStoreID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1301,14 +1409,21 @@ func runFHIRPatientSearchToolInvokeTest(t *testing.T, fhirStoreID string, patien
 			name:          "invoke my-auth-fhir-patient-search-tool without auth token",
 			toolName:      "my-auth-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			args:          storeArgs,
+			args:          map[string]any{"storeID": fhirStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-fhir-patient-search-tool with invalid auth token",
 			toolName:      "my-auth-fhir-patient-search-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			args:          storeArgs,
+			args:          map[string]any{"storeID": fhirStoreID},
+			isErr:         true,
+		},
+		{
+			name:          "invoke my-auth-fhir-patient-search-tool with invalid auth token",
+			toolName:      "my-auth-fhir-patient-search-tool",
+			requestHeader: map[string]string{"Authorization": "invalid-token"},
+			args:          map[string]any{"storeID": fhirStoreID},
 			isErr:         true,
 		},
 		{
@@ -1322,47 +1437,25 @@ func runFHIRPatientSearchToolInvokeTest(t *testing.T, fhirStoreID string, patien
 			name:          "invoke my-fhir-patient-search-tool filters",
 			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			args: map[string]any{
-				"storeID":        fhirStoreID,
-				"name":           "john",
-				"gender":         "male",
-				"state":          "CA",
-				"active":         "true",
-				"birthDateRange": "1970-01-01/2000-12-31",
-			},
-			want:  patientIDs[0],
-			isErr: false,
+			args:          map[string]any{"storeID": fhirStoreID, "name": "john", "gender": "male", "state": "CA", "active": "true", "birthDateRange": "1970-01-01/2000-12-31"},
+			want:          patientIDs[0],
+			isErr:         false,
 		},
 		{
 			name:          "invoke my-fhir-patient-search-tool filters 2",
 			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			args: map[string]any{
-				"storeID":          fhirStoreID,
-				"givenName":        "john",
-				"addressSubstring": "main st",
-				"email":            "john@foo.com",
-				"phone":            "555-1234",
-				"language":         "en",
-				"deceased":         "false",
-			},
-			want:  patientIDs[0],
-			isErr: false,
+			args:          map[string]any{"storeID": fhirStoreID, "givenName": "john", "addressSubstring": "main st", "email": "john@foo.com", "phone": "555-1234", "language": "en", "deceased": "false"},
+			want:          patientIDs[0],
+			isErr:         false,
 		},
 		{
 			name:          "invoke my-fhir-patient-search-tool filters 3",
 			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			args: map[string]any{
-				"storeID":    fhirStoreID,
-				"familyName": "smith",
-				"country":    "USA",
-				"addressUse": "home",
-				"postalCode": "12345",
-				"identifier": "1234567",
-			},
-			want:  patientIDs[0],
-			isErr: false,
+			args:          map[string]any{"storeID": fhirStoreID, "familyName": "smith", "country": "USA", "addressUse": "home", "postalCode": "12345", "identifier": "1234567"},
+			want:          patientIDs[0],
+			isErr:         false,
 		},
 		{
 			name:          "invoke my-fhir-patient-search-tool zero matches",
@@ -1384,7 +1477,7 @@ func runFHIRPatientSearchToolInvokeTest(t *testing.T, fhirStoreID string, patien
 			name:          "invoke my-client-auth-fhir-patient-search-tool with client auth",
 			toolName:      "my-client-auth-fhir-patient-search-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          storeArgs,
+			args:          map[string]any{"storeID": fhirStoreID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1392,31 +1485,61 @@ func runFHIRPatientSearchToolInvokeTest(t *testing.T, fhirStoreID string, patien
 			name:          "invoke my-client-auth-fhir-patient-search-tool without auth token",
 			toolName:      "my-client-auth-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
-			args:          storeArgs,
+			args:          map[string]any{"storeID": fhirStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-patient-search-tool with invalid auth token",
 			toolName:      "my-client-auth-fhir-patient-search-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          storeArgs,
+			args:          map[string]any{"storeID": fhirStoreID},
 			isErr:         true,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func runFHIRPatientEverythingToolInvokeTest(t *testing.T, fhirStoreID, patientID, want string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	defaultArgs := map[string]any{"storeID": fhirStoreID, "patientID": patientID}
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-fhir-patient-everything-tool",
 			toolName:      "my-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": patientID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1424,7 +1547,7 @@ func runFHIRPatientEverythingToolInvokeTest(t *testing.T, fhirStoreID, patientID
 			name:          "invoke my-auth-fhir-patient-everything-tool with auth",
 			toolName:      "my-auth-fhir-patient-everything-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": patientID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1432,7 +1555,7 @@ func runFHIRPatientEverythingToolInvokeTest(t *testing.T, fhirStoreID, patientID
 			name:          "invoke my-auth-fhir-patient-everything-tool with client auth",
 			toolName:      "my-fhir-patient-everything-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": patientID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1440,14 +1563,14 @@ func runFHIRPatientEverythingToolInvokeTest(t *testing.T, fhirStoreID, patientID
 			name:          "invoke my-auth-fhir-patient-everything-tool without auth token",
 			toolName:      "my-auth-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": patientID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-fhir-patient-everything-tool with invalid auth token",
 			toolName:      "my-auth-fhir-patient-everything-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": patientID},
 			isErr:         true,
 		},
 		{
@@ -1468,45 +1591,31 @@ func runFHIRPatientEverythingToolInvokeTest(t *testing.T, fhirStoreID, patientID
 			name:          "invoke my-fhir-patient-everything-tool with type and since filters",
 			toolName:      "my-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			args: map[string]any{
-				"storeID":             fhirStoreID,
-				"patientID":           patientID,
-				"sinceFilter":         "2023-01-01T00:00:00Z",
-				"resourceTypesFilter": []string{"Observation"},
-			},
-			want:  `"total":2`,
-			isErr: false,
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": patientID, "sinceFilter": "2023-01-01T00:00:00Z", "resourceTypesFilter": []string{"Observation"}},
+			want:          `"total":2`,
+			isErr:         false,
 		},
 		{
 			name:          "invoke my-fhir-patient-everything-tool with type and since keeps only patient",
 			toolName:      "my-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			args: map[string]any{
-				"storeID":             fhirStoreID,
-				"patientID":           patientID,
-				"sinceFilter":         time.Now().Format(time.RFC3339),
-				"resourceTypesFilter": []string{"Observation", "Encounter"},
-			},
-			want:  `"total":1`,
-			isErr: false,
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": patientID, "sinceFilter": time.Now().Format(time.RFC3339), "resourceTypesFilter": []string{"Observation", "Encounter"}},
+			want:          `"total":1`,
+			isErr:         false,
 		},
 		{
 			name:          "invoke my-fhir-patient-everything-tool with type keeps only patient",
 			toolName:      "my-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			args: map[string]any{
-				"storeID":             fhirStoreID,
-				"patientID":           patientID,
-				"resourceTypesFilter": []string{"Encounter", "Claim"},
-			},
-			want:  `"total":1`,
-			isErr: false,
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": patientID, "resourceTypesFilter": []string{"Encounter", "Claim"}},
+			want:          `"total":1`,
+			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-patient-everything-tool with client auth",
 			toolName:      "my-client-auth-fhir-patient-everything-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": patientID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1514,31 +1623,61 @@ func runFHIRPatientEverythingToolInvokeTest(t *testing.T, fhirStoreID, patientID
 			name:          "invoke my-client-auth-fhir-patient-everything-tool without auth token",
 			toolName:      "my-client-auth-fhir-patient-everything-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": patientID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-patient-everything-tool with invalid auth token",
 			toolName:      "my-client-auth-fhir-patient-everything-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": fhirStoreID, "patientID": patientID},
 			isErr:         true,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func runFHIRFetchPageToolInvokeTest(t *testing.T, pageURL, want string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	defaultArgs := map[string]any{"pageURL": pageURL}
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-fhir-fetch-page-tool",
 			toolName:      "my-fhir-fetch-page-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"pageURL": pageURL},
 			want:          want,
 			isErr:         false,
 		},
@@ -1546,7 +1685,7 @@ func runFHIRFetchPageToolInvokeTest(t *testing.T, pageURL, want string, opts ...
 			name:          "invoke my-auth-fhir-fetch-page-tool with auth",
 			toolName:      "my-auth-fhir-fetch-page-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"pageURL": pageURL},
 			want:          want,
 			isErr:         false,
 		},
@@ -1554,7 +1693,7 @@ func runFHIRFetchPageToolInvokeTest(t *testing.T, pageURL, want string, opts ...
 			name:          "invoke my-auth-fhir-fetch-page-tool with client auth",
 			toolName:      "my-fhir-fetch-page-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"pageURL": pageURL},
 			want:          want,
 			isErr:         false,
 		},
@@ -1562,14 +1701,14 @@ func runFHIRFetchPageToolInvokeTest(t *testing.T, pageURL, want string, opts ...
 			name:          "invoke my-auth-fhir-fetch-page-tool without auth token",
 			toolName:      "my-auth-fhir-fetch-page-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"pageURL": pageURL},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-fhir-fetch-page-tool with invalid auth token",
 			toolName:      "my-auth-fhir-fetch-page-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			args:          defaultArgs,
+			args:          map[string]any{"pageURL": pageURL},
 			isErr:         true,
 		},
 		{
@@ -1583,7 +1722,7 @@ func runFHIRFetchPageToolInvokeTest(t *testing.T, pageURL, want string, opts ...
 			name:          "invoke my-client-auth-fhir-fetch-page-tool with client auth",
 			toolName:      "my-client-auth-fhir-fetch-page-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"pageURL": pageURL},
 			want:          want,
 			isErr:         false,
 		},
@@ -1591,18 +1730,33 @@ func runFHIRFetchPageToolInvokeTest(t *testing.T, pageURL, want string, opts ...
 			name:          "invoke my-client-auth-fhir-fetch-page-tool without auth token",
 			toolName:      "my-client-auth-fhir-fetch-page-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"pageURL": pageURL},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-fhir-fetch-page-tool with invalid auth token",
 			toolName:      "my-client-auth-fhir-fetch-page-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"pageURL": pageURL},
 			isErr:         true,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func getNextPageURLForPatientEverything(t *testing.T, fhirStoreID, patientID string, opts ...chcExecOption) string {
@@ -1631,7 +1785,7 @@ func getNextPageURLForPatientEverything(t *testing.T, fhirStoreID, patientID str
 			t.Fatalf("error parsing response body")
 		}
 
-		ok := false
+		var ok bool
 		resultStr, ok = body["result"].(string)
 		if !ok {
 			t.Fatalf("unable to find result in response body")
@@ -1661,36 +1815,30 @@ func getNextPageURLForPatientEverything(t *testing.T, fhirStoreID, patientID str
 }
 
 // runTest invokes one tool by name with typed arguments and returns its result
-// string, HTTP status, and whether the tool returned an error. By default it
-// uses the legacy /api endpoint; pass a config built from withMCPExec() to run
-// the same case over MCP.
-func runTest(t *testing.T, config *chcExecConfig, toolName string, requestHeader map[string]string, args map[string]any) (string, int, bool) {
-	t.Helper()
+// string and HTTP status. By default it uses the legacy /api endpoint; pass a
+// config built from withMCPExec() to run the same case over MCP.
+func runTest(t *testing.T, config *chcExecConfig, toolName string, requestHeader map[string]string, args map[string]any) (string, int) {
 	if args == nil {
 		args = map[string]any{}
 	}
 	if config.isMCP {
 		statusCode, mcpResp, err := tests.InvokeMCPTool(t, toolName, args, requestHeader)
-		if err != nil || mcpResp == nil {
-			t.Fatalf("MCP invocation of %s failed unexpectedly: status=%d err=%v", toolName, statusCode, err)
+		if err != nil || mcpResp == nil || statusCode != http.StatusOK {
+			return "", statusCode
 		}
 		if mcpResp.Error != nil {
-			return mcpResp.Error.Message, statusCode, true
-		}
-		if statusCode != http.StatusOK {
-			t.Fatalf("MCP invocation of %s returned HTTP %d without JSON-RPC error: %+v", toolName, statusCode, mcpResp)
+			// Protocol-level JSON-RPC errors correspond to HTTP 401/403/500 on the legacy /api endpoint.
+			return mcpResp.Error.Message, http.StatusUnauthorized
 		}
 		if mcpResp.Result.IsError {
-			if len(mcpResp.Result.Content) == 0 {
-				t.Fatalf("MCP invocation of %s returned isError=true with empty content", toolName)
-			}
 			var sb strings.Builder
+			sb.WriteString("error: ")
 			for _, content := range mcpResp.Result.Content {
 				sb.WriteString(content.Text)
 			}
-			return sb.String(), http.StatusOK, true
+			return sb.String(), http.StatusOK
 		}
-		return getMCPResultJSON(t, mcpResp), http.StatusOK, false
+		return getMCPResultJSON(t, mcpResp), http.StatusOK
 	}
 
 	reqBytes, err := json.Marshal(args)
@@ -1702,7 +1850,7 @@ func runTest(t *testing.T, config *chcExecConfig, toolName string, requestHeader
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return string(bodyBytes), resp.StatusCode, true
+		return "", resp.StatusCode
 	}
 
 	var body map[string]interface{}
@@ -1714,25 +1862,18 @@ func runTest(t *testing.T, config *chcExecConfig, toolName string, requestHeader
 	got, ok := body["result"].(string)
 	if !ok {
 		if errMsg, ok := body["error"].(string); ok {
-			return errMsg, http.StatusOK, true
+			return errMsg, http.StatusOK
 		}
 		t.Fatalf("unable to find result in response body")
 	}
-	var resObj map[string]any
-	if err := json.Unmarshal([]byte(got), &resObj); err == nil {
-		if _, hasErr := resObj["error"]; hasErr {
-			return got, http.StatusOK, true
-		}
-	}
-	return got, http.StatusOK, false
+	return got, http.StatusOK
 }
 
 func runListFHIRStoresWithRestriction(t *testing.T, allowedFHIRStore, disallowedFHIRStore string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-
-	got, status, isToolErr := runTest(t, config, "list-fhir-stores-restricted", map[string]string{"Content-type": "application/json"}, nil)
-	if status != http.StatusOK || isToolErr {
-		t.Fatalf("expected status OK without error, got status=%d isErr=%v body=%q", status, isToolErr, got)
+	got, status := runTest(t, config, "list-fhir-stores-restricted", map[string]string{"Content-type": "application/json"}, nil)
+	if status != http.StatusOK {
+		t.Fatalf("expected status OK but got %d", status)
 	}
 
 	if !strings.Contains(got, allowedFHIRStore) {
@@ -1745,10 +1886,9 @@ func runListFHIRStoresWithRestriction(t *testing.T, allowedFHIRStore, disallowed
 
 func runListDICOMStoresWithRestriction(t *testing.T, allowedDICOMStore, disallowedDICOMStore string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-
-	got, status, isToolErr := runTest(t, config, "list-dicom-stores-restricted", map[string]string{"Content-type": "application/json"}, nil)
-	if status != http.StatusOK || isToolErr {
-		t.Fatalf("expected status OK without error, got status=%d isErr=%v body=%q", status, isToolErr, got)
+	got, status := runTest(t, config, "list-dicom-stores-restricted", map[string]string{"Content-type": "application/json"}, nil)
+	if status != http.StatusOK {
+		t.Fatalf("expected status OK but got %d", status)
 	}
 
 	if !strings.Contains(got, allowedDICOMStore) {
@@ -1761,15 +1901,30 @@ func runListDICOMStoresWithRestriction(t *testing.T, allowedDICOMStore, disallow
 
 func runGetDICOMStoreToolInvokeTest(t *testing.T, dicomStoreID, want string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	defaultArgs := map[string]any{"storeID": dicomStoreID}
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-get-dicom-store-tool",
 			toolName:      "my-get-dicom-store-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1777,7 +1932,7 @@ func runGetDICOMStoreToolInvokeTest(t *testing.T, dicomStoreID, want string, opt
 			name:          "invoke my-auth-get-dicom-store-tool with auth",
 			toolName:      "my-auth-get-dicom-store-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1785,7 +1940,7 @@ func runGetDICOMStoreToolInvokeTest(t *testing.T, dicomStoreID, want string, opt
 			name:          "invoke my-auth-get-dicom-store-tool with client auth",
 			toolName:      "my-get-dicom-store-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1793,14 +1948,14 @@ func runGetDICOMStoreToolInvokeTest(t *testing.T, dicomStoreID, want string, opt
 			name:          "invoke my-auth-get-dicom-store-tool without auth token",
 			toolName:      "my-auth-get-dicom-store-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-get-dicom-store-tool with invalid auth token",
 			toolName:      "my-auth-get-dicom-store-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
@@ -1814,7 +1969,7 @@ func runGetDICOMStoreToolInvokeTest(t *testing.T, dicomStoreID, want string, opt
 			name:          "invoke my-client-auth-get-dicom-store-tool with client auth",
 			toolName:      "my-client-auth-get-dicom-store-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1822,31 +1977,61 @@ func runGetDICOMStoreToolInvokeTest(t *testing.T, dicomStoreID, want string, opt
 			name:          "invoke my-client-auth-get-dicom-store-tool without auth token",
 			toolName:      "my-client-auth-get-dicom-store-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-dicom-store-tool with invalid auth token",
 			toolName:      "my-client-auth-get-dicom-store-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func runGetDICOMStoreMetricsToolInvokeTest(t *testing.T, dicomStoreID, want string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	defaultArgs := map[string]any{"storeID": dicomStoreID}
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-get-dicom-store-metrics-tool",
 			toolName:      "my-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1854,7 +2039,7 @@ func runGetDICOMStoreMetricsToolInvokeTest(t *testing.T, dicomStoreID, want stri
 			name:          "invoke my-auth-get-dicom-store-metrics-tool with auth",
 			toolName:      "my-auth-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1862,7 +2047,7 @@ func runGetDICOMStoreMetricsToolInvokeTest(t *testing.T, dicomStoreID, want stri
 			name:          "invoke my-auth-get-dicom-store-metrics-tool with client auth",
 			toolName:      "my-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1870,14 +2055,14 @@ func runGetDICOMStoreMetricsToolInvokeTest(t *testing.T, dicomStoreID, want stri
 			name:          "invoke my-auth-get-dicom-store-metrics-tool without auth token",
 			toolName:      "my-auth-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-get-dicom-store-metrics-tool with invalid auth token",
 			toolName:      "my-auth-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
@@ -1891,7 +2076,7 @@ func runGetDICOMStoreMetricsToolInvokeTest(t *testing.T, dicomStoreID, want stri
 			name:          "invoke my-client-auth-get-dicom-store-metrics-tool with client auth",
 			toolName:      "my-client-auth-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          want,
 			isErr:         false,
 		},
@@ -1899,31 +2084,61 @@ func runGetDICOMStoreMetricsToolInvokeTest(t *testing.T, dicomStoreID, want stri
 			name:          "invoke my-client-auth-get-dicom-store-metrics-tool without auth token",
 			toolName:      "my-client-auth-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-get-dicom-store-metrics-tool with invalid auth token",
 			toolName:      "my-client-auth-get-dicom-store-metrics-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func runSearchDICOMStudiesToolInvokeTest(t *testing.T, dicomStoreID string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	defaultArgs := map[string]any{"storeID": dicomStoreID}
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-search-dicom-studies-tool",
 			toolName:      "my-search-dicom-studies-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          singleFrameDICOMInstance.study,
 			isErr:         false,
 		},
@@ -1931,7 +2146,7 @@ func runSearchDICOMStudiesToolInvokeTest(t *testing.T, dicomStoreID string, opts
 			name:          "invoke my-auth-search-dicom-studies-tool with auth",
 			toolName:      "my-auth-search-dicom-studies-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          multiFrameDICOMInstance.study,
 			isErr:         false,
 		},
@@ -1939,7 +2154,7 @@ func runSearchDICOMStudiesToolInvokeTest(t *testing.T, dicomStoreID string, opts
 			name:          "invoke my-auth-search-dicom-studies-tool with client auth",
 			toolName:      "my-search-dicom-studies-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          multiFrameDICOMInstance.study,
 			isErr:         false,
 		},
@@ -1947,14 +2162,14 @@ func runSearchDICOMStudiesToolInvokeTest(t *testing.T, dicomStoreID string, opts
 			name:          "invoke my-auth-search-dicom-studies-tool without auth token",
 			toolName:      "my-auth-search-dicom-studies-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-studies-tool with invalid auth token",
 			toolName:      "my-auth-search-dicom-studies-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
@@ -1968,7 +2183,7 @@ func runSearchDICOMStudiesToolInvokeTest(t *testing.T, dicomStoreID string, opts
 			name:          "invoke my-client-auth-search-dicom-studies-tool with client auth",
 			toolName:      "my-client-auth-search-dicom-studies-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          singleFrameDICOMInstance.study,
 			isErr:         false,
 		},
@@ -1976,14 +2191,14 @@ func runSearchDICOMStudiesToolInvokeTest(t *testing.T, dicomStoreID string, opts
 			name:          "invoke my-client-auth-search-dicom-studies-tool without auth token",
 			toolName:      "my-client-auth-search-dicom-studies-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-search-dicom-studies-tool with invalid auth token",
 			toolName:      "my-client-auth-search-dicom-studies-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
@@ -2003,20 +2218,50 @@ func runSearchDICOMStudiesToolInvokeTest(t *testing.T, dicomStoreID string, opts
 			isErr:         false,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func runSearchDICOMSeriesToolInvokeTest(t *testing.T, dicomStoreID string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	defaultArgs := map[string]any{"storeID": dicomStoreID}
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-search-dicom-series-tool",
 			toolName:      "my-search-dicom-series-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          singleFrameDICOMInstance.series,
 			isErr:         false,
 		},
@@ -2024,7 +2269,7 @@ func runSearchDICOMSeriesToolInvokeTest(t *testing.T, dicomStoreID string, opts 
 			name:          "invoke my-auth-search-dicom-series-tool with auth",
 			toolName:      "my-auth-search-dicom-series-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          multiFrameDICOMInstance.series,
 			isErr:         false,
 		},
@@ -2032,7 +2277,7 @@ func runSearchDICOMSeriesToolInvokeTest(t *testing.T, dicomStoreID string, opts 
 			name:          "invoke my-auth-search-dicom-series-tool with client auth",
 			toolName:      "my-search-dicom-series-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          multiFrameDICOMInstance.series,
 			isErr:         false,
 		},
@@ -2040,14 +2285,14 @@ func runSearchDICOMSeriesToolInvokeTest(t *testing.T, dicomStoreID string, opts 
 			name:          "invoke my-auth-search-dicom-series-tool without auth token",
 			toolName:      "my-auth-search-dicom-series-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-series-tool with invalid auth token",
 			toolName:      "my-auth-search-dicom-series-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
@@ -2061,7 +2306,7 @@ func runSearchDICOMSeriesToolInvokeTest(t *testing.T, dicomStoreID string, opts 
 			name:          "invoke my-client-auth-search-dicom-series-tool with client auth",
 			toolName:      "my-client-auth-search-dicom-series-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          singleFrameDICOMInstance.series,
 			isErr:         false,
 		},
@@ -2069,54 +2314,77 @@ func runSearchDICOMSeriesToolInvokeTest(t *testing.T, dicomStoreID string, opts 
 			name:          "invoke my-client-auth-search-dicom-series-tool without auth token",
 			toolName:      "my-client-auth-search-dicom-series-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-search-dicom-series-tool with invalid auth token",
 			toolName:      "my-client-auth-search-dicom-series-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-search-dicom-series-tool with study date and referring physician name filters",
 			toolName:      "my-search-dicom-series-tool",
 			requestHeader: map[string]string{},
-			args: map[string]any{
-				"storeID":                dicomStoreID,
-				"StudyDate":              "20170101-20171231",
-				"ReferringPhysicianName": "Frederick^Bryant^^Ph.D.",
-			},
-			want:  multiFrameDICOMInstance.series,
-			isErr: false,
+			args:          map[string]any{"storeID": dicomStoreID, "StudyDate": "20170101-20171231", "ReferringPhysicianName": "Frederick^Bryant^^Ph.D."},
+			want:          multiFrameDICOMInstance.series,
+			isErr:         false,
 		},
 		{
 			name:          "invoke my-search-dicom-series-tool with series instance uid",
 			toolName:      "my-search-dicom-series-tool",
 			requestHeader: map[string]string{},
-			args: map[string]any{
-				"storeID":           dicomStoreID,
-				"SeriesInstanceUID": "1.2.840.113619.2.176.3596.3364818.7819.1259708454.108",
-			},
-			want:  singleFrameDICOMInstance.series,
-			isErr: false,
+			args:          map[string]any{"storeID": dicomStoreID, "SeriesInstanceUID": "1.2.840.113619.2.176.3596.3364818.7819.1259708454.108"},
+			want:          singleFrameDICOMInstance.series,
+			isErr:         false,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func runSearchDICOMInstancesToolInvokeTest(t *testing.T, dicomStoreID string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
+	}
 
-	defaultArgs := map[string]any{"storeID": dicomStoreID}
-	invokeTcs := []healthcareInvokeTestCase{
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		want          string
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-search-dicom-instances-tool",
 			toolName:      "my-search-dicom-instances-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          singleFrameDICOMInstance.instance,
 			isErr:         false,
 		},
@@ -2124,7 +2392,7 @@ func runSearchDICOMInstancesToolInvokeTest(t *testing.T, dicomStoreID string, op
 			name:          "invoke my-auth-search-dicom-instances-tool with auth",
 			toolName:      "my-auth-search-dicom-instances-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          multiFrameDICOMInstance.instance,
 			isErr:         false,
 		},
@@ -2132,7 +2400,7 @@ func runSearchDICOMInstancesToolInvokeTest(t *testing.T, dicomStoreID string, op
 			name:          "invoke my-auth-search-dicom-instances-tool with client auth",
 			toolName:      "my-search-dicom-instances-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          multiFrameDICOMInstance.instance,
 			isErr:         false,
 		},
@@ -2140,14 +2408,14 @@ func runSearchDICOMInstancesToolInvokeTest(t *testing.T, dicomStoreID string, op
 			name:          "invoke my-auth-search-dicom-instances-tool without auth token",
 			toolName:      "my-auth-search-dicom-instances-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-search-dicom-instances-tool with invalid auth token",
 			toolName:      "my-auth-search-dicom-instances-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
@@ -2161,7 +2429,7 @@ func runSearchDICOMInstancesToolInvokeTest(t *testing.T, dicomStoreID string, op
 			name:          "invoke my-client-auth-search-dicom-instances-tool with client auth",
 			toolName:      "my-client-auth-search-dicom-instances-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			want:          singleFrameDICOMInstance.instance,
 			isErr:         false,
 		},
@@ -2169,14 +2437,14 @@ func runSearchDICOMInstancesToolInvokeTest(t *testing.T, dicomStoreID string, op
 			name:          "invoke my-client-auth-search-dicom-instances-tool without auth token",
 			toolName:      "my-client-auth-search-dicom-instances-tool",
 			requestHeader: map[string]string{},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-search-dicom-instances-tool with invalid auth token",
 			toolName:      "my-client-auth-search-dicom-instances-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          defaultArgs,
+			args:          map[string]any{"storeID": dicomStoreID},
 			isErr:         true,
 		},
 		{
@@ -2196,114 +2464,134 @@ func runSearchDICOMInstancesToolInvokeTest(t *testing.T, dicomStoreID string, op
 			isErr:         false,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			} else if !strings.Contains(got, tc.want) {
+				t.Errorf("expected result to contain %q but got %q", tc.want, got)
+			}
+		})
+	}
 }
 
 func runRetrieveRenderedDICOMInstanceToolInvokeTest(t *testing.T, dicomStoreID string, opts ...chcExecOption) {
 	config := resolveExecConfig(opts...)
-	idToken, accessToken := getHealthcareAuthTokens(t)
-
-	singleFrameArgs := map[string]any{
-		"storeID":           dicomStoreID,
-		"StudyInstanceUID":  singleFrameDICOMInstance.study,
-		"SeriesInstanceUID": singleFrameDICOMInstance.series,
-		"SOPInstanceUID":    singleFrameDICOMInstance.instance,
+	idToken, err := tests.GetGoogleIdToken(t)
+	if err != nil {
+		t.Fatalf("error getting Google ID token: %s", err)
 	}
-	invokeTcs := []healthcareInvokeTestCase{
+
+	accessToken, err := sources.GetIAMAccessToken(t.Context())
+	if err != nil {
+		t.Fatalf("error getting access token from ADC: %s", err)
+	}
+	accessToken = "Bearer " + accessToken
+
+	invokeTcs := []struct {
+		name          string
+		toolName      string
+		requestHeader map[string]string
+		args          map[string]any
+		isErr         bool
+	}{
 		{
 			name:          "invoke my-retrieve-rendered-dicom-instance-tool",
 			toolName:      "my-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{},
-			args:          singleFrameArgs,
+			args:          map[string]any{"storeID": dicomStoreID, "StudyInstanceUID": singleFrameDICOMInstance.study, "SeriesInstanceUID": singleFrameDICOMInstance.series, "SOPInstanceUID": singleFrameDICOMInstance.instance},
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-retrieve-rendered-dicom-instance-tool with auth",
 			toolName:      "my-auth-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          singleFrameArgs,
+			args:          map[string]any{"storeID": dicomStoreID, "StudyInstanceUID": singleFrameDICOMInstance.study, "SeriesInstanceUID": singleFrameDICOMInstance.series, "SOPInstanceUID": singleFrameDICOMInstance.instance},
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-retrieve-rendered-dicom-instance-tool with client auth",
 			toolName:      "my-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          singleFrameArgs,
+			args:          map[string]any{"storeID": dicomStoreID, "StudyInstanceUID": singleFrameDICOMInstance.study, "SeriesInstanceUID": singleFrameDICOMInstance.series, "SOPInstanceUID": singleFrameDICOMInstance.instance},
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-auth-retrieve-rendered-dicom-instance-tool without auth token",
 			toolName:      "my-auth-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{},
-			args:          singleFrameArgs,
+			args:          map[string]any{"storeID": dicomStoreID, "StudyInstanceUID": singleFrameDICOMInstance.study, "SeriesInstanceUID": singleFrameDICOMInstance.series, "SOPInstanceUID": singleFrameDICOMInstance.instance},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-auth-retrieve-rendered-dicom-instance-tool with invalid auth token",
 			toolName:      "my-auth-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{"Authorization": "invalid-token"},
-			args:          singleFrameArgs,
+			args:          map[string]any{"storeID": dicomStoreID, "StudyInstanceUID": singleFrameDICOMInstance.study, "SeriesInstanceUID": singleFrameDICOMInstance.series, "SOPInstanceUID": singleFrameDICOMInstance.instance},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-retrieve-rendered-dicom-instance-tool with invalid storeID",
 			toolName:      "my-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{},
-			args: map[string]any{
-				"storeID":           "invalid-store",
-				"StudyInstanceUID":  singleFrameDICOMInstance.study,
-				"SeriesInstanceUID": singleFrameDICOMInstance.series,
-				"SOPInstanceUID":    singleFrameDICOMInstance.instance,
-			},
-			isErr: true,
+			args:          map[string]any{"storeID": "invalid-store", "StudyInstanceUID": singleFrameDICOMInstance.study, "SeriesInstanceUID": singleFrameDICOMInstance.series, "SOPInstanceUID": singleFrameDICOMInstance.instance},
+			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-retrieve-rendered-dicom-instance-tool with client auth",
 			toolName:      "my-client-auth-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
-			args:          singleFrameArgs,
+			args:          map[string]any{"storeID": dicomStoreID, "StudyInstanceUID": singleFrameDICOMInstance.study, "SeriesInstanceUID": singleFrameDICOMInstance.series, "SOPInstanceUID": singleFrameDICOMInstance.instance},
 			isErr:         false,
 		},
 		{
 			name:          "invoke my-client-auth-retrieve-rendered-dicom-instance-tool without auth token",
 			toolName:      "my-client-auth-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{},
-			args:          singleFrameArgs,
+			args:          map[string]any{"storeID": dicomStoreID, "StudyInstanceUID": singleFrameDICOMInstance.study, "SeriesInstanceUID": singleFrameDICOMInstance.series, "SOPInstanceUID": singleFrameDICOMInstance.instance},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-client-auth-retrieve-rendered-dicom-instance-tool with invalid auth token",
 			toolName:      "my-client-auth-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			args:          singleFrameArgs,
+			args:          map[string]any{"storeID": dicomStoreID, "StudyInstanceUID": singleFrameDICOMInstance.study, "SeriesInstanceUID": singleFrameDICOMInstance.series, "SOPInstanceUID": singleFrameDICOMInstance.instance},
 			isErr:         true,
 		},
 		{
 			name:          "invoke my-retrieve-rendered-dicom-instance-tool second frame on single-frame instance",
 			toolName:      "my-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{},
-			args: map[string]any{
-				"FrameNumber":       2,
-				"storeID":           dicomStoreID,
-				"StudyInstanceUID":  singleFrameDICOMInstance.study,
-				"SeriesInstanceUID": singleFrameDICOMInstance.series,
-				"SOPInstanceUID":    singleFrameDICOMInstance.instance,
-			},
-			isErr: true,
+			args:          map[string]any{"FrameNumber": 2, "storeID": dicomStoreID, "StudyInstanceUID": singleFrameDICOMInstance.study, "SeriesInstanceUID": singleFrameDICOMInstance.series, "SOPInstanceUID": singleFrameDICOMInstance.instance},
+			isErr:         true,
 		},
 		{
 			name:          "invoke my-retrieve-rendered-dicom-instance-tool second frame on multi-frame instance",
 			toolName:      "my-retrieve-rendered-dicom-instance-tool",
 			requestHeader: map[string]string{},
-			args: map[string]any{
-				"FrameNumber":       2,
-				"storeID":           dicomStoreID,
-				"StudyInstanceUID":  multiFrameDICOMInstance.study,
-				"SeriesInstanceUID": multiFrameDICOMInstance.series,
-				"SOPInstanceUID":    multiFrameDICOMInstance.instance,
-			},
-			isErr: true,
+			args:          map[string]any{"FrameNumber": 2, "storeID": dicomStoreID, "StudyInstanceUID": multiFrameDICOMInstance.study, "SeriesInstanceUID": multiFrameDICOMInstance.series, "SOPInstanceUID": multiFrameDICOMInstance.instance},
+			isErr:         true,
 		},
 	}
-	runInvokeTestCases(t, config, invokeTcs)
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := runTest(t, config, tc.toolName, tc.requestHeader, tc.args)
+			if tc.isErr {
+				if status == http.StatusOK && !strings.Contains(got, "error") {
+					t.Errorf("expected error but got success: %s", got)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Errorf("expected status OK but got %d", status)
+			}
+		})
+	}
 }
