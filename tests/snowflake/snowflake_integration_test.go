@@ -184,7 +184,7 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableN
 				"id":      "cleanup-drop-table",
 				"method":  "tools/call",
 				"params": map[string]any{
-					"name":      "my-exec-sql-tool",
+					"name": "my-exec-sql-tool",
 					"arguments": map[string]any{
 						"sql": dropSQL,
 					},
