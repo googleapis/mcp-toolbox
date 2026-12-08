@@ -197,7 +197,10 @@ func (s *Source) RunSQL(ctx context.Context, format, query string, params []map[
 		// is kept in the message because it names the actual failure.
 		var esErr json.RawMessage
 		if err := util.DecodeJSON(res.Body, &esErr); err != nil {
-			return nil, fmt.Errorf("elasticsearch error: status %s", res.Status())
+			// The status is the whole of what is known when the body does not
+			// decode, so keep the decode failure too: it separates a truncated
+			// read from a response that was never JSON.
+			return nil, fmt.Errorf("elasticsearch error: status %s: %w", res.Status(), err)
 		}
 		return nil, fmt.Errorf("elasticsearch error: status %s: %s", res.Status(), esErr)
 	}
