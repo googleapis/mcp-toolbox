@@ -316,7 +316,8 @@ func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNa
 				cmpopts.SortSlices(func(a, b map[string]any) bool { return a["name"].(string) < b["name"].(string) }),
 			}
 
-			// Checking only the current database and this run's tables to avoid brittle tests.
+			// Checking only the tables created by this test run to avoid brittle tests.
+			// The database is shared, so other test runs may have their own tables in it.
 			if tc.isAllTables {
 				filteredGot := []objectDetails{}
 				if got != nil {

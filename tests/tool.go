@@ -3263,7 +3263,8 @@ func RunMySQLListTablesTest(t *testing.T, databaseName, tableNameParam, tableNam
 				cmpopts.SortSlices(func(a, b map[string]any) bool { return a["name"].(string) < b["name"].(string) }),
 			}
 
-			// Checking only the current database and this run's tables to avoid brittle tests.
+			// Checking only the tables created by this test run to avoid brittle tests.
+			// The database is shared, so other test runs may have their own tables in it.
 			if tc.isAllTables {
 				filteredGot := []objectDetails{}
 				if got != nil {
@@ -4148,7 +4149,7 @@ func RunMySQLListTableFragmentationTest(t *testing.T, databaseName, tableNamePar
 			if tc.filterOwnTables {
 				filtered := []tableFragmentationDetails{}
 				for _, d := range details {
-					if d.TableName == tableNameParam || d.TableName == tableNameAuth {
+					if d.TableSchema == databaseName && (d.TableName == tableNameParam || d.TableName == tableNameAuth) {
 						filtered = append(filtered, d)
 					}
 				}
