@@ -5986,6 +5986,19 @@ func RunStatementToolsTest(t *testing.T, tools map[string]string) {
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
+
+			var body struct {
+				Result string `json:"result"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+				t.Fatalf("error decoding response body: %v", err)
+			}
+			var errPayload struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(body.Result), &errPayload); err == nil && errPayload.Error != "" {
+				t.Fatalf("tool %s returned an error: %s", toolName, errPayload.Error)
+			}
 		})
 	}
 }
