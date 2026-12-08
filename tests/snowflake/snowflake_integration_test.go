@@ -231,6 +231,9 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableN
 				}
 
 				gotObj := tests.GetMCPResultText(t, mcpResp)
+				if len(gotObj) == 0 {
+					gotObj = []any{}
+				}
 				gotBytes, _ := json.Marshal(gotObj)
 				got := string(gotBytes)
 				if got != tc.want {
