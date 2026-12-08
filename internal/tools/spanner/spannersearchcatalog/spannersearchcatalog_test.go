@@ -196,9 +196,6 @@ func TestTool_GetAuthTokenHeaderName(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetAuthTokenHeaderName failed: %v", err)
 			}
-			if got == "" {
-				t.Fatalf("GetAuthTokenHeaderName() returned empty string, want %q", "Authorization")
-			}
 			if got != "Authorization" {
 				t.Errorf("GetAuthTokenHeaderName() = %q, want %q", got, "Authorization")
 			}
