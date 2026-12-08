@@ -168,7 +168,6 @@ func TestBigQueryToolEndpoints(t *testing.T) {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
 	defer cleanup()
-	defer cmd.Close()
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -177,9 +176,6 @@ func TestBigQueryToolEndpoints(t *testing.T) {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
-	go func() {
-		_, _ = io.Copy(io.Discard, cmd.Out)
-	}()
 
 	// Get configs for tests
 	select1Want := "[{\"f0_\":1}]"
@@ -402,9 +398,6 @@ func TestBigQueryToolWithDatasetRestriction(t *testing.T) {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
-	go func() {
-		_, _ = io.Copy(io.Discard, cmd.Out)
-	}()
 
 	// FIX: Background goroutine to drain server logs and prevent pipe buffer deadlock.
 	go func() {
@@ -481,9 +474,6 @@ func TestBigQueryWriteModeAllowed(t *testing.T) {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
-	go func() {
-		_, _ = io.Copy(io.Discard, cmd.Out)
-	}()
 
 	runBigQueryWriteModeAllowedTest(t, datasetName)
 }
@@ -529,9 +519,6 @@ func TestBigQueryWriteModeBlocked(t *testing.T) {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
-	go func() {
-		_, _ = io.Copy(io.Discard, cmd.Out)
-	}()
 
 	runBigQueryWriteModeBlockedTest(t, tableNameParam, datasetName)
 }
@@ -540,7 +527,7 @@ func TestBigQueryWriteModeProtected(t *testing.T) {
 	sourceConfig := getBigQueryVars(t)
 	sourceConfig["writeMode"] = "protected"
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	permanentDatasetName := fmt.Sprintf("perm_dataset_protected_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
@@ -604,9 +591,6 @@ func TestBigQueryWriteModeProtected(t *testing.T) {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
-	go func() {
-		_, _ = io.Copy(io.Discard, cmd.Out)
-	}()
 
 	runBigQueryWriteModeProtectedTest(t, permanentDatasetName)
 }
@@ -618,7 +602,7 @@ func TestBigQuery_ReadOnlyVulnerabilityBlock(t *testing.T) {
 	sourceConfig := getBigQueryVars(t)
 	sourceConfig["readOnly"] = true
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	args := []string{"--enable-api", "--port", "5002"}
@@ -672,9 +656,6 @@ func TestBigQuery_ReadOnlyVulnerabilityBlock(t *testing.T) {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
-	go func() {
-		_, _ = io.Copy(io.Discard, cmd.Out)
-	}()
 
 	api := "http://127.0.0.1:5002/api/tool/vulnerable_write_tool/invoke"
 
