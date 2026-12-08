@@ -179,7 +179,7 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableN
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if isMCP {
-			req := map[string]any{
+			mcpReq := map[string]any{
 				"jsonrpc": "2.0",
 				"id":      "cleanup-drop-table",
 				"method":  "tools/call",
@@ -190,21 +190,39 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableN
 					},
 				},
 			}
-			mcpReqBytes, _ := json.Marshal(req)
-			if req, err := http.NewRequestWithContext(cleanupCtx, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(mcpReqBytes)); err == nil {
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set("MCP-Protocol-Version", "2025-11-25")
-				if resp, err := http.DefaultClient.Do(req); err == nil {
-					resp.Body.Close()
-				}
+			mcpReqBytes, _ := json.Marshal(mcpReq)
+			req, err := http.NewRequestWithContext(cleanupCtx, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(mcpReqBytes))
+			if err != nil {
+				t.Errorf("failed to create cleanup request: %v", err)
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("MCP-Protocol-Version", "2025-11-25")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Errorf("failed to execute cleanup request: %v", err)
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("cleanup request returned non-200 status: %d", resp.StatusCode)
 			}
 		} else {
 			reqBytes, _ := json.Marshal(map[string]any{"sql": dropSQL})
-			if req, err := http.NewRequestWithContext(cleanupCtx, http.MethodPost, "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke", bytes.NewBuffer(reqBytes)); err == nil {
-				req.Header.Set("Content-Type", "application/json")
-				if resp, err := http.DefaultClient.Do(req); err == nil {
-					resp.Body.Close()
-				}
+			req, err := http.NewRequestWithContext(cleanupCtx, http.MethodPost, "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke", bytes.NewBuffer(reqBytes))
+			if err != nil {
+				t.Errorf("failed to create cleanup request: %v", err)
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Errorf("failed to execute cleanup request: %v", err)
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("cleanup request returned non-200 status: %d", resp.StatusCode)
 			}
 		}
 	})
