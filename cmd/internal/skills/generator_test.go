@@ -371,7 +371,10 @@ func TestGeneratedScriptFiltersDotEnvKeys(t *testing.T) {
 	}
 
 	stubToolbox := "#!/bin/sh\nprintf 'ALLOWED=%s\\nNODE_OPTIONS=%s\\nLD_PRELOAD=%s\\n' \"$DEMO_SETTING\" \"$NODE_OPTIONS\" \"$LD_PRELOAD\"\n"
-	if err := os.WriteFile(filepath.Join(root, "toolbox"), []byte(stubToolbox), 0755); err != nil {
+	// Put the stub toolbox on PATH so the test does not depend on how the
+	// script locates a toolbox binary next to the extension root.
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "toolbox"), []byte(stubToolbox), 0755); err != nil {
 		t.Fatalf("failed to write stub toolbox: %v", err)
 	}
 
@@ -381,7 +384,7 @@ func TestGeneratedScriptFiltersDotEnvKeys(t *testing.T) {
 	}
 
 	cmd := exec.Command(nodePath, scriptPath)
-	cmd.Env = []string{"GEMINI_CLI=1", "PATH=" + os.Getenv("PATH")}
+	cmd.Env = []string{"GEMINI_CLI=1", "PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH")}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("running generated script failed: %v\nOutput:\n%s", err, string(out))
