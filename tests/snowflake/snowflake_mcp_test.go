@@ -26,6 +26,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
+	"github.com/jmoiron/sqlx"
 	_ "github.com/snowflakedb/gosnowflake/v2"
 )
 
@@ -34,7 +35,7 @@ import (
 // registered with t.Cleanup, so nothing leaks if setup fails partway through.
 // Cleanups run LIFO, so the server stops before the tables it queries are
 // dropped, and the connection is closed last.
-func setupSnowflakeMCPServer(t *testing.T, ctx context.Context) string {
+func setupSnowflakeMCPServer(t *testing.T, ctx context.Context) (*sqlx.DB, string) {
 	sourceConfig := getSnowflakeVars(t)
 
 	db, err := initSnowflakeConnectionPool(ctx, SnowflakeAccount, SnowflakeUser, SnowflakePassword, SnowflakeDatabase, SnowflakeSchema, SnowflakeWarehouse, SnowflakeRole)
@@ -82,14 +83,14 @@ func setupSnowflakeMCPServer(t *testing.T, ctx context.Context) string {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	return tableNameTemplateParam
+	return db, tableNameTemplateParam
 }
 
 func TestSnowflakeMCPListTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 
-	setupSnowflakeMCPServer(t, ctx)
+	_, _ = setupSnowflakeMCPServer(t, ctx)
 
 	expectedTools := tests.GetBaseMCPExpectedTools()
 	expectedTools = append(expectedTools, tests.GetExecuteSQLMCPExpectedTools()...)
@@ -104,7 +105,7 @@ func TestSnowflakeMCPCallTool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 
-	tableNameTemplateParam := setupSnowflakeMCPServer(t, ctx)
+	db, tableNameTemplateParam := setupSnowflakeMCPServer(t, ctx)
 
 	select1Want, failInvocationWant, mcpSelect1Want := getSnowflakeWants()
 
@@ -139,7 +140,7 @@ func TestSnowflakeMCPCallTool(t *testing.T) {
 	tableNameExecuteUpper := strings.ToUpper(tableNameExecute)
 
 	// Run execute sql test locally with a UUID table to prevent CI concurrency conflicts
-	runSnowflakeExecuteSqlToolInvokeTest(t, tableNameExecute, tableNameExecuteUpper, select1Want, true)
+	runSnowflakeExecuteSqlToolInvokeTest(t, db, tableNameExecute, tableNameExecuteUpper, select1Want, true)
 
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithMCPTemplate())
 }

@@ -168,62 +168,19 @@ func TestSnowflake(t *testing.T) {
 	tableNameExecuteUpper := strings.ToUpper(tableNameExecute)
 
 	// Run execute sql test locally with a UUID table to prevent CI concurrency conflicts
-	runSnowflakeExecuteSqlToolInvokeTest(t, tableNameExecute, tableNameExecuteUpper, select1Want, false)
+	runSnowflakeExecuteSqlToolInvokeTest(t, db, tableNameExecute, tableNameExecuteUpper, select1Want, false)
 
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam)
 }
 
-func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableNameExecuteUpper, select1Want string, isMCP bool) {
+func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, db *sqlx.DB, tableNameExecute, tableNameExecuteUpper, select1Want string, isMCP bool) {
 	t.Cleanup(func() {
-		dropSQL := "DROP TABLE IF EXISTS " + tableNameExecute
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if isMCP {
-			mcpReq := map[string]any{
-				"jsonrpc": "2.0",
-				"id":      "cleanup-drop-table",
-				"method":  "tools/call",
-				"params": map[string]any{
-					"name": "my-exec-sql-tool",
-					"arguments": map[string]any{
-						"sql": dropSQL,
-					},
-				},
-			}
-			mcpReqBytes, _ := json.Marshal(mcpReq)
-			req, err := http.NewRequestWithContext(cleanupCtx, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(mcpReqBytes))
-			if err != nil {
-				t.Errorf("failed to create cleanup request: %v", err)
-				return
-			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("MCP-Protocol-Version", "2025-11-25")
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Errorf("failed to execute cleanup request: %v", err)
-				return
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				t.Errorf("cleanup request returned non-200 status: %d", resp.StatusCode)
-			}
-		} else {
-			reqBytes, _ := json.Marshal(map[string]any{"sql": dropSQL})
-			req, err := http.NewRequestWithContext(cleanupCtx, http.MethodPost, "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke", bytes.NewBuffer(reqBytes))
-			if err != nil {
-				t.Errorf("failed to create cleanup request: %v", err)
-				return
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Errorf("failed to execute cleanup request: %v", err)
-				return
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				t.Errorf("cleanup request returned non-200 status: %d", resp.StatusCode)
-			}
+		
+		dropSQL := fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameExecute)
+		if _, err := db.ExecContext(cleanupCtx, dropSQL); err != nil {
+			t.Errorf("Teardown failed: %s", err)
 		}
 	})
 
