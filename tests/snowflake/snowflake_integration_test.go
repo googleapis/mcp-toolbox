@@ -177,11 +177,28 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, tableNameExecute, tableN
 	t.Cleanup(func() {
 		dropSQL := "DROP TABLE IF EXISTS " + tableNameExecute
 		if isMCP {
-			_, _, _ = tests.InvokeMCPTool(t, "my-exec-sql-tool", map[string]any{"sql": dropSQL}, nil)
+			req := map[string]any{
+				"jsonrpc": "2.0",
+				"id":      "cleanup-drop-table",
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name":      "my-exec-sql-tool",
+					"arguments": map[string]any{"sql": dropSQL},
+				},
+			}
+			mcpReqBytes, _ := json.Marshal(req)
+			if req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(mcpReqBytes)); err == nil {
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("MCP-Protocol-Version", "2025-11-25")
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					resp.Body.Close()
+				}
+			}
 		} else {
-			api := "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke"
 			reqBytes, _ := json.Marshal(map[string]any{"sql": dropSQL})
-			_, _ = tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer(reqBytes), nil)
+			if resp, err := http.Post("http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke", "application/json", bytes.NewBuffer(reqBytes)); err == nil {
+				resp.Body.Close()
+			}
 		}
 	})
 
