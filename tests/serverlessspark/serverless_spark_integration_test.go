@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -217,7 +218,10 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 	}
 	t.Cleanup(func() { batchClient.Close() })
 	batches := &batchCleanup{client: batchClient}
-	t.Cleanup(func() { batches.deleteAll(t) })
+	t.Cleanup(func() {
+		batches.deleteAll(t)
+		pruneOldBatches(t, batchClient)
+	})
 
 	sessionTemplateClient, err := dataproc.NewSessionTemplateControllerClient(ctx, option.WithEndpoint(endpoint))
 	if err != nil {
@@ -880,6 +884,59 @@ func (c *batchCleanup) deleteWhenDone(ctx context.Context, t *testing.T, batch t
 			t.Errorf("failed to clean up batch %s (last state %s): %v", batch.name, lastState, lastErr)
 			return
 		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+func pruneOldBatches(t *testing.T, client *dataproc.BatchControllerClient) {
+	const retention = 30 * 24 * time.Hour
+	const maxAttempts = 50
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	parent := fmt.Sprintf("projects/%s/locations/%s", serverlessSparkProject, serverlessSparkLocation)
+	cutoff := time.Now().Add(-retention).UTC().Format(time.RFC3339)
+
+	recent := client.ListBatches(ctx, &dataprocpb.ListBatchesRequest{
+		Parent:   parent,
+		PageSize: 2,
+		Filter:   fmt.Sprintf(`state = SUCCEEDED AND create_time >= "%s"`, cutoff),
+	})
+	var recentPbs []*dataprocpb.Batch
+	if _, err := iterator.NewPager(recent, 2, "").NextPage(&recentPbs); err != nil {
+		t.Logf("Warning: failed to list recent batches: %v", err)
+		return
+	}
+	if len(recentPbs) < 2 {
+		return
+	}
+
+	it := client.ListBatches(ctx, &dataprocpb.ListBatchesRequest{
+		Parent:   parent,
+		PageSize: 1000,
+		Filter:   fmt.Sprintf(`create_time < "%s"`, cutoff),
+	})
+	for attempts := 0; attempts < maxAttempts; {
+		b, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			return
+		}
+		if err != nil {
+			t.Logf("Warning: failed to list old batches: %v", err)
+			return
+		}
+		if !isTerminalBatchState(b.State) {
+			continue
+		}
+		if b.GetCreator() != serverlessSparkServiceAccount && b.GetEnvironmentConfig().GetExecutionConfig().GetServiceAccount() != serverlessSparkServiceAccount {
+			continue
+		}
+		attempts++
+		if err := client.DeleteBatch(ctx, &dataprocpb.DeleteBatchRequest{Name: b.Name}); err != nil {
+			t.Logf("Warning: failed to delete old batch %s: %v", b.Name, err)
+			if status.Code(err) == codes.PermissionDenied {
+				return
+			}
 		}
 	}
 }
