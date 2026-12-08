@@ -13,10 +13,12 @@
 # limitations under the License.
 """Unit tests for label_issue.py. Run: python3 -m unittest discover -s .ci -p 'label_issue_test.py'"""
 
+import io
 import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 
 import label_issue
@@ -159,7 +161,7 @@ class ApplyTest(unittest.TestCase):
                 )
                 github.assert_called_once()  # DRY_RUN is unset, so only the read happens.
 
-    def test_adds_before_removing_when_dry_run_is_false(self):
+    def test_removes_before_adding_when_dry_run_is_false(self):
         env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"}
         args = mock.Mock(issue=7, labels='["type: cleanup", "priority: p2"]')
         existing = [{"name": "type: feature request"}]
@@ -173,8 +175,8 @@ class ApplyTest(unittest.TestCase):
                 github.call_args_list,
                 [
                     mock.call("GET", "issues/7/labels?per_page=100"),
-                    mock.call("POST", "issues/7/labels", {"labels": ["type: cleanup", "priority: p2"]}),
                     mock.call("DELETE", "issues/7/labels/type%3A%20feature%20request"),
+                    mock.call("POST", "issues/7/labels", {"labels": ["type: cleanup", "priority: p2"]}),
                 ],
             )
             report.assert_called_once_with(
@@ -183,6 +185,37 @@ class ApplyTest(unittest.TestCase):
                     "- removed: `type: feature request`",
                 ]
             )
+
+    def test_retry_recovers_after_post_failure_following_delete(self):
+        args = mock.Mock(issue=7, labels='["type: feature request", "priority: p3"]')
+        labels = ["type: bug"]
+
+        def fake_github(method, path, body=None):
+            if method == "GET":
+                return [{"name": name} for name in labels]
+            if method == "DELETE":
+                labels.remove("type: bug")
+                return []
+            if method == "POST":
+                if os.environ.get("GITHUB_RUN_ATTEMPT") == "1":
+                    raise OSError("transient error")
+                labels.extend(body["labels"])
+                return []
+            raise AssertionError(f"unexpected call: {method} {path}")
+
+        with (
+            mock.patch.object(label_issue, "github", side_effect=fake_github),
+            mock.patch.object(label_issue, "report"),
+        ):
+            env1 = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"}
+            with mock.patch.dict(os.environ, env1, clear=True), self.assertRaises(OSError):
+                label_issue.apply(args)
+            self.assertEqual(labels, [])
+
+            env2 = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "2", "DRY_RUN": "false"}
+            with mock.patch.dict(os.environ, env2, clear=True):
+                label_issue.apply(args)
+            self.assertEqual(labels, ["type: feature request", "priority: p3"])
 
     def test_dry_run_skips_writes_and_reports_planned_add_and_remove(self):
         env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "true"}
@@ -219,6 +252,72 @@ class ApplyTest(unittest.TestCase):
                     "- added: (none)",
                 ]
             )
+
+
+class SendTest(unittest.TestCase):
+    def fake_response(self, payload):
+        body = io.BytesIO(json.dumps(payload).encode("utf-8"))
+        response = mock.MagicMock()
+        response.__enter__.return_value = body
+        return response
+
+    def test_retries_once_on_transient_transport_error(self):
+        for err in (TimeoutError("The read operation timed out"), ConnectionResetError("reset by peer")):
+            with self.subTest(type(err).__name__):
+                opener = mock.Mock()
+                opener.open.side_effect = [err, self.fake_response({"ok": True})]
+                with (
+                    mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
+                    mock.patch.object(label_issue.time, "sleep") as sleep,
+                ):
+                    result = label_issue.send("POST", "https://example.test/api", {}, {"a": 1})
+                self.assertEqual(result, {"ok": True})
+                self.assertEqual(opener.open.call_count, 2)
+                for call in opener.open.call_args_list:
+                    self.assertEqual(call.kwargs["timeout"], label_issue.REQUEST_TIMEOUT_SECONDS)
+                sleep.assert_called_once_with(label_issue.RETRY_DELAY_SECONDS)
+
+    def test_retries_once_on_transient_http_error(self):
+        for code in (429, 503):
+            with self.subTest(code):
+                err = urllib.error.HTTPError("https://example.test/api", code, "transient", {}, io.BytesIO(b"busy"))
+                opener = mock.Mock()
+                opener.open.side_effect = [err, self.fake_response({"ok": True})]
+                with (
+                    mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
+                    mock.patch.object(label_issue.time, "sleep") as sleep,
+                ):
+                    self.assertEqual(label_issue.send("POST", "https://example.test/api", {}), {"ok": True})
+                self.assertEqual(opener.open.call_count, 2)
+                sleep.assert_called_once_with(label_issue.RETRY_DELAY_SECONDS)
+
+    def test_does_not_retry_non_retryable_http_error(self):
+        for code in (400, 403, 404):
+            with self.subTest(code):
+                err = urllib.error.HTTPError("https://example.test/api", code, "client error", {}, io.BytesIO(b"bad"))
+                self.addCleanup(err.close)
+                opener = mock.Mock()
+                opener.open.side_effect = err
+                with (
+                    mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
+                    mock.patch.object(label_issue.time, "sleep") as sleep,
+                    self.assertRaises(urllib.error.HTTPError),
+                ):
+                    label_issue.send("POST", "https://example.test/api", {})
+                self.assertEqual(opener.open.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_raises_after_exhausting_retry(self):
+        opener = mock.Mock()
+        opener.open.side_effect = [TimeoutError("first"), TimeoutError("second")]
+        with (
+            mock.patch.object(label_issue.urllib.request, "build_opener", return_value=opener),
+            mock.patch.object(label_issue.time, "sleep") as sleep,
+            self.assertRaises(TimeoutError),
+        ):
+            label_issue.send("POST", "https://example.test/api", {})
+        self.assertEqual(opener.open.call_count, 2)
+        sleep.assert_called_once_with(label_issue.RETRY_DELAY_SECONDS)
 
 
 if __name__ == "__main__":
