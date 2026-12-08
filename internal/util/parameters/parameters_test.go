@@ -826,6 +826,15 @@ func TestParametersParse(t *testing.T) {
 			},
 		},
 		{
+			name: "string excluded regex across newlines",
+			params: parameters.Parameters{
+				parameters.NewStringParameter("my_string", "this param is a string", parameters.WithStringExcludedValues([]any{".*pg_authid.*"})),
+			},
+			in: map[string]any{
+				"my_string": "SELECT *\nFROM pg_authid",
+			},
+		},
+		{
 			name: "string not excluded",
 			params: parameters.Parameters{
 				parameters.NewStringParameter("my_string", "this param is a string", parameters.WithStringExcludedValues([]any{"foo"})),
@@ -1526,6 +1535,94 @@ func TestParametersParse(t *testing.T) {
 			t.Errorf("ParseParams allowed explicit nil for required parameter, expected error")
 		}
 	})
+}
+
+// YAML decodes integers to uint64 or int64, while integer and float parameters
+// parse request values to int and float64.
+func TestParametersParseYAMLNumericValues(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	var params parameters.Parameters
+	err = yaml.UnmarshalContext(ctx, []byte(`
+- name: allowed_int
+  type: integer
+  description: this param is an int
+  required: false
+  allowedValues: [1, -2]
+- name: excluded_int
+  type: integer
+  description: this param is an int
+  required: false
+  excludedValues: [0, -1]
+- name: excluded_float
+  type: float
+  description: this param is a float
+  required: false
+  excludedValues: [0, -1, 2.5]
+`), &params)
+	if err != nil {
+		t.Fatalf("unable to unmarshal: %s", err)
+	}
+	tcs := []struct {
+		name    string
+		in      map[string]any
+		wantErr bool
+	}{
+		{name: "int allowed", in: map[string]any{"allowed_int": 1}},
+		{name: "negative int allowed", in: map[string]any{"allowed_int": -2}},
+		{name: "int not allowed", in: map[string]any{"allowed_int": 2}, wantErr: true},
+		{name: "int excluded", in: map[string]any{"excluded_int": 0}, wantErr: true},
+		{name: "negative int excluded", in: map[string]any{"excluded_int": -1}, wantErr: true},
+		{name: "int not excluded", in: map[string]any{"excluded_int": 1}},
+		{name: "float excluded by integer", in: map[string]any{"excluded_float": 0.0}, wantErr: true},
+		{name: "float excluded by negative integer", in: map[string]any{"excluded_float": -1.0}, wantErr: true},
+		{name: "float excluded", in: map[string]any{"excluded_float": 2.5}, wantErr: true},
+		{name: "float not excluded", in: map[string]any{"excluded_float": 1.5}},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parameters.ParseParams(params, tc.in, nil)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Fatalf("ParseParams() error = %v, wantErr %t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestMatchStringOrRegex(t *testing.T) {
+	tcs := []struct {
+		name   string
+		input  any
+		target any
+		want   bool
+	}{
+		{name: "int and uint64", input: 1, target: uint64(1), want: true},
+		{name: "int and int64", input: -1, target: int64(-1), want: true},
+		{name: "uint64 and int", input: uint64(1), target: 1, want: true},
+		{name: "uint64 and uint32", input: uint64(1), target: uint32(1), want: true},
+		{name: "int and whole float64", input: 1, target: 1.0, want: true},
+		{name: "float64 and uint64", input: 1.0, target: uint64(1), want: true},
+		{name: "float64 and int64", input: -1.0, target: int64(-1), want: true},
+		{name: "different ints", input: 1, target: uint64(2), want: false},
+		{name: "negative int and large uint64", input: -1, target: uint64(math.MaxUint64), want: false},
+		{name: "large uint64 and negative int", input: uint64(math.MaxUint64), target: -1, want: false},
+		{name: "large ints one apart", input: int64(1<<53 + 1), target: uint64(1 << 53), want: false},
+		{name: "int and fractional float64", input: 2, target: 2.5, want: false},
+		{name: "int and bool", input: 1, target: true, want: false},
+		{name: "string and int", input: "1", target: uint64(1), want: false},
+		{name: "int and regex", input: 10, target: `\d{2}`, want: true},
+		{name: "string and regex", input: "foo", target: "f.*", want: true},
+		{name: "regex does not match across newlines", input: "foo\nbar", target: "f.*", want: false},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parameters.MatchStringOrRegex(tc.input, tc.target); got != tc.want {
+				t.Fatalf("MatchStringOrRegex(%#v, %#v) = %t, want %t", tc.input, tc.target, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestParseTypeErrorReportsValue(t *testing.T) {
