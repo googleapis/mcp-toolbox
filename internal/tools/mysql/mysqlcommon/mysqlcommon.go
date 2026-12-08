@@ -15,9 +15,11 @@
 package mysqlcommon
 
 import (
+	"bytes"
 	"database/sql"
-	"encoding/json"
 	"reflect"
+
+	"github.com/googleapis/mcp-toolbox/internal/util"
 )
 
 // ConvertToType handles casting mysql returns to the right type
@@ -28,9 +30,11 @@ func ConvertToType(t *sql.ColumnType, v any) (any, error) {
 	case reflect.TypeOf(""), reflect.TypeOf([]byte{}), reflect.TypeOf(sql.NullString{}):
 		// unmarshal JSON data before returning to prevent double marshaling
 		if t.DatabaseTypeName() == "JSON" {
-			// unmarshal JSON data before storing to prevent double marshaling
+			// unmarshal JSON data before storing to prevent double marshaling.
+			// DecodeJSON keeps numbers as json.Number so large integers are not
+			// rounded through float64.
 			var unmarshaledData any
-			err := json.Unmarshal(v.([]byte), &unmarshaledData)
+			err := util.DecodeJSON(bytes.NewReader(v.([]byte)), &unmarshaledData)
 			if err != nil {
 				return nil, err
 			}
