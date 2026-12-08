@@ -380,6 +380,10 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 					t.Parallel()
 					runAuthTest(t, "get-session-with-auth", map[string]any{"name": shortName(fullName)}, http.StatusOK)
 				})
+			} else {
+				t.Run("success", func(t *testing.T) {
+					t.Skip("no sessions in project")
+				})
 			}
 
 			t.Run("errors", func(t *testing.T) {
@@ -429,6 +433,10 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 				t.Run("auth", func(t *testing.T) {
 					t.Parallel()
 					runAuthTest(t, "get-session-template-with-auth", map[string]any{"name": shortName(fullName)}, http.StatusOK)
+				})
+			} else {
+				t.Run("success", func(t *testing.T) {
+					t.Skip("no session templates in project")
 				})
 			}
 
@@ -1508,8 +1516,8 @@ func listSessionsRpc(t *testing.T, client *dataproc.SessionControllerClient, ctx
 	if exact && len(sessionPbs) != n {
 		t.Fatalf("expected exactly %d sessions, got %d", n, len(sessionPbs))
 	}
-	if !exact && (len(sessionPbs) == 0 || len(sessionPbs) > n) {
-		t.Fatalf("expected between 1 and %d sessions, got %d", n, len(sessionPbs))
+	if !exact && len(sessionPbs) > n {
+		t.Fatalf("expected at most %d sessions, got %d", n, len(sessionPbs))
 	}
 	sessions, err := serverlessspark.ToSessions(sessionPbs)
 	if err != nil {
@@ -1596,8 +1604,8 @@ func listSessionTemplatesRpc(t *testing.T, client *dataproc.SessionTemplateContr
 	if exact && len(sessionTemplatePbs) != n {
 		t.Fatalf("expected exactly %d templates, got %d", n, len(sessionTemplatePbs))
 	}
-	if !exact && (len(sessionTemplatePbs) == 0 || len(sessionTemplatePbs) > n) {
-		t.Fatalf("expected between 1 and %d session templates, got %d", n, len(sessionTemplatePbs))
+	if !exact && len(sessionTemplatePbs) > n {
+		t.Fatalf("expected at most %d session templates, got %d", n, len(sessionTemplatePbs))
 	}
 	sessionTemplates, err := serverlessspark.ToSessionTemplates(sessionTemplatePbs)
 	if err != nil {
