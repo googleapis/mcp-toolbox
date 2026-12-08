@@ -136,10 +136,7 @@ func TestSnowflake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	t.Cleanup(func() {
-		cmd.Close()
-		cleanup()
-	})
+	t.Cleanup(cleanup)
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -168,14 +165,14 @@ func TestSnowflake(t *testing.T) {
 	tableNameExecuteUpper := strings.ToUpper(tableNameExecute)
 
 	// Run execute sql test locally with a UUID table to prevent CI concurrency conflicts
-	runSnowflakeExecuteSqlToolInvokeTest(t, db, tableNameExecute, tableNameExecuteUpper, select1Want, false)
+	runSnowflakeExecuteSqlToolInvokeTest(t, ctx, db, tableNameExecute, tableNameExecuteUpper, select1Want, false)
 
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam)
 }
 
-func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, db *sqlx.DB, tableNameExecute, tableNameExecuteUpper, select1Want string, isMCP bool) {
+func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, ctx context.Context, db *sqlx.DB, tableNameExecute, tableNameExecuteUpper, select1Want string, isMCP bool) {
 	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		
 		dropSQL := fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameExecute)

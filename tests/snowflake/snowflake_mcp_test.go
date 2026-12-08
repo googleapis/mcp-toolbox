@@ -140,7 +140,7 @@ func TestSnowflakeMCPCallTool(t *testing.T) {
 	tableNameExecuteUpper := strings.ToUpper(tableNameExecute)
 
 	// Run execute sql test locally with a UUID table to prevent CI concurrency conflicts
-	runSnowflakeExecuteSqlToolInvokeTest(t, db, tableNameExecute, tableNameExecuteUpper, select1Want, true)
+	runSnowflakeExecuteSqlToolInvokeTest(t, ctx, db, tableNameExecute, tableNameExecuteUpper, select1Want, true)
 
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithMCPTemplate())
 }
