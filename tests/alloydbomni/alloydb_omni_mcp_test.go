@@ -149,7 +149,7 @@ func TestAlloyDBOmniMCPListTools(t *testing.T) {
 
 	// The prebuilt source connects to the database on startup, so this needs
 	// the container too.
-	setupAlloyDBOmniTest(t, ctx, true, false)
+	setupAlloyDBOmniTest(t, ctx, true)
 
 	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
 		tests.RunMCPToolsListMethod(t, getAlloyDBOmniMCPExpectedTools())
@@ -157,20 +157,9 @@ func TestAlloyDBOmniMCPListTools(t *testing.T) {
 }
 
 func TestAlloyDBOmniMCPCallTool(t *testing.T) {
-	t.Run("standard", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 
-		pool, uniqueID := setupAlloyDBOmniTest(t, ctx, true, false)
-		runAlloyDBOmniTests(t, ctx, pool, uniqueID, tests.WithMCPExec())
-	})
-
-	t.Run("columnar", func(t *testing.T) {
-		skipUnlessColumnar(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-
-		setupAlloyDBOmniTest(t, ctx, true, true)
-		runAlloyDBOmniColumnarTests(t, tests.WithMCPExec())
-	})
+	pool, uniqueID := setupAlloyDBOmniTest(t, ctx, true)
+	runAlloyDBOmniTests(t, ctx, pool, uniqueID, tests.WithMCPExec())
 }

@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -57,22 +56,7 @@ func initPostgresConnectionPool(host, port, user, pass, dbname string) (*pgxpool
 	return pool, nil
 }
 
-// columnarEnvVar gates the tests that need the AlloyDB columnar engine. Only CI
-// sets it: a columnar-enabled container needs more memory than a typical
-// development machine has to spare.
-const columnarEnvVar = "ALLOYDB_OMNI_COLUMNAR"
-
-// skipUnlessColumnar skips the test unless columnarEnvVar is set to "true".
-func skipUnlessColumnar(t *testing.T) {
-	t.Helper()
-	if os.Getenv(columnarEnvVar) != "true" {
-		t.Skipf("%s not set; columnar engine tests run only in CI", columnarEnvVar)
-	}
-}
-
-// setupAlloyDBContainer starts an AlloyDB Omni container, with the columnar
-// engine enabled when columnar is set.
-func setupAlloyDBContainer(ctx context.Context, t *testing.T, columnar bool) (string, string, func()) {
+func setupAlloyDBContainer(ctx context.Context, t *testing.T) (string, string, func()) {
 	t.Helper()
 
 	req := testcontainers.ContainerRequest{
@@ -87,9 +71,6 @@ func setupAlloyDBContainer(ctx context.Context, t *testing.T, columnar bool) (st
 			wait.ForExposedPort(),
 		),
 	}
-	if columnar {
-		req.Cmd = []string{"-c", "google_columnar_engine.enabled=on"}
-	}
 
 	return tests.SetupGenericPostgresTestContainer(ctx, t, req)
 }
@@ -97,12 +78,11 @@ func setupAlloyDBContainer(ctx context.Context, t *testing.T, columnar bool) (st
 // setupAlloyDBOmniTest starts an AlloyDB Omni container and a toolbox server
 // with the alloydb-omni prebuilt tools, and returns a connection pool to the
 // database and a unique ID for test resources. The REST API is only enabled
-// when isMCP is false, and the columnar engine only when columnar is set.
-// Everything is torn down on cleanup.
-func setupAlloyDBOmniTest(t *testing.T, ctx context.Context, isMCP, columnar bool) (*pgxpool.Pool, string) {
+// when isMCP is false. Everything is torn down on cleanup.
+func setupAlloyDBOmniTest(t *testing.T, ctx context.Context, isMCP bool) (*pgxpool.Pool, string) {
 	t.Helper()
 
-	AlloyDBHost, AlloyDBPort, containerCleanup := setupAlloyDBContainer(ctx, t, columnar)
+	AlloyDBHost, AlloyDBPort, containerCleanup := setupAlloyDBContainer(ctx, t)
 	t.Cleanup(containerCleanup)
 
 	t.Setenv("ALLOYDB_OMNI_HOST", AlloyDBHost)
@@ -144,8 +124,7 @@ func setupAlloyDBOmniTest(t *testing.T, ctx context.Context, isMCP, columnar boo
 }
 
 // runAlloyDBOmniTests runs the Postgres prebuilt tool tests and the AlloyDB
-// Omni statement tools that don't need the columnar engine, passing opts to
-// every helper.
+// Omni statement tools, passing opts to every helper.
 func runAlloyDBOmniTests(t *testing.T, ctx context.Context, pool *pgxpool.Pool, uniqueID string, opts ...tests.ToolExecOption) {
 	tests.RunPostgresListViewsTest(t, ctx, pool, opts...)
 	tests.RunPostgresListSchemasTest(t, ctx, pool, AlloyDBUser, uniqueID, opts...)
@@ -169,20 +148,12 @@ func runAlloyDBOmniTests(t *testing.T, ctx context.Context, pool *pgxpool.Pool, 
 	tests.RunPostgresListStoredProcedureTest(t, ctx, pool, opts...)
 
 	toolsToTest := map[string]string{
-		"list_autovacuum_configurations": `{}`,
-		"list_memory_configurations":     `{}`,
-		"list_top_bloated_tables":        `{"limit": 10}`,
-		"list_replication_slots":         `{}`,
-		"list_invalid_indexes":           `{}`,
-		"get_query_plan":                 `{"query": "SELECT 1"}`,
-	}
-	tests.RunStatementToolsTest(t, toolsToTest, opts...)
-}
-
-// runAlloyDBOmniColumnarTests runs the statement tools that need the columnar
-// engine enabled.
-func runAlloyDBOmniColumnarTests(t *testing.T, opts ...tests.ToolExecOption) {
-	toolsToTest := map[string]string{
+		"list_autovacuum_configurations":    `{}`,
+		"list_memory_configurations":        `{}`,
+		"list_top_bloated_tables":           `{"limit": 10}`,
+		"list_replication_slots":            `{}`,
+		"list_invalid_indexes":              `{}`,
+		"get_query_plan":                    `{"query": "SELECT 1"}`,
 		"list_columnar_configurations":      `{}`,
 		"list_columnar_recommended_columns": `{}`,
 	}
@@ -193,15 +164,6 @@ func TestAlloyDBOmni(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	pool, uniqueID := setupAlloyDBOmniTest(t, ctx, false, false)
+	pool, uniqueID := setupAlloyDBOmniTest(t, ctx, false)
 	runAlloyDBOmniTests(t, ctx, pool, uniqueID)
-}
-
-func TestAlloyDBOmniColumnar(t *testing.T) {
-	skipUnlessColumnar(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	setupAlloyDBOmniTest(t, ctx, false, true)
-	runAlloyDBOmniColumnarTests(t)
 }
