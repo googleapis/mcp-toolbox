@@ -157,18 +157,20 @@ func TestAlloyDBOmniMCPListTools(t *testing.T) {
 }
 
 func TestAlloyDBOmniMCPCallTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	t.Run("standard", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
 
-	pool, uniqueID := setupAlloyDBOmniTest(t, ctx, true, false)
-	runAlloyDBOmniTests(t, ctx, pool, uniqueID, tests.WithMCPExec())
-}
+		pool, uniqueID := setupAlloyDBOmniTest(t, ctx, true, false)
+		runAlloyDBOmniTests(t, ctx, pool, uniqueID, tests.WithMCPExec())
+	})
 
-func TestAlloyDBOmniMCPColumnar(t *testing.T) {
-	skipUnlessColumnar(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	t.Run("columnar", func(t *testing.T) {
+		skipUnlessColumnar(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
 
-	setupAlloyDBOmniTest(t, ctx, true, true)
-	runAlloyDBOmniColumnarTests(t, tests.WithMCPExec())
+		setupAlloyDBOmniTest(t, ctx, true, true)
+		runAlloyDBOmniColumnarTests(t, tests.WithMCPExec())
+	})
 }
