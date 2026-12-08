@@ -33,6 +33,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -66,7 +67,50 @@ func NormalizeValue(val any, oid uint32) any {
 			return strs
 		}
 	}
+	// 1560 is the OID for bit and 1562 for varbit in PostgreSQL. pgx decodes
+	// them into pgtype.Bits, which has no JSON encoding of its own, so without
+	// this B'1010' would be returned as {"Bytes":"oA==","Len":4,"Valid":true}.
+	// Return the bit string instead, e.g. "1010".
+	if oid == 1560 || oid == 1562 {
+		if s, ok := pgBitsText(val); ok {
+			return s
+		}
+	}
+	// 1561 (_bit) and 1563 (_varbit) are the corresponding array OIDs.
+	if oid == 1561 || oid == 1563 {
+		if arr, ok := val.([]any); ok {
+			strs := make([]any, len(arr))
+			for i, item := range arr {
+				if s, ok := pgBitsText(item); ok {
+					strs[i] = s
+				} else {
+					strs[i] = item
+				}
+			}
+			return strs
+		}
+	}
 	return val
+}
+
+// pgBitsText returns the PostgreSQL text form of a bit or varbit value decoded
+// by pgx (e.g. "1010"). It reports false if val is not a valid pgtype.Bits
+// (e.g. nil for NULL).
+func pgBitsText(val any) (string, bool) {
+	b, ok := val.(pgtype.Bits)
+	if !ok || !b.Valid || int(b.Len) > len(b.Bytes)*8 {
+		return "", false
+	}
+	var sb strings.Builder
+	sb.Grow(int(b.Len))
+	for i := 0; i < int(b.Len); i++ {
+		if b.Bytes[i/8]&(0x80>>(i%8)) != 0 {
+			sb.WriteByte('1')
+		} else {
+			sb.WriteByte('0')
+		}
+	}
+	return sb.String(), true
 }
 
 // GetCloudSQLDialOpts retrieve dial options with the right ip type and user agent for cloud sql
