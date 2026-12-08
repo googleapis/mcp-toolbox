@@ -174,7 +174,7 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, ctx context.Context, db 
 	t.Cleanup(func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		
+
 		dropSQL := fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameExecute)
 		if _, err := db.ExecContext(cleanupCtx, dropSQL); err != nil {
 			t.Errorf("Teardown failed: %s", err)
