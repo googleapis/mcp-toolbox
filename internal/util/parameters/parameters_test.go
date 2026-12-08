@@ -698,6 +698,8 @@ func TestAuthParametersMarshal(t *testing.T) {
 func TestParametersParse(t *testing.T) {
 	intValue := 2
 	floatValue := 1.5
+	defaultValue := "public"
+	notRequired := false
 	tcs := []struct {
 		name   string
 		params parameters.Parameters
@@ -1478,6 +1480,38 @@ func TestParametersParse(t *testing.T) {
 			want: parameters.ParamValues{
 				parameters.ParamValue{Name: "my_copy", Value: "hello world"},
 				parameters.ParamValue{Name: "my_string", Value: "hello world"},
+			},
+		},
+		{
+			name: "valueFromParam uses default when source is empty",
+			params: parameters.Parameters{
+				parameters.NewStringParameter("my_string", "this param is a string", parameters.WithStringRequired(false)),
+				&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "my_copy", Type: parameters.TypeString, Desc: "copy of my_string", ValueFromParam: "my_string"}, Default: &defaultValue},
+			},
+			in: map[string]any{},
+			want: parameters.ParamValues{
+				parameters.ParamValue{Name: "my_string", Value: nil},
+				parameters.ParamValue{Name: "my_copy", Value: "public"},
+			},
+		},
+		{
+			name: "valueFromParam required when source is empty",
+			params: parameters.Parameters{
+				parameters.NewStringParameter("my_string", "this param is a string", parameters.WithStringRequired(false)),
+				&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "my_copy", Type: parameters.TypeString, Desc: "copy of my_string", ValueFromParam: "my_string"}},
+			},
+			in: map[string]any{},
+		},
+		{
+			name: "valueFromParam not required when source is empty",
+			params: parameters.Parameters{
+				parameters.NewStringParameter("my_string", "this param is a string", parameters.WithStringRequired(false)),
+				&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "my_copy", Type: parameters.TypeString, Desc: "copy of my_string", ValueFromParam: "my_string", Required: &notRequired}},
+			},
+			in: map[string]any{},
+			want: parameters.ParamValues{
+				parameters.ParamValue{Name: "my_string", Value: nil},
+				parameters.ParamValue{Name: "my_copy", Value: nil},
 			},
 		},
 	}
@@ -3310,6 +3344,31 @@ func TestSecureParametersNeverLeakSecretsInErrors(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), secret) {
 			t.Fatalf("ParseParams() leaked secret in valueFromParam failure: %q", err.Error())
+		}
+	})
+
+	t.Run("ParseParams required valueFromParam with missing secure source returns SecureParamError", func(t *testing.T) {
+		notRequired := false
+		ps := parameters.Parameters{
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{Name: "src_secret", Type: parameters.TypeString, Desc: "d", Required: &notRequired, Secure: true},
+			},
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:           "dst_copy",
+					Type:           parameters.TypeString,
+					Desc:           "d",
+					ValueFromParam: "src_secret",
+				},
+			},
+		}
+		_, err := parameters.ParseParams(ps, map[string]any{}, nil)
+		var secErr *parameters.SecureParamError
+		if !errors.As(err, &secErr) {
+			t.Fatalf("ParseParams() error = %T (%v), want *SecureParamError", err, err)
+		}
+		if !strings.Contains(err.Error(), "value is required") {
+			t.Fatalf("ParseParams() error = %q, want 'value is required'", err.Error())
 		}
 	})
 }

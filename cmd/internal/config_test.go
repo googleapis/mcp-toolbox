@@ -3118,6 +3118,47 @@ tools:
         valueFromParam: a`,
 			wantErr: false,
 		},
+		{
+			desc: "valid templateParameters reference to a parameter",
+			params: `
+      - name: source_param
+        type: string
+        description: source
+    templateParameters:
+      - name: copy_param
+        type: string
+        description: copy
+        valueFromParam: source_param`,
+			wantErr: false,
+		},
+		{
+			desc: "invalid missing reference in templateParameters",
+			params: `
+      - name: source_param
+        type: string
+        description: source
+    templateParameters:
+      - name: copy_param
+        type: string
+        description: copy
+        valueFromParam: non_existent_param`,
+			wantErr:   true,
+			errSubstr: "references '\"non_existent_param\"' in the 'valueFromParam' field",
+		},
+		{
+			desc: "invalid self reference in templateParameters",
+			params: `
+      - name: source_param
+        type: string
+        description: source
+    templateParameters:
+      - name: myself
+        type: string
+        description: self
+        valueFromParam: myself`,
+			wantErr:   true,
+			errSubstr: "parameter \"myself\" cannot copy value from itself",
+		},
 	}
 
 	for _, tc := range tcs {

@@ -225,10 +225,22 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 		}
 		isSecure := p.GetSecure() || secureByName[sourceParamName]
 		params[i].Secure = isSecure
-		if resolved[sourceParamName] == nil {
+		v := resolved[sourceParamName]
+		if v == nil {
+			// Nothing to copy: fall back to the parameter's own default and
+			// required settings, as for any other parameter.
+			v = p.GetDefault()
+			if CheckParamRequired(p.GetRequired(), v) {
+				if isSecure {
+					return nil, &SecureParamError{Name: p.GetName(), Reason: "value is required"}
+				}
+				return nil, util.NewAgentError(fmt.Sprintf("parameter %q is required, but its source parameter %q has no value", p.GetName(), sourceParamName), nil)
+			}
+		}
+		if v == nil {
 			continue
 		}
-		newV, err := p.Parse(resolved[sourceParamName])
+		newV, err := p.Parse(v)
 		if err != nil {
 			if isSecure {
 				return nil, &SecureParamError{Name: p.GetName(), Reason: redactSecureParseError(p, err)}
