@@ -70,6 +70,10 @@ func (cfg Config) ToolConfigType() string {
 	return resourceType
 }
 
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if cfg.Description == "" {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
@@ -96,10 +100,6 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -435,7 +435,7 @@ func (t *pulseTool) checkLegacyFeatures(ctx context.Context, source compatibleSo
 		logger.ErrorContext(ctx, err.Error())
 		return []map[string]string{{"Feature": "Unable to pull legacy features due to SDK error"}}, nil
 	}
-	var legacyFeatures []map[string]string
+	legacyFeatures := []map[string]string{}
 	for _, f := range features {
 		if *f.Enabled {
 			legacyFeatures = append(legacyFeatures, map[string]string{"Feature": *f.Name})

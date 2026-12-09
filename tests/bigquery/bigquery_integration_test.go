@@ -181,7 +181,7 @@ func TestBigQueryToolEndpoints(t *testing.T) {
 	select1Want := "[{\"f0_\":1}]"
 	invokeParamWant := "[{\"id\":1,\"name\":\"Alice\"},{\"id\":3,\"name\":\"Sid\"}]"
 	datasetInfoWant := "\"Location\":\"US\",\"DefaultTableExpiration\":0,\"Labels\":null,\"Access\":"
-	tableInfoWant := "{\"Name\":\"\",\"Location\":\"US\",\"Description\":\"\",\"Schema\":[{\"Name\":\"id\""
+	tableInfoWant := "{\"Name\":\"\",\"Location\":\"US\",\"Description\":\"\",\"Schema\":[{\"Name\":\"id\",\"Type\":\"INTEGER\"},{\"Name\":\"name\",\"Type\":\"STRING\"}]"
 	ddlWant := `"Query executed successfully and returned no content."`
 	dataInsightsWant := `FINAL_RESPONSE`
 	// Partial message; the full error message is too long.
@@ -357,6 +357,19 @@ func TestBigQueryToolWithDatasetRestriction(t *testing.T) {
 			"source":      "my-instance",
 			"description": "Tool to execute SQL",
 		},
+		"sql-restricted": map[string]any{
+			"type":        "bigquery-sql",
+			"source":      "my-instance",
+			"description": "Tool to run SQL with dataset restriction",
+			"statement":   "SELECT * FROM {{.table}}",
+			"templateParameters": []any{
+				map[string]any{
+					"name":        "table",
+					"type":        "string",
+					"description": "Table name to query",
+				},
+			},
+		},
 		"conversational-analytics-restricted": map[string]any{
 			"type":        "bigquery-conversational-analytics",
 			"source":      "my-instance",
@@ -414,6 +427,8 @@ func TestBigQueryToolWithDatasetRestriction(t *testing.T) {
 	runGetTableInfoWithRestriction(t, allowedDatasetName2, disallowedDatasetName, allowedTableName2, disallowedTableName)
 	runExecuteSqlWithRestriction(t, allowedTableNameParam1, disallowedTableNameParam)
 	runExecuteSqlWithRestriction(t, allowedTableNameParam2, disallowedTableNameParam)
+	runBigQuerySqlWithRestriction(t, allowedTableNameParam1, disallowedTableNameParam)
+	runBigQuerySqlWithRestriction(t, allowedTableNameParam2, disallowedTableNameParam)
 	runConversationalAnalyticsWithRestriction(t, allowedDatasetName1, disallowedDatasetName, allowedTableName1, disallowedTableName)
 	runConversationalAnalyticsWithRestriction(t, allowedDatasetName2, disallowedDatasetName, allowedTableName2, disallowedTableName)
 	runForecastWithRestriction(t, allowedForecastTableFullName1, disallowedForecastTableFullName)
@@ -501,6 +516,31 @@ func TestBigQueryWriteModeBlocked(t *testing.T) {
 		"sources": map[string]any{"my-instance": sourceConfig},
 		"tools": map[string]any{
 			"my-exec-sql-tool": map[string]any{"type": "bigquery-execute-sql", "source": "my-instance", "description": "Tool to execute sql"},
+			"my-sql-tool-blocked": map[string]any{
+				"type":        "bigquery-sql",
+				"source":      "my-instance",
+				"description": "Tool to run parameterized SQL in blocked write mode",
+				"statement":   "SELECT id, name FROM {{.table}} WHERE id = 1",
+				"templateParameters": []any{
+					map[string]any{
+						"name":        "table",
+						"type":        "string",
+						"description": "Table name to query",
+					},
+				},
+				"annotations": map[string]any{
+					"readOnlyHint": true,
+				},
+			},
+			"my-sql-dml-tool-blocked": map[string]any{
+				"type":        "bigquery-sql",
+				"source":      "my-instance",
+				"description": "Tool attempting DML in blocked write mode",
+				"statement":   fmt.Sprintf("INSERT INTO %s (id, name) VALUES (10, 'test')", tableNameParam),
+				"annotations": map[string]any{
+					"readOnlyHint": true,
+				},
+			},
 		},
 	}
 
@@ -544,6 +584,11 @@ func TestBigQueryWriteModeProtected(t *testing.T) {
 			t.Logf("failed to cleanup dataset %s: %v", permanentDatasetName, err)
 		}
 	}()
+	if err := dataset.Table("perm_table").Create(ctx, &bigqueryapi.TableMetadata{
+		Schema: bigqueryapi.Schema{{Name: "x", Type: bigqueryapi.IntegerFieldType}},
+	}); err != nil {
+		t.Fatalf("Failed to create perm_table in %q: %v", permanentDatasetName, err)
+	}
 
 	toolsFile := map[string]any{
 		"sources": map[string]any{"my-instance": sourceConfig},
@@ -567,6 +612,40 @@ func TestBigQueryWriteModeProtected(t *testing.T) {
 				"type":        "bigquery-analyze-contribution",
 				"source":      "my-instance",
 				"description": "Tool to analyze contribution from session temp table",
+			},
+			"my-sql-perm-write-protected": map[string]any{
+				"type":        "bigquery-sql",
+				"source":      "my-instance",
+				"description": "Tool attempting permanent table write in protected write mode",
+				"statement":   fmt.Sprintf("INSERT INTO %s.perm_table (x) VALUES (1)", permanentDatasetName),
+				"annotations": map[string]any{
+					"readOnlyHint": true,
+				},
+			},
+			"my-sql-template-protected": map[string]any{
+				"type":        "bigquery-sql",
+				"source":      "my-instance",
+				"description": "Tool with template parameter in protected write mode",
+				"statement":   "SELECT * FROM {{.table}}",
+				"templateParameters": []any{
+					map[string]any{
+						"name":        "table",
+						"type":        "string",
+						"description": "Table name to query",
+					},
+				},
+				"annotations": map[string]any{
+					"readOnlyHint": true,
+				},
+			},
+			"my-sql-temp-insert-protected": map[string]any{
+				"type":        "bigquery-sql",
+				"source":      "my-instance",
+				"description": "Tool inserting into session temp table in protected write mode",
+				"statement":   "INSERT INTO my_shared_temp_table (x) VALUES (99)",
+				"annotations": map[string]any{
+					"readOnlyHint": true,
+				},
 			},
 		},
 	}
@@ -1339,21 +1418,31 @@ func runBigQueryWriteModeAllowedTest(t *testing.T, datasetName string) {
 }
 
 func runBigQueryWriteModeBlockedTest(t *testing.T, tableNameParam, datasetName string) {
+	const blockedErr = `{"error":"write mode is 'blocked', only SELECT statements are allowed"}`
+
 	testCases := []struct {
 		name           string
-		sql            string
+		toolName       string
+		requestBody    map[string]any
 		wantStatusCode int
 		wantResult     string
 	}{
-		{"SELECT statement should succeed", fmt.Sprintf("SELECT id, name FROM %s WHERE id = 1", tableNameParam), http.StatusOK, `[{"id":1,"name":"Alice"}]`},
-		{"INSERT statement should fail", fmt.Sprintf("INSERT INTO %s (id, name) VALUES (10, 'test')", tableNameParam), http.StatusOK, "{\"error\":\"write mode is 'blocked', only SELECT statements are allowed\"}"},
-		{"CREATE TABLE statement should fail", fmt.Sprintf("CREATE TABLE %s.new_table (x INT64)", datasetName), http.StatusOK, "{\"error\":\"write mode is 'blocked', only SELECT statements are allowed\"}"},
+		{"SELECT statement should succeed", "my-exec-sql-tool", map[string]any{"sql": fmt.Sprintf("SELECT id, name FROM %s WHERE id = 1", tableNameParam)}, http.StatusOK, `[{"id":1,"name":"Alice"}]`},
+		{"INSERT statement should fail", "my-exec-sql-tool", map[string]any{"sql": fmt.Sprintf("INSERT INTO %s (id, name) VALUES (10, 'test')", tableNameParam)}, http.StatusOK, blockedErr},
+		{"CREATE TABLE statement should fail", "my-exec-sql-tool", map[string]any{"sql": fmt.Sprintf("CREATE TABLE %s.new_table (x INT64)", datasetName)}, http.StatusOK, blockedErr},
+		{"bigquery-sql SELECT statement should succeed", "my-sql-tool-blocked", map[string]any{"table": tableNameParam}, http.StatusOK, `[{"id":1,"name":"Alice"}]`},
+		{"bigquery-sql injected script should fail", "my-sql-tool-blocked", map[string]any{"table": fmt.Sprintf("%s; DELETE FROM %s WHERE true --", tableNameParam, tableNameParam)}, http.StatusOK, blockedErr},
+		{"bigquery-sql DML statement should fail", "my-sql-dml-tool-blocked", map[string]any{}, http.StatusOK, blockedErr},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			body := fmt.Sprintf(`{"sql": "%s"}`, tc.sql)
-			resp, result := runInvokeRequest(t, "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke", body, nil)
+			bodyBytes, err := json.Marshal(tc.requestBody)
+			if err != nil {
+				t.Fatalf("failed to marshal request body: %v", err)
+			}
+			api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
+			resp, result := runInvokeRequest(t, api, string(bodyBytes), nil)
 			defer resp.Body.Close()
 
 			if resp.StatusCode != tc.wantStatusCode {
@@ -1454,6 +1543,97 @@ func runBigQueryWriteModeProtectedTest(t *testing.T, permanentDatasetName string
 			wantStatusCode: http.StatusOK,
 			wantInError:    "",
 			wantResult:     `"relative_difference"`,
+		},
+		{
+			name:           "INSERT into permanent table should fail",
+			toolName:       "my-exec-sql-tool",
+			requestBody:    fmt.Sprintf(`{"sql": "INSERT INTO %s.perm_table (x) VALUES (1)"}`, permanentDatasetName),
+			wantStatusCode: http.StatusOK,
+			wantResult:     "protected write mode only supports SELECT statements, or write operations in the anonymous dataset",
+		},
+		{
+			name:           "UPDATE permanent table should fail",
+			toolName:       "my-exec-sql-tool",
+			requestBody:    fmt.Sprintf(`{"sql": "UPDATE %s.perm_table SET x = 2 WHERE true"}`, permanentDatasetName),
+			wantStatusCode: http.StatusOK,
+			wantResult:     "protected write mode only supports SELECT statements, or write operations in the anonymous dataset",
+		},
+		{
+			name:           "DELETE from permanent table should fail",
+			toolName:       "my-exec-sql-tool",
+			requestBody:    fmt.Sprintf(`{"sql": "DELETE FROM %s.perm_table WHERE true"}`, permanentDatasetName),
+			wantStatusCode: http.StatusOK,
+			wantResult:     "protected write mode only supports SELECT statements, or write operations in the anonymous dataset",
+		},
+		{
+			name:           "MERGE into permanent table should fail",
+			toolName:       "my-exec-sql-tool",
+			requestBody:    fmt.Sprintf(`{"sql": "MERGE INTO %s.perm_table T USING (SELECT 1 AS x) S ON T.x = S.x WHEN NOT MATCHED THEN INSERT (x) VALUES (S.x)"}`, permanentDatasetName),
+			wantStatusCode: http.StatusOK,
+			wantResult:     "protected write mode only supports SELECT statements, or write operations in the anonymous dataset",
+		},
+		{
+			name:           "DROP permanent table should fail",
+			toolName:       "my-exec-sql-tool",
+			requestBody:    fmt.Sprintf(`{"sql": "DROP TABLE %s.perm_table"}`, permanentDatasetName),
+			wantStatusCode: http.StatusOK,
+			wantResult:     "protected write mode only supports SELECT statements, or write operations in the anonymous dataset",
+		},
+		{
+			name:           "SCRIPT deleting from permanent table should fail",
+			toolName:       "my-exec-sql-tool",
+			requestBody:    fmt.Sprintf(`{"sql": "BEGIN DELETE FROM %s.perm_table WHERE true; END"}`, permanentDatasetName),
+			wantStatusCode: http.StatusOK,
+			wantResult:     "protected write mode only supports SELECT statements, or write operations in the anonymous dataset",
+		},
+		{
+			name:           "SELECT from permanent table should succeed",
+			toolName:       "my-exec-sql-tool",
+			requestBody:    fmt.Sprintf(`{"sql": "SELECT * FROM %s.perm_table"}`, permanentDatasetName),
+			wantStatusCode: http.StatusOK,
+			wantResult:     `"The query returned 0 rows."`,
+		},
+		{
+			name:           "INSERT SELECT from permanent table into TEMP TABLE should succeed",
+			toolName:       "my-exec-sql-tool",
+			requestBody:    fmt.Sprintf(`{"sql": "INSERT INTO my_shared_temp_table (x) SELECT x FROM %s.perm_table"}`, permanentDatasetName),
+			wantStatusCode: http.StatusOK,
+			wantResult:     `"Query executed successfully and returned no content."`,
+		},
+		{
+			name:           "UPDATE TEMP TABLE should succeed",
+			toolName:       "my-exec-sql-tool",
+			requestBody:    `{"sql": "UPDATE my_shared_temp_table SET x = 99 WHERE x = 42"}`,
+			wantStatusCode: http.StatusOK,
+			wantResult:     `"Query executed successfully and returned no content."`,
+		},
+		{
+			name:           "DELETE FROM _SESSION TEMP TABLE should succeed",
+			toolName:       "my-exec-sql-tool",
+			requestBody:    `{"sql": "DELETE FROM _SESSION.my_shared_temp_table WHERE true"}`,
+			wantStatusCode: http.StatusOK,
+			wantResult:     `"Query executed successfully and returned no content."`,
+		},
+		{
+			name:           "bigquery-sql INSERT into permanent table should fail",
+			toolName:       "my-sql-perm-write-protected",
+			requestBody:    `{}`,
+			wantStatusCode: http.StatusOK,
+			wantResult:     "protected write mode only supports SELECT statements, or write operations in the anonymous dataset",
+		},
+		{
+			name:           "bigquery-sql injected script should fail",
+			toolName:       "my-sql-template-protected",
+			requestBody:    fmt.Sprintf(`{"table": "my_shared_temp_table; DELETE FROM %s.perm_table WHERE true --"}`, permanentDatasetName),
+			wantStatusCode: http.StatusOK,
+			wantResult:     "protected write mode only supports SELECT statements, or write operations in the anonymous dataset",
+		},
+		{
+			name:           "bigquery-sql INSERT into TEMP TABLE should succeed",
+			toolName:       "my-sql-temp-insert-protected",
+			requestBody:    `{}`,
+			wantStatusCode: http.StatusOK,
+			wantResult:     `"Query executed successfully and returned no content."`,
 		},
 	}
 	for _, tc := range testCases {
@@ -3022,6 +3202,95 @@ func runExecuteSqlWithRestriction(t *testing.T, allowedTableFullName, disallowed
 	}
 }
 
+func runBigQuerySqlWithRestriction(t *testing.T, allowedTableFullName, disallowedTableFullName string) {
+	allowedTableParts := strings.Split(strings.Trim(allowedTableFullName, "`"), ".")
+	if len(allowedTableParts) != 3 {
+		t.Fatalf("invalid allowed table name format: %s", allowedTableFullName)
+	}
+	allowedProjectID, allowedDatasetID := allowedTableParts[0], allowedTableParts[1]
+	viewFullName := fmt.Sprintf("`%s.%s.auth_view_forecast`", allowedProjectID, allowedDatasetID)
+
+	disallowedTableParts := strings.Split(strings.Trim(disallowedTableFullName, "`"), ".")
+	if len(disallowedTableParts) != 3 {
+		t.Fatalf("invalid disallowed table name format: %s", disallowedTableFullName)
+	}
+	disallowedDatasetFQN := fmt.Sprintf("%s.%s", disallowedTableParts[0], disallowedTableParts[1])
+	disallowedErr := fmt.Sprintf("access to dataset '%s' is not allowed", disallowedDatasetFQN)
+
+	testCases := []struct {
+		name           string
+		table          string
+		wantStatusCode int
+		wantInError    string
+	}{
+		{
+			name:           "invoke bigquery-sql on allowed table",
+			table:          allowedTableFullName,
+			wantStatusCode: http.StatusOK,
+		},
+		{
+			name:           "invoke bigquery-sql on authorized view",
+			table:          viewFullName,
+			wantStatusCode: http.StatusOK,
+		},
+		{
+			name:           "invoke bigquery-sql on disallowed table",
+			table:          disallowedTableFullName,
+			wantStatusCode: http.StatusOK,
+			wantInError:    disallowedErr,
+		},
+		{
+			name:           "invoke bigquery-sql with template injection targeting disallowed dataset",
+			table:          fmt.Sprintf("%s; DROP TABLE %s", allowedTableFullName, disallowedTableFullName),
+			wantStatusCode: http.StatusOK,
+			wantInError:    disallowedErr,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqBytes, err := json.Marshal(map[string]any{"table": tc.table})
+			if err != nil {
+				t.Fatalf("failed to marshal request body: %v", err)
+			}
+			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/sql-restricted/invoke", bytes.NewBuffer(reqBytes), nil)
+
+			if resp.StatusCode != tc.wantStatusCode {
+				t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
+			}
+
+			var respBody map[string]any
+			if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
+				t.Fatalf("error parsing response body: %v", err)
+			}
+			got, ok := respBody["result"].(string)
+			if !ok {
+				t.Fatalf("unable to find result in response body. Body: %s", string(bodyBytes))
+			}
+
+			var gotError string
+			var innerMap map[string]any
+			if err := json.Unmarshal([]byte(got), &innerMap); err == nil {
+				if errMsg, ok := innerMap["error"].(string); ok {
+					gotError = errMsg
+				}
+			}
+
+			if tc.wantInError != "" {
+				checkStr := got
+				if gotError != "" {
+					checkStr = gotError
+				}
+				if !strings.Contains(checkStr, tc.wantInError) {
+					t.Errorf("unexpected error message: got %q, want to contain %q", checkStr, tc.wantInError)
+				}
+			} else if gotError != "" {
+				t.Errorf("unexpected error in result: %q", gotError)
+			}
+		})
+	}
+}
+
 func runConversationalAnalyticsWithRestriction(t *testing.T, allowedDatasetName, disallowedDatasetName, allowedTableName, disallowedTableName string) {
 	allowedTableRefsJSON := fmt.Sprintf(`[{"projectId":"%s","datasetId":"%s","tableId":"%s"}]`, BigqueryProject, allowedDatasetName, allowedTableName)
 	disallowedTableRefsJSON := fmt.Sprintf(`[{"projectId":"%s","datasetId":"%s","tableId":"%s"}]`, BigqueryProject, disallowedDatasetName, disallowedTableName)
@@ -3158,14 +3427,14 @@ func runForecastWithRestriction(t *testing.T, allowedTableFullName, disallowedTa
 			historyData:    allowedTableUnquoted,
 			timestampCol:   "ts', horizon => 5) --",
 			wantStatusCode: http.StatusOK,
-			wantInError:    `invalid column name for 'timestamp_col': "'ts'', horizon => 5) --'"; must match [a-zA-Z_][a-zA-Z0-9_]*`,
+			wantInError:    `unable to parse value for "timestamp_col": cannot single-quote-escape value containing single quote`,
 		},
 		{
 			name:           "invoke with SQL injection in data_col",
 			historyData:    allowedTableUnquoted,
 			dataCol:        "data', horizon => 5) --",
 			wantStatusCode: http.StatusOK,
-			wantInError:    `invalid column name for 'data_col': "'data'', horizon => 5) --'"; must match [a-zA-Z_][a-zA-Z0-9_]*`,
+			wantInError:    `unable to parse value for "data_col": cannot single-quote-escape value containing single quote`,
 		},
 	}
 
@@ -3320,7 +3589,7 @@ func runAnalyzeContributionWithRestriction(t *testing.T, allowedTableFullName, d
 			inputData:          allowedTableUnquoted,
 			contributionMetric: "SUM('metric')",
 			wantStatusCode:     http.StatusOK,
-			wantInError:        `invalid 'contribution_metric': must not contain single quotes`,
+			wantInError:        `unable to parse value for "contribution_metric": cannot single-quote-escape value containing single quote`,
 		},
 	}
 
