@@ -99,7 +99,7 @@ func TestMySQLToolEndpoints(t *testing.T) {
 	tests.RunToolInvokeWithTemplateParameters(t, fixture.templateTable)
 
 	// Run specific MySQL tool tests
-	RunMariDBListTablesTest(t, MariaDBDatabase, fixture.paramTable, fixture.authTable, false)
+	RunMariDBListTablesTest(t, MariaDBDatabase, fixture.paramTable, fixture.authTable)
 	tests.RunMySQLListActiveQueriesTest(t, t.Context(), fixture.pool)
 	tests.RunMySQLListTablesMissingUniqueIndexes(t, t.Context(), fixture.pool, MariaDBDatabase)
 	tests.RunMySQLListTableFragmentationTest(t, MariaDBDatabase, fixture.paramTable, fixture.authTable)
@@ -165,8 +165,24 @@ func setupMariaDBTest(t *testing.T, args ...string) mariaDBTestFixture {
 	return mariaDBTestFixture{pool, tableNameParam, tableNameAuth, tableNameTemplateParam}
 }
 
+type mariaDBExecConfig struct {
+	isMCP bool
+}
+
+type mariaDBExecOption func(*mariaDBExecConfig)
+
+func withMCPExec() mariaDBExecOption {
+	return func(c *mariaDBExecConfig) {
+		c.isMCP = true
+	}
+}
+
 // RunMariDBListTablesTest run tests against the mysql-list-tables tool
-func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNameAuth string, useMCP bool) {
+func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNameAuth string, options ...mariaDBExecOption) {
+	config := &mariaDBExecConfig{}
+	for _, opt := range options {
+		opt(config)
+	}
 	type tableInfo struct {
 		ObjectName    string `json:"object_name"`
 		SchemaName    string `json:"schema_name"`
@@ -271,7 +287,7 @@ func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNa
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
 			var tables []tableInfo
-			if useMCP {
+			if config.isMCP {
 				status, response, err := tests.InvokeMCPTool(t, "list_tables", tc.arguments, nil)
 				if err != nil {
 					t.Fatalf("list_tables request failed: %v", err)

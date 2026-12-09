@@ -44,7 +44,7 @@ func TestMariaDBMCPCallTools(t *testing.T) {
 		tests.RunToolInvokeWithTemplateParameters(t, fixture.templateTable, tests.WithMCPTemplate())
 	})
 	t.Run("list_tables", func(t *testing.T) {
-		RunMariDBListTablesTest(t, MariaDBDatabase, fixture.paramTable, fixture.authTable, true)
+		RunMariDBListTablesTest(t, MariaDBDatabase, fixture.paramTable, fixture.authTable, withMCPExec())
 	})
 	t.Run("list_active_queries", func(t *testing.T) {
 		tests.RunMySQLListActiveQueriesTest(t, t.Context(), fixture.pool, tests.WithMCPExec())
