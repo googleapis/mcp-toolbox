@@ -30,6 +30,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/resources"
 	"github.com/googleapis/mcp-toolbox/internal/server/mcp/jsonrpc"
 	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
@@ -894,6 +895,142 @@ func TestToolsCallHandler(t *testing.T) {
 						t.Errorf("callResult.Content[0].Text = %q, want string containing %q", callResult.Content[0].Text, tt.wantContentText)
 					}
 				}
+			}
+		})
+	}
+}
+
+type clientIPCapturingTool struct {
+	testutils.MockTool
+	invoked bool
+	gotIP   string
+	gotOK   bool
+}
+
+func (t *clientIPCapturingTool) Invoke(ctx context.Context, s sources.Source, params parameters.ParamValues, token tools.AccessToken) (any, util.ToolboxError) {
+	t.invoked = true
+	t.gotIP, t.gotOK = util.ClientIPFromContext(ctx)
+	return t.MockTool.Invoke(ctx, s, params, token)
+}
+
+func TestToolsCallHandlerClientIPPropagation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = util.WithToolboxVersionKey(ctx, "v0.0.0")
+	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
+	if err != nil {
+		t.Fatalf("unable to initialize logger: %s", err)
+	}
+	ctxLogger := util.WithLogger(ctx, testLogger)
+
+	const toolName = "ip_capture_tool"
+	reqBody := CallToolRequest{
+		Request: jsonrpc.Request{
+			Method: TOOLS_CALL,
+		},
+		Params: CallToolRequestParams{
+			Name: toolName,
+			RequestParams: RequestParams{
+				Meta: &RequestMetaObject{
+					ProtocolVersion: PROTOCOL_VERSION,
+					ClientInfo: Implementation{
+						BaseMetadata: BaseMetadata{Name: "TestClient"},
+						Version:      "1.0",
+					},
+					MetaClientCapabilities: &ClientCapabilities{},
+				},
+			},
+		},
+	}
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		t.Fatalf("unexpected error during marshaling: %v", err)
+	}
+
+	makeHTTPHeader := func(extra map[string]string) http.Header {
+		h := http.Header{}
+		h.Set("Mcp-Method", TOOLS_CALL)
+		h.Set("Mcp-Name", toolName)
+		for k, v := range extra {
+			h.Set(k, v)
+		}
+		return h
+	}
+
+	tests := []struct {
+		name   string
+		header http.Header
+		wantIP string
+		wantOK bool
+	}{
+		{
+			name: "X-Forwarded-For propagates rightmost client IP",
+			header: makeHTTPHeader(map[string]string{
+				"X-Forwarded-For": "127.0.0.1, 203.0.113.10",
+			}),
+			wantIP: "203.0.113.10",
+			wantOK: true,
+		},
+		{
+			name: "X-Real-IP propagates client IP when X-Forwarded-For is absent",
+			header: makeHTTPHeader(map[string]string{
+				"X-Real-IP": "198.51.100.7",
+			}),
+			wantIP: "198.51.100.7",
+			wantOK: true,
+		},
+		{
+			name:   "HTTP request without client IP headers leaves context unset",
+			header: makeHTTPHeader(nil),
+			wantIP: "",
+			wantOK: false,
+		},
+		{
+			name:   "nil header (stdio) leaves context unset",
+			header: nil,
+			wantIP: "",
+			wantOK: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			capturingTool := &clientIPCapturingTool{
+				MockTool: testutils.NewMockTool(toolName, "", "", []parameters.Parameter{}, false, false),
+			}
+			toolsMap := map[string]tools.Tool{
+				toolName: capturingTool,
+			}
+			g := group.NewGroup(group.GroupConfig{
+				Name:      "",
+				ToolNames: []string{toolName},
+			})
+			groups := map[string]group.Group{
+				"": g,
+			}
+			primitiveMgr := primitives.NewPrimitiveManager(nil, nil, nil, toolsMap, nil, nil, nil, groups)
+
+			got, err := toolsCallHandler(ctxLogger, dummyID, g, primitiveMgr, body, tt.header)
+			if err != nil {
+				t.Fatalf("toolsCallHandler() unexpected error: %v", err)
+			}
+			res, ok := got.(jsonrpc.JSONRPCResponse)
+			if !ok {
+				t.Fatalf("expected jsonrpc.JSONRPCResponse, got %T", got)
+			}
+			callResult, ok := res.Result.(CallToolResult)
+			if !ok {
+				t.Fatalf("expected CallToolResult, got %T", res.Result)
+			}
+			if callResult.IsError {
+				t.Fatalf("expected IsError == false, got true (content=%+v)", callResult.Content)
+			}
+			if !capturingTool.invoked {
+				t.Fatalf("expected tool.Invoke to be called")
+			}
+			if capturingTool.gotIP != tt.wantIP || capturingTool.gotOK != tt.wantOK {
+				t.Errorf("ClientIPFromContext(ctx) = (%q, %v), want (%q, %v)",
+					capturingTool.gotIP, capturingTool.gotOK, tt.wantIP, tt.wantOK)
 			}
 		})
 	}
