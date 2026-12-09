@@ -58,4 +58,4 @@ instead of hardcoding your secrets into the configuration file.
 | database  |  string  |     true     | Name of the Snowflake database to connect to (e.g. "my_db").           |
 | schema    |  string  |     true     | Name of the schema to use (e.g. "my_schema").                          |
 | warehouse |  string  |     false    | The virtual warehouse to use. Defaults to "COMPUTE_WH".                |
-| role      |  string  |     false    | The security role to use. Defaults to "ACCOUNTADMIN".                  |
+| role      |  string  |     false    | The security role to use. If omitted, Snowflake uses the user's default role. |
