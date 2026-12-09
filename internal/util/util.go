@@ -271,17 +271,23 @@ func ClientIPFromContext(ctx context.Context) (string, bool) {
 	return "", false
 }
 
-// ExtractClientIP retrieves the leftmost client IP from X-Forwarded-For or X-Real-IP header
+// ExtractClientIP retrieves the rightmost non-empty client IP from X-Forwarded-For
+// headers, falling back to X-Real-IP when no non-empty X-Forwarded-For entry is present.
 func ExtractClientIP(header http.Header) string {
-	if xff := header.Get("X-Forwarded-For"); xff != "" {
-		for _, ip := range strings.Split(xff, ",") {
-			if trimmed := strings.TrimSpace(ip); trimmed != "" {
+	xffValues := header.Values("X-Forwarded-For")
+	for i := len(xffValues) - 1; i >= 0; i-- {
+		parts := strings.Split(xffValues[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			if trimmed := strings.TrimSpace(parts[j]); trimmed != "" {
 				return trimmed
 			}
 		}
 	}
-	if xri := header.Get("X-Real-IP"); xri != "" {
-		return strings.TrimSpace(xri)
+	xriValues := header.Values("X-Real-IP")
+	for i := len(xriValues) - 1; i >= 0; i-- {
+		if trimmed := strings.TrimSpace(xriValues[i]); trimmed != "" {
+			return trimmed
+		}
 	}
 	return ""
 }
