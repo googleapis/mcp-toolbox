@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"github.com/goccy/go-yaml"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
@@ -1589,7 +1591,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"my_string": "hello world",
 			},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": "hello"}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_string", Value: "hello"}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_string", Value: "hello", Secure: true}},
 		},
 		{
 			name: "not string",
@@ -1610,7 +1612,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"my_int": 100,
 			},
 			claimsMap: map[string]map[string]any{"other-auth-service": {"other_auth_field": 120}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_int", Value: 120}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_int", Value: 120, Secure: true}},
 		},
 		{
 			name: "not int",
@@ -1631,7 +1633,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"my_float": 1.5,
 			},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": 2.1}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_float", Value: 2.1}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_float", Value: 2.1, Secure: true}},
 		},
 		{
 			name: "not float",
@@ -1652,7 +1654,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"my_bool": true,
 			},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": false}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_bool", Value: false}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_bool", Value: false, Secure: true}},
 		},
 		{
 			name: "not bool",
@@ -1673,7 +1675,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"username": "Violet",
 			},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": "Alice"}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "username", Value: "Alice"}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "username", Value: "Alice", Secure: true}},
 		},
 		{
 			name: "expect claim error",
@@ -1692,7 +1694,7 @@ func TestAuthParametersParse(t *testing.T) {
 			},
 			in:        map[string]any{"my_map": map[string]any{"key1": "val1"}},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": map[string]any{"authed_key": "authed_val"}}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_map", Value: map[string]any{"authed_key": "authed_val"}}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_map", Value: map[string]any{"authed_key": "authed_val"}, Secure: true}},
 		},
 		{
 			name: "valueFromParam copies claim, not request argument",
@@ -1703,8 +1705,8 @@ func TestAuthParametersParse(t *testing.T) {
 			in:        map[string]any{"my_string": "hello world"},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": "hello"}},
 			want: parameters.ParamValues{
-				parameters.ParamValue{Name: "my_string", Value: "hello"},
-				parameters.ParamValue{Name: "my_copy", Value: "hello"},
+				parameters.ParamValue{Name: "my_string", Value: "hello", Secure: true},
+				parameters.ParamValue{Name: "my_copy", Value: "hello", Secure: true},
 			},
 		},
 	}
@@ -3213,6 +3215,172 @@ func TestSecureParametersNeverLeakSecretsInErrors(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), secret) {
 			t.Fatalf("ParseParams() leaked secret in valueFromParam failure: %q", err.Error())
+		}
+	})
+}
+
+func TestAuthAndTransitiveParamRedaction(t *testing.T) {
+	authSvc := []parameters.ParamAuthService{{Name: "oidc", Field: "sub"}}
+
+	t.Run("authServices parameter values are redacted in formatting and slog", func(t *testing.T) {
+		const secretClaim = "secret-tenant-sub-999"
+		ps := parameters.Parameters{
+			parameters.NewStringParameter("tenant_id", "d", parameters.WithStringAuth(authSvc)),
+			parameters.NewStringParameter("visible", "d"),
+		}
+		got, err := parameters.ParseParams(
+			ps,
+			map[string]any{"visible": "public-ok"},
+			map[string]map[string]any{"oidc": {"sub": secretClaim}},
+		)
+		if err != nil {
+			t.Fatalf("ParseParams() unexpected error: %v", err)
+		}
+		for _, formatted := range []string{
+			fmt.Sprintf("%s", got),
+			fmt.Sprintf("%v", got),
+			fmt.Sprintf("%#v", got),
+		} {
+			if strings.Contains(formatted, secretClaim) {
+				t.Errorf("formatted ParamValues leaked auth claim %q: %s", secretClaim, formatted)
+			}
+			if !strings.Contains(formatted, "[REDACTED]") {
+				t.Errorf("formatted ParamValues missing [REDACTED]: %s", formatted)
+			}
+			if !strings.Contains(formatted, "public-ok") {
+				t.Errorf("formatted ParamValues missing non-sensitive value: %s", formatted)
+			}
+		}
+
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&buf, nil))
+		logger.Info("call", "params", got)
+		if strings.Contains(buf.String(), secretClaim) {
+			t.Errorf("slog output leaked auth claim %q: %s", secretClaim, buf.String())
+		}
+		if !strings.Contains(buf.String(), "[REDACTED]") {
+			t.Errorf("slog output missing [REDACTED]: %s", buf.String())
+		}
+	})
+
+	t.Run("authServices parse failure returns 401 ClientServerError without leaking claim", func(t *testing.T) {
+		const secretClaim = "secret-disallowed-claim-777"
+		tcs := []struct {
+			name   string
+			params parameters.Parameters
+			claim  any
+		}{
+			{
+				name: "type mismatch",
+				params: parameters.Parameters{
+					parameters.NewIntParameter("tenant_num", "d", parameters.WithIntAuth(authSvc)),
+				},
+				claim: secretClaim,
+			},
+			{
+				name: "disallowed value",
+				params: parameters.Parameters{
+					parameters.NewStringParameter("tenant_id", "d", parameters.WithStringAuth(authSvc), parameters.WithStringAllowedValues([]any{"tenant-a"})),
+				},
+				claim: secretClaim,
+			},
+			{
+				name: "valueFromParam copy from authServices",
+				params: parameters.Parameters{
+					parameters.NewStringParameter("tenant_id", "d", parameters.WithStringAuth(authSvc)),
+					&parameters.StringParameter{
+						CommonParameter: parameters.CommonParameter{
+							Name:           "tenant_copy",
+							Type:           parameters.TypeString,
+							Desc:           "d",
+							ValueFromParam: "tenant_id",
+							AllowedValues:  []any{"tenant-a"},
+						},
+					},
+				},
+				claim: secretClaim,
+			},
+		}
+		for _, tc := range tcs {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := parameters.ParseParams(tc.params, map[string]any{}, map[string]map[string]any{"oidc": {"sub": tc.claim}})
+				if err == nil {
+					t.Fatalf("ParseParams() expected error, got nil")
+				}
+				var csErr *util.ClientServerError
+				if !errors.As(err, &csErr) || csErr.Code != http.StatusUnauthorized {
+					t.Fatalf("ParseParams() error = %T (%v), want 401 *util.ClientServerError", err, err)
+				}
+				if strings.Contains(err.Error(), secretClaim) {
+					t.Fatalf("ParseParams() leaked secret claim %q: %q", secretClaim, err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("transitive valueFromParam chains propagate sensitivity across ParseParams, GetParams, and SensitiveParamNames", func(t *testing.T) {
+		ps := parameters.Parameters{
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{Name: "root_secret", Type: parameters.TypeString, Desc: "d", Secure: true},
+			},
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{Name: "mid_copy", Type: parameters.TypeString, Desc: "d", ValueFromParam: "root_secret"},
+			},
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{Name: "leaf_copy", Type: parameters.TypeString, Desc: "d", ValueFromParam: "mid_copy"},
+			},
+			parameters.NewStringParameter("auth_root", "d", parameters.WithStringAuth(authSvc)),
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{Name: "auth_mid", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_root"},
+			},
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{Name: "auth_leaf", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_mid"},
+			},
+			parameters.NewStringParameter("plain", "d"),
+		}
+
+		sensitive := parameters.SensitiveParamNames(ps)
+		for _, name := range []string{"root_secret", "mid_copy", "leaf_copy", "auth_root", "auth_mid", "auth_leaf"} {
+			if !sensitive[name] {
+				t.Errorf("SensitiveParamNames[%q] = false, want true", name)
+			}
+		}
+		if sensitive["plain"] {
+			t.Errorf("SensitiveParamNames[plain] = true, want false")
+		}
+
+		gotGet, err := parameters.GetParams(ps, map[string]any{
+			"root_secret": "s1",
+			"mid_copy":    "s1",
+			"leaf_copy":   "s1",
+			"auth_root":   "s2",
+			"auth_mid":    "s2",
+			"auth_leaf":   "s2",
+			"plain":       "ok",
+		})
+		if err != nil {
+			t.Fatalf("GetParams() unexpected error: %v", err)
+		}
+		for _, pv := range gotGet {
+			wantSecure := pv.Name != "plain"
+			if pv.Secure != wantSecure {
+				t.Errorf("GetParams() %q Secure = %v, want %v", pv.Name, pv.Secure, wantSecure)
+			}
+		}
+
+		gotParse, err := parameters.ParseParams(
+			ps,
+			map[string]any{"root_secret": "s1", "plain": "ok"},
+			map[string]map[string]any{"oidc": {"sub": "s2"}},
+		)
+		if err != nil {
+			t.Fatalf("ParseParams() unexpected error: %v", err)
+		}
+		for _, pv := range gotParse {
+			wantSecure := pv.Name != "plain"
+			if pv.Secure != wantSecure {
+				t.Errorf("ParseParams() %q Secure = %v, want %v", pv.Name, pv.Secure, wantSecure)
+			}
 		}
 	})
 }

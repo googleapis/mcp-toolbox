@@ -2319,6 +2319,46 @@ func TestSseHandlerWriterWithoutFlusher(t *testing.T) {
 	}
 }
 
+func TestSseEndpointDebugLogRedactsQueryParams(t *testing.T) {
+	const secretQueryVal = "super-secret-url-param-value"
+	var outBuf, errBuf syncBuffer
+	debugLogger, err := log.NewStdLogger(&outBuf, &errBuf, "debug")
+	if err != nil {
+		t.Fatalf("unable to initialize debug logger: %s", err)
+	}
+
+	r, shutdown := setUpServer(t, "mcp", nil, nil, nil, nil, nil, func(s *Server) {
+		s.logger = debugLogger
+	})
+	defer shutdown()
+	ts := runServer(r, false)
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/sse?tenant_secret=" + secretQueryVal)
+	if err != nil {
+		t.Fatalf("unexpected error requesting /sse: %s", err)
+	}
+	defer resp.Body.Close()
+
+	buf := make([]byte, 4096)
+	n, err := resp.Body.Read(buf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("unexpected error reading SSE endpoint event: %s", err)
+	}
+	sseEvent := string(buf[:n])
+	if !strings.Contains(sseEvent, "event: endpoint\n") || !strings.Contains(sseEvent, "tenant_secret="+secretQueryVal) {
+		t.Fatalf("SSE endpoint event missing expected URL query param: %q", sseEvent)
+	}
+
+	logs := outBuf.String() + errBuf.String()
+	if !strings.Contains(logs, "sending endpoint event:") || !strings.Contains(logs, "?[REDACTED]") {
+		t.Errorf("expected redacted endpoint event in debug logs, got: %q", logs)
+	}
+	if strings.Contains(logs, secretQueryVal) {
+		t.Errorf("debug logs leaked query param value %q: %q", secretQueryVal, logs)
+	}
+}
+
 func TestStdioSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

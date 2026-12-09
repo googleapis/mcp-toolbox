@@ -25,12 +25,12 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
-func logURLParamConversionFailure(ctx context.Context, logger log.Logger, p parameters.Parameter, val string, err error) {
+func logURLParamConversionFailure(ctx context.Context, logger log.Logger, p parameters.Parameter, val string, err error, isSensitive bool) {
 	if logger == nil {
 		return
 	}
 	msg := fmt.Sprintf("failed to convert URL parameter to %s", p.GetType())
-	if p.GetSecure() {
+	if isSensitive {
 		logger.WarnContext(ctx, msg, "parameter", p.GetName(), "value", "[REDACTED]", "error", "redacted")
 		return
 	}
@@ -48,6 +48,7 @@ func PopulateUrlParams(ctx context.Context, data map[string]any, toolParams para
 		data = make(map[string]any)
 	}
 	logger, _ := util.LoggerFromContext(ctx)
+	sensitive := parameters.SensitiveParamNames(toolParams)
 
 	for name, val := range urlParams {
 		// Reject if client supplied a parameter bound to URL.
@@ -61,38 +62,39 @@ func PopulateUrlParams(ctx context.Context, data map[string]any, toolParams para
 		for _, p := range toolParams {
 			if p.GetName() == name {
 				found = true
+				isSensitive := sensitive[name]
 				switch p.GetType() {
 				case "integer":
 					if i, err := strconv.Atoi(val); err == nil {
 						data[name] = i
 					} else {
-						logURLParamConversionFailure(ctx, logger, p, val, err)
+						logURLParamConversionFailure(ctx, logger, p, val, err, isSensitive)
 					}
 				case "boolean":
 					if b, err := strconv.ParseBool(val); err == nil {
 						data[name] = b
 					} else {
-						logURLParamConversionFailure(ctx, logger, p, val, err)
+						logURLParamConversionFailure(ctx, logger, p, val, err, isSensitive)
 					}
 				case "float":
 					if f, err := strconv.ParseFloat(val, 64); err == nil {
 						data[name] = f
 					} else {
-						logURLParamConversionFailure(ctx, logger, p, val, err)
+						logURLParamConversionFailure(ctx, logger, p, val, err, isSensitive)
 					}
 				case "array":
 					var arr []any
 					if err := util.DecodeJSON(strings.NewReader(val), &arr); err == nil {
 						data[name] = arr
 					} else {
-						logURLParamConversionFailure(ctx, logger, p, val, err)
+						logURLParamConversionFailure(ctx, logger, p, val, err, isSensitive)
 					}
 				case "map":
 					var m map[string]any
 					if err := util.DecodeJSON(strings.NewReader(val), &m); err == nil {
 						data[name] = m
 					} else {
-						logURLParamConversionFailure(ctx, logger, p, val, err)
+						logURLParamConversionFailure(ctx, logger, p, val, err, isSensitive)
 					}
 				}
 				break
