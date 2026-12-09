@@ -199,7 +199,10 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 		}
 
 		if opts.ConfigFolder != "" {
-			folderName := filepath.Base(opts.ConfigFolder)
+			folderName, err := configFolderBaseName(opts.ConfigFolder)
+			if err != nil {
+				return err
+			}
 			destFolder, err := safeJoinWithin(assetsPath, folderName)
 			if err != nil {
 				return err
@@ -428,7 +431,10 @@ func validateSkillOutputs(skillNames []string, skillsToContents map[string]skill
 		}
 	}
 	if opts.ConfigFolder != "" {
-		return validatePathSegment("config folder", filepath.Base(opts.ConfigFolder))
+		if _, err := configFolderBaseName(opts.ConfigFolder); err != nil {
+			return err
+		}
+		return nil
 	}
 	seenConfigBases := make(map[string]string, len(opts.Configs))
 	for _, f := range opts.Configs {
@@ -445,6 +451,18 @@ func validateSkillOutputs(skillNames []string, skillsToContents map[string]skill
 		return validatePathSegment("config file", filepath.Base(opts.Config))
 	}
 	return nil
+}
+
+func configFolderBaseName(configFolder string) (string, error) {
+	absFolder, err := filepath.Abs(configFolder)
+	if err != nil {
+		return "", fmt.Errorf("resolving config folder %q: %w", configFolder, err)
+	}
+	baseName := filepath.Base(absFolder)
+	if err := validatePathSegment("config folder", baseName); err != nil {
+		return "", err
+	}
+	return baseName, nil
 }
 
 func validatePathSegment(kind, name string) error {

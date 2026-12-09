@@ -135,7 +135,45 @@ const OPTIONAL_VARS_TO_OMIT_IF_EMPTY = [
 {{end}}];
 {{end}}
 
+const VALID_ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const BLOCKED_ENV_KEYS = new Set([
+	'PATH', 'PATHEXT', 'COMSPEC', 'SYSTEMROOT', 'WINDIR',
+	'HOME', 'USER', 'LOGNAME', 'SHELL', 'IFS',
+	'ENV', 'BASH_ENV', 'PROMPT_COMMAND', 'ZDOTDIR', 'TMPDIR', 'TEMP', 'TMP',
+	'GOOGLE_APPLICATION_CREDENTIALS', 'CLAUDECODE', 'GEMINI_CLI', 'CODEX_CI',
+	'CURL_CA_BUNDLE', 'REQUESTS_CA_BUNDLE',
+	'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+	'SSL_CERT_FILE', 'SSL_CERT_DIR',
+	'GOPATH', 'GOROOT', 'GOBIN', 'GOMODCACHE', 'GOCACHE', 'GOFLAGS', 'GOTOOLCHAIN', 'GODEBUG',
+	'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP',
+	'TOOLBOX_ALLOWED_SOURCES', 'TOOLBOX_DISALLOWED_TOOLS'
+]);
+const BLOCKED_ENV_PREFIXES = ['LD_', 'DYLD_', 'NODE_', 'NPM_', 'SSL_CERT_', 'HTTP_PROXY_', 'HTTPS_PROXY_', 'ALL_PROXY_', 'NO_PROXY_'];
+
+function isAllowedEnvKey(key) {
+	if (!VALID_ENV_KEY.test(key)) {
+		return false;
+	}
+	const upperKey = key.toUpperCase();
+	return !BLOCKED_ENV_KEYS.has(upperKey) && !BLOCKED_ENV_PREFIXES.some(p => upperKey.startsWith(p));
+}
+
 function mergeEnvVars(env) {
+	const isWin32 = os.platform() === 'win32';
+	const existingUpper = isWin32 ? new Set(Object.keys(env).map(k => k.toUpperCase())) : null;
+	const setIfUnset = (key, value) => {
+		if (!isAllowedEnvKey(key) || env[key] !== undefined) {
+			return;
+		}
+		if (isWin32) {
+			const upperKey = key.toUpperCase();
+			if (existingUpper.has(upperKey)) {
+				return;
+			}
+			existingUpper.add(upperKey);
+		}
+		env[key] = value;
+	};
 	if (process.env.GEMINI_CLI === '1') {
 		const envPath = path.resolve(__dirname, '../../../.env');
 		if (fs.existsSync(envPath)) {
@@ -148,43 +186,18 @@ function mergeEnvVars(env) {
 						const key = trimmed.slice(0, splitIdx).trim();
 						let value = trimmed.slice(splitIdx + 1).trim();
 						value = value.replace(/(^['"]|['"]$)/g, '');
-						if (env[key] === undefined) {
-							env[key] = value;
-						}
+						setIfUnset(key, value);
 					}
 				}
 			});
 		}
 	} else if (process.env.CLAUDECODE === '1') {
 		const prefix = 'CLAUDE_PLUGIN_OPTION_';
-		const validEnvKey = /^[A-Za-z_][A-Za-z0-9_]*$/;
-		const blockedEnvKeys = new Set([
-			'PATH', 'PATHEXT', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'IFS',
-			'ENV', 'BASH_ENV', 'PROMPT_COMMAND', 'ZDOTDIR', 'TMPDIR', 'TEMP', 'TMP',
-			'GOOGLE_APPLICATION_CREDENTIALS', 'CLAUDECODE', 'GEMINI_CLI', 'CODEX_CI',
-			'CURL_CA_BUNDLE', 'REQUESTS_CA_BUNDLE',
-			'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
-			'SSL_CERT_FILE', 'SSL_CERT_DIR',
-			'GOPATH', 'GOROOT', 'GOBIN', 'GOMODCACHE', 'GOCACHE', 'GOFLAGS', 'GOTOOLCHAIN', 'GODEBUG',
-			'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP',
-			'TOOLBOX_ALLOWED_SOURCES', 'TOOLBOX_DISALLOWED_TOOLS'
-		]);
-		const blockedEnvPrefixes = ['LD_', 'DYLD_', 'NODE_', 'NPM_', 'SSL_CERT_', 'HTTP_PROXY_', 'HTTPS_PROXY_', 'ALL_PROXY_', 'NO_PROXY_'];
 		for (const key of Object.keys(process.env)) {
 			if (!key.startsWith(prefix)) {
 				continue;
 			}
-			const targetKey = key.substring(prefix.length);
-			if (!validEnvKey.test(targetKey)) {
-				continue;
-			}
-			const upperKey = targetKey.toUpperCase();
-			if (blockedEnvKeys.has(upperKey) || blockedEnvPrefixes.some(p => upperKey.startsWith(p))) {
-				continue;
-			}
-			if (env[targetKey] === undefined) {
-				env[targetKey] = process.env[key];
-			}
+			setIfUnset(key.substring(prefix.length), process.env[key]);
 		}
 	}
 }
@@ -371,8 +384,8 @@ func defaultContainsEnvVar(val any, envVars map[string]string) bool {
 			}
 		}
 	case map[string]any:
-		for _, item := range v {
-			if defaultContainsEnvVar(item, envVars) {
+		for k, item := range v {
+			if defaultContainsEnvVar(k, envVars) || defaultContainsEnvVar(item, envVars) {
 				return true
 			}
 		}

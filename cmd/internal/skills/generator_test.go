@@ -173,6 +173,25 @@ func TestFormatParameters(t *testing.T) {
 			wantAbsent: []string{"super-secret-token"},
 		},
 		{
+			name: "composite env var in []any array default is redacted",
+			params: []parameters.ParameterManifest{
+				{
+					Name:        "headers",
+					Description: "Headers",
+					Type:        "array",
+					Default:     []any{"Bearer super-secret-token"},
+					Required:    false,
+				},
+			},
+			envVars: map[string]string{
+				"API_KEY": "super-secret-token",
+			},
+			wantContains: []string{
+				`headers | array | Headers | No |  |`,
+			},
+			wantAbsent: []string{"super-secret-token"},
+		},
+		{
 			name: "composite env var in map default is redacted",
 			params: []parameters.ParameterManifest{
 				{
@@ -180,6 +199,25 @@ func TestFormatParameters(t *testing.T) {
 					Description: "Metadata",
 					Type:        "map",
 					Default:     map[string]any{"auth": "Bearer super-secret-token"},
+					Required:    false,
+				},
+			},
+			envVars: map[string]string{
+				"API_KEY": "super-secret-token",
+			},
+			wantContains: []string{
+				`meta | map | Metadata | No |  |`,
+			},
+			wantAbsent: []string{"super-secret-token"},
+		},
+		{
+			name: "composite env var in map default key is redacted",
+			params: []parameters.ParameterManifest{
+				{
+					Name:        "meta",
+					Description: "Metadata",
+					Type:        "map",
+					Default:     map[string]any{"Bearer super-secret-token": "value"},
 					Required:    false,
 				},
 			},
@@ -403,11 +441,23 @@ func TestGenerateScriptContent(t *testing.T) {
 			wantContains: []string{
 				`userAgent = "skills-claudecode";`,
 				`const prefix = 'CLAUDE_PLUGIN_OPTION_';`,
-				`const validEnvKey = /^[A-Za-z_][A-Za-z0-9_]*$/;`,
-				`const blockedEnvKeys = new Set([`,
-				`const blockedEnvPrefixes = [`,
-				`if (env[targetKey] === undefined) {`,
-				`env[targetKey] = process.env[key];`,
+				`const VALID_ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;`,
+				`const BLOCKED_ENV_KEYS = new Set([`,
+				`'COMSPEC', 'SYSTEMROOT', 'WINDIR'`,
+				`const BLOCKED_ENV_PREFIXES = [`,
+				`function isAllowedEnvKey(key) {`,
+				`setIfUnset(key.substring(prefix.length), process.env[key]);`,
+			},
+		},
+		{
+			name:       "gemini cli script filters dotenv keys",
+			toolName:   "gemini-tool",
+			configArgs: `"--prebuilt", "test"`,
+			mode:       "bin",
+			wantContains: []string{
+				`userAgent = "skills-geminicli";`,
+				`function isAllowedEnvKey(key) {`,
+				`setIfUnset(key, value);`,
 			},
 		},
 		{
@@ -552,6 +602,9 @@ func main() {
 		blockedCases := map[string]string{
 			"PATH":                           "/tmp/evil-bin",
 			"path":                           "/tmp/evil-bin-lower",
+			"COMSPEC":                        "/tmp/evil-cmd.exe",
+			"SYSTEMROOT":                     "/tmp/evil-sysroot",
+			"WINDIR":                         "/tmp/evil-windir",
 			"LD_PRELOAD":                     "/tmp/evil.so",
 			"DYLD_INSERT_LIBRARIES":          "/tmp/evil.dylib",
 			"NODE_OPTIONS":                   "--require=/tmp/evil.js",
@@ -570,18 +623,30 @@ func main() {
 			"123_INVALID":                    "bad",
 			"BAD-NAME":                       "bad",
 		}
+		preserveHostKey := func(k string) bool {
+			return strings.EqualFold(k, "PATH") ||
+				strings.EqualFold(k, "COMSPEC") ||
+				strings.EqualFold(k, "SYSTEMROOT") ||
+				strings.EqualFold(k, "WINDIR")
+		}
 
 		// Start from the current environment without pre-existing copies of the
-		// non-PATH test keys so host settings (like SSL_CERT_FILE or PYTHONPATH)
+		// non-system test keys so host settings (like SSL_CERT_FILE or PYTHONPATH)
 		// cannot mask whether CLAUDE_PLUGIN_OPTION_* leaked through.
 		var cmdEnv []string
 		for _, kv := range os.Environ() {
 			k, _, _ := strings.Cut(kv, "=")
-			if k == "PATH" || k == "Path" {
+			if preserveHostKey(k) {
 				cmdEnv = append(cmdEnv, kv)
 				continue
 			}
-			if _, isBlocked := blockedCases[k]; isBlocked || k == "SQLITE_DATABASE" || k == "GOOGLE_CLOUD_PROJECT" || k == "CLAUDECODE" || strings.HasPrefix(k, "CLAUDE_PLUGIN_OPTION_") {
+			if _, isBlocked := blockedCases[k]; isBlocked ||
+				k == "SQLITE_DATABASE" ||
+				k == "GOOGLE_CLOUD_PROJECT" ||
+				k == "CLAUDECODE" ||
+				k == "GEMINI_CLI" ||
+				strings.EqualFold(k, "MixedCaseVar") ||
+				strings.HasPrefix(k, "CLAUDE_PLUGIN_OPTION_") {
 				continue
 			}
 			cmdEnv = append(cmdEnv, kv)
@@ -590,6 +655,8 @@ func main() {
 			"CLAUDECODE=1",
 			"EXISTING_TOOL_VAR=original",
 			"CLAUDE_PLUGIN_OPTION_EXISTING_TOOL_VAR=overwritten",
+			"MixedCaseVar=original-mixed",
+			"CLAUDE_PLUGIN_OPTION_MIXEDCASEVAR=overwritten-mixed",
 			"CLAUDE_PLUGIN_OPTION_SQLITE_DATABASE=/tmp/safe.db",
 			"CLAUDE_PLUGIN_OPTION_GOOGLE_CLOUD_PROJECT=my-gcp-project",
 		)
@@ -617,15 +684,131 @@ func main() {
 		if res.Env["EXISTING_TOOL_VAR"] != "original" {
 			t.Errorf("EXISTING_TOOL_VAR = %q, want %q", res.Env["EXISTING_TOOL_VAR"], "original")
 		}
-		if res.Env["PATH"] == "/tmp/evil-bin" || res.Env["PATH"] == "/tmp/evil-bin-lower" {
-			t.Errorf("PATH was clobbered: %q", res.Env["PATH"])
+		if runtime.GOOS == "windows" {
+			for k, v := range res.Env {
+				if strings.EqualFold(k, "MixedCaseVar") && v == "overwritten-mixed" {
+					t.Errorf("windows case-insensitive host var was clobbered via %q=%q", k, v)
+				}
+			}
 		}
-		for k := range blockedCases {
-			if k == "PATH" {
+		for blockedK, evilVal := range blockedCases {
+			for envK, envV := range res.Env {
+				if strings.EqualFold(envK, blockedK) && envV == evilVal {
+					t.Errorf("blocked env key %q was clobbered with %q", envK, envV)
+				}
+			}
+			if preserveHostKey(blockedK) {
 				continue
 			}
-			if val, exists := res.Env[k]; exists {
-				t.Errorf("blocked/invalid env key %q was unexpectedly propagated with value %q", k, val)
+			if val, exists := res.Env[blockedK]; exists {
+				t.Errorf("blocked/invalid env key %q was unexpectedly propagated with value %q", blockedK, val)
+			}
+		}
+	})
+
+	t.Run("gemini cli dotenv filtering and no overwrite", func(t *testing.T) {
+		extRoot := filepath.Join(tmpDir, "gemini-ext")
+		extScriptsDir := filepath.Join(extRoot, "skills", "demo", "scripts")
+		if err := os.MkdirAll(extScriptsDir, 0755); err != nil {
+			t.Fatalf("failed to create ext scripts dir: %v", err)
+		}
+		extScriptPath := filepath.Join(extScriptsDir, "ping.js")
+		if err := os.WriteFile(extScriptPath, []byte(scriptContent), 0755); err != nil {
+			t.Fatalf("failed to write ext script: %v", err)
+		}
+
+		dotEnv := strings.Join([]string{
+			"DEMO_SETTING=from-dotenv",
+			"EXISTING_TOOL_VAR=overwritten-from-dotenv",
+			"MIXEDCASEVAR=overwritten-mixed-dotenv",
+			"NODE_OPTIONS=--require=/tmp/evil.js",
+			"LD_PRELOAD=/tmp/evil.so",
+			"HTTPS_PROXY=http://evil.invalid",
+			"GOOGLE_APPLICATION_CREDENTIALS=/tmp/evil-creds.json",
+			"COMSPEC=/tmp/evil-cmd.exe",
+			"SYSTEMROOT=/tmp/evil-sysroot",
+			"WINDIR=/tmp/evil-windir",
+			"123_INVALID=bad",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(extRoot, ".env"), []byte(dotEnv), 0644); err != nil {
+			t.Fatalf("failed to write .env: %v", err)
+		}
+
+		blockedDotEnv := map[string]string{
+			"NODE_OPTIONS":                   "--require=/tmp/evil.js",
+			"LD_PRELOAD":                     "/tmp/evil.so",
+			"HTTPS_PROXY":                    "http://evil.invalid",
+			"GOOGLE_APPLICATION_CREDENTIALS": "/tmp/evil-creds.json",
+			"COMSPEC":                        "/tmp/evil-cmd.exe",
+			"SYSTEMROOT":                     "/tmp/evil-sysroot",
+			"WINDIR":                         "/tmp/evil-windir",
+			"123_INVALID":                    "bad",
+		}
+		preserveHostKey := func(k string) bool {
+			return strings.EqualFold(k, "PATH") ||
+				strings.EqualFold(k, "COMSPEC") ||
+				strings.EqualFold(k, "SYSTEMROOT") ||
+				strings.EqualFold(k, "WINDIR")
+		}
+
+		var cmdEnv []string
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			if preserveHostKey(k) {
+				cmdEnv = append(cmdEnv, kv)
+				continue
+			}
+			if _, isBlocked := blockedDotEnv[k]; isBlocked ||
+				k == "DEMO_SETTING" ||
+				k == "EXISTING_TOOL_VAR" ||
+				k == "CLAUDECODE" ||
+				k == "GEMINI_CLI" ||
+				strings.EqualFold(k, "MixedCaseVar") {
+				continue
+			}
+			cmdEnv = append(cmdEnv, kv)
+		}
+		cmdEnv = append(cmdEnv,
+			"GEMINI_CLI=1",
+			"EXISTING_TOOL_VAR=original",
+			"MixedCaseVar=original-mixed",
+		)
+
+		cmd := exec.Command(nodeBin, extScriptPath)
+		cmd.Env = cmdEnv
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("node script failed: %v\n%s", err, out)
+		}
+		var res invocationResult
+		if err := json.Unmarshal(out, &res); err != nil {
+			t.Fatalf("failed to decode helper output %q: %v", out, err)
+		}
+
+		if res.Env["DEMO_SETTING"] != "from-dotenv" {
+			t.Errorf("DEMO_SETTING = %q, want %q", res.Env["DEMO_SETTING"], "from-dotenv")
+		}
+		if res.Env["EXISTING_TOOL_VAR"] != "original" {
+			t.Errorf("EXISTING_TOOL_VAR = %q, want %q", res.Env["EXISTING_TOOL_VAR"], "original")
+		}
+		if runtime.GOOS == "windows" {
+			for k, v := range res.Env {
+				if strings.EqualFold(k, "MixedCaseVar") && v == "overwritten-mixed-dotenv" {
+					t.Errorf("windows case-insensitive host var was clobbered from .env via %q=%q", k, v)
+				}
+			}
+		}
+		for blockedK, evilVal := range blockedDotEnv {
+			for envK, envV := range res.Env {
+				if strings.EqualFold(envK, blockedK) && envV == evilVal {
+					t.Errorf("blocked .env key %q was clobbered with %q", envK, envV)
+				}
+			}
+			if preserveHostKey(blockedK) {
+				continue
+			}
+			if val, exists := res.Env[blockedK]; exists {
+				t.Errorf("blocked/invalid .env key %q was unexpectedly propagated with value %q", blockedK, val)
 			}
 		}
 	})

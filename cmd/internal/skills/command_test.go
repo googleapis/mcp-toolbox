@@ -770,7 +770,49 @@ groups:
 		}
 	})
 
-	t.Run("rejects dot and dot-dot config-folder basenames", func(t *testing.T) {
+	t.Run("rejects traversal in YAML tool name", func(t *testing.T) {
+		badToolConfig := filepath.Join(tmpDir, "bad-tool.yaml")
+		badToolContent := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  ../evil-tool:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "bad tool"
+    statement: "SELECT 1"
+`
+		if err := os.WriteFile(badToolConfig, []byte(badToolContent), 0644); err != nil {
+			t.Fatalf("failed to write config: %v", err)
+		}
+		outputDir := filepath.Join(tmpDir, "out-bad-tool")
+		args := []string{
+			"skills-generate",
+			"--config", badToolConfig,
+			"--output-dir", outputDir,
+			"--name", "valid-skill",
+		}
+		if _, err := invokeCommand(args); err == nil {
+			t.Fatal("expected error for traversal tool name, got nil")
+		}
+		if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+			t.Errorf("outputDir %q should not be created on invalid tool name", outputDir)
+		}
+	})
+
+	t.Run("rejects filesystem root config-folder", func(t *testing.T) {
+		rootPath := string(filepath.Separator)
+		if runtime.GOOS == "windows" {
+			rootPath = filepath.VolumeName(tmpDir) + string(filepath.Separator)
+		}
+		if _, err := configFolderBaseName(rootPath); err == nil {
+			t.Fatalf("expected error for root config-folder %q, got nil", rootPath)
+		}
+	})
+
+	t.Run("resolves valid, dot, and dot-dot config-folder paths into assets", func(t *testing.T) {
 		folderWork := filepath.Join(tmpDir, "folder-work")
 		subDir := filepath.Join(folderWork, "sub")
 		if err := os.MkdirAll(subDir, 0755); err != nil {
@@ -779,26 +821,71 @@ groups:
 		if err := os.WriteFile(filepath.Join(folderWork, "tools.yaml"), []byte(basicContent), 0644); err != nil {
 			t.Fatalf("failed to write folder config: %v", err)
 		}
+		nestedDir := filepath.Join(folderWork, "nested")
+		if err := os.MkdirAll(nestedDir, 0755); err != nil {
+			t.Fatalf("failed to create nestedDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(nestedDir, "extra.txt"), []byte("ok"), 0644); err != nil {
+			t.Fatalf("failed to write extra.txt: %v", err)
+		}
+
+		// 1. Explicit named folder path (exercises copyDir including nested subdirectory).
+		outNamed := filepath.Join(tmpDir, "out-named-folder")
+		if got, err := invokeCommand([]string{
+			"skills-generate",
+			"--config-folder", folderWork,
+			"--output-dir", outNamed,
+			"--name", "named-skill",
+		}); err != nil {
+			t.Fatalf("skills-generate with named --config-folder failed: %v\nOutput: %s", err, got)
+		}
+		if _, err := os.Stat(filepath.Join(outNamed, "named-skill", "assets", "folder-work", "tools.yaml")); err != nil {
+			t.Errorf("expected copied tools.yaml under assets/folder-work: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(outNamed, "named-skill", "assets", "folder-work", "nested", "extra.txt")); err != nil {
+			t.Errorf("expected copied nested/extra.txt under assets/folder-work: %v", err)
+		}
+
 		origWD, err := os.Getwd()
 		if err != nil {
 			t.Fatalf("getwd: %v", err)
-		}
-		if err := os.Chdir(subDir); err != nil {
-			t.Fatalf("chdir: %v", err)
 		}
 		t.Cleanup(func() {
 			_ = os.Chdir(origWD)
 		})
 
-		outputDir := filepath.Join(tmpDir, "out-dotdot-folder")
-		args := []string{
+		// 2. Running from inside the config directory with --config-folder .
+		if err := os.Chdir(folderWork); err != nil {
+			t.Fatalf("chdir folderWork: %v", err)
+		}
+		outDot := filepath.Join(tmpDir, "out-dot-folder")
+		if got, err := invokeCommand([]string{
+			"skills-generate",
+			"--config-folder", ".",
+			"--output-dir", outDot,
+			"--name", "dot-skill",
+		}); err != nil {
+			t.Fatalf("skills-generate with --config-folder '.' failed: %v\nOutput: %s", err, got)
+		}
+		if _, err := os.Stat(filepath.Join(outDot, "dot-skill", "assets", "folder-work", "tools.yaml")); err != nil {
+			t.Errorf("expected copied tools.yaml for --config-folder '.': %v", err)
+		}
+
+		// 3. Running from a child directory with --config-folder .. resolves safely to parent dir name.
+		if err := os.Chdir(subDir); err != nil {
+			t.Fatalf("chdir subDir: %v", err)
+		}
+		outDotDot := filepath.Join(tmpDir, "out-dotdot-folder")
+		if got, err := invokeCommand([]string{
 			"skills-generate",
 			"--config-folder", "..",
-			"--output-dir", outputDir,
-			"--name", "valid-skill",
+			"--output-dir", outDotDot,
+			"--name", "dotdot-skill",
+		}); err != nil {
+			t.Fatalf("skills-generate with --config-folder '..' failed: %v\nOutput: %s", err, got)
 		}
-		if _, err := invokeCommand(args); err == nil {
-			t.Fatal("expected error for --config-folder '..', got nil")
+		if _, err := os.Stat(filepath.Join(outDotDot, "dotdot-skill", "assets", "folder-work", "tools.yaml")); err != nil {
+			t.Errorf("expected copied tools.yaml for --config-folder '..': %v", err)
 		}
 	})
 }
