@@ -15,13 +15,47 @@
 package valkey
 
 import (
+	"context"
+	"regexp"
 	"testing"
+	"time"
 
+	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
 func TestValkeyMCPListTools(t *testing.T) {
-	setupValkeyTest(t)
+	sourceConfig := getValkeyVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+
+	client, err := initValkeyClient(ctx, []string{ValkeyAddress})
+	if err != nil {
+		t.Fatalf("unable to create Valkey connection: %s", err)
+	}
+	t.Cleanup(func() { client.Close() })
+
+	// set up data for param tool
+	teardownDB := setupValkeyDB(t, ctx, client)
+	t.Cleanup(func() { teardownDB(t) })
+
+	// Write config into a file and pass it to command
+	toolsFile := tests.GetRedisValkeyToolsConfig(sourceConfig, ValkeyToolType)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
 	expectedTools := tests.GetBaseMCPExpectedTools()
 	for i := range expectedTools {
 		if expectedTools[i].Name == "my-array-tool" {
@@ -39,6 +73,50 @@ func TestValkeyMCPListTools(t *testing.T) {
 }
 
 func TestValkeyMCPCallTools(t *testing.T) {
-	setupValkeyTest(t)
-	runValkeyCallTests(t, tests.WithMCP())
+	sourceConfig := getValkeyVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+
+	client, err := initValkeyClient(ctx, []string{ValkeyAddress})
+	if err != nil {
+		t.Fatalf("unable to create Valkey connection: %s", err)
+	}
+	t.Cleanup(func() { client.Close() })
+
+	// set up data for param tool
+	teardownDB := setupValkeyDB(t, ctx, client)
+	t.Cleanup(func() { teardownDB(t) })
+
+	// Write config into a file and pass it to command
+	toolsFile := tests.GetRedisValkeyToolsConfig(sourceConfig, ValkeyToolType)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	// Get configs for tests
+	select1Want, mcpMyFailToolWant, invokeParamWant, invokeIdNullWant, nullWant, mcpSelect1Want, mcpInvokeParamWant := tests.GetRedisValkeyWants()
+
+	// Run tests
+	tests.RunToolInvokeTest(t, select1Want,
+		tests.WithMyToolId3NameAliceWant(invokeParamWant),
+		tests.WithMyArrayToolWant(invokeParamWant),
+		tests.WithMyToolById4Want(invokeIdNullWant),
+		tests.WithNullWant(nullWant),
+		tests.WithMCP(),
+	)
+	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want,
+		tests.WithMcpMyToolId3NameAliceWant(mcpInvokeParamWant),
+		tests.WithMcpMySecureToolWant(invokeParamWant),
+	)
 }

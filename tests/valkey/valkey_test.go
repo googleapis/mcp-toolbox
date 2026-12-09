@@ -68,28 +68,20 @@ func initValkeyClient(ctx context.Context, addr []string) (valkey.Client, error)
 }
 
 func TestValkeyToolEndpoints(t *testing.T) {
-	setupValkeyTest(t, "--enable-api")
-	tests.RunToolGetTest(t)
-	runValkeyCallTests(t)
-}
-
-func setupValkeyTest(t *testing.T, args ...string) {
-	t.Helper()
-
 	sourceConfig := getValkeyVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	t.Cleanup(cancel)
+	defer cancel()
+
+	args := []string{"--enable-api"}
 
 	client, err := initValkeyClient(ctx, []string{ValkeyAddress})
 	if err != nil {
 		t.Fatalf("unable to create Valkey connection: %s", err)
 	}
 
-	t.Cleanup(func() { client.Close() })
-
 	// set up data for param tool
 	teardownDB := setupValkeyDB(t, ctx, client)
-	t.Cleanup(func() { teardownDB(t) })
+	defer teardownDB(t)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetRedisValkeyToolsConfig(sourceConfig, ValkeyToolType)
@@ -98,7 +90,7 @@ func setupValkeyTest(t *testing.T, args ...string) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	t.Cleanup(cleanup)
+	defer cleanup()
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -108,21 +100,21 @@ func setupValkeyTest(t *testing.T, args ...string) {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-}
-
-func runValkeyCallTests(t *testing.T, options ...tests.InvokeTestOption) {
+	// Get configs for tests
 	select1Want, mcpMyFailToolWant, invokeParamWant, invokeIdNullWant, nullWant, mcpSelect1Want, mcpInvokeParamWant := tests.GetRedisValkeyWants()
-	t.Run("invoke", func(t *testing.T) {
-		opts := []tests.InvokeTestOption{
-			tests.WithMyToolId3NameAliceWant(invokeParamWant), tests.WithMyArrayToolWant(invokeParamWant),
-			tests.WithMyToolById4Want(invokeIdNullWant), tests.WithNullWant(nullWant),
-		}
-		tests.RunToolInvokeTest(t, select1Want, append(opts, options...)...)
-	})
-	t.Run("mcp_call", func(t *testing.T) {
-		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want,
-			tests.WithMcpMyToolId3NameAliceWant(mcpInvokeParamWant), tests.WithMcpMySecureToolWant(invokeParamWant))
-	})
+
+	// Run tests
+	tests.RunToolGetTest(t)
+	tests.RunToolInvokeTest(t, select1Want,
+		tests.WithMyToolId3NameAliceWant(invokeParamWant),
+		tests.WithMyArrayToolWant(invokeParamWant),
+		tests.WithMyToolById4Want(invokeIdNullWant),
+		tests.WithNullWant(nullWant),
+	)
+	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want,
+		tests.WithMcpMyToolId3NameAliceWant(mcpInvokeParamWant),
+		tests.WithMcpMySecureToolWant(invokeParamWant),
+	)
 }
 
 func setupValkeyDB(t *testing.T, ctx context.Context, client valkey.Client) func(*testing.T) {
