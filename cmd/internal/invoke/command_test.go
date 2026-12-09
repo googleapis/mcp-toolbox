@@ -165,3 +165,78 @@ tools:
 		t.Fatalf("unexpected error message: %v", err)
 	}
 }
+
+func TestInvokeTool_SecureParamsUnsupported(t *testing.T) {
+	tmpDir := t.TempDir()
+	toolsFileContent := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  secure-tool:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "tool with secure parameter"
+    statement: "SELECT ? as secret"
+    parameters:
+      - name: secret
+        type: string
+        description: secret value
+        secure: true
+`
+	toolsFilePath := filepath.Join(tmpDir, "secure_tools.yaml")
+	if err := os.WriteFile(toolsFilePath, []byte(toolsFileContent), 0644); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+
+	args := []string{"invoke", "secure-tool", `{"secret": "top-secret"}`, "--config", toolsFilePath}
+	got, err := invokeCommand(args)
+	if err == nil {
+		t.Fatal("expected error for tool with secure parameters, but got nil")
+	}
+	if !strings.Contains(err.Error(), "secure parameters") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+	if strings.Contains(got, "top-secret") {
+		t.Fatalf("expected no query result in output, got: %q", got)
+	}
+}
+
+func TestInvokeTool_AuthRequiredUnsupported(t *testing.T) {
+	tmpDir := t.TempDir()
+	toolsFileContent := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+authServices:
+  my-google-auth:
+    kind: google
+    clientId: test-client-id
+tools:
+  auth-tool:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "tool requiring auth"
+    statement: "SELECT 'protected' as val"
+    authRequired:
+      - my-google-auth
+`
+	toolsFilePath := filepath.Join(tmpDir, "auth_required_tools.yaml")
+	if err := os.WriteFile(toolsFilePath, []byte(toolsFileContent), 0644); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+
+	args := []string{"invoke", "auth-tool", "--config", toolsFilePath}
+	got, err := invokeCommand(args)
+	if err == nil {
+		t.Fatal("expected error for tool with authRequired, but got nil")
+	}
+	if !strings.Contains(err.Error(), "authRequired") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+	if strings.Contains(got, "protected") {
+		t.Fatalf("expected no query result in output, got: %q", got)
+	}
+}

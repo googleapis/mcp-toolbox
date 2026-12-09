@@ -73,3 +73,4 @@ toolbox --prebuilt cloudsql-postgres invoke cloudsql-postgres-list-instances
 - **Tool not found:** Ensure the `<tool-name>` matches exactly what is in your YAML file and that the file is correctly loaded via `--config`.
 - **Invalid parameters:** Double-check your JSON syntax. The error message will usually indicate if the JSON parsing failed or if the parameters didn't match the tool's schema.
 - **Auth errors:** The `invoke` command currently does not support flows requiring client-side authorization (like OAuth flow initiation via the CLI). It works best for tools using service-side authentication (e.g., Application Default Credentials).
+- **Secure parameters and `authRequired`:** The `invoke` command rejects tools that declare `secure: true` parameters or `authRequired`. The CLI has no trusted channel for secure values and no caller identity to verify. Call these tools through an MCP client instead.
