@@ -249,3 +249,20 @@ func TestRequestHeaderContext(t *testing.T) {
 		t.Errorf("got Authorization %q after mutating returned copy, want %q", gotAgain.Get("Authorization"), "Bearer secret-token")
 	}
 }
+
+func TestClientIPContext(t *testing.T) {
+	ctx := context.Background()
+	if got, ok := ClientIPFromContext(ctx); ok || got != "" {
+		t.Fatalf("ClientIPFromContext(empty) = (%q, %v), want (\"\", false)", got, ok)
+	}
+
+	ctx = WithClientIP(ctx, "203.0.113.10")
+	if got, ok := ClientIPFromContext(ctx); !ok || got != "203.0.113.10" {
+		t.Errorf("ClientIPFromContext() = (%q, %v), want (%q, true)", got, ok, "203.0.113.10")
+	}
+
+	emptyCtx := WithClientIP(context.Background(), "")
+	if got, ok := ClientIPFromContext(emptyCtx); !ok || got != "" {
+		t.Errorf("ClientIPFromContext(empty string) = (%q, %v), want (\"\", true)", got, ok)
+	}
+}
