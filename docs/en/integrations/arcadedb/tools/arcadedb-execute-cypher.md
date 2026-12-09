@@ -13,6 +13,13 @@ ArcadeDB source over the Bolt protocol. It supports a `readOnly` mode that
 rejects write statements and a `dry_run` mode that validates queries without
 executing them.
 
+If `readOnly` is `true`, the tool analyzes the Cypher query and rejects write
+operations (like `CREATE`, `MERGE`, `DELETE`) before execution. The tool also
+runs the query in a read access mode transaction. ArcadeDB 26.11.1 and earlier
+versions ignore the Bolt access mode, so a write that the analysis misses still
+runs. To make the server reject writes, connect with an ArcadeDB user that only
+has read permissions.
+
 > **Note:** This tool is intended for developer assistant workflows with
 > human-in-the-loop and shouldn't be used for production agents.
 
