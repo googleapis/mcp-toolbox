@@ -294,6 +294,19 @@ func decodePercentEncodedUserInfo(value string) string {
 	return decoded
 }
 
+// buildGodrorConnString returns the logfmt connection string for the godror
+// driver. Each value is written as a JSON string, the quoting logfmt uses,
+// so a quote or backslash in a value cannot end the value early.
+func buildGodrorConnString(user, password, connectString string) string {
+	return fmt.Sprintf("user=%s password=%s connectString=%s",
+		quoteLogfmtValue(user), quoteLogfmtValue(password), quoteLogfmtValue(connectString))
+}
+
+func quoteLogfmtValue(v string) string {
+	b, _ := json.Marshal(v) // marshaling a string cannot fail
+	return string(b)
+}
+
 func initOracleConnection(ctx context.Context, tracer trace.Tracer, config Config) (*sql.DB, error) {
 	//nolint:all // Reassigned ctx
 	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, config.Name)
@@ -339,8 +352,7 @@ func initOracleConnection(ctx context.Context, tracer trace.Tracer, config Confi
 	if config.UseOCI {
 		// Use godror driver (requires OCI)
 		driverName = "godror"
-		finalConnStr = fmt.Sprintf(`user="%s" password="%s" connectString="%s"`,
-			config.User, config.Password, connectStringBase)
+		finalConnStr = buildGodrorConnString(config.User, config.Password, connectStringBase)
 		logger.DebugContext(ctx, fmt.Sprintf("Using godror driver (OCI-based) with connectString: %s\n", connectStringBase))
 	} else {
 		// Use go-ora driver (pure Go)

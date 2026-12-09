@@ -20,7 +20,7 @@ import (
 	"fmt"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/tools/mysql/mysqlcommon"
@@ -157,18 +157,33 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 	return out, nil
 }
 
+// oceanbaseDSN builds the MySQL driver DSN through mysql.Config so every config
+// value is escaped and passed as data.
+func oceanbaseDSN(host, port, user, pass, dbname, queryTimeout string) (string, error) {
+	cfg := mysql.NewConfig()
+	cfg.User = user
+	cfg.Passwd = pass
+	cfg.Net = "tcp"
+	cfg.Addr = fmt.Sprintf("%s:%s", host, port)
+	cfg.DBName = dbname
+	cfg.ParseTime = true
+	if queryTimeout != "" {
+		timeout, err := time.ParseDuration(queryTimeout)
+		if err != nil {
+			return "", fmt.Errorf("invalid queryTimeout %q: %w", queryTimeout, err)
+		}
+		cfg.ReadTimeout = timeout
+	}
+	return cfg.FormatDSN(), nil
+}
+
 func initOceanBaseConnectionPool(ctx context.Context, tracer trace.Tracer, name, host, port, user, pass, dbname, queryTimeout string) (*sql.DB, error) {
 	_, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
 	defer span.End()
 
-	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true", user, pass, host, port, dbname)
-
-	if queryTimeout != "" {
-		timeout, err := time.ParseDuration(queryTimeout)
-		if err != nil {
-			return nil, fmt.Errorf("invalid queryTimeout %q: %w", queryTimeout, err)
-		}
-		dsn += "&readTimeout=" + timeout.String()
+	dsn, err := oceanbaseDSN(host, port, user, pass, dbname, queryTimeout)
+	if err != nil {
+		return nil, err
 	}
 
 	pool, err := sql.Open("mysql", dsn)

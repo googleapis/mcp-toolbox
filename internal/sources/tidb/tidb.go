@@ -20,8 +20,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"go.opentelemetry.io/otel/trace"
@@ -192,13 +193,28 @@ func IsTiDBCloudHost(host string) bool {
 	return match
 }
 
+// tidbDSN builds the MySQL driver DSN through mysql.Config so every config
+// value is escaped and passed as data.
+func tidbDSN(host, port, user, pass, dbname string, useSSL bool) string {
+	cfg := mysql.NewConfig()
+	cfg.User = user
+	cfg.Passwd = pass
+	cfg.Net = "tcp"
+	cfg.Addr = fmt.Sprintf("%s:%s", host, port)
+	cfg.DBName = dbname
+	cfg.ParseTime = true
+	cfg.TLSConfig = strconv.FormatBool(useSSL)
+	cfg.Params = map[string]string{"charset": "utf8mb4"}
+	return cfg.FormatDSN()
+}
+
 func initTiDBConnectionPool(ctx context.Context, tracer trace.Tracer, name, host, port, user, pass, dbname string, useSSL bool) (*sql.DB, error) {
 	//nolint:all // Reassigned ctx
 	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
 	defer span.End()
 
 	// Configure the driver to connect to the database
-	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true&charset=utf8mb4&tls=%t", user, pass, host, port, dbname, useSSL)
+	dsn := tidbDSN(host, port, user, pass, dbname, useSSL)
 
 	// Interact with the driver directly as you normally would
 	pool, err := sql.Open("mysql", dsn)
