@@ -153,7 +153,3 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	return results, nil
 }
-
-func (t Tool) GetAuthTokenHeaderName(source sources.Source) (string, error) {
-	return "", nil
-}
