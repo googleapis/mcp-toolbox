@@ -2890,9 +2890,11 @@ func isRetryableDropDatabaseErr(err error) bool {
 // briefly when managed Postgres/AlloyDB background agents hold transient
 // connections that WITH (FORCE) does not have permission to terminate.
 func dropPostgresDatabaseWithRetry(ctx context.Context, pool *pgxpool.Pool, dbName string) error {
+	quotedDB := pgx.Identifier{dbName}.Sanitize()
+
 	// Prevent non-superuser clients from opening new connections and close any
 	// lingering sessions owned by current_user without signaling system roles.
-	_, _ = pool.Exec(ctx, fmt.Sprintf("ALTER DATABASE %s WITH ALLOW_CONNECTIONS false;", dbName))
+	_, _ = pool.Exec(ctx, fmt.Sprintf("ALTER DATABASE %s WITH ALLOW_CONNECTIONS false;", quotedDB))
 	_, _ = pool.Exec(ctx, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid() AND usename = current_user;", dbName)
 
 	const (
@@ -2901,7 +2903,7 @@ func dropPostgresDatabaseWithRetry(ctx context.Context, pool *pgxpool.Pool, dbNa
 	)
 	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if _, err = pool.Exec(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", dbName)); err == nil {
+		if _, err = pool.Exec(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", quotedDB)); err == nil {
 			return nil
 		}
 		if !isRetryableDropDatabaseErr(err) {
