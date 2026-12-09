@@ -818,7 +818,7 @@ func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID s
 			isErr:    false,
 		},
 		{
-			name: "updateMask field missing from documentData deletes it",
+			name: "update document with non-existent field in updateMask",
 			api:  "http://127.0.0.1:5000/api/tool/firestore-update-doc/invoke",
 			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(`{
 				"documentPath": "%s",
