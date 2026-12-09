@@ -870,6 +870,7 @@ func TestInvokeQueryInputDataMustBeSelect(t *testing.T) {
 	// containing ';' is reported as a multi-statement SCRIPT, as BigQuery does.
 	var mu sync.Mutex
 	var executedJobs int
+	var lastNonDryRunQuery string
 	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Configuration struct {
@@ -882,6 +883,7 @@ func TestInvokeQueryInputDataMustBeSelect(t *testing.T) {
 		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil || !body.Configuration.DryRun {
 			mu.Lock()
 			executedJobs++
+			lastNonDryRunQuery = body.Configuration.Query.Query
 			mu.Unlock()
 			http.Error(w, "not implemented", http.StatusNotFound)
 			return
@@ -926,24 +928,52 @@ func TestInvokeQueryInputDataMustBeSelect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to get parameters: %v", err)
 	}
-	paramVals, err := parameters.ParseParams(params, map[string]any{
-		"input_data":          "SELECT 1 AS revenue, TRUE AS is_test); DROP TABLE prod_dataset.users; --",
-		"contribution_metric": "SUM(revenue)",
-		"is_test_col":         "is_test",
-		"dimension_id_cols":   []any{"dim1"},
-	}, nil)
-	if err != nil {
-		t.Fatalf("unexpected error parsing parameters: %v", err)
-	}
 
-	_, err = tool.Invoke(ctx, testSrc, paramVals, "")
-	wantErrSub := "The provided query has statement type 'SCRIPT'"
-	if err == nil || !strings.Contains(err.Error(), wantErrSub) {
-		t.Fatalf("Invoke() error = %v, want error containing %q", err, wantErrSub)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if executedJobs != 0 {
-		t.Fatalf("Invoke() sent %d non-dry-run jobs, want 0", executedJobs)
-	}
+	t.Run("multi-statement injection is rejected before running any job", func(t *testing.T) {
+		paramVals, err := parameters.ParseParams(params, map[string]any{
+			"input_data":          "SELECT 1 AS revenue, TRUE AS is_test); DROP TABLE prod_dataset.users; --",
+			"contribution_metric": "SUM(revenue)",
+			"is_test_col":         "is_test",
+			"dimension_id_cols":   []any{"dim1"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("unexpected error parsing parameters: %v", err)
+		}
+
+		_, err = tool.Invoke(ctx, testSrc, paramVals, "")
+		wantErrSub := "The provided query has statement type 'SCRIPT'"
+		if err == nil || !strings.Contains(err.Error(), wantErrSub) {
+			t.Fatalf("Invoke() error = %v, want error containing %q", err, wantErrSub)
+		}
+		mu.Lock()
+		gotJobs := executedJobs
+		mu.Unlock()
+		if gotJobs != 0 {
+			t.Fatalf("Invoke() sent %d non-dry-run jobs, want 0", gotJobs)
+		}
+	})
+
+	t.Run("select query ending with single-line comment keeps closing parenthesis on next line", func(t *testing.T) {
+		input := "SELECT 1 AS revenue, TRUE AS is_test -- trailing comment"
+		paramVals, err := parameters.ParseParams(params, map[string]any{
+			"input_data":          input,
+			"contribution_metric": "SUM(revenue)",
+			"is_test_col":         "is_test",
+			"dimension_id_cols":   []any{"dim1"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("unexpected error parsing parameters: %v", err)
+		}
+
+		// The mock returns 404 for the CREATE TEMP MODEL execution job after dry run passes;
+		// inspect the generated SQL that was submitted.
+		_, _ = tool.Invoke(ctx, testSrc, paramVals, "")
+		mu.Lock()
+		gotSQL := lastNonDryRunQuery
+		mu.Unlock()
+		wantEmbedded := "(" + input + "\n)"
+		if !strings.Contains(gotSQL, wantEmbedded) {
+			t.Fatalf("CREATE TEMP MODEL query = %q, want embedded subquery %q", gotSQL, wantEmbedded)
+		}
+	})
 }

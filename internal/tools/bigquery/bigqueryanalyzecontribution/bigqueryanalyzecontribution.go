@@ -243,13 +243,13 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 				return nil, util.ProcessGcpError(err)
 			}
 		}
-		if dryRunJob.Statistics == nil || dryRunJob.Statistics.Query == nil {
+		if dryRunJob == nil || dryRunJob.Statistics == nil || dryRunJob.Statistics.Query == nil {
 			return nil, util.NewAgentError("dry run failed to return query statistics", nil)
 		}
 		if dryRunJob.Statistics.Query.StatementType != "SELECT" {
 			return nil, util.NewAgentError(fmt.Sprintf("the 'input_data' parameter only supports a table ID or a SELECT query. The provided query has statement type '%s'", dryRunJob.Statistics.Query.StatementType), nil)
 		}
-		inputDataSource = fmt.Sprintf("(%s)", inputData)
+		inputDataSource = fmt.Sprintf("(%s\n)", inputData)
 	}
 
 	// Use temp model to skip the clean up at the end. To use TEMP MODEL, queries have to be

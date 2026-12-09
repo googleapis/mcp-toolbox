@@ -205,13 +205,13 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 				return nil, util.ProcessGcpError(err)
 			}
 		}
-		if dryRunJob.Statistics == nil || dryRunJob.Statistics.Query == nil {
+		if dryRunJob == nil || dryRunJob.Statistics == nil || dryRunJob.Statistics.Query == nil {
 			return nil, util.NewAgentError("dry run failed to return query statistics", nil)
 		}
 		if dryRunJob.Statistics.Query.StatementType != "SELECT" {
 			return nil, util.NewAgentError(fmt.Sprintf("the 'history_data' parameter only supports a table ID or a SELECT query. The provided query has statement type '%s'", dryRunJob.Statistics.Query.StatementType), nil)
 		}
-		historyDataSource = fmt.Sprintf("(%s)", historyData)
+		historyDataSource = fmt.Sprintf("(%s\n)", historyData)
 	} else {
 		if !bqutil.ValidTableID(historyData) {
 			return nil, util.NewAgentError(fmt.Sprintf("invalid table identifier for 'history_data': %q; expected 'dataset.table' or 'project.dataset.table'", historyData), nil)

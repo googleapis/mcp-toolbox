@@ -461,6 +461,10 @@ func TestInvokeQueryHistoryDataMustBeSelect(t *testing.T) {
 			name:  "select query",
 			input: "SELECT 1 AS v, CURRENT_TIMESTAMP() AS t",
 		},
+		{
+			name:  "select query ending with single-line comment",
+			input: "SELECT 1 AS v, CURRENT_TIMESTAMP() AS t -- trailing comment",
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -495,6 +499,10 @@ func TestInvokeQueryHistoryDataMustBeSelect(t *testing.T) {
 			}
 			if !strings.Contains(testSrc.CalledSQL, "AI.FORECAST") {
 				t.Fatalf("Invoke() ran %q, want an AI.FORECAST query", testSrc.CalledSQL)
+			}
+			wantEmbedded := "(" + tc.input + "\n)"
+			if !strings.Contains(testSrc.CalledSQL, wantEmbedded) {
+				t.Fatalf("Invoke() ran %q, want embedded subquery %q", testSrc.CalledSQL, wantEmbedded)
 			}
 		})
 	}
