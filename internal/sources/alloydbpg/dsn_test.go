@@ -23,7 +23,11 @@ import (
 )
 
 func TestGetConnectionConfigEscaping(t *testing.T) {
-	t.Parallel()
+	// Clear libpq env vars that CI runners (such as windows-latest) may set,
+	// so ParseConfig reflects only the DSN returned by getConnectionConfig.
+	for _, env := range []string{"PGPASSWORD", "PGPASSFILE", "PGHOST", "PGOPTIONS", "PGSSLMODE", "PGAPPNAME", "PGUSER", "PGDATABASE"} {
+		t.Setenv(env, "")
+	}
 
 	ctx := util.WithUserAgent(context.Background(), "test-agent")
 
@@ -103,8 +107,6 @@ func TestGetConnectionConfigEscaping(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
 			dsn, useIAM, err := getConnectionConfig(ctx, tc.user, tc.pass, tc.dbname, tc.readOnly)
 			if err != nil {
 				t.Fatalf("getConnectionConfig() unexpected error = %v", err)
