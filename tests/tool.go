@@ -37,6 +37,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/server/mcp/jsonrpc"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -2863,14 +2864,60 @@ func setUpDatabase(t *testing.T, ctx context.Context, pool *pgxpool.Pool, dbName
 		t.Fatalf("failed to create %s: %v", dbName, err)
 	}
 	return func() {
-		cleanupCtx := context.WithoutCancel(ctx)
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", dbName)); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := dropPostgresDatabaseWithRetry(cleanupCtx, pool, dbName); err != nil {
 			t.Errorf("failed to drop database %s: %v", dbName, err)
 		}
 		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", dbOwner)); err != nil {
 			t.Errorf("failed to drop role %s: %v", dbOwner, err)
 		}
 	}
+}
+
+// isRetryableDropDatabaseErr reports whether a DROP DATABASE error is a
+// transient backend-contention error on managed Postgres/AlloyDB instances:
+//   - 42501 (insufficient_privilege): WITH (FORCE) encountered a privileged
+//     system/monitoring backend (e.g. AlloyDB telemetry agent) that the test
+//     user does not have permission to terminate.
+//   - 55006 (object_in_use): another session briefly attached to the database.
+func isRetryableDropDatabaseErr(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "42501" || pgErr.Code == "55006")
+}
+
+// dropPostgresDatabaseWithRetry drops a temporary test database, retrying
+// briefly when managed Postgres/AlloyDB background agents hold transient
+// connections that WITH (FORCE) does not have permission to terminate.
+func dropPostgresDatabaseWithRetry(ctx context.Context, pool *pgxpool.Pool, dbName string) error {
+	// Prevent non-superuser clients from opening new connections and close any
+	// lingering sessions owned by current_user without signaling system roles.
+	_, _ = pool.Exec(ctx, fmt.Sprintf("ALTER DATABASE %s WITH ALLOW_CONNECTIONS false;", dbName))
+	_, _ = pool.Exec(ctx, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid() AND usename = current_user;", dbName)
+
+	const (
+		maxAttempts = 15
+		retryDelay  = 500 * time.Millisecond
+	)
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if _, err = pool.Exec(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", dbName)); err == nil {
+			return nil
+		}
+		if !isRetryableDropDatabaseErr(err) {
+			return err
+		}
+		if attempt < maxAttempts-1 {
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return fmt.Errorf("%w (cleanup context ended: %v)", err, ctx.Err())
+			case <-timer.C:
+			}
+		}
+	}
+	return err
 }
 
 func setupPostgresRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (string, string, string, func(t *testing.T)) {
