@@ -963,9 +963,9 @@ func TestToolsCallHandlerClientIPPropagation(t *testing.T) {
 		wantOK bool
 	}{
 		{
-			name: "X-Forwarded-For propagates leftmost client IP",
+			name: "X-Forwarded-For propagates rightmost client IP",
 			header: makeHTTPHeader(map[string]string{
-				"X-Forwarded-For": "203.0.113.10, 10.0.0.1",
+				"X-Forwarded-For": "127.0.0.1, 203.0.113.10",
 			}),
 			wantIP: "203.0.113.10",
 			wantOK: true,
