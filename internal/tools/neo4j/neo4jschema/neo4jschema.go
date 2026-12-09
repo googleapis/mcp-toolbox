@@ -490,7 +490,7 @@ func (t Tool) GetSchemaWithoutAPOC(ctx context.Context, source compatibleSource,
 				}
 
 				for _, label := range labelsList {
-					propQuery := `MATCH (n) WHERE $label IN labels(n) WITH n LIMIT $sampleSize UNWIND keys(n) AS key WITH key, n[key] AS value WHERE value IS NOT NULL RETURN key, COLLECT(DISTINCT valueType(value)) AS types`
+					propQuery := `MATCH (n:$($label)) WITH n LIMIT $sampleSize UNWIND keys(n) AS key WITH key, n[key] AS value WHERE value IS NOT NULL RETURN key, COLLECT(DISTINCT valueType(value)) AS types`
 					propResult, err := session.Run(ctx, propQuery, map[string]any{"label": label, "sampleSize": sampleSize})
 					if err != nil {
 						return fmt.Errorf("node properties query for label %s failed: %w", label, err)
@@ -555,7 +555,7 @@ func (t Tool) GetSchemaWithoutAPOC(ctx context.Context, source compatibleSource,
 				}
 
 				for _, relType := range relTypesList {
-					propQuery := `MATCH ()-[r]->() WHERE type(r) = $relType WITH r LIMIT $sampleSize WHERE size(keys(r)) > 0 UNWIND keys(r) AS key WITH key, r[key] AS value WHERE value IS NOT NULL RETURN key, COLLECT(DISTINCT valueType(value)) AS types`
+					propQuery := `MATCH ()-[r:$($relType)]->() WITH r LIMIT $sampleSize WHERE size(keys(r)) > 0 UNWIND keys(r) AS key WITH key, r[key] AS value WHERE value IS NOT NULL RETURN key, COLLECT(DISTINCT valueType(value)) AS types`
 					propResult, err := session.Run(ctx, propQuery, map[string]any{"relType": relType, "sampleSize": sampleSize})
 					if err != nil {
 						return fmt.Errorf("relationship properties query for type %s failed: %w", relType, err)

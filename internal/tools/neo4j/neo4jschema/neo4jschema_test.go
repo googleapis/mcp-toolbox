@@ -266,7 +266,7 @@ func TestNeo4jSchemaSessionsUseReadAccessMode(t *testing.T) {
 					{Values: []any{"Person", int64(1)}},
 				},
 			}, nil
-		case strings.Contains(cypher, "WHERE $label IN labels(n)"):
+		case strings.Contains(cypher, "MATCH (n:$($label))"):
 			return &fakeResult{
 				records: []*neo4j.Record{
 					{Values: []any{"name", []any{"STRING"}}},
@@ -278,7 +278,7 @@ func TestNeo4jSchemaSessionsUseReadAccessMode(t *testing.T) {
 					{Values: []any{"ACTED_IN", "Person", "Movie", int64(1)}},
 				},
 			}, nil
-		case strings.Contains(cypher, "WHERE type(r) = $relType"):
+		case strings.Contains(cypher, "MATCH ()-[r:$($relType)]->()"):
 			return &fakeResult{
 				records: []*neo4j.Record{
 					{Values: []any{"role", []any{"STRING"}}},
@@ -435,8 +435,8 @@ func TestGetSchemaWithoutAPOCParameterizesLabelsAndRelTypes(t *testing.T) {
 	}
 
 	const (
-		wantNodePropQuery = `MATCH (n) WHERE $label IN labels(n) WITH n LIMIT $sampleSize UNWIND keys(n) AS key WITH key, n[key] AS value WHERE value IS NOT NULL RETURN key, COLLECT(DISTINCT valueType(value)) AS types`
-		wantRelPropQuery  = `MATCH ()-[r]->() WHERE type(r) = $relType WITH r LIMIT $sampleSize WHERE size(keys(r)) > 0 UNWIND keys(r) AS key WITH key, r[key] AS value WHERE value IS NOT NULL RETURN key, COLLECT(DISTINCT valueType(value)) AS types`
+		wantNodePropQuery = `MATCH (n:$($label)) WITH n LIMIT $sampleSize UNWIND keys(n) AS key WITH key, n[key] AS value WHERE value IS NOT NULL RETURN key, COLLECT(DISTINCT valueType(value)) AS types`
+		wantRelPropQuery  = `MATCH ()-[r:$($relType)]->() WITH r LIMIT $sampleSize WHERE size(keys(r)) > 0 UNWIND keys(r) AS key WITH key, r[key] AS value WHERE value IS NOT NULL RETURN key, COLLECT(DISTINCT valueType(value)) AS types`
 	)
 
 	driver := &fakeDriver{
