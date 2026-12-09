@@ -1358,10 +1358,6 @@ func invokeToolForResult(t *testing.T, toolName string, args map[string]any, isM
 		return statusCode, errText, mcpResp
 	}
 
-	if len(mcpResp.Result.Content) == 1 && mcpResp.Result.Content[0].Text == "null" {
-		return statusCode, "[]", mcpResp
-	}
-
 	gotBytes, err := json.Marshal(getMCPResultText(t, mcpResp))
 	if err != nil {
 		t.Fatalf("error marshaling MCP result: %v", err)
