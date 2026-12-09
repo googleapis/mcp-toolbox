@@ -51,6 +51,9 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 
 type compatibleSource interface {
 	BigQuerySession() bigqueryds.BigQuerySessionProvider
+	BigQueryWriteMode() string
+	BigQueryAllowedDatasets() []string
+	IsDatasetAllowed(string, string) bool
 	UseClientAuthorization() bool
 	GetAuthTokenHeaderName() string
 	GetMaximumBytesBilled() int64
@@ -140,16 +143,15 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 	logger.DebugContext(ctx, fmt.Sprintf("executing `%s` tool query: %s", resourceType, newStatement))
 
-	connProps := []*bigqueryapi.ConnectionProperty{}
-	if source.BigQuerySession() != nil {
-		session, err := source.BigQuerySession()(ctx)
-		if err != nil {
-			return nil, util.NewClientServerError("failed to get BigQuery session", http.StatusInternalServerError, err)
+	var connProps []*bigqueryapi.ConnectionProperty
+	var session *bigqueryds.Session
+	if source.BigQueryWriteMode() == bigqueryds.WriteModeProtected {
+		var sessionErr util.ToolboxError
+		session, sessionErr = bqutil.ProtectedModeSession(ctx, source.BigQuerySession())
+		if sessionErr != nil {
+			return nil, sessionErr
 		}
-		if session != nil {
-			// Add session ID to the connection properties for subsequent calls.
-			connProps = append(connProps, &bigqueryapi.ConnectionProperty{Key: "session_id", Value: session.ID})
-		}
+		connProps = append(connProps, &bigqueryapi.ConnectionProperty{Key: "session_id", Value: session.ID})
 	}
 
 	bqClient, restService, err := source.RetrieveClientAndService(accessToken)
@@ -157,12 +159,35 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewClientServerError("failed to retrieve BigQuery client", http.StatusInternalServerError, err)
 	}
 
-	dryRunJob, err := bqutil.DryRunQuery(ctx, restService, bqClient.Project(), bqClient.Location, newStatement, lowLevelParams, connProps, source.GetMaximumBytesBilled(), false)
-	if err != nil {
-		return nil, util.ProcessGcpError(err)
+	var dryRunJob *bigqueryrestapi.Job
+	if len(source.BigQueryAllowedDatasets()) > 0 {
+		var validationErr util.ToolboxError
+		dryRunJob, validationErr = bqutil.ValidateQueryAgainstAllowedDatasets(ctx, restService, bqClient.Project(), bqClient.Location, newStatement, lowLevelParams, connProps, source, source.GetMaximumBytesBilled(), false)
+		if validationErr != nil {
+			return nil, validationErr
+		}
+	} else {
+		dryRunJob, err = bqutil.DryRunQuery(ctx, restService, bqClient.Project(), bqClient.Location, newStatement, lowLevelParams, connProps, source.GetMaximumBytesBilled(), false)
+		if err != nil {
+			return nil, util.ProcessGcpError(err)
+		}
 	}
 
+	if dryRunJob == nil || dryRunJob.Statistics == nil || dryRunJob.Statistics.Query == nil {
+		return nil, util.NewClientServerError("dry run failed to return query statistics", http.StatusInternalServerError, nil)
+	}
 	statementType := dryRunJob.Statistics.Query.StatementType
+
+	switch source.BigQueryWriteMode() {
+	case bigqueryds.WriteModeBlocked:
+		if statementType != "SELECT" {
+			return nil, util.NewAgentError("write mode is 'blocked', only SELECT statements are allowed", nil)
+		}
+	case bigqueryds.WriteModeProtected:
+		if validationErr := bqutil.ValidateProtectedWriteMode(bqClient.Project(), session, dryRunJob); validationErr != nil {
+			return nil, validationErr
+		}
+	}
 	resp, err := source.RunSQL(ctx, bqClient, newStatement, statementType, highLevelParams, connProps, map[string]string{"mcp-toolbox-tool": resourceType})
 	if err != nil {
 		return nil, util.ProcessGcpError(err)
