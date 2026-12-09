@@ -76,6 +76,11 @@ var (
 	DataplexProject                          = os.Getenv("DATAPLEX_PROJECT")
 )
 
+const (
+	dataplexDatasetPrefix = "temp_toolbox_dataplex_test_"
+	dataplexBucketPrefix  = "temp-toolbox-test-"
+)
+
 func getDataplexVars(t *testing.T) map[string]any {
 	switch "" {
 	case DataplexProject:
@@ -290,7 +295,7 @@ func cleanupOldDataScans(t *testing.T, ctx context.Context, client *dataplex.Dat
 		Parent: parent,
 	}
 
-	const maxDeletes = 50
+	const maxDeletes = 10
 	it := client.ListDataScans(ctx, listReq)
 	var dataScansToDelete []string
 	for len(dataScansToDelete) < maxDeletes {
@@ -302,7 +307,12 @@ func cleanupOldDataScans(t *testing.T, ctx context.Context, client *dataplex.Dat
 			t.Logf("Warning: Failed to list data scans during cleanup: %v", err)
 			return
 		}
-		if scan.CreateTime != nil && strings.HasPrefix(path.Base(scan.GetName()), "param-data-scan-") {
+		scanID := path.Base(scan.GetName())
+		resource := scan.GetData().GetResource()
+		isEnrichmentScan := strings.HasPrefix(scanID, "nq-") && (strings.Contains(resource, "/datasets/temp_toolbox_test_") ||
+			strings.Contains(resource, "/datasets/"+dataplexDatasetPrefix) ||
+			strings.Contains(resource, "/buckets/"+dataplexBucketPrefix))
+		if scan.CreateTime != nil && (strings.HasPrefix(scanID, "param-data-scan-") || isEnrichmentScan) {
 			createTime := scan.CreateTime.AsTime()
 			if createTime.Before(olderThanTime) {
 				dataScansToDelete = append(dataScansToDelete, scan.GetName())
@@ -315,7 +325,7 @@ func cleanupOldDataScans(t *testing.T, ctx context.Context, client *dataplex.Dat
 	}
 
 	for _, scanName := range dataScansToDelete {
-		deleteReq := &dataplexpb.DeleteDataScanRequest{Name: scanName}
+		deleteReq := &dataplexpb.DeleteDataScanRequest{Name: scanName, Force: true}
 		op, err := client.DeleteDataScan(ctx, deleteReq)
 		if err != nil {
 			t.Logf("Warning: Failed to delete data scan %s: %v", scanName, err)
@@ -327,6 +337,109 @@ func cleanupOldDataScans(t *testing.T, ctx context.Context, client *dataplex.Dat
 			t.Logf("Warning: Failed to wait for DeleteDataScan %s: %v", scanName, err)
 		} else {
 			t.Logf("cleanupOldDataScans: Successfully deleted data scan %s", scanName)
+		}
+	}
+}
+
+func cleanupOldBigQueryDatasets(t *testing.T, ctx context.Context, client *bigqueryapi.Client, oldThreshold time.Duration) {
+	olderThanTime := time.Now().Add(-oldThreshold)
+
+	const maxDeletes = 50
+	it := client.Datasets(ctx)
+	it.Filter = "labels.toolbox-test:dataplex"
+	var datasetsToDelete []*bigqueryapi.Dataset
+	for len(datasetsToDelete) < maxDeletes {
+		dataset, err := it.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			t.Logf("Warning: Failed to list datasets during cleanup: %v", err)
+			return
+		}
+		if !strings.HasPrefix(dataset.DatasetID, dataplexDatasetPrefix) {
+			continue
+		}
+		md, err := dataset.Metadata(ctx)
+		if err != nil {
+			t.Logf("Warning: Failed to get metadata for dataset %s: %v", dataset.DatasetID, err)
+			continue
+		}
+		if md.CreationTime.Before(olderThanTime) {
+			datasetsToDelete = append(datasetsToDelete, dataset)
+		}
+	}
+	if len(datasetsToDelete) == 0 {
+		t.Logf("cleanupOldBigQueryDatasets: No datasets found older than %s to delete.", oldThreshold.String())
+		return
+	}
+
+	for _, dataset := range datasetsToDelete {
+		if err := dataset.DeleteWithContents(ctx); err != nil {
+			t.Logf("Warning: Failed to delete dataset %s: %v", dataset.DatasetID, err)
+		} else {
+			t.Logf("cleanupOldBigQueryDatasets: Successfully deleted dataset %s", dataset.DatasetID)
+		}
+	}
+}
+
+func cleanupOldBuckets(t *testing.T, ctx context.Context, oldThreshold time.Duration) {
+	olderThanTime := time.Now().Add(-oldThreshold)
+
+	cred, err := google.FindDefaultCredentials(ctx)
+	if err != nil {
+		t.Logf("Warning: Failed to find default credentials for bucket cleanup: %v", err)
+		return
+	}
+	client, err := storageapi.NewClient(ctx, option.WithCredentials(cred))
+	if err != nil {
+		t.Logf("Warning: Failed to create storage client for bucket cleanup: %v", err)
+		return
+	}
+	defer client.Close()
+
+	const maxDeletes = 50
+	it := client.Buckets(ctx, DataplexProject)
+	it.Prefix = dataplexBucketPrefix
+	var bucketsToDelete []string
+	for len(bucketsToDelete) < maxDeletes {
+		attrs, err := it.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			t.Logf("Warning: Failed to list buckets during cleanup: %v", err)
+			return
+		}
+		if attrs.Created.Before(olderThanTime) {
+			bucketsToDelete = append(bucketsToDelete, attrs.Name)
+		}
+	}
+	if len(bucketsToDelete) == 0 {
+		t.Logf("cleanupOldBuckets: No buckets found older than %s to delete.", oldThreshold.String())
+		return
+	}
+
+	for _, bucketName := range bucketsToDelete {
+		bucket := client.Bucket(bucketName)
+		objects := bucket.Objects(ctx, nil)
+		for {
+			obj, err := objects.Next()
+			if err == iterator.Done {
+				break
+			}
+			if err != nil {
+				t.Logf("Warning: Failed to list objects in bucket %s: %v", bucketName, err)
+				break
+			}
+			if err := bucket.Object(obj.Name).Delete(ctx); err != nil {
+				t.Logf("Warning: Failed to delete object %s in bucket %s: %v", obj.Name, bucketName, err)
+			}
+		}
+		if err := bucket.Delete(ctx); err != nil {
+			t.Logf("Warning: Failed to delete bucket %s: %v", bucketName, err)
+		} else {
+			t.Logf("cleanupOldBuckets: Successfully deleted bucket %s", bucketName)
 		}
 	}
 }
@@ -365,26 +478,36 @@ func setupDataplexSearchDataQualityScan(t *testing.T, ctx context.Context, clien
 		t.Fatalf("Failed to create data scan %s: %v", dataScanId, err)
 	}
 
-	// Wait for creation
-	if _, err := op.Wait(ctx); err != nil {
-		t.Fatalf("Failed to wait for create data scan %s: %v", dataScanId, err)
-	}
-
-	return func(t *testing.T) {
+	teardown := func(t *testing.T) {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
 		defer cleanupCancel()
 		deleteDataScanReq := &dataplexpb.DeleteDataScanRequest{
-			Name: fmt.Sprintf("%s/dataScans/%s", parent, dataScanId),
+			Name:  fmt.Sprintf("%s/dataScans/%s", parent, dataScanId),
+			Force: true,
 		}
 		op, err := client.DeleteDataScan(cleanupCtx, deleteDataScanReq)
 		if err != nil {
-			t.Errorf("Failed to delete data scan %s: %v", dataScanId, err)
+			if grpcstatus.Code(err) != grpccodes.NotFound {
+				t.Errorf("Failed to delete data scan %s: %v", dataScanId, err)
+			}
 			return
 		}
 		if err := op.Wait(cleanupCtx); err != nil {
-			t.Logf("Warning: Failed to wait for delete data scan %s: %v", dataScanId, err)
+			if op.Done() {
+				t.Errorf("Failed to delete data scan %s: %v", dataScanId, err)
+			} else {
+				t.Logf("Warning: Failed to wait for delete data scan %s: %v", dataScanId, err)
+			}
 		}
 	}
+
+	// Wait for creation
+	if _, err := op.Wait(ctx); err != nil {
+		teardown(t)
+		t.Fatalf("Failed to wait for create data scan %s: %v", dataScanId, err)
+	}
+
+	return teardown
 }
 
 func initDataplexDataScanConnection(ctx context.Context) (*dataplex.DataScanClient, error) {
@@ -441,12 +564,29 @@ func TestDataplexToolEndpoints(t *testing.T) {
 
 	// Cleanup older aspect types and data products that may have leaked due to aborted tests
 	const cleanupThresholdTime = 30 * time.Minute
-	cleanupOldAspectTypes(t, ctx, dataplexClient, cleanupThresholdTime)
-	cleanupOldDataProducts(t, ctx, dataplexDataProductClient, cleanupThresholdTime)
-	cleanupOldDataScans(t, ctx, dataplexDataScanClient, cleanupThresholdTime)
+	sweepers := []func(context.Context){
+		func(ctx context.Context) { cleanupOldAspectTypes(t, ctx, dataplexClient, cleanupThresholdTime) },
+		func(ctx context.Context) {
+			cleanupOldDataProducts(t, ctx, dataplexDataProductClient, cleanupThresholdTime)
+		},
+		func(ctx context.Context) { cleanupOldDataScans(t, ctx, dataplexDataScanClient, cleanupThresholdTime) },
+		func(ctx context.Context) { cleanupOldBigQueryDatasets(t, ctx, bigqueryClient, cleanupThresholdTime) },
+		func(ctx context.Context) { cleanupOldBuckets(t, ctx, cleanupThresholdTime) },
+	}
+	var sweepWg sync.WaitGroup
+	for _, sweep := range sweepers {
+		sweepWg.Add(1)
+		go func(sweep func(context.Context)) {
+			defer sweepWg.Done()
+			sweepCtx, sweepCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
+			defer sweepCancel()
+			sweep(sweepCtx)
+		}(sweep)
+	}
+	sweepWg.Wait()
 
-	datasetName1 := fmt.Sprintf("temp_toolbox_test_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
-	datasetName2 := fmt.Sprintf("temp_toolbox_test_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	datasetName1 := fmt.Sprintf("%s%s", dataplexDatasetPrefix, strings.ReplaceAll(uuid.New().String(), "-", ""))
+	datasetName2 := fmt.Sprintf("%s%s", dataplexDatasetPrefix, strings.ReplaceAll(uuid.New().String(), "-", ""))
 	tableName1 := fmt.Sprintf("param_table_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 	tableName2 := fmt.Sprintf("param_table_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 	aspectTypeId := fmt.Sprintf("param-aspect-type-%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
@@ -458,44 +598,39 @@ func TestDataplexToolEndpoints(t *testing.T) {
 	dataAssetId1 := fmt.Sprintf("param-data-asset-%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 	dataAssetId2 := fmt.Sprintf("param-data-asset-%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 	dataAssetId3 := fmt.Sprintf("param-data-asset-%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
-	bucketName := fmt.Sprintf("temp-toolbox-test-%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	bucketName := fmt.Sprintf("%s%s", dataplexBucketPrefix, strings.ReplaceAll(uuid.New().String(), "-", ""))
 
-	teardownTable1 := setupBigQueryTable(t, ctx, bigqueryClient, datasetName1, tableName1)
-	teardownTable2 := setupBigQueryTable(t, ctx, bigqueryClient, datasetName2, tableName2)
-	teardownAspectType := setupDataplexThirdPartyAspectType(t, ctx, dataplexClient, aspectTypeId)
-	teardownDataScan := setupDataplexSearchDataQualityScan(t, ctx, dataplexDataScanClient, dataScanId, datasetName1, tableName1)
-	teardownDataProduct1 := setupDataplexDataProduct(t, ctx, dataplexDataProductClient, dataProductId1)
-	teardownDataProduct2 := setupDataplexDataProduct(t, ctx, dataplexDataProductClient, dataProductId2)
-	teardownDataAsset1 := setupDataplexDataAsset(t, ctx, dataplexDataProductClient, dataProductId1, dataAssetId1, datasetName1, tableName1)
+	var teardownTable1, teardownTable2, teardownAspectType, teardownDataScan, teardownDataProduct1, teardownDataProduct2, teardownDataAsset1, teardownBucket func(*testing.T)
+	runTeardown := func(t *testing.T, fn func(*testing.T)) {
+		if fn != nil {
+			fn(t)
+		}
+	}
 	teardownDataProduct3 := func(t *testing.T) {
 		teardownDataProduct(t, dataplexDataProductClient, dataProductId3)
 	}
 	teardownDataProduct4 := func(t *testing.T) {
 		teardownDataProduct(t, dataplexDataProductClient, dataProductId4)
 	}
-	teardownBucket := setupGcsBucket(t, ctx, DataplexProject, bucketName)
 
 	teardowns := []func(*testing.T){
-		teardownAspectType,
-		teardownDataScan,
+		func(t *testing.T) { runTeardown(t, teardownDataScan) },
 		teardownDataProduct3,
 		teardownDataProduct4,
 		// Sequence asset deletion before its parent data product to avoid API precondition failure
 		func(t *testing.T) {
-			teardownTable1(t)
-			teardownDataAsset1(t)
-			teardownDataProduct1(t)
-			teardownTable2(t)
+			runTeardown(t, teardownDataAsset1)
+			runTeardown(t, teardownDataProduct1)
+			runTeardown(t, teardownAspectType)
 			teardownDataAsset(t, dataplexDataProductClient, dataProductId2, dataAssetId2)
 			teardownDataAsset(t, dataplexDataProductClient, dataProductId2, dataAssetId3)
-			teardownDataProduct2(t)
+			runTeardown(t, teardownDataProduct2)
+			runTeardown(t, teardownTable1)
+			runTeardown(t, teardownTable2)
 		},
-		teardownBucket,
+		func(t *testing.T) { runTeardown(t, teardownBucket) },
 	}
 
-	// Wait for table and aspect type to be ingested.
-	// Also clears the Data Products API quota so calls made in cleanupOldDataProducts don't push the actual integration test calls over the quota limit.
-	time.Sleep(1 * time.Minute)
 	// Execute teardowns concurrently using a WaitGroup to minimize overall test cleanup duration.
 	defer func() {
 		var wg sync.WaitGroup
@@ -508,6 +643,19 @@ func TestDataplexToolEndpoints(t *testing.T) {
 		}
 		wg.Wait()
 	}()
+
+	teardownTable1 = setupBigQueryTable(t, ctx, bigqueryClient, datasetName1, tableName1)
+	teardownTable2 = setupBigQueryTable(t, ctx, bigqueryClient, datasetName2, tableName2)
+	teardownAspectType = setupDataplexThirdPartyAspectType(t, ctx, dataplexClient, aspectTypeId)
+	teardownDataScan = setupDataplexSearchDataQualityScan(t, ctx, dataplexDataScanClient, dataScanId, datasetName1, tableName1)
+	teardownDataProduct1 = setupDataplexDataProduct(t, ctx, dataplexDataProductClient, dataProductId1)
+	teardownDataProduct2 = setupDataplexDataProduct(t, ctx, dataplexDataProductClient, dataProductId2)
+	teardownDataAsset1 = setupDataplexDataAsset(t, ctx, dataplexDataProductClient, dataProductId1, dataAssetId1, datasetName1, tableName1)
+	teardownBucket = setupGcsBucket(t, ctx, DataplexProject, bucketName)
+
+	// Wait for table and aspect type to be ingested.
+	// Also clears the Data Products API quota so calls made in cleanupOldDataProducts don't push the actual integration test calls over the quota limit.
+	time.Sleep(1 * time.Minute)
 
 	toolsFile := getDataplexToolsConfig(sourceConfig)
 
@@ -546,15 +694,17 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 	dataset := client.Dataset(datasetName)
 	_, err := dataset.Metadata(ctx)
 
+	createdDataset := false
 	if err != nil {
 		apiErr, ok := err.(*googleapi.Error)
 		if !ok || apiErr.Code != 404 {
 			t.Fatalf("Failed to check dataset %q existence: %v", datasetName, err)
 		}
-		metadataToCreate := &bigqueryapi.DatasetMetadata{Name: datasetName, Location: "us"}
+		metadataToCreate := &bigqueryapi.DatasetMetadata{Name: datasetName, Location: "us", Labels: map[string]string{"toolbox-test": "dataplex"}}
 		if err := dataset.Create(ctx, metadataToCreate); err != nil {
 			t.Fatalf("Failed to create dataset %q: %v", datasetName, err)
 		}
+		createdDataset = true
 	}
 
 	// Create table
@@ -565,12 +715,26 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 		},
 	}
 	if err := tab.Create(ctx, meta); err != nil {
+		if createdDataset {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 1*time.Minute)
+			defer cleanupCancel()
+			if err := dataset.DeleteWithContents(cleanupCtx); err != nil {
+				t.Errorf("Failed to delete dataset %s: %v", datasetName, err)
+			}
+		}
 		t.Fatalf("Create table job for %s failed: %v", tableName, err)
 	}
 
 	return func(t *testing.T) {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
 		defer cleanupCancel()
+
+		if createdDataset {
+			if err := dataset.DeleteWithContents(cleanupCtx); err != nil {
+				t.Errorf("Failed to delete dataset %s: %v", datasetName, err)
+			}
+			return
+		}
 
 		// tear down table
 		dropSQL := fmt.Sprintf("drop table %s.%s", datasetName, tableName)
@@ -624,7 +788,11 @@ func teardownDataProduct(t *testing.T, client *dataplex.DataProductClient, dataP
 			t.Logf("Data Product %s was not found during wait, skipping deletion", dataProductId)
 			return
 		}
-		t.Logf("Warning: Failed to wait for DeleteDataProduct for %s: %v", dataProductId, err)
+		if op.Done() {
+			t.Errorf("Failed to delete data product %s: %v", dataProductId, err)
+		} else {
+			t.Logf("Warning: Failed to wait for DeleteDataProduct for %s: %v", dataProductId, err)
+		}
 	}
 }
 
@@ -693,7 +861,11 @@ func teardownDataAsset(t *testing.T, client *dataplex.DataProductClient, dataPro
 			t.Logf("Data Asset %s was not found during wait, skipping deletion", dataAssetId)
 			return
 		}
-		t.Logf("Warning: Failed to wait for DeleteDataAsset for %s: %v", dataAssetId, err)
+		if op.Done() {
+			t.Errorf("Failed to delete data asset %s: %v", dataAssetId, err)
+		} else {
+			t.Logf("Warning: Failed to wait for DeleteDataAsset for %s: %v", dataAssetId, err)
+		}
 	}
 }
 
@@ -745,8 +917,10 @@ func setupGcsBucket(t *testing.T, ctx context.Context, project string, bucketNam
 	}
 
 	return func(t *testing.T) {
-		if err := bucket.Delete(context.WithoutCancel(ctx)); err != nil {
-			t.Logf("cleanup: failed to delete bucket %s: %v", bucketName, err)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 1*time.Minute)
+		defer cleanupCancel()
+		if err := bucket.Delete(cleanupCtx); err != nil {
+			t.Errorf("Failed to delete bucket %s: %v", bucketName, err)
 		}
 	}
 }
@@ -768,11 +942,8 @@ func setupDataplexThirdPartyAspectType(t *testing.T, ctx context.Context, client
 	if err != nil {
 		t.Fatalf("Failed to initiate CreateAspectType %s: %v", aspectTypeId, err)
 	}
-	if _, err := op.Wait(ctx); err != nil {
-		t.Fatalf("Failed to wait for CreateAspectType %s: %v", aspectTypeId, err)
-	}
 
-	return func(t *testing.T) {
+	teardown := func(t *testing.T) {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
 		defer cleanupCancel()
 
@@ -780,10 +951,28 @@ func setupDataplexThirdPartyAspectType(t *testing.T, ctx context.Context, client
 		deleteAspectTypeReq := &dataplexpb.DeleteAspectTypeRequest{
 			Name: fmt.Sprintf("%s/aspectTypes/%s", parent, aspectTypeId),
 		}
-		if _, err := client.DeleteAspectType(cleanupCtx, deleteAspectTypeReq); err != nil {
-			t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
+		op, err := client.DeleteAspectType(cleanupCtx, deleteAspectTypeReq)
+		if err != nil {
+			if grpcstatus.Code(err) != grpccodes.NotFound {
+				t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
+			}
+			return
+		}
+		if err := waitSlowlyForDeletion(cleanupCtx, op); err != nil {
+			if op.Done() {
+				t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
+			} else {
+				t.Logf("Warning: Failed to wait for delete aspect type %s: %v", aspectTypeId, err)
+			}
 		}
 	}
+
+	if _, err := op.Wait(ctx); err != nil {
+		teardown(t)
+		t.Fatalf("Failed to wait for CreateAspectType %s: %v", aspectTypeId, err)
+	}
+
+	return teardown
 }
 
 func getDataplexToolsConfig(sourceConfig map[string]any) map[string]any {
@@ -2761,6 +2950,34 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 
 			var scanID string
 			var opDone bool
+			defer func() {
+				if scanID == "" {
+					return
+				}
+				cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 2*time.Minute)
+				defer cleanupCancel()
+				parent := fmt.Sprintf("projects/%s/locations/us-central1", DataplexProject)
+				deleteReq := &dataplexpb.DeleteDataScanRequest{
+					Name:  fmt.Sprintf("%s/dataScans/%s", parent, scanID),
+					Force: true,
+				}
+				op, err := client.DeleteDataScan(cleanupCtx, deleteReq)
+				if err != nil {
+					if grpcstatus.Code(err) != grpccodes.NotFound {
+						t.Errorf("Failed to delete scan template %s: %v", scanID, err)
+					}
+					return
+				}
+				if err := op.Wait(cleanupCtx); err != nil {
+					if op.Done() {
+						t.Errorf("Failed to delete scan template %s: %v", scanID, err)
+					} else {
+						t.Logf("Warning: Failed to wait for delete scan template %s: %v", scanID, err)
+					}
+					return
+				}
+				t.Logf("cleanup: successfully deleted scan template %s", scanID)
+			}()
 			for i := 0; i < 90; i++ {
 				opResp, err := http.Post(getOpURL, "application/json", bytes.NewBuffer(opReqBytes))
 				if err != nil {
@@ -2787,6 +3004,13 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 					t.Fatalf("failed to unmarshal inner operation details: %v", err)
 				}
 
+				if scanID == "" {
+					if metadata, ok := innerOp["metadata"].(map[string]any); ok {
+						if target, ok := metadata["target"].(string); ok && strings.Contains(target, "/dataScans/") {
+							scanID = path.Base(target)
+						}
+					}
+				}
 				if done, _ := innerOp["done"].(bool); done {
 					opDone = true
 					responseMap, ok := innerOp["response"].(map[string]any)
@@ -2810,23 +3034,6 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 			if scanID == "" {
 				t.Fatalf("scanID was empty after operation completed")
 			}
-
-			// Ensure DataScan is cleaned up from Dataplex
-			defer func() {
-				parent := fmt.Sprintf("projects/%s/locations/us-central1", DataplexProject)
-				deleteReq := &dataplexpb.DeleteDataScanRequest{
-					Name: fmt.Sprintf("%s/dataScans/%s", parent, scanID),
-				}
-				op, err := client.DeleteDataScan(ctx, deleteReq)
-				if err != nil {
-					t.Logf("cleanup: failed to delete scan template %s: %v", scanID, err)
-					return
-				}
-				if err := op.Wait(ctx); err != nil {
-					t.Logf("cleanup: wait for delete scan template %s failed: %v", scanID, err)
-				}
-				t.Logf("cleanup: successfully deleted scan template %s", scanID)
-			}()
 
 			// Step 3: Get Run Status
 			runReqBody := map[string]any{"scanId": scanID, "location": "us-central1"}
