@@ -398,13 +398,13 @@ func (a AuthService) validateOpaqueToken(ctx context.Context, tokenStr string) (
 	// Send request to auth server's introspection endpoint
 	resp, err := a.client.Do(req)
 	if err != nil {
-		logger.ErrorContext(ctx, "failed to call introspection endpoint: %v", err)
+		logger.ErrorContext(ctx, "failed to call introspection endpoint", "error", err)
 		return nil, &MCPAuthError{Code: http.StatusInternalServerError, Message: fmt.Sprintf("failed to call introspection endpoint: %v", err), ScopesRequired: a.ScopesRequired}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		logger.WarnContext(ctx, "introspection failed with status: %d", resp.StatusCode)
+		logger.WarnContext(ctx, "introspection failed", "status", resp.StatusCode)
 		return nil, &MCPAuthError{Code: http.StatusUnauthorized, Message: fmt.Sprintf("introspection failed with status: %d", resp.StatusCode), ScopesRequired: a.ScopesRequired}
 	}
 
@@ -435,7 +435,7 @@ func (a AuthService) validateOpaqueToken(ctx context.Context, tokenStr string) (
 	if introspectResp.Exp != "" {
 		expVal, err = introspectResp.Exp.Int64()
 		if err != nil {
-			logger.WarnContext(ctx, "failed to parse exp claim in introspection response: %v", err)
+			logger.WarnContext(ctx, "failed to parse exp claim in introspection response", "error", err)
 			return nil, &MCPAuthError{Code: http.StatusUnauthorized, Message: "invalid exp claim", ScopesRequired: a.ScopesRequired}
 		}
 	}
@@ -443,7 +443,7 @@ func (a AuthService) validateOpaqueToken(ctx context.Context, tokenStr string) (
 	// Verify expiration (with 1 minute leeway)
 	const leeway = 60
 	if expVal > 0 && time.Now().Unix() > (expVal+leeway) {
-		logger.WarnContext(ctx, "token has expired: exp=%d, now=%d", expVal, time.Now().Unix())
+		logger.WarnContext(ctx, "token has expired", "exp", expVal, "now", time.Now().Unix())
 		return nil, &MCPAuthError{Code: http.StatusUnauthorized, Message: "token has expired", ScopesRequired: a.ScopesRequired}
 	}
 
@@ -511,7 +511,7 @@ func (a AuthService) validateClaims(ctx context.Context, iss string, aud []strin
 		}
 
 		if !isAudValid {
-			logger.WarnContext(ctx, "audience validation failed: expected %s", a.Audience)
+			logger.WarnContext(ctx, "audience validation failed", "expected", a.Audience)
 			return &MCPAuthError{Code: http.StatusUnauthorized, Message: "audience validation failed", ScopesRequired: a.ScopesRequired}
 		}
 	}
@@ -526,7 +526,7 @@ func (a AuthService) validateClaims(ctx context.Context, iss string, aud []strin
 
 		for _, requiredScope := range a.ScopesRequired {
 			if !scopeMap[requiredScope] {
-				logger.WarnContext(ctx, "insufficient scopes: missing %s", requiredScope)
+				logger.WarnContext(ctx, "insufficient scopes", "missing", requiredScope)
 				return &MCPAuthError{Code: http.StatusForbidden, Message: "insufficient scopes", ScopesRequired: a.ScopesRequired}
 			}
 		}

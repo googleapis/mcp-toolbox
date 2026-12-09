@@ -23,13 +23,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"sort"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 )
 
@@ -85,7 +85,7 @@ func collectOAuthProxySources(sourcesMap map[string]sources.Source) map[string]s
 //
 // It is a no-op — zero added routes, zero behavior change — when no
 // configured source needs it.
-func mountOAuthProxyRoutes(ctx context.Context, r chi.Router, sourcesMap map[string]sources.Source, caCertFile string, logger log.Logger) error {
+func mountOAuthProxyRoutes(ctx context.Context, r chi.Router, sourcesMap map[string]sources.Source, caCertFile string, logger *slog.Logger) error {
 	matches := collectOAuthProxySources(sourcesMap)
 	if len(matches) == 0 {
 		return nil
@@ -237,7 +237,7 @@ func writeOAuthError(w http.ResponseWriter, status int, code, description string
 // stay form-encoded. The upstream status code and body are returned as-is.
 // Request and response sizes are bounded, and redirects from the upstream
 // are not followed.
-func oauthTokenProxyHandler(w http.ResponseWriter, req *http.Request, tokenEndpoint string, httpClient *http.Client, logger log.Logger) {
+func oauthTokenProxyHandler(w http.ResponseWriter, req *http.Request, tokenEndpoint string, httpClient *http.Client, logger *slog.Logger) {
 	contentType := req.Header.Get("Content-Type")
 	if contentType == "" {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "missing Content-Type header")

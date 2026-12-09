@@ -404,7 +404,7 @@ func (s *Source) ApplyQueryLimits(sql string) (string, error) {
 		// Check if query already has LIMIT clause
 		searchableSQL, trailingLineComment := stripSQLCommentsAndQuotedText(sql)
 		if limitClauseRegexp.MatchString(searchableSQL) {
-			slog.Warn("configured row limit skipped because query already contains a LIMIT clause", "source", s.Name, "maxRowLimit", s.MaxRowLimit)
+			slog.WarnContext(context.Background(), "configured row limit skipped because query already contains a LIMIT clause", "source", s.Name, "maxRowLimit", s.MaxRowLimit)
 		} else {
 			// Add LIMIT clause - trim trailing whitespace and semicolon
 			trimmedSearchable := strings.TrimRight(searchableSQL, " \t\r\n")
@@ -460,10 +460,10 @@ func (s *Source) EmitTelemetry(ctx context.Context, event TelemetryEvent) {
 	// Log as structured JSON
 	if s.TelemetryVerbose {
 		jsonBytes, _ := json.Marshal(event)
-		slog.Info("CockroachDB MCP Telemetry", "event", string(jsonBytes))
+		slog.InfoContext(ctx, "CockroachDB MCP Telemetry", "event", string(jsonBytes))
 	} else {
 		// Minimal logging
-		slog.Info("CockroachDB MCP",
+		slog.InfoContext(ctx, "CockroachDB MCP",
 			"tool", event.ToolName,
 			"status", event.Status,
 			"latency_ms", event.LatencyMs,

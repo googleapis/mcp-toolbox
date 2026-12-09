@@ -18,8 +18,12 @@ linters:
     - errcheck
     - govet
     - ineffassign
+    - sloglint
     - staticcheck
     - unused
+  settings:
+    sloglint:
+      context: all
   exclusions:
     presets:
       - std-error-handling

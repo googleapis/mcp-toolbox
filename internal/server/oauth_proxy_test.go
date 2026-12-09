@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -96,7 +97,7 @@ func (f fakeNonProxySource) SourceType() string             { return "fake-non-p
 func (f fakeNonProxySource) ToConfig() sources.SourceConfig { return nil }
 func (f fakeNonProxySource) IsReadOnly() bool               { return true }
 
-func testLogger(t *testing.T) log.Logger {
+func testLogger(t *testing.T) *slog.Logger {
 	t.Helper()
 	l, err := log.NewStdLogger(os.Stdout, os.Stderr, "debug")
 	if err != nil {

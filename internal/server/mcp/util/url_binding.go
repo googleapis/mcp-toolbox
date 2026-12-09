@@ -17,15 +17,15 @@ package util
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 
-	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
-func logURLParamConversionFailure(ctx context.Context, logger log.Logger, p parameters.Parameter, val string, err error) {
+func logURLParamConversionFailure(ctx context.Context, logger *slog.Logger, p parameters.Parameter, val string, err error) {
 	if logger == nil {
 		return
 	}

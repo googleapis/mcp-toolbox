@@ -123,7 +123,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if err != nil {
 		return nil, util.NewClientServerError("unable to get logger from ctx", http.StatusInternalServerError, err)
 	}
-	logger.DebugContext(ctx, "params = ", params)
+	logger.DebugContext(ctx, "invoking tool", "params", params)
 	paramsMap := params.AsMap()
 
 	look_id := paramsMap["look_id"].(string)
@@ -158,7 +158,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if err != nil {
 		return nil, util.ProcessGeneralError(err)
 	}
-	logger.DebugContext(ctx, "resp = ", resp)
+	logger.DebugContext(ctx, "got response", "resp", resp)
 
 	var data []any
 	e := json.Unmarshal([]byte(resp), &data)
@@ -166,7 +166,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewClientServerError("error Unmarshaling run_look response", http.StatusInternalServerError, e)
 	}
 
-	logger.DebugContext(ctx, "data = ", data)
+	logger.DebugContext(ctx, "got data", "data", data)
 
 	return data, nil
 }

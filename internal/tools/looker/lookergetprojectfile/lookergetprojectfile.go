@@ -142,7 +142,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.ProcessGeneralError(err)
 	}
 
-	logger.DebugContext(ctx, "Got response of %v\n", resp)
+	logger.DebugContext(ctx, "got response", "resp", resp)
 	data := make(map[string]any)
 	data["type"] = "text"
 	data["text"] = resp

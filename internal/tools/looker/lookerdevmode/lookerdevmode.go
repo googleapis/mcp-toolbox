@@ -140,7 +140,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		}
 		return nil, util.ProcessGeneralError(err)
 	}
-	logger.DebugContext(ctx, "result = ", resp)
+	logger.DebugContext(ctx, "got result", "result", resp)
 
 	return resp, nil
 }

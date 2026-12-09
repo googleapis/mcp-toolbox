@@ -489,7 +489,7 @@ func getStream(ctx context.Context, client *http.Client, url string, payload CAP
 
 func formatDatasourceAsDict(ctx context.Context, datasource *Datasource) map[string]any {
 	logger, _ := util.LoggerFromContext(ctx)
-	logger.DebugContext(ctx, "Datasource %s", *datasource)
+	logger.DebugContext(ctx, "datasource", "datasource", *datasource)
 	ds := make(map[string]any)
 	ds["model"] = datasource.LookerExploreReference.LookmlModel
 	ds["explore"] = datasource.LookerExploreReference.Explore
@@ -501,7 +501,7 @@ func handleAnalysisResponse(ctx context.Context, resp *AnalysisMessage) map[stri
 	logger, _ := util.LoggerFromContext(ctx)
 	jsonData, err := json.Marshal(*resp)
 	if err != nil {
-		logger.ErrorContext(ctx, "error marshaling struct: %w", err)
+		logger.ErrorContext(ctx, "error marshaling struct", "error", err)
 		return map[string]any{"Analysis": "error"}
 	}
 	return map[string]any{"Analysis": jsonData}
@@ -509,7 +509,7 @@ func handleAnalysisResponse(ctx context.Context, resp *AnalysisMessage) map[stri
 
 func handleTextResponse(ctx context.Context, resp *TextMessage) map[string]any {
 	logger, _ := util.LoggerFromContext(ctx)
-	logger.DebugContext(ctx, "Text Response: %s", strings.Join(resp.Parts, ""))
+	logger.DebugContext(ctx, "text response", "response", strings.Join(resp.Parts, ""))
 	return map[string]any{"Answer": strings.Join(resp.Parts, "")}
 }
 
@@ -532,7 +532,7 @@ func handleDataResponse(ctx context.Context, resp *DataMessage) map[string]any {
 		logger, _ := util.LoggerFromContext(ctx)
 		jsonData, err := json.Marshal(resp.GeneratedLookerQuery)
 		if err != nil {
-			logger.ErrorContext(ctx, "error marshaling struct: %w", err)
+			logger.ErrorContext(ctx, "error marshaling struct", "error", err)
 			return map[string]any{"Retrieval Query": "error"}
 		}
 		return map[string]any{
@@ -550,7 +550,7 @@ func handleDataResponse(ctx context.Context, resp *DataMessage) map[string]any {
 
 func handleError(ctx context.Context, resp *ErrorMessage) map[string]any {
 	logger, _ := util.LoggerFromContext(ctx)
-	logger.DebugContext(ctx, "Error Response: %s", resp.Text)
+	logger.DebugContext(ctx, "error response", "response", resp.Text)
 	return map[string]any{
 		"Error": map[string]any{
 			"Message": resp.Text,
