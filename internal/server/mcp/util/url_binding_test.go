@@ -28,9 +28,11 @@ import (
 )
 
 type mockParameter struct {
-	name   string
-	typ    string
-	secure bool
+	name           string
+	typ            string
+	secure         bool
+	authServices   []parameters.ParamAuthService
+	valueFromParam string
 }
 
 func (m mockParameter) GetName() string                                { return m.name }
@@ -38,9 +40,9 @@ func (m mockParameter) GetDesc() string                                { return 
 func (m mockParameter) GetType() string                                { return m.typ }
 func (m mockParameter) GetDefault() any                                { return nil }
 func (m mockParameter) GetRequired() bool                              { return false }
-func (m mockParameter) GetAuthServices() []parameters.ParamAuthService { return nil }
+func (m mockParameter) GetAuthServices() []parameters.ParamAuthService { return m.authServices }
 func (m mockParameter) GetEmbeddedBy() string                          { return "" }
-func (m mockParameter) GetValueFromParam() string                      { return "" }
+func (m mockParameter) GetValueFromParam() string                      { return m.valueFromParam }
 func (m mockParameter) GetSecure() bool                                { return m.secure }
 func (m mockParameter) Parse(any) (any, error)                         { return nil, nil }
 func (m mockParameter) Manifest() parameters.ParameterManifest         { return parameters.ParameterManifest{} }
@@ -530,4 +532,36 @@ func TestPopulateUrlParamsSecureRedaction(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("authServices and transitive valueFromParam conversion failures redact value and error", func(t *testing.T) {
+		const secret = "secret-auth-claim-not-int"
+		toolParams := parameters.Parameters{
+			mockParameter{
+				name:         "auth_param",
+				typ:          "integer",
+				authServices: []parameters.ParamAuthService{{Name: "oidc", Field: "sub"}},
+			},
+			mockParameter{
+				name:           "derived_param",
+				typ:            "integer",
+				valueFromParam: "auth_param",
+			},
+		}
+		for _, paramName := range []string{"auth_param", "derived_param"} {
+			logger := &mockLogger{}
+			ctx := util.WithLogger(context.Background(), logger)
+			ctx = util.WithUrlParams(ctx, map[string]string{paramName: secret})
+
+			if _, err := PopulateUrlParams(ctx, map[string]any{}, toolParams); err != nil {
+				t.Fatalf("PopulateUrlParams(%q) unexpected error = %v", paramName, err)
+			}
+			if len(logger.logs) != 1 {
+				t.Fatalf("expected 1 log entry for %q, got %d: %+v", paramName, len(logger.logs), logger.logs)
+			}
+			wantParams := []any{"parameter", paramName, "value", "[REDACTED]", "error", "redacted"}
+			if !reflect.DeepEqual(logger.logs[0].params, wantParams) {
+				t.Errorf("log params for %q = %#v, want %#v", paramName, logger.logs[0].params, wantParams)
+			}
+		}
+	})
 }
