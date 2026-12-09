@@ -19,13 +19,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"unicode"
 
 	"github.com/go-playground/validator/v10"
 	yaml "github.com/goccy/go-yaml"
-	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/telemetry"
 )
 
@@ -172,13 +172,13 @@ func NewStrictDecoder(v interface{}) (*yaml.Decoder, error) {
 const loggerKey contextKey = "logger"
 
 // WithLogger adds a logger into the context as a value
-func WithLogger(ctx context.Context, logger log.Logger) context.Context {
+func WithLogger(ctx context.Context, logger *slog.Logger) context.Context {
 	return context.WithValue(ctx, loggerKey, logger)
 }
 
 // LoggerFromContext retrieves the logger or return an error
-func LoggerFromContext(ctx context.Context) (log.Logger, error) {
-	if logger, ok := ctx.Value(loggerKey).(log.Logger); ok {
+func LoggerFromContext(ctx context.Context) (*slog.Logger, error) {
+	if logger, ok := ctx.Value(loggerKey).(*slog.Logger); ok {
 		return logger, nil
 	}
 	return nil, fmt.Errorf("unable to retrieve logger")

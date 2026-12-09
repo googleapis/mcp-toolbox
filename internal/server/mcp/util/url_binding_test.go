@@ -22,7 +22,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
@@ -54,25 +53,30 @@ type logEntry struct {
 	params []any
 }
 
-type mockLogger struct {
+type mockLogHandler struct {
 	logs []logEntry
 }
 
-func (m *mockLogger) DebugContext(ctx context.Context, msg string, keysAndValues ...any) {
-	m.logs = append(m.logs, logEntry{level: "DEBUG", msg: msg, params: keysAndValues})
+func (m *mockLogHandler) Enabled(context.Context, slog.Level) bool {
+	return true
 }
-func (m *mockLogger) InfoContext(ctx context.Context, msg string, keysAndValues ...any) {
-	m.logs = append(m.logs, logEntry{level: "INFO", msg: msg, params: keysAndValues})
-}
-func (m *mockLogger) WarnContext(ctx context.Context, msg string, keysAndValues ...any) {
-	m.logs = append(m.logs, logEntry{level: "WARN", msg: msg, params: keysAndValues})
-}
-func (m *mockLogger) ErrorContext(ctx context.Context, msg string, keysAndValues ...any) {
-	m.logs = append(m.logs, logEntry{level: "ERROR", msg: msg, params: keysAndValues})
-}
-func (m *mockLogger) SlogLogger() *slog.Logger {
+
+func (m *mockLogHandler) Handle(_ context.Context, r slog.Record) error {
+	var params []any
+	r.Attrs(func(a slog.Attr) bool {
+		params = append(params, a.Key, a.Value.Any())
+		return true
+	})
+	m.logs = append(m.logs, logEntry{
+		level:  r.Level.String(),
+		msg:    r.Message,
+		params: params,
+	})
 	return nil
 }
+
+func (m *mockLogHandler) WithAttrs([]slog.Attr) slog.Handler { return m }
+func (m *mockLogHandler) WithGroup(string) slog.Handler      { return m }
 
 func assertLogs(t *testing.T, expected []logEntry, actual []logEntry) {
 	t.Helper()
@@ -119,7 +123,7 @@ func assertLogs(t *testing.T, expected []logEntry, actual []logEntry) {
 func TestPopulateUrlParams(t *testing.T) {
 	tests := []struct {
 		name         string
-		setupCtx     func(ctx context.Context, logger log.Logger) context.Context
+		setupCtx     func(ctx context.Context, logger *slog.Logger) context.Context
 		initial      map[string]any
 		toolParams   parameters.Parameters
 		expected     map[string]any
@@ -129,7 +133,7 @@ func TestPopulateUrlParams(t *testing.T) {
 	}{
 		{
 			name: "no URL params in context",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				return util.WithLogger(ctx, logger)
 			},
 			initial: map[string]any{
@@ -143,7 +147,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key already exists in data - returns error",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": "newValue",
@@ -162,7 +166,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key not in data - string type",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": "newValue",
@@ -182,7 +186,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key not in data - integer type success",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": "42",
@@ -199,7 +203,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key not in data - integer type failure keeps string",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": "not-an-int",
@@ -226,7 +230,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key not in data - boolean type success true",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": "true",
@@ -243,7 +247,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key not in data - boolean type success false",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": "false",
@@ -260,7 +264,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key not in data - boolean type failure keeps string",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": "not-a-bool",
@@ -287,7 +291,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key not in data - float type success",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": "3.14159",
@@ -304,7 +308,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key not in data - float type failure keeps string",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": "not-a-float",
@@ -331,7 +335,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key not in data - array type success",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": `["foo", "bar", 123]`,
@@ -348,7 +352,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key not in data - array type failure keeps string",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": `invalid-json-array`,
@@ -375,7 +379,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key not in data - map type success",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": `{"nested": "value", "num": 123}`,
@@ -395,7 +399,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present and key not in data - map type failure keeps string",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": `invalid-json-map`,
@@ -422,7 +426,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "nil initial data map is allocated",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"param1": "foo",
@@ -439,7 +443,7 @@ func TestPopulateUrlParams(t *testing.T) {
 		},
 		{
 			name: "URL params present but param name not in tool parameters list",
-			setupCtx: func(ctx context.Context, logger log.Logger) context.Context {
+			setupCtx: func(ctx context.Context, logger *slog.Logger) context.Context {
 				ctx = util.WithLogger(ctx, logger)
 				return util.WithUrlParams(ctx, map[string]string{
 					"paramUnknown": "foo",
@@ -464,7 +468,8 @@ func TestPopulateUrlParams(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			logger := &mockLogger{}
+			handler := &mockLogHandler{}
+			logger := slog.New(handler)
 			ctx := tc.setupCtx(context.Background(), logger)
 			actual, err := PopulateUrlParams(ctx, tc.initial, tc.toolParams)
 			if (err != nil) != tc.wantErr {
@@ -476,7 +481,7 @@ func TestPopulateUrlParams(t *testing.T) {
 			if !reflect.DeepEqual(actual, tc.expected) {
 				t.Errorf("PopulateUrlParams() = %v, want %v", actual, tc.expected)
 			}
-			assertLogs(t, tc.expectedLogs, logger.logs)
+			assertLogs(t, tc.expectedLogs, handler.logs)
 		})
 	}
 }
@@ -495,7 +500,8 @@ func TestPopulateUrlParamsSecureRedaction(t *testing.T) {
 
 	for _, tc := range types {
 		t.Run("secure "+tc.typ+" conversion failure redacts value and error", func(t *testing.T) {
-			logger := &mockLogger{}
+			handler := &mockLogHandler{}
+			logger := slog.New(handler)
 			ctx := util.WithLogger(context.Background(), logger)
 			ctx = util.WithUrlParams(ctx, map[string]string{"sec_param": tc.secret})
 
@@ -508,10 +514,10 @@ func TestPopulateUrlParamsSecureRedaction(t *testing.T) {
 			if got["sec_param"] != tc.secret {
 				t.Fatalf("got[sec_param] = %v, want %q", got["sec_param"], tc.secret)
 			}
-			if len(logger.logs) != 1 {
-				t.Fatalf("expected 1 log entry, got %d: %+v", len(logger.logs), logger.logs)
+			if len(handler.logs) != 1 {
+				t.Fatalf("expected 1 log entry, got %d: %+v", len(handler.logs), handler.logs)
 			}
-			entry := logger.logs[0]
+			entry := handler.logs[0]
 			if entry.level != "WARN" {
 				t.Errorf("log level = %q, want WARN", entry.level)
 			}

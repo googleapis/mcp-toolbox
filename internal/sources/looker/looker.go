@@ -105,7 +105,7 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 	}
 
 	if !r.SslVerification {
-		logger.WarnContext(ctx, "Insecure HTTP is enabled for Looker source %s. TLS certificate verification is skipped.\n", r.Name)
+		logger.WarnContext(ctx, "Insecure HTTP is enabled for Looker source. TLS certificate verification is skipped.", "source", r.Name)
 	}
 	cfg := rtl.ApiSettings{
 		AgentTag:     userAgent,

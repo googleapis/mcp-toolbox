@@ -172,7 +172,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		vMap["columns"] = columnData
 		data = append(data, vMap)
 	}
-	logger.DebugContext(ctx, "data = ", data)
+	logger.DebugContext(ctx, "got data", "data", data)
 
 	return data, nil
 }

@@ -189,7 +189,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if resp.CertificationMetadata != nil {
 		vMap["certification_metadata"] = resp.CertificationMetadata
 	}
-	logger.DebugContext(ctx, "data = ", vMap)
+	logger.DebugContext(ctx, "got data", "data", vMap)
 
 	return vMap, nil
 }

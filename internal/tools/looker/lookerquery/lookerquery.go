@@ -404,7 +404,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.ProcessGeneralError(err)
 	}
 
-	logger.DebugContext(ctx, "resp = ", resp)
+	logger.DebugContext(ctx, "got response", "resp", resp)
 
 	if resultFormat == "json_detail" {
 		var detailResp map[string]any
@@ -436,7 +436,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewClientServerError("error unmarshaling query response", http.StatusInternalServerError, e)
 	}
 
-	logger.DebugContext(ctx, "data = ", data)
+	logger.DebugContext(ctx, "got data", "data", data)
 
 	return data, nil
 }

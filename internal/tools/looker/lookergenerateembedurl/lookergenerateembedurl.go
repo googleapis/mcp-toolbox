@@ -151,7 +151,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		SessionLength:    &sessionLength,
 		ForceLogoutLogin: &forceLogoutLogin,
 	}
-	logger.DebugContext(ctx, "Making request %v", req)
+	logger.DebugContext(ctx, "making request", "req", req)
 	resp, err := sdk.CreateEmbedUrlAsMe(req, nil)
 	if err != nil {
 		if strings.Contains(err.Error(), "status=401") {
@@ -159,7 +159,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		}
 		return nil, util.ProcessGeneralError(err)
 	}
-	logger.DebugContext(ctx, "Got response %v", resp)
+	logger.DebugContext(ctx, "got response", "resp", resp)
 
 	return resp, nil
 }

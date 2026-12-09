@@ -56,7 +56,7 @@ func ExtractLookerFieldProperties(ctx context.Context, fields *[]v4.LookmlModelE
 	}
 
 	for _, v := range *fields {
-		logger.DebugContext(ctx, "Got response element of %v\n", v)
+		logger.DebugContext(ctx, "got response element", "element", v)
 		if v.Name != nil && strings.HasSuffix(*v.Name, "_raw") {
 			continue
 		}
@@ -103,7 +103,7 @@ func ExtractLookerFieldProperties(ctx context.Context, fields *[]v4.LookmlModelE
 				vMap["suggest_dimension"] = *v.SuggestDimension
 			}
 		}
-		logger.DebugContext(ctx, "Converted to %v\n", vMap)
+		logger.DebugContext(ctx, "converted response element", "value", vMap)
 		data = append(data, vMap)
 	}
 
@@ -343,7 +343,7 @@ func ProcessQueryArgs(ctx context.Context, params parameters.ParamValues) (*v4.W
 		return nil, fmt.Errorf("unable to get logger from ctx: %s", err)
 	}
 
-	logger.DebugContext(ctx, "params = ", params)
+	logger.DebugContext(ctx, "invoking tool", "params", params)
 	paramsMap := params.AsMap()
 
 	model, ok := paramsMap["model"].(string)
@@ -697,7 +697,7 @@ func RunInlineQueryWithDrillLinks(ctx context.Context, sdk *v4.LookerSDK, wq *v4
 	}
 	resp, err := RunInlineQuery2(sdk, req2, options)
 	if err != nil {
-		logger.DebugContext(ctx, "error querying with new endpoint, trying again with original", err)
+		logger.DebugContext(ctx, "error querying with new endpoint, trying again with original", "error", err)
 		resp, err = sdk.RunInlineQuery(req, options)
 	}
 	return resp, err

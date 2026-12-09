@@ -50,7 +50,7 @@ func TestCockroachDBQueryLimits(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := source.ApplyQueryLimits(tt.sql)
+			got, err := source.ApplyQueryLimits(t.Context(), tt.sql)
 			if err != nil {
 				t.Fatalf("ApplyQueryLimits returned an error: %v", err)
 			}
