@@ -230,6 +230,30 @@ func TestUIConfig_Validation(t *testing.T) {
 			errSubstr: "invalid csp",
 		},
 		{
+			name: "SingleLabelWildcardRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{ResourceDomains: []string{"https://*.com"}},
+			},
+			errSubstr: "invalid csp",
+		},
+		{
+			name: "DoubleWildcardRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{ResourceDomains: []string{"https://*.*.example.com"}},
+			},
+			errSubstr: "invalid csp",
+		},
+		{
+			name: "PartialLabelWildcardRejected",
+			cfg: resources.ConfigBase{
+				Name: "test", Type: "mock", UI: true,
+				CSP: &resources.CSPConfig{ResourceDomains: []string{"https://foo*.example.com"}},
+			},
+			errSubstr: "invalid csp",
+		},
+		{
 			name: "InvalidURLInConnectDomains",
 			cfg: resources.ConfigBase{
 				Name: "test", Type: "mock", UI: true,

@@ -46,6 +46,7 @@ func TestWebEndpoint(t *testing.T) {
 		wantStatus      int
 		wantContentType string
 		wantPageTitle   string
+		hostsMCPApp     bool
 	}{
 		{
 			name:            "web index page",
@@ -67,6 +68,7 @@ func TestWebEndpoint(t *testing.T) {
 			wantStatus:      http.StatusOK,
 			wantContentType: "text/html",
 			wantPageTitle:   "Tools View",
+			hostsMCPApp:     true,
 		},
 		{
 			name:            "web tools page with trailing slash",
@@ -74,6 +76,7 @@ func TestWebEndpoint(t *testing.T) {
 			wantStatus:      http.StatusOK,
 			wantContentType: "text/html",
 			wantPageTitle:   "Tools View",
+			hostsMCPApp:     true,
 		},
 		{
 			name:            "web toolsets page",
@@ -81,6 +84,7 @@ func TestWebEndpoint(t *testing.T) {
 			wantStatus:      http.StatusOK,
 			wantContentType: "text/html",
 			wantPageTitle:   "Toolsets View",
+			hostsMCPApp:     true,
 		},
 		{
 			name:            "web toolsets page with trailing slash",
@@ -88,6 +92,7 @@ func TestWebEndpoint(t *testing.T) {
 			wantStatus:      http.StatusOK,
 			wantContentType: "text/html",
 			wantPageTitle:   "Toolsets View",
+			hostsMCPApp:     true,
 		},
 	}
 
@@ -116,7 +121,7 @@ func TestWebEndpoint(t *testing.T) {
 				t.Errorf("Unexpected Content-Type header for %s: got %s, want prefix %s", tc.path, contentType, tc.wantContentType)
 			}
 
-			verifyUISecurityHeaders(t, tc.path, resp.Header)
+			verifyUISecurityHeaders(t, tc.path, resp.Header, tc.hostsMCPApp)
 
 			body, err := io.ReadAll(resp.Body)
 			if err != nil {
@@ -143,7 +148,7 @@ func TestWebEndpoint(t *testing.T) {
 	}
 }
 
-func verifyUISecurityHeaders(t *testing.T, path string, h http.Header) {
+func verifyUISecurityHeaders(t *testing.T, path string, h http.Header, hostsMCPApp bool) {
 	t.Helper()
 
 	if got := h.Get("X-Frame-Options"); got != "DENY" {
@@ -161,10 +166,26 @@ func verifyUISecurityHeaders(t *testing.T, path string, h http.Header) {
 		t.Fatalf("Missing Content-Security-Policy header for %s", path)
 	}
 	for _, want := range []string{
-		"default-src 'self'",
 		"object-src 'none'",
-		"base-uri 'self'",
 		"frame-ancestors 'none'",
+	} {
+		if !strings.Contains(csp, want) {
+			t.Errorf("Content-Security-Policy for %s missing %q: %s", path, want, csp)
+		}
+	}
+	if hostsMCPApp {
+		// /ui/tools and /ui/toolsets render MCP Apps via iframe.srcdoc, which inherits
+		// parent fetch directives; ensure no fetch directives restrict child srcdoc frames.
+		for _, forbid := range []string{"default-src", "script-src", "connect-src", "frame-src"} {
+			if strings.Contains(csp, forbid) {
+				t.Errorf("Content-Security-Policy for MCP App host %s must not set %q (breaks iframe.srcdoc): %s", path, forbid, csp)
+			}
+		}
+		return
+	}
+	for _, want := range []string{
+		"default-src 'self'",
+		"base-uri 'self'",
 	} {
 		if !strings.Contains(csp, want) {
 			t.Errorf("Content-Security-Policy for %s missing %q: %s", path, want, csp)
@@ -353,7 +374,7 @@ func TestServeHTML_NotFound(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/ui/nonexistent", nil)
 	rec := httptest.NewRecorder()
 
-	serveHTML(rec, req, "static/does-not-exist.html")
+	serveHTML(rec, req, "static/does-not-exist.html", uiContentSecurityPolicy)
 
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("Expected status %d, got %d", http.StatusNotFound, rec.Code)
@@ -393,7 +414,17 @@ const injectedCsp = fallbackSandbox.constructCsp({
     'https://example.com%3b',
     'javascript:alert(1)'
   ],
-  resourceDomains: ['https://cdn.example.com/', 'https://*.example.com', 'ftp://bad.test'],
+  resourceDomains: [
+    'https://cdn.example.com/',
+    'https://*.example.com',
+    'https://*',
+    'http://*',
+    'https://*.com',
+    'https://*.*.example.com',
+    'https://foo*.example.com',
+    'https://*.example.com.',
+    'ftp://bad.test'
+  ],
   frameDomains: ["https://evil.test/; object-src 'self'"],
   baseUriDomains: ['https://bad.test/subpath']
 });
@@ -508,7 +539,7 @@ console.log(JSON.stringify({
 	if !strings.Contains(res.InjectedCsp, "https://cdn.example.com https://*.example.com") {
 		t.Errorf("expected valid resourceDomains in CSP: %s", res.InjectedCsp)
 	}
-	if strings.Contains(res.InjectedCsp, "evil.test") || strings.Contains(res.InjectedCsp, "user:pass") || strings.Contains(res.InjectedCsp, "javascript:") || strings.Contains(res.InjectedCsp, "ftp://") || strings.Contains(res.InjectedCsp, "%3b") || strings.Contains(res.InjectedCsp, "bad.test") {
+	if strings.Contains(res.InjectedCsp, "evil.test") || strings.Contains(res.InjectedCsp, "user:pass") || strings.Contains(res.InjectedCsp, "javascript:") || strings.Contains(res.InjectedCsp, "ftp://") || strings.Contains(res.InjectedCsp, "%3b") || strings.Contains(res.InjectedCsp, "bad.test") || strings.Contains(res.InjectedCsp, "https://* ") || strings.Contains(res.InjectedCsp, "https://*;") || strings.Contains(res.InjectedCsp, "http://*") || strings.Contains(res.InjectedCsp, "https://*.com") || strings.Contains(res.InjectedCsp, "*.*.") || strings.Contains(res.InjectedCsp, "foo*") || strings.Contains(res.InjectedCsp, "example.com.") {
 		t.Errorf("sanitized CSP leaked disallowed domain/payload: %s", res.InjectedCsp)
 	}
 	if !strings.Contains(res.InjectedCsp, "frame-src 'none';") || !strings.Contains(res.InjectedCsp, "base-uri 'self';") {

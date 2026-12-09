@@ -94,7 +94,8 @@ func validateHTTPOrigin(raw string) error {
 		return fmt.Errorf("must have a valid host")
 	}
 	if strings.Contains(hostname, "*") {
-		if !strings.HasPrefix(hostname, "*.") || len(hostname) <= 2 || hostname[2] == '.' || strings.Contains(hostname[2:], "*") {
+		suffix, ok := strings.CutPrefix(hostname, "*.")
+		if !ok || suffix == "" || strings.HasPrefix(suffix, ".") || strings.HasSuffix(suffix, ".") || strings.Contains(suffix, "*") || !strings.Contains(suffix, ".") {
 			return fmt.Errorf("invalid wildcard host %q", hostname)
 		}
 	}

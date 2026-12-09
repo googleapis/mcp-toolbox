@@ -834,7 +834,9 @@ function getOrResetDiagnostics(toolId, cspHeader = '') {
 /**
  * Validates and normalizes an origin from `_meta.ui.csp` to a strict http/https origin.
  * Returns null if the entry is malformed or contains paths, queries, fragments,
- * userinfo, whitespace, control characters, or CSP delimiters.
+ * userinfo, whitespace, control characters, CSP delimiters, or bare/malformed wildcards
+ * (such as `https://*` or `https://*.com`; only single leading subdomain wildcards like
+ * `https://*.example.com` are permitted).
  */
 function sanitizeCspOrigin(raw) {
     if (typeof raw !== 'string') return null;
@@ -850,8 +852,15 @@ function sanitizeCspOrigin(raw) {
         if (parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/') {
             return null;
         }
-        if (!parsed.hostname || !parsed.origin || parsed.origin === 'null') {
+        const host = parsed.hostname;
+        if (!host || !parsed.origin || parsed.origin === 'null') {
             return null;
+        }
+        if (host.includes('*')) {
+            const suffix = host.slice(2);
+            if (!host.startsWith('*.') || !suffix || suffix.startsWith('.') || suffix.endsWith('.') || suffix.includes('*') || !suffix.includes('.')) {
+                return null;
+            }
         }
         if (/[\s\x00-\x1f\x7f;,'"<>\\?#@%]/.test(parsed.origin)) {
             return null;
