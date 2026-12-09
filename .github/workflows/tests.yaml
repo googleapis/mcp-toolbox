@@ -67,11 +67,10 @@ jobs:
           source_dir="./internal/sources/*"
           tool_dir="./internal/tools/*"
           prompt_dir="./internal/prompts/*"
-          auth_dir="./internal/auth/*"
           int_test_dir="./tests/*"
-          included_packages=$(go list ./... | grep -v -e "$source_dir" -e "$tool_dir"  -e "$prompt_dir" -e "$auth_dir" -e "$int_test_dir")
+          included_packages=$(go list ./... | grep -v -e "$source_dir" -e "$tool_dir" -e "$prompt_dir" -e "$int_test_dir")
           go test -race -cover -coverprofile=coverage.out -v $included_packages
-          go test -race -v ./internal/sources/... ./internal/tools/... ./internal/prompts/... ./internal/auth/...
+          go test -race -v ./internal/sources/... ./internal/tools/... ./internal/prompts/...
 
       - name: Run tests without coverage
         if: ${{ runner.os != 'Linux' }}
@@ -81,9 +80,6 @@ jobs:
       - name: Check coverage
         if: ${{ runner.os == 'Linux' }}
         run: |
-          FILE_TO_EXCLUDE="github.com/googleapis/mcp-toolbox/internal/server/config.go"
-          ESCAPED_PATH=$(echo "$FILE_TO_EXCLUDE" | sed 's/\//\\\//g; s/\./\\\./g')
-          sed -i "/^${ESCAPED_PATH}:/d" coverage.out
           total_coverage=$(go tool cover -func=coverage.out | grep "total:" | awk '{print $3}')
           echo "Total coverage: $total_coverage"
           coverage_numeric=$(echo "$total_coverage" | sed 's/%//')
