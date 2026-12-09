@@ -658,22 +658,10 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 		results = structuredRes.Content
 	}
 
-	content := make([]TextContent, 0)
-
-	sliceRes, ok := results.([]any)
-	if !ok {
-		sliceRes = []any{results}
-	}
-
-	for _, d := range sliceRes {
-		text := TextContent{Type: "text"}
-		dM, err := json.Marshal(d)
-		if err != nil {
-			text.Text = fmt.Sprintf("fail to marshal: %s, result: %s", err, d)
-		} else {
-			text.Text = string(dM)
-		}
-		content = append(content, text)
+	texts := tools.FormatMCPTexts(results, tool.GetOutputFormat())
+	content := make([]TextContent, len(texts))
+	for i, t := range texts {
+		content[i] = TextContent{Type: "text", Text: t}
 	}
 
 	return jsonrpc.JSONRPCResponse{

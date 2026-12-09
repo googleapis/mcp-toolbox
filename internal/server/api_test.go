@@ -16,6 +16,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,8 +24,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/googleapis/mcp-toolbox/internal/util/orderedmap"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
 func TestToolsetEndpoint(t *testing.T) {
@@ -358,5 +363,80 @@ func TestApiRequestBodyLimitOverride(t *testing.T) {
 	wantError := fmt.Sprintf("request body exceeds %d bytes", customLimit)
 	if got["error"] != wantError {
 		t.Fatalf("unexpected error message: got %v, want %s", got["error"], wantError)
+	}
+}
+
+type tabularTestTool struct {
+	testutils.MockTool
+}
+
+func (t tabularTestTool) Invoke(context.Context, sources.Source, parameters.ParamValues, tools.AccessToken) (any, util.ToolboxError) {
+	r1 := orderedmap.Row{}
+	r1.Add("id", 1)
+	r1.Add("route", "SFO-JFK")
+	r2 := orderedmap.Row{}
+	r2.Add("id", 2)
+	r2.Add("route", "LAX-NYC")
+	return []any{r1, r2}, nil
+}
+
+func TestToolInvokeOutputFormat(t *testing.T) {
+	newTabularTool := func(name string, format tools.OutputFormat) tabularTestTool {
+		cfg := testutils.MockToolConfig{
+			ConfigBase: tools.ConfigBase{
+				Name:         name,
+				Description:  "tabular test tool",
+				OutputFormat: format,
+			},
+			Type: "mock-tool",
+		}
+		base, _ := cfg.Initialize(context.Background())
+		return tabularTestTool{MockTool: base.(testutils.MockTool)}
+	}
+
+	csvTool := newTabularTool("csv_tool", tools.OutputFormatCSV)
+	mdTool := newTabularTool("md_tool", tools.OutputFormatMarkdown)
+	toolsMap, _, _, _, groups := testutils.SetUpPrimitives(t, []testutils.MockTool{csvTool.MockTool, mdTool.MockTool}, nil, nil, nil)
+	toolsMap["csv_tool"] = csvTool
+	toolsMap["md_tool"] = mdTool
+
+	r, shutdown := setUpServer(t, "api", toolsMap, nil, nil, nil, groups)
+	defer shutdown()
+	ts := runServer(r, false)
+	defer ts.Close()
+
+	tcs := []struct {
+		toolName string
+		want     string
+	}{
+		{
+			toolName: "csv_tool",
+			want:     "id,route\n1,SFO-JFK\n2,LAX-NYC",
+		},
+		{
+			toolName: "md_tool",
+			want:     "| id | route |\n| --- | --- |\n| 1 | SFO-JFK |\n| 2 | LAX-NYC |",
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.toolName, func(t *testing.T) {
+			resp, body, err := runRequest(ts, http.MethodPost, fmt.Sprintf("/tool/%s/invoke", tc.toolName), bytes.NewBufferString(`{}`), nil)
+			if err != nil {
+				t.Fatalf("unexpected error during request: %s", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("unexpected status: got %d, body: %s", resp.StatusCode, body)
+			}
+			var got struct {
+				Result string `json:"result"`
+			}
+			if err := json.Unmarshal(body, &got); err != nil {
+				t.Fatalf("failed to unmarshal response: %v", err)
+			}
+			if got.Result != tc.want {
+				t.Errorf("result = %q, want %q", got.Result, tc.want)
+			}
+		})
 	}
 }

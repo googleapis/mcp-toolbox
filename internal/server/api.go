@@ -365,7 +365,7 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	resMarshal, err := json.Marshal(res)
+	resMarshal, err := tools.FormatAPIResult(res, tool.GetOutputFormat())
 	if err != nil {
 		err = fmt.Errorf("unable to marshal result: %w", err)
 		s.logger.DebugContext(ctx, err.Error())
@@ -373,7 +373,7 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = render.Render(w, r, &resultResponse{Result: string(resMarshal)})
+	_ = render.Render(w, r, &resultResponse{Result: resMarshal})
 }
 
 var _ render.Renderer = &resultResponse{} // Renderer interface for managing response payloads.
