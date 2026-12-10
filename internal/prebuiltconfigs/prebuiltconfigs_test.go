@@ -25,9 +25,11 @@ var expectedToolSources = []string{
 	"alloydb-omni",
 	"alloydb-postgres-admin",
 	"alloydb-postgres-observability",
+	"alloydb-postgres-querydata",
 	"alloydb-postgres",
 	"conversational-analytics-with-data-agent",
 	"bigquery",
+	"bigtable-querydata",
 	"bigtable",
 	"clickhouse",
 	"cloud-healthcare",
@@ -37,13 +39,16 @@ var expectedToolSources = []string{
 	"cloud-sql-mssql",
 	"cloud-sql-mysql-admin",
 	"cloud-sql-mysql-observability",
+	"cloud-sql-mysql-querydata",
 	"cloud-sql-mysql",
 	"cloud-sql-postgres-admin",
 	"cloud-sql-postgres-observability",
+	"cloud-sql-postgres-querydata",
 	"cloud-sql-postgres",
 	"dataplex",
 	"dataproc",
 	"falkordb",
+	"firestore-querydata",
 	"firestore",
 	"elasticsearch",
 	"looker-conversational-analytics",
@@ -60,6 +65,7 @@ var expectedToolSources = []string{
 	"singlestore",
 	"snowflake",
 	"spanner-postgres",
+	"spanner-querydata",
 	"spanner",
 	"sqlite",
 }
@@ -142,6 +148,12 @@ func TestGetPrebuiltTool(t *testing.T) {
 	serverlessspark_config := getOrFatal(t, "serverless-spark")
 	spanner_config := getOrFatal(t, "spanner")
 	spannerpg_config := getOrFatal(t, "spanner-postgres")
+	alloydb_querydata_config := getOrFatal(t, "alloydb-postgres-querydata")
+	bigtable_querydata_config := getOrFatal(t, "bigtable-querydata")
+	cloudsqlpg_querydata_config := getOrFatal(t, "cloud-sql-postgres-querydata")
+	cloudsqlmysql_querydata_config := getOrFatal(t, "cloud-sql-mysql-querydata")
+	firestore_querydata_config := getOrFatal(t, "firestore-querydata")
+	spanner_querydata_config := getOrFatal(t, "spanner-querydata")
 	mindsdb_config := getOrFatal(t, "mindsdb")
 	sqlite_config := getOrFatal(t, "sqlite")
 	neo4jconfig := getOrFatal(t, "neo4j")
@@ -241,6 +253,24 @@ func TestGetPrebuiltTool(t *testing.T) {
 	}
 	if len(spannerpg_config) <= 0 {
 		t.Fatalf("unexpected error: could not fetch spanner pg prebuilt tools yaml")
+	}
+	if len(alloydb_querydata_config) <= 0 {
+		t.Fatalf("unexpected error: could not fetch alloydb-postgres-querydata prebuilt tools yaml")
+	}
+	if len(bigtable_querydata_config) <= 0 {
+		t.Fatalf("unexpected error: could not fetch bigtable-querydata prebuilt tools yaml")
+	}
+	if len(cloudsqlpg_querydata_config) <= 0 {
+		t.Fatalf("unexpected error: could not fetch cloud-sql-postgres-querydata prebuilt tools yaml")
+	}
+	if len(cloudsqlmysql_querydata_config) <= 0 {
+		t.Fatalf("unexpected error: could not fetch cloud-sql-mysql-querydata prebuilt tools yaml")
+	}
+	if len(firestore_querydata_config) <= 0 {
+		t.Fatalf("unexpected error: could not fetch firestore-querydata prebuilt tools yaml")
+	}
+	if len(spanner_querydata_config) <= 0 {
+		t.Fatalf("unexpected error: could not fetch spanner-querydata prebuilt tools yaml")
 	}
 
 	if len(mindsdb_config) <= 0 {
