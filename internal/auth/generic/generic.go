@@ -88,15 +88,22 @@ func (cfg Config) Initialize() (auth.AuthService, error) {
 		introspectionURL = cfg.IntrospectionEndpoint
 	}
 
-	// Create the keyfunc to fetch and cache the JWKS in the background
-	kf, err := keyfunc.NewDefault([]string{jwksURL})
+	// Create the keyfunc to fetch and cache the JWKS in the background using
+	// the hardened HTTP client instead of http.DefaultClient.
+	kfCtx, cancel := context.WithCancel(context.Background())
+	kf, err := keyfunc.NewDefaultOverrideCtx(kfCtx, []string{jwksURL}, keyfunc.Override{
+		Client:      httpClient,
+		HTTPTimeout: httpClient.Timeout,
+	})
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("failed to create keyfunc from JWKS URL %s: %w", jwksURL, err)
 	}
 
 	a := &AuthService{
 		Config:           cfg,
 		kf:               kf,
+		cancel:           cancel,
 		client:           httpClient,
 		introspectionURL: introspectionURL,
 		issuer:           issuer,
@@ -185,9 +192,17 @@ var _ auth.MCPAuthService = AuthService{}
 type AuthService struct {
 	Config
 	kf               keyfunc.Keyfunc
+	cancel           context.CancelFunc
 	client           *http.Client
 	introspectionURL string
 	issuer           string
+}
+
+// Close cancels the background JWKS refresh goroutine.
+func (a *AuthService) Close() {
+	if a.cancel != nil {
+		a.cancel()
+	}
 }
 
 // Returns the auth service type
