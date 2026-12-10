@@ -506,6 +506,18 @@ func findUnexemptedViolatingRefs(
 	}
 
 	authorizedUnderlying := make(map[tableReference]struct{})
+	addAuthorizedRef := func(pID, dsID, tID string) {
+		if pID == "" {
+			pID = projectID
+		}
+		if pID != "" && dsID != "" && tID != "" {
+			authorizedUnderlying[tableReference{
+				ProjectID: pID,
+				DatasetID: dsID,
+				TableID:   tID,
+			}] = struct{}{}
+		}
+	}
 	for _, viewRef := range allowedViewRefs {
 		tbl, err := restService.Tables.Get(viewRef.ProjectID, viewRef.DatasetID, viewRef.TableID).Context(ctx).Do()
 		if err != nil {
@@ -529,12 +541,18 @@ func findUnexemptedViolatingRefs(
 			return nil, fmt.Errorf("dry run for candidate view %s returned empty statistics", cleanFQN)
 		}
 		for _, tRef := range viewJob.Statistics.Query.ReferencedTables {
-			if tRef != nil && tRef.ProjectId != "" && tRef.DatasetId != "" && tRef.TableId != "" {
-				authorizedUnderlying[tableReference{
-					ProjectID: tRef.ProjectId,
-					DatasetID: tRef.DatasetId,
-					TableID:   tRef.TableId,
-				}] = struct{}{}
+			if tRef != nil {
+				addAuthorizedRef(tRef.ProjectId, tRef.DatasetId, tRef.TableId)
+			}
+		}
+		for _, rRef := range viewJob.Statistics.Query.ReferencedRoutines {
+			if rRef != nil {
+				addAuthorizedRef(rRef.ProjectId, rRef.DatasetId, rRef.RoutineId)
+			}
+		}
+		for _, gRef := range viewJob.Statistics.Query.ReferencedPropertyGraphs {
+			if gRef != nil {
+				addAuthorizedRef(gRef.ProjectId, gRef.DatasetId, gRef.PropertyGraphId)
 			}
 		}
 	}

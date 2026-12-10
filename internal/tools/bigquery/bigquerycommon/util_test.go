@@ -554,14 +554,18 @@ func TestValidateQueryAgainstAllowedDatasetsBeforeDryRun(t *testing.T) {
 
 func TestValidateQueryAgainstAllowedDatasetsFailClosed(t *testing.T) {
 	testCases := []struct {
-		name           string
-		sql            string
-		tableType      string
-		tableGetStatus int
-		mainReferenced []*bigquery.TableReference
-		viewReferenced []*bigquery.TableReference
-		wantErr        bool
-		wantErrSub     string
+		name                   string
+		sql                    string
+		tableType              string
+		tableGetStatus         int
+		mainReferenced         []*bigquery.TableReference
+		viewReferenced         []*bigquery.TableReference
+		mainReferencedRoutines []*bigquery.RoutineReference
+		viewReferencedRoutines []*bigquery.RoutineReference
+		mainReferencedGraphs   []*bigquery.PropertyGraphReference
+		viewReferencedGraphs   []*bigquery.PropertyGraphReference
+		wantErr                bool
+		wantErrSub             string
 	}{
 		{
 			name: "triple-quoted backslash escape bypass rejected",
@@ -667,6 +671,41 @@ func TestValidateQueryAgainstAllowedDatasetsFailClosed(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "disallowed routine and property graph backed by referenced authorized view allowed",
+			sql:  "SELECT * FROM proj.allowed_ds.safe_view",
+			mainReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			viewReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			mainReferencedRoutines: []*bigquery.RoutineReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", RoutineId: "helper_udf"},
+			},
+			viewReferencedRoutines: []*bigquery.RoutineReference{
+				{DatasetId: "forbidden_ds", RoutineId: "helper_udf"},
+			},
+			mainReferencedGraphs: []*bigquery.PropertyGraphReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", PropertyGraphId: "helper_graph"},
+			},
+			viewReferencedGraphs: []*bigquery.PropertyGraphReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", PropertyGraphId: "helper_graph"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "disallowed routine not backed by referenced authorized view rejected",
+			sql:  "SELECT * FROM proj.allowed_ds.safe_view",
+			mainReferencedRoutines: []*bigquery.RoutineReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", RoutineId: "other_udf"},
+			},
+			viewReferencedRoutines: []*bigquery.RoutineReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", RoutineId: "helper_udf"},
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -687,6 +726,8 @@ func TestValidateQueryAgainstAllowedDatasetsFailClosed(t *testing.T) {
 				var reqJob bigquery.Job
 				_ = json.NewDecoder(r.Body).Decode(&reqJob)
 				refs := tc.mainReferenced
+				routines := tc.mainReferencedRoutines
+				graphs := tc.mainReferencedGraphs
 				if reqJob.Configuration != nil && reqJob.Configuration.Query != nil {
 					q := reqJob.Configuration.Query.Query
 					if strings.Contains(strings.ToUpper(q), "WHERE FALSE") {
@@ -694,13 +735,17 @@ func TestValidateQueryAgainstAllowedDatasetsFailClosed(t *testing.T) {
 					}
 					if strings.HasPrefix(q, "SELECT * FROM `proj.allowed_ds.") {
 						refs = tc.viewReferenced
+						routines = tc.viewReferencedRoutines
+						graphs = tc.viewReferencedGraphs
 					}
 				}
 				job := &bigquery.Job{
 					Statistics: &bigquery.JobStatistics{
 						Query: &bigquery.JobStatistics2{
-							ReferencedTables: refs,
-							StatementType:    "SELECT",
+							ReferencedTables:         refs,
+							ReferencedRoutines:       routines,
+							ReferencedPropertyGraphs: graphs,
+							StatementType:            "SELECT",
 						},
 					},
 				}
