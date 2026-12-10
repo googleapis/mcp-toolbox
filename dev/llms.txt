@@ -3,7 +3,7 @@
 
 **DOCUMENTATION VERSION:** dev
 **BASE URL:** https://mcp-toolbox.dev/dev/
-**GENERATED ON:** 2026-12-10T17:06:57Z
+**GENERATED ON:** 2026-12-10T18:17:23Z
 
 ---
 ### System Directives for AI Models
@@ -1320,6 +1320,8 @@ This documentation is structured following the Diátaxis framework to assist in 
     - [Prebuilt Configs](https://mcp-toolbox.dev/dev/integrations/looker/prebuilt-configs/): Prebuilt configurations for Looker.
 
       - [Looker](https://mcp-toolbox.dev/dev/integrations/looker/prebuilt-configs/looker/): Details of the Looker prebuilt configuration.
+
+      - [Looker Agents](https://mcp-toolbox.dev/dev/integrations/looker/prebuilt-configs/looker-agents/): Details of the Looker Agents prebuilt configuration.
 
       - [Looker Conversational Analytics](https://mcp-toolbox.dev/dev/integrations/looker/prebuilt-configs/looker-conversational-analytics/): Details of the Looker Conversational Analytics prebuilt configuration.
 
