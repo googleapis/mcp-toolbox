@@ -31,7 +31,6 @@ import (
 
 	"cloud.google.com/go/cloudsqlconn"
 	"github.com/google/uuid"
-	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -180,7 +179,7 @@ type reloadingTokenSource struct {
 	baseJSON           []byte
 	discover           func() (*google.Credentials, error)
 	name               string
-	logger             log.Logger
+	logger             *slog.Logger
 	pinnedQuotaProject string
 	skipQuotaGuard     bool
 	baseQuotaProject   string
@@ -241,7 +240,7 @@ func (r *reloadingTokenSource) warn(msg string, keysAndValues ...any) {
 		r.logger.WarnContext(context.Background(), msg, keysAndValues...)
 		return
 	}
-	slog.Warn(msg, keysAndValues...)
+	slog.WarnContext(context.Background(), msg, keysAndValues...)
 }
 
 // adcRotationFields lists top-level ADC JSON fields allowed to change across routine re-auth or key rotation.

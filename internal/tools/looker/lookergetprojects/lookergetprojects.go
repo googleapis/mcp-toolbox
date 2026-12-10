@@ -136,14 +136,14 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	var data []any
 	for _, v := range resp {
-		logger.DebugContext(ctx, "Got response element of %v\n", v)
+		logger.DebugContext(ctx, "got response element", "element", v)
 		vMap := make(map[string]any)
 		vMap["project_id"] = *v.Id
 		vMap["project_name"] = *v.Name
-		logger.DebugContext(ctx, "Converted to %v\n", vMap)
+		logger.DebugContext(ctx, "converted response element", "value", vMap)
 		data = append(data, vMap)
 	}
-	logger.DebugContext(ctx, "data = ", data)
+	logger.DebugContext(ctx, "got data", "data", data)
 
 	return data, nil
 }

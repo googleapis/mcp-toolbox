@@ -115,7 +115,7 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 			InsecureSkipVerify: true,
 		}
 
-		logger.WarnContext(ctx, "WARNING: TLS certificate verification is skipped (InsecureSkipVerify: true) for HTTP source %s. This exposes all traffic for this source to Man-in-the-Middle (MITM) attacks. Do not use in production.", r.Name)
+		logger.WarnContext(ctx, "WARNING: TLS certificate verification is skipped (InsecureSkipVerify: true) for HTTP source. This exposes all traffic for this source to Man-in-the-Middle (MITM) attacks. Do not use in production.", "source", r.Name)
 	}
 
 	// Validate BaseURL

@@ -23,7 +23,7 @@ import (
 )
 
 // NewLogger creates a new logger based on the provided format and level.
-func NewLogger(format, level string, out, err io.Writer) (Logger, error) {
+func NewLogger(format, level string, out, err io.Writer) (*slog.Logger, error) {
 	switch strings.ToLower(format) {
 	case "json":
 		return NewStructuredLogger(out, err, level)
@@ -34,15 +34,9 @@ func NewLogger(format, level string, out, err io.Writer) (Logger, error) {
 	}
 }
 
-// StdLogger is the standard logger
-type StdLogger struct {
-	outLogger *slog.Logger
-	errLogger *slog.Logger
-}
-
-// NewStdLogger create a Logger that uses out and err for informational and error messages.
-func NewStdLogger(outW, errW io.Writer, logLevel string) (Logger, error) {
-	//Set log level
+// NewStdLogger creates a *slog.Logger that writes informational logs to outW and
+// warning/error logs to errW using space-separated text formatting.
+func NewStdLogger(outW, errW io.Writer, logLevel string) (*slog.Logger, error) {
 	var programLevel = new(slog.LevelVar)
 	slogLevel, err := SeverityToLevel(logLevel)
 	if err != nil {
@@ -52,40 +46,10 @@ func NewStdLogger(outW, errW io.Writer, logLevel string) (Logger, error) {
 
 	handlerOptions := &slog.HandlerOptions{Level: programLevel}
 
-	return &StdLogger{
-		outLogger: slog.New(NewValueTextHandler(outW, handlerOptions)),
-		errLogger: slog.New(NewValueTextHandler(errW, handlerOptions)),
-	}, nil
-}
-
-// DebugContext logs debug messages
-func (sl *StdLogger) DebugContext(ctx context.Context, msg string, keysAndValues ...any) {
-	sl.outLogger.DebugContext(ctx, msg, keysAndValues...)
-}
-
-// InfoContext logs debug messages
-func (sl *StdLogger) InfoContext(ctx context.Context, msg string, keysAndValues ...any) {
-	sl.outLogger.InfoContext(ctx, msg, keysAndValues...)
-}
-
-// WarnContext logs warning messages
-func (sl *StdLogger) WarnContext(ctx context.Context, msg string, keysAndValues ...any) {
-	sl.errLogger.WarnContext(ctx, msg, keysAndValues...)
-}
-
-// ErrorContext logs error messages
-func (sl *StdLogger) ErrorContext(ctx context.Context, msg string, keysAndValues ...any) {
-	sl.errLogger.ErrorContext(ctx, msg, keysAndValues...)
-}
-
-// SlogLogger returns a single standard *slog.Logger that routes
-// records to the outLogger or errLogger based on the log level.
-func (sl *StdLogger) SlogLogger() *slog.Logger {
-	splitHandler := &SplitHandler{
-		OutHandler: sl.outLogger.Handler(),
-		ErrHandler: sl.errLogger.Handler(),
-	}
-	return slog.New(splitHandler)
+	return slog.New(&SplitHandler{
+		OutHandler: NewValueTextHandler(outW, handlerOptions),
+		ErrHandler: NewValueTextHandler(errW, handlerOptions),
+	}), nil
 }
 
 const (
@@ -127,14 +91,9 @@ func levelToSeverity(s string) (string, error) {
 	}
 }
 
-type StructuredLogger struct {
-	outLogger *slog.Logger
-	errLogger *slog.Logger
-}
-
-// NewStructuredLogger create a Logger that logs messages using JSON.
-func NewStructuredLogger(outW, errW io.Writer, logLevel string) (Logger, error) {
-	//Set log level
+// NewStructuredLogger creates a *slog.Logger that logs messages using JSON,
+// writing informational logs to outW and warning/error logs to errW.
+func NewStructuredLogger(outW, errW io.Writer, logLevel string) (*slog.Logger, error) {
 	var programLevel = new(slog.LevelVar)
 	slogLevel, err := SeverityToLevel(logLevel)
 	if err != nil {
@@ -183,37 +142,10 @@ func NewStructuredLogger(outW, errW io.Writer, logLevel string) (Logger, error) 
 		ReplaceAttr: replace,
 	}))
 
-	return &StructuredLogger{outLogger: slog.New(outHandler), errLogger: slog.New(errHandler)}, nil
-}
-
-// DebugContext logs debug messages
-func (sl *StructuredLogger) DebugContext(ctx context.Context, msg string, keysAndValues ...any) {
-	sl.outLogger.DebugContext(ctx, msg, keysAndValues...)
-}
-
-// InfoContext logs info messages
-func (sl *StructuredLogger) InfoContext(ctx context.Context, msg string, keysAndValues ...any) {
-	sl.outLogger.InfoContext(ctx, msg, keysAndValues...)
-}
-
-// WarnContext logs warning messages
-func (sl *StructuredLogger) WarnContext(ctx context.Context, msg string, keysAndValues ...any) {
-	sl.errLogger.WarnContext(ctx, msg, keysAndValues...)
-}
-
-// ErrorContext logs error messages
-func (sl *StructuredLogger) ErrorContext(ctx context.Context, msg string, keysAndValues ...any) {
-	sl.errLogger.ErrorContext(ctx, msg, keysAndValues...)
-}
-
-// SlogLogger returns a single standard *slog.Logger that routes
-// records to the outLogger or errLogger based on the log level.
-func (sl *StructuredLogger) SlogLogger() *slog.Logger {
-	splitHandler := &SplitHandler{
-		OutHandler: sl.outLogger.Handler(),
-		ErrHandler: sl.errLogger.Handler(),
-	}
-	return slog.New(splitHandler)
+	return slog.New(&SplitHandler{
+		OutHandler: outHandler,
+		ErrHandler: errHandler,
+	}), nil
 }
 
 type SplitHandler struct {

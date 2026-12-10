@@ -121,7 +121,7 @@ func TestLevelToSeverityError(t *testing.T) {
 	}
 }
 
-func runLogger(logger Logger, logMsg string) {
+func runLogger(logger *slog.Logger, logMsg string) {
 	ctx := context.Background()
 	switch logMsg {
 	case "info":
@@ -481,5 +481,28 @@ func TestStructuredLoggerDebugLog(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStructuredLoggerSourceLocation(t *testing.T) {
+	outW := new(bytes.Buffer)
+	errW := new(bytes.Buffer)
+
+	logger, err := NewStructuredLogger(outW, errW, "info")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	logger.InfoContext(t.Context(), "caller check")
+
+	var got struct {
+		SourceLocation struct {
+			File string `json:"file"`
+		} `json:"logging.googleapis.com/sourceLocation"`
+	}
+	if err := json.Unmarshal(outW.Bytes(), &got); err != nil {
+		t.Fatalf("failed to parse log output: %v", err)
+	}
+	if !strings.HasSuffix(got.SourceLocation.File, "log_test.go") {
+		t.Errorf("sourceLocation.file = %q, want suffix %q", got.SourceLocation.File, "log_test.go")
 	}
 }

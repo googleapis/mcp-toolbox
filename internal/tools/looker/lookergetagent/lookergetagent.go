@@ -123,7 +123,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 
 	mapParams := params.AsMap()
-	logger.DebugContext(ctx, fmt.Sprintf("%s params = ", t.Cfg.Name), mapParams)
+	logger.DebugContext(ctx, "invoking tool", "tool", t.Cfg.Name, "params", mapParams)
 
 	var agentId string
 	if v, ok := mapParams["agent_id"].(string); ok {

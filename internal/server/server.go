@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -63,7 +64,7 @@ type Server struct {
 	srv                     *http.Server
 	listener                net.Listener
 	root                    chi.Router
-	logger                  log.Logger
+	logger                  *slog.Logger
 	instrumentation         *telemetry.Instrumentation
 	sseManager              *sseManager
 	PrimitiveMgr            *primitives.PrimitiveManager
@@ -318,7 +319,7 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 }
 
 // registerDynamicResources registers dynamic UI resources exposed by tools implementing resources.ResourceProvider.
-func registerDynamicResources(ctx context.Context, toolsMap map[string]tools.Tool, resourcesMap map[string]resources.Resource, l log.Logger) {
+func registerDynamicResources(ctx context.Context, toolsMap map[string]tools.Tool, resourcesMap map[string]resources.Resource, l *slog.Logger) {
 	for _, t := range toolsMap {
 		if rp, ok := t.(resources.ResourceProvider); ok {
 			for _, res := range rp.GetResources() {
@@ -420,7 +421,7 @@ func InitializeOfflineConfigs(ctx context.Context, cfg ServerConfig) (
 }
 
 // initializeTools initializes and validates the tools from the config.
-func initializeTools(ctx context.Context, cfg ServerConfig, sourcesMap map[string]sources.Source, instrumentation *telemetry.Instrumentation, l log.Logger) (map[string]tools.Tool, error) {
+func initializeTools(ctx context.Context, cfg ServerConfig, sourcesMap map[string]sources.Source, instrumentation *telemetry.Instrumentation, l *slog.Logger) (map[string]tools.Tool, error) {
 	toolsMap := make(map[string]tools.Tool)
 	for name, tc := range cfg.ToolConfigs {
 		var src sources.Source
@@ -476,7 +477,7 @@ func initializeTools(ctx context.Context, cfg ServerConfig, sourcesMap map[strin
 // then initializes and validates every group. The default group's derived
 // toolset/promptset views preserve the legacy behavior of returning everything
 // for clients that connect without naming a collection.
-func initializeGroups(ctx context.Context, cfg ServerConfig, toolsMap map[string]tools.Tool, promptsMap map[string]prompts.Prompt, resourcesMap map[string]resources.Resource, resourceTemplatesMap map[string]resources.ResourceTemplate, instrumentation *telemetry.Instrumentation, l log.Logger) (map[string]group.Group, error) {
+func initializeGroups(ctx context.Context, cfg ServerConfig, toolsMap map[string]tools.Tool, promptsMap map[string]prompts.Prompt, resourcesMap map[string]resources.Resource, resourceTemplatesMap map[string]resources.ResourceTemplate, instrumentation *telemetry.Instrumentation, l *slog.Logger) (map[string]group.Group, error) {
 	allToolNames := make([]string, 0, len(toolsMap))
 	for name := range toolsMap {
 		allToolNames = append(allToolNames, name)
@@ -626,8 +627,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		Level:  logLevel,
 		Schema: &schema,
 	}
-	logger := l.SlogLogger()
-	r.Use(httplog.RequestLogger(logger, httpOpts))
+	r.Use(httplog.RequestLogger(l, httpOpts))
 
 	sourcesMap, authServicesMap, embeddingModelsMap, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groupsMap, err := InitializeConfigs(ctx, cfg)
 	if err != nil {

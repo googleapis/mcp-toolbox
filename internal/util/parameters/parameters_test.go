@@ -2769,8 +2769,8 @@ func TestParamValueRedaction(t *testing.T) {
 		// Verify slog LogValue redaction for both ParamValue and ParamValues.
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
-		logger.Info("single param", "param", sec)
-		logger.Info("param slice", "params", params)
+		logger.InfoContext(t.Context(), "single param", "param", sec)
+		logger.InfoContext(t.Context(), "param slice", "params", params)
 		logged := logBuf.String()
 		if !strings.Contains(logged, "[REDACTED]") {
 			t.Errorf("slog output missing [REDACTED]: %s", logged)

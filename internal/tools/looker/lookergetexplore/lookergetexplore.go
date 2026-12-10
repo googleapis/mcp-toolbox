@@ -176,7 +176,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if resp.ConditionallyFilter != nil {
 		vMap["conditionally_filter"] = *resp.ConditionallyFilter
 	}
-	logger.DebugContext(ctx, "data = ", vMap)
+	logger.DebugContext(ctx, "got data", "data", vMap)
 
 	return vMap, nil
 }

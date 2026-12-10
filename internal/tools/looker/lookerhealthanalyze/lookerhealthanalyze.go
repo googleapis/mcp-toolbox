@@ -169,7 +169,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 			}
 			return nil, util.ProcessGeneralError(err)
 		}
-		logger.DebugContext(ctx, "result = ", result)
+		logger.DebugContext(ctx, "got result", "result", result)
 		return result, nil
 	case "models":
 		projectName, _ := paramsMap["project"].(string)
@@ -181,7 +181,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 			}
 			return nil, util.ProcessGeneralError(err)
 		}
-		logger.DebugContext(ctx, "result = ", result)
+		logger.DebugContext(ctx, "got result", "result", result)
 		return result, nil
 	case "explores":
 		modelName, _ := paramsMap["model"].(string)
@@ -193,7 +193,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 			}
 			return nil, util.ProcessGeneralError(err)
 		}
-		logger.DebugContext(ctx, "result = ", result)
+		logger.DebugContext(ctx, "got result", "result", result)
 		return result, nil
 	default:
 		return nil, util.NewAgentError(fmt.Sprintf("unknown action: %s", action), nil)

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"slices"
@@ -43,7 +44,7 @@ type IOStreams struct {
 // ToolboxOptions holds dependencies shared by all commands.
 type ToolboxOptions struct {
 	IOStreams       IOStreams
-	Logger          log.Logger
+	Logger          *slog.Logger
 	Cfg             server.ServerConfig
 	Config          string
 	Configs         []string
