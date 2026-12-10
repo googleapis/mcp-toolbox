@@ -236,14 +236,23 @@ func invokeFirestoreTool(t *testing.T, ctx context.Context, toolName string, arg
 	if err := json.Unmarshal(respBody, &body); err != nil {
 		t.Fatalf("error parsing response body %q: %s", respBody, err)
 	}
-	var errBody map[string]any
-	toolErr := json.Unmarshal([]byte(body.Result), &errBody) == nil && errBody["error"] != nil
-	return firestoreResult{status: resp.StatusCode, result: body.Result, toolErr: toolErr}
+	return firestoreResult{status: resp.StatusCode, result: body.Result, toolErr: isAgentErrorResult(body.Result)}
+}
+
+// isAgentErrorResult reports whether a REST invoke result string encodes a
+// toolbox AgentError payload ({"error": "..."}), which the REST endpoint
+// returns with HTTP 200.
+func isAgentErrorResult(result string) bool {
+	var errPayload struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal([]byte(result), &errPayload) == nil && errPayload.Error != ""
 }
 
 // invokeFirestoreCase invokes a tool for a test case. It returns the result and
 // whether the case should go on to check it. A failed call ends the case when
-// isErr is set, and fails the test otherwise.
+// isErr is set and fails the test otherwise; a successful call fails the test
+// when isErr is set.
 func invokeFirestoreCase(t *testing.T, ctx context.Context, toolName string, args map[string]any, isErr bool, opts ...firestoreExecOption) (string, bool) {
 	t.Helper()
 	res := invokeFirestoreTool(t, ctx, toolName, args, opts...)
@@ -252,6 +261,9 @@ func invokeFirestoreCase(t *testing.T, ctx context.Context, toolName string, arg
 			return "", false
 		}
 		t.Fatalf("invoking %s failed (status %d): %s", toolName, res.status, res.result)
+	}
+	if isErr {
+		t.Fatalf("expected invoking %s to fail, but it succeeded: %s", toolName, res.result)
 	}
 	return res.result, true
 }
@@ -855,7 +867,7 @@ func runFirestoreUpdateDocumentTest(t *testing.T, ctx context.Context, collectio
 			isErr:    false,
 		},
 		{
-			name: "invalid field in updateMask",
+			name: "update document with non-existent field in updateMask",
 			args: map[string]any{
 				"documentPath": docPath,
 				"documentData": map[string]any{
@@ -863,7 +875,8 @@ func runFirestoreUpdateDocumentTest(t *testing.T, ctx context.Context, collectio
 				},
 				"updateMask": []any{"field1", "nonExistentField"},
 			},
-			isErr: true, // Should fail because nonExistentField is not in documentData
+			wantKeys: []string{"documentPath", "updateTime"},
+			isErr:    false,
 		},
 	}
 
