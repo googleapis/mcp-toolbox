@@ -19,21 +19,22 @@ on:
     - cron: '0 6 * * 0'  # Runs at 6 AM every Sunday
   workflow_dispatch:
 
-permissions:
-  contents: read
-  issues: write
+permissions: {}
 
 jobs:
   tier-check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: 'go.mod'
 
@@ -44,7 +45,7 @@ jobs:
           sleep 5 # Give the server a moment to bind to port 5000
 
       - name: Setup Node
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
 
@@ -52,8 +53,31 @@ jobs:
         id: assessment
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
-          npx --yes @modelcontextprotocol/conformance@latest tier-check --repo ${{ github.repository }} --output markdown --conformance-server-url "http://localhost:5000/mcp" > tier_report.txt
+          npx --yes --ignore-scripts @modelcontextprotocol/conformance@0.1.16 tier-check --repo "${REPO}" --output markdown --conformance-server-url "http://localhost:5000/mcp" > tier_report.txt
+        continue-on-error: true
+
+      - name: Upload Tier Report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tier-report
+          path: tier_report.txt
+          retention-days: 1
+          if-no-files-found: ignore
+
+  report:
+    needs: tier-check
+    if: always() && needs.tier-check.result != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Download Tier Report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: tier-report
         continue-on-error: true
 
       - name: Report Tier Status
@@ -62,7 +86,9 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const fs = require('fs');
+            if (!fs.existsSync('tier_report.txt')) { core.setFailed('Missing tier_report.txt artifact.'); return; }
             const report = fs.readFileSync('tier_report.txt', 'utf8');
+            if (!report.trim()) { core.setFailed('tier_report.txt is empty.'); return; }
             const title = '[Dashboard: Conformance] Weekly Server Tier Assessment Failure';
             
             const prevIssues = await github.paginate(github.rest.issues.listForRepo, {

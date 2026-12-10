@@ -27,6 +27,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/log"
+	"github.com/testcontainers/testcontainers-go/wait"
 
 	_ "github.com/go-sql-driver/mysql"
 )
@@ -40,6 +43,68 @@ var (
 	OceanBaseUser       = os.Getenv("OCEANBASE_USER")
 	OceanBasePass       = os.Getenv("OCEANBASE_PASSWORD")
 )
+
+const (
+	oceanBaseImage             = "oceanbase/oceanbase-ce:4.4.2.1-101000022026050611"
+	oceanBaseContainerDatabase = "test_database"
+)
+
+func setupOceanBaseContainer(ctx context.Context, t *testing.T) (host, port, user, pass, database string) {
+	t.Helper()
+
+	user = "root@test"
+	pass = strings.ReplaceAll(uuid.New().String(), "-", "")
+	database = oceanBaseContainerDatabase
+	req := testcontainers.ContainerRequest{
+		Image:        oceanBaseImage,
+		ExposedPorts: []string{"2881/tcp"},
+		Env: map[string]string{
+			"MODE":                      "slim",
+			"OB_TENANT_PASSWORD":        pass,
+			"OB_DATABASE":               database,
+			"TELEMETRY_MODE":            "0",
+			"OBSHELL_TELEMETRY_ENABLED": "0",
+		},
+		WaitingFor: wait.ForAll(
+			wait.ForListeningPort("2881/tcp"),
+			wait.ForLog("boot success!"),
+		).WithStartupTimeoutDefault(5 * time.Minute).WithDeadline(5 * time.Minute),
+	}
+
+	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: req,
+		Started:          true,
+		Logger:           log.TestLogger(t),
+	})
+	testcontainers.CleanupContainer(t, c)
+	if err != nil {
+		t.Fatalf("failed to start OceanBase container: %s", err)
+	}
+
+	host, err = c.Host(ctx)
+	if err != nil {
+		t.Fatalf("failed to get OceanBase container host: %s", err)
+	}
+	mappedPort, err := c.MappedPort(ctx, "2881/tcp")
+	if err != nil {
+		t.Fatalf("failed to get OceanBase container mapped port: %s", err)
+	}
+	return host, mappedPort.Port(), user, pass, database
+}
+
+func useOceanBase(ctx context.Context, t *testing.T) {
+	t.Helper()
+	if OceanBaseHost != "" {
+		return
+	}
+	t.Logf("OCEANBASE_HOST not set; starting ephemeral %s container", oceanBaseImage)
+	host, port, user, pass, database := setupOceanBaseContainer(ctx, t)
+	origHost, origPort, origUser, origPass, origDatabase := OceanBaseHost, OceanBasePort, OceanBaseUser, OceanBasePass, OceanBaseDatabase
+	t.Cleanup(func() {
+		OceanBaseHost, OceanBasePort, OceanBaseUser, OceanBasePass, OceanBaseDatabase = origHost, origPort, origUser, origPass, origDatabase
+	})
+	OceanBaseHost, OceanBasePort, OceanBaseUser, OceanBasePass, OceanBaseDatabase = host, port, user, pass, database
+}
 
 func getOceanBaseVars(t *testing.T) map[string]any {
 	switch "" {
@@ -77,17 +142,19 @@ func initOceanBaseConnectionPool(host, port, user, pass, dbname string) (*sql.DB
 	return pool, nil
 }
 
-func setupOceanBaseTest(t *testing.T) string {
-	t.Helper()
+func TestOceanBaseToolEndpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	useOceanBase(ctx, t)
 	sourceConfig := getOceanBaseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	t.Cleanup(cancel)
+
+	args := []string{"--enable-api"}
 
 	pool, err := initOceanBaseConnectionPool(OceanBaseHost, OceanBasePort, OceanBaseUser, OceanBasePass, OceanBaseDatabase)
 	if err != nil {
 		t.Fatalf("unable to create OceanBase connection pool: %s", err)
 	}
-	t.Cleanup(func() { pool.Close() })
+	defer pool.Close()
 
 	// create table name with UUID
 	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -97,12 +164,12 @@ func setupOceanBaseTest(t *testing.T) string {
 	// set up data for param tool
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getOceanBaseParamToolInfo(tableNameParam)
 	teardownTable1 := setupOceanBaseTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
-	t.Cleanup(func() { teardownTable1(t) })
+	defer teardownTable1(t)
 
 	// set up data for auth tool
 	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := getOceanBaseAuthToolInfo(tableNameAuth)
 	teardownTable2 := setupOceanBaseTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
-	t.Cleanup(func() { teardownTable2(t) })
+	defer teardownTable2(t)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, OceanBaseToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
@@ -110,20 +177,14 @@ func setupOceanBaseTest(t *testing.T) string {
 	tmplSelectCombined, tmplSelectFilterCombined := getOceanBaseTmplToolStatement()
 	toolsFile = tests.AddTemplateParamConfig(t, toolsFile, OceanBaseToolType, tmplSelectCombined, tmplSelectFilterCombined, "")
 
-	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	t.Cleanup(func() {
-		cmd.Stop()
-		waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := cmd.Wait(waitCtx); err != nil {
-			t.Errorf("toolbox shutdown: %v", err)
-		}
+	defer func() {
 		cmd.Close()
 		cleanup()
-	})
+	}()
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -133,25 +194,15 @@ func setupOceanBaseTest(t *testing.T) string {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	return tableNameTemplateParam
-}
-
-func runOceanBaseCallTests(t *testing.T, tableName string, invokeOptions []tests.InvokeTestOption, sqlOptions []tests.ExecuteSqlOption, templateOptions []tests.TemplateParamOption) {
-	t.Helper()
+	// Get configs for tests
 	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := getOceanBaseWants()
-	t.Run("invoke", func(t *testing.T) {
-		opts := []tests.InvokeTestOption{tests.DisableArrayTest()}
-		tests.RunToolInvokeTest(t, select1Want, append(opts, invokeOptions...)...)
-	})
-	t.Run("mcp_call", func(t *testing.T) {
-		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
-	})
-	t.Run("execute_sql", func(t *testing.T) {
-		tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, sqlOptions...)
-	})
-	t.Run("template_parameters", func(t *testing.T) {
-		tests.RunToolInvokeWithTemplateParameters(t, tableName, templateOptions...)
-	})
+
+	// Run tests
+	tests.RunToolGetTest(t)
+	tests.RunToolInvokeTest(t, select1Want, tests.DisableArrayTest())
+	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
+	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want)
+	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam)
 }
 
 // OceanBase specific parameter tool info
@@ -230,12 +281,19 @@ func setupOceanBaseTable(t *testing.T, ctx context.Context, pool *sql.DB, create
 	// Insert test data
 	_, err = pool.ExecContext(ctx, insertStatement, params...)
 	if err != nil {
+		dropCtx, dropCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer dropCancel()
+		if _, dropErr := pool.ExecContext(dropCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName)); dropErr != nil {
+			t.Errorf("unable to drop test table %s: %s", tableName, dropErr)
+		}
 		t.Fatalf("unable to insert test data: %s", err)
 	}
 
 	return func(t *testing.T) {
 		// tear down test
-		_, err = pool.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s;", tableName))
+		dropCtx, dropCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer dropCancel()
+		_, err = pool.ExecContext(dropCtx, fmt.Sprintf("DROP TABLE %s;", tableName))
 		if err != nil {
 			t.Errorf("Teardown failed: %s", err)
 		}
