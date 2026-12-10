@@ -1,0 +1,217 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Hybrid MCP Toolbox reference configuration demonstrating two distinct trust
+# boundaries:
+# 1. end_user_billing_agent: authenticated multi-tenant tools scoped to the
+#    verified OIDC `sub` claim (point lookup, allowlisted write, and QueryData
+#    PSV view).
+# 2. internal_ops_analytics_agent: internal ops-authenticated QueryData
+#    analytics over base billing tables.
+#
+# PRODUCTION DEPLOYMENT NOTE (Database Principal Isolation):
+# In production, deploy end_user_billing_agent and internal_ops_analytics_agent
+# on separate Toolbox instances with separate ADC service accounts (or enable
+# useClientOAuth: true on the QueryData source): the end-user PSV principal
+# must hold SELECT ONLY on billing.v_user_invoices with ZERO base-table grants,
+# while internal ops analytics runs under a separate privileged principal.
+
+kind: authService
+name: app_oidc_auth
+type: generic
+authorizationServer: "${OIDC_ISSUER}"
+audience: "${OIDC_AUDIENCE}"
+---
+kind: authService
+name: ops_oidc_auth
+type: generic
+authorizationServer: "${OPS_OIDC_ISSUER}"
+audience: "${OPS_OIDC_AUDIENCE}"
+---
+kind: source
+name: app-alloydb-ro
+type: alloydb-postgres
+project: "${ALLOYDB_POSTGRES_PROJECT}"
+region: "${ALLOYDB_POSTGRES_REGION}"
+cluster: "${ALLOYDB_POSTGRES_CLUSTER}"
+instance: "${ALLOYDB_POSTGRES_INSTANCE}"
+database: "${ALLOYDB_POSTGRES_DATABASE}"
+user: "${DB_RO_USER}"
+password: "${DB_RO_PASSWORD}"
+readOnly: true
+---
+kind: source
+name: app-alloydb-rw
+type: alloydb-postgres
+project: "${ALLOYDB_POSTGRES_PROJECT}"
+region: "${ALLOYDB_POSTGRES_REGION}"
+cluster: "${ALLOYDB_POSTGRES_CLUSTER}"
+instance: "${ALLOYDB_POSTGRES_INSTANCE}"
+database: "${ALLOYDB_POSTGRES_DATABASE}"
+user: "${DB_RW_USER}"
+password: "${DB_RW_PASSWORD}"
+---
+kind: source
+name: app-gda-source
+type: cloud-gemini-data-analytics
+projectId: "${CLOUD_GDA_PROJECT}"
+endpoint: "${CLOUD_GDA_ENDPOINT:}"
+readOnly: true
+---
+kind: tool
+name: get_order_by_id
+type: postgres-sql
+source: app-alloydb-ro
+authRequired:
+  - app_oidc_auth
+description: >-
+  Deterministic point lookup for a single order owned by the signed-in user by
+  exact order_id. Prefer this tool whenever the caller provides an order_id.
+annotations:
+  readOnlyHint: true # Required on readOnly: true sources so Toolbox does not suppress custom SQL tools
+parameters:
+  - name: order_id
+    type: integer
+    description: Exact numeric order ID.
+  - name: user_id
+    type: string
+    description: Verified user ID from OIDC JWT claim.
+    authServices:
+      - name: app_oidc_auth
+        field: sub
+statement: >-
+  SELECT order_id, account_id, status, total_amount, created_at
+  FROM billing.orders
+  WHERE order_id = $1 AND user_id = $2;
+---
+kind: tool
+name: update_order_status
+type: postgres-sql
+source: app-alloydb-rw
+authRequired:
+  - app_oidc_auth
+description: >-
+  Update the lifecycle status of a single order owned by the signed-in user by
+  exact order_id. Use this tool for write operations; QueryData tools are
+  strictly read-only.
+annotations:
+  readOnlyHint: false
+parameters:
+  - name: order_id
+    type: integer
+    description: Exact numeric order ID.
+  - name: user_id
+    type: string
+    description: Verified user ID from OIDC JWT claim.
+    authServices:
+      - name: app_oidc_auth
+        field: sub
+  - name: new_status
+    type: string
+    description: Target order status (OPEN, HOLD, COMPLETED, CANCELLED).
+    allowedValues:
+      - OPEN
+      - HOLD
+      - COMPLETED
+      - CANCELLED
+statement: >-
+  UPDATE billing.orders
+  SET status = $3
+  WHERE order_id = $1 AND user_id = $2
+  RETURNING order_id, status;
+---
+kind: tool
+name: query_user_invoices
+type: cloud-gemini-data-analytics-query
+source: app-gda-source
+location: "${CLOUD_GDA_LOCATION:us-central1}"
+authRequired:
+  - app_oidc_auth
+description: >-
+  Query the signed-in user's own invoices and payment history (read-only).
+  Row-level security restricts rows strictly to the authenticated caller.
+context:
+  datasourceReferences:
+    alloydb:
+      databaseReference:
+        projectId: "${ALLOYDB_POSTGRES_PROJECT}"
+        region: "${ALLOYDB_POSTGRES_REGION}"
+        clusterId: "${ALLOYDB_POSTGRES_CLUSTER}"
+        instanceId: "${ALLOYDB_POSTGRES_INSTANCE}"
+        databaseId: "${ALLOYDB_POSTGRES_DATABASE}"
+        tableIds:
+          - billing.v_user_invoices
+psvParameters:
+  - name: app_user_id
+    type: string
+    description: Verified user ID from OIDC JWT claim.
+    authServices:
+      - name: app_oidc_auth
+        field: sub
+generationOptions:
+  generateQueryResult: true
+  generateNaturalLanguageAnswer: false
+  generateExplanation: true
+  generateDisambiguationQuestion: true
+maxResults: 100
+---
+kind: tool
+name: query_billing_analytics
+type: cloud-gemini-data-analytics-query
+source: app-gda-source
+location: "${CLOUD_GDA_LOCATION:us-central1}"
+authRequired:
+  - ops_oidc_auth
+description: >-
+  Answer open-ended read-only analytical questions for internal operations
+  staff across billing.* tables.
+context:
+  datasourceReferences:
+    alloydb:
+      databaseReference:
+        projectId: "${ALLOYDB_POSTGRES_PROJECT}"
+        region: "${ALLOYDB_POSTGRES_REGION}"
+        clusterId: "${ALLOYDB_POSTGRES_CLUSTER}"
+        instanceId: "${ALLOYDB_POSTGRES_INSTANCE}"
+        databaseId: "${ALLOYDB_POSTGRES_DATABASE}"
+        tableIds:
+          - billing.orders
+          - billing.order_items
+          - billing.accounts
+      agentContextReference:
+        contextSetId: "${CLOUD_GDA_CONTEXT_SET_ID:}"
+generationOptions:
+  generateQueryResult: true
+  generateNaturalLanguageAnswer: false
+  generateExplanation: true
+  generateDisambiguationQuestion: true
+maxResults: 100
+---
+kind: group
+name: end_user_billing_agent
+description: >-
+  Authenticated multi-tenant billing tools scoped strictly to the signed-in
+  end user via OIDC JWT claims and Parameterized Secure Views.
+tools:
+  - get_order_by_id
+  - update_order_status
+  - query_user_invoices
+---
+kind: group
+name: internal_ops_analytics_agent
+description: >-
+  Internal operations read-only QueryData analytics over aggregate billing
+  tables, isolated in its own group and auth service.
+tools:
+  - query_billing_analytics

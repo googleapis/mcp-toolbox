@@ -37,6 +37,10 @@ such as avoiding full table scans or complex filters.
 
 {{< list-tools >}}
 
+### Natural Language Queries (QueryData)
+
+For managed natural-language GoogleSQL querying over Bigtable with optional **Knowledge Catalog context sets**, use [`cloud-gemini-data-analytics-query`](../cloudgda/tools/cloud-gda-query.md) (`bigtableReference`) on a [`cloud-gemini-data-analytics`](../cloudgda/source.md) source, or start directly with `--prebuilt bigtable-querydata` (see [QueryData Prebuilt Configurations](../cloudgda/prebuilt-configs/querydata.md)).
+
 ## Requirements
 
 ### IAM Permissions
