@@ -446,3 +446,16 @@ func TestADCInitializeForwardsCustomEndpoint(t *testing.T) {
 		t.Fatalf("GetEndpoint() = %q, want %q", got, addr)
 	}
 }
+
+func TestGetEndpointUninitializedReturnsEmpty(t *testing.T) {
+	// Direct struct construction without Initialize() must not expose an
+	// unvalidated or unnormalized raw Endpoint string.
+	src := &cloudgda.Source{
+		Config: cloudgda.Config{
+			Endpoint: "https://geminidataanalytics.us.rep.googleapis.com:443/bad",
+		},
+	}
+	if got := src.GetEndpoint(); got != "" {
+		t.Fatalf("GetEndpoint() on uninitialized Source = %q, want empty string", got)
+	}
+}

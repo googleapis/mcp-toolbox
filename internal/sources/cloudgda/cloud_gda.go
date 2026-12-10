@@ -186,10 +186,7 @@ func (s *Source) GetProjectID() string {
 // GetEndpoint returns the configured custom or regional endpoint normalized to
 // host:port, or empty string for the default global endpoint.
 func (s *Source) GetEndpoint() string {
-	if s.grpcEndpoint != "" {
-		return s.grpcEndpoint
-	}
-	return s.Endpoint
+	return s.grpcEndpoint
 }
 
 func (s *Source) GoogleCloudTokenSourceWithScope(ctx context.Context, scope string) (oauth2.TokenSource, error) {
