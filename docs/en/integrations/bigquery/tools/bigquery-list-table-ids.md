@@ -14,7 +14,11 @@ A `bigquery-list-table-ids` tool returns table IDs in a given BigQuery dataset.
 
 - **`dataset`** (required): Specifies the dataset from which to list table IDs.
 - **`project`** (optional): Defines the Google Cloud project ID. If not provided,
-the tool defaults to the project from the source configuration.
+  the tool defaults to the project from the source configuration.
+- **`limit`** (optional): Maximum number of table IDs to return. Defaults to `0`
+  (returns all table IDs).
+- **`prefix`** (optional): Only return table IDs that start with this prefix
+  (case-sensitive). Defaults to `""` (returns all table IDs).
 
 The tool's behavior regarding these parameters is influenced by the
 `allowedDatasets` restriction on the `bigquery` source:
