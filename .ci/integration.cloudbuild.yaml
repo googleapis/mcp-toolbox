@@ -54,9 +54,12 @@ steps:
       - name: "go"
         path: "/gopath"
     script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      TEST_PKGS=$(go list ./tests/... | grep -v '/tests/prompts')
       go test -c -race -cover \
-      -coverpkg=./internal/sources/...,./internal/tools/... \
-      $(go list ./tests/... | grep -v '/tests/prompts')
+        -coverpkg=./internal/sources/...,./internal/tools/... \
+        ${TEST_PKGS}
       chmod +x .ci/test_with_coverage.sh
 
   - id: "compile-prompt-test-binary"
@@ -68,6 +71,8 @@ steps:
       - name: "go"
         path: "/gopath"
     script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
       for dir in ./tests/prompts/*; do
         if [ -d "$dir" ]; then
           PROMPT_TYPE=$(basename "$dir")
@@ -608,7 +613,7 @@ steps:
           .ci/test_with_coverage.sh \
             "Spanner" \
             spanner \
-            spanner || echo "Integration tests failed."
+            spanner
         else
           echo "No relevant changes for Spanner. Skipping shard."
           exit 0
