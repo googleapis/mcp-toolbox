@@ -7,6 +7,7 @@ description: "Details of the Looker Conversational Analytics prebuilt configurat
 ## Looker Conversational Analytics
 
 *   `--prebuilt` value: `looker-conversational-analytics`
+*   Uses the Google Cloud Gemini Data Analytics API (`ask_data_insights`) for stateless natural-language queries against Looker Explores. To manage Looker-native Data Agents via Looker API 4.0 without requiring a Google Cloud project, use [`--prebuilt looker-agents`](./looker-agents.md) instead.
 *   **Environment Variables:**
     *   `LOOKER_BASE_URL`: The URL of your Looker instance.
     *   `LOOKER_CLIENT_ID`: The client ID for the Looker API.
