@@ -2638,18 +2638,8 @@ func RunPostgresListTableSpacesTest(t *testing.T, opts ...ToolExecOption) {
 			// Intentionally not checking the full output, as it depends on the postgres instance used where the functional test runs.
 			// Only check that the default tablespace pg_default reports its size: pg_tablespace_size allows that for any role
 			// connected to a database whose default tablespace it is, so size_in_bytes must not be NULL even for a non-superuser.
-			var bodyWrapper struct {
-				Result json.RawMessage `json:"result"`
-			}
-			if err := json.Unmarshal(respBody, &bodyWrapper); err != nil {
-				t.Fatalf("error decoding response wrapper: %v", err)
-			}
-			var resultString string
-			if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
-				resultString = string(bodyWrapper.Result)
-			}
 			var got []map[string]any
-			if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+			if err := json.Unmarshal([]byte(result), &got); err != nil {
 				t.Fatalf("failed to unmarshal result: %v", err)
 			}
 			found := false
@@ -2663,7 +2653,7 @@ func RunPostgresListTableSpacesTest(t *testing.T, opts ...ToolExecOption) {
 				}
 			}
 			if !found {
-				t.Errorf("pg_default tablespace not found in result: %s", resultString)
+				t.Errorf("pg_default tablespace not found in result: %s", result)
 			}
 		})
 	}
