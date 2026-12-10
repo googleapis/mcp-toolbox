@@ -39,11 +39,15 @@ type fakeDeleteOp struct {
 }
 
 func (f *fakeDeleteOp) Poll(context.Context, ...gax.CallOption) error {
-	idx := f.calls
+	f.calls++
+	if len(f.steps) == 0 {
+		f.done = true
+		return nil
+	}
+	idx := f.calls - 1
 	if idx >= len(f.steps) {
 		idx = len(f.steps) - 1
 	}
-	f.calls++
 	step := f.steps[idx]
 	f.done = step.done
 	return step.err
