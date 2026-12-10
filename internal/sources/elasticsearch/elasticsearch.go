@@ -190,15 +190,7 @@ func (s *Source) RunSQL(ctx context.Context, format, query string, params []map[
 	defer res.Body.Close()
 
 	if res.IsError() {
-		// Elasticsearch reports query failures (unknown index, parse errors, ...)
-		// as a JSON error object with a 4xx/5xx status. Returning that object as a
-		// value would make the call look successful to the caller, leaving isError
-		// unset on the MCP response, so return it as an error instead. The payload
-		// is kept in the message because it names the actual failure.
 		var esErr json.RawMessage
-		if err := util.DecodeJSON(res.Body, &esErr); err != nil {
-			// The status is the whole of what is known when the body does not
-			// decode, so keep the decode failure too: it separates a truncated
 		if err := util.DecodeJSON(res.Body, &esErr); err != nil {
 			return nil, fmt.Errorf("elasticsearch error: status %s: %w", res.Status(), err)
 		}
