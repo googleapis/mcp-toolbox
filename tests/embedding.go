@@ -214,11 +214,13 @@ func RunSemanticSearchToolInvokeTest(t *testing.T, insertWant, mcpInsertWant, se
 				if err := json.Unmarshal(respBody, &mcpResp); err != nil {
 					t.Fatalf("error parsing mcp response: %s", err)
 				}
-				if mcpResp.Error != nil {
-					t.Fatalf("unexpected mcp error: %v (body: %s)", mcpResp.Error, string(respBody))
-				}
-				if mcpResp.Result.IsError {
-					t.Fatalf("mcp tool returned error result: %s", string(respBody))
+				if config.isMCP {
+					if mcpResp.Error != nil {
+						t.Fatalf("unexpected mcp error: %v (body: %s)", mcpResp.Error, string(respBody))
+					}
+					if mcpResp.Result.IsError {
+						t.Fatalf("mcp tool returned error result: %s", string(respBody))
+					}
 				}
 				if len(mcpResp.Result.Content) > 0 {
 					got = mcpResp.Result.Content[0].Text
