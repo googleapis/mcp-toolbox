@@ -356,6 +356,151 @@ func TestSSRFGuard(t *testing.T) {
 			ip:   net.ParseIP("192.0.1.0"),
 			want: false,
 		},
+		{
+			desc: "Unspecified 0.0.0.0 blocked",
+			ip:   net.ParseIP("0.0.0.0"),
+			want: true,
+		},
+		{
+			desc: "This-network 0.0.0.1 blocked",
+			ip:   net.ParseIP("0.0.0.1"),
+			want: true,
+		},
+		{
+			desc: "This-network upper bound 0.255.255.255 blocked",
+			ip:   net.ParseIP("0.255.255.255"),
+			want: true,
+		},
+		{
+			desc: "TEST-NET-1 192.0.2.1 blocked",
+			ip:   net.ParseIP("192.0.2.1"),
+			want: true,
+		},
+		{
+			desc: "Benchmarking 198.18.0.1 blocked",
+			ip:   net.ParseIP("198.18.0.1"),
+			want: true,
+		},
+		{
+			desc: "Benchmarking upper bound 198.19.255.255 blocked",
+			ip:   net.ParseIP("198.19.255.255"),
+			want: true,
+		},
+		{
+			desc: "IP just below benchmarking range allowed",
+			ip:   net.ParseIP("198.17.255.255"),
+			want: false,
+		},
+		{
+			desc: "IP just above benchmarking range allowed",
+			ip:   net.ParseIP("198.20.0.0"),
+			want: false,
+		},
+		{
+			desc: "TEST-NET-2 198.51.100.1 blocked",
+			ip:   net.ParseIP("198.51.100.1"),
+			want: true,
+		},
+		{
+			desc: "TEST-NET-3 203.0.113.1 blocked",
+			ip:   net.ParseIP("203.0.113.1"),
+			want: true,
+		},
+		{
+			desc: "Reserved 240.0.0.1 blocked",
+			ip:   net.ParseIP("240.0.0.1"),
+			want: true,
+		},
+		{
+			desc: "Limited broadcast 255.255.255.255 blocked",
+			ip:   net.ParseIP("255.255.255.255"),
+			want: true,
+		},
+		{
+			desc: "IPv4-mapped IPv6 loopback blocked",
+			ip:   net.ParseIP("::ffff:127.0.0.1"),
+			want: true,
+		},
+		{
+			desc: "IPv4-mapped IPv6 metadata blocked",
+			ip:   net.ParseIP("::ffff:169.254.169.254"),
+			want: true,
+		},
+		{
+			desc: "IPv4-mapped IPv6 this-network blocked",
+			ip:   net.ParseIP("::ffff:0.0.0.1"),
+			want: true,
+		},
+		{
+			desc: "IPv4-mapped IPv6 public allowed",
+			ip:   net.ParseIP("::ffff:8.8.8.8"),
+			want: false,
+		},
+		{
+			desc: "IPv4-mapped IPv6 whitelisted via AllowedRanges allowed",
+			ip:   net.ParseIP("::ffff:10.0.0.1"),
+			want: false,
+		},
+		{
+			desc: "IPv4-mapped IPv6 custom blocked",
+			ip:   net.ParseIP("::ffff:192.168.1.1"),
+			want: true,
+		},
+		{
+			desc: "IPv4-compatible IPv6 metadata blocked",
+			ip:   net.ParseIP("::169.254.169.254"),
+			want: true,
+		},
+		{
+			desc: "NAT64 well-known prefix metadata blocked",
+			ip:   net.ParseIP("64:ff9b::a9fe:a9fe"),
+			want: true,
+		},
+		{
+			desc: "NAT64 local-use prefix metadata blocked",
+			ip:   net.ParseIP("64:ff9b:1::a9fe:a9fe"),
+			want: true,
+		},
+		{
+			desc: "IPv6 discard prefix blocked",
+			ip:   net.ParseIP("100::1"),
+			want: true,
+		},
+		{
+			desc: "Teredo prefix blocked",
+			ip:   net.ParseIP("2001:0000:4136:e378:8000:63bf:3fff:fdd2"),
+			want: true,
+		},
+		{
+			desc: "IPv6 IETF protocol assignments 2001:2::1 blocked",
+			ip:   net.ParseIP("2001:2::1"),
+			want: true,
+		},
+		{
+			desc: "IPv6 documentation prefix blocked",
+			ip:   net.ParseIP("2001:db8::1"),
+			want: true,
+		},
+		{
+			desc: "6to4 metadata prefix blocked",
+			ip:   net.ParseIP("2002:a9fe:a9fe::1"),
+			want: true,
+		},
+		{
+			desc: "IPv6 deprecated site-local blocked",
+			ip:   net.ParseIP("fec0::1"),
+			want: true,
+		},
+		{
+			desc: "Public IPv6 global unicast allowed",
+			ip:   net.ParseIP("2001:4860:4860::8888"),
+			want: false,
+		},
+		{
+			desc: "Nil IP blocked",
+			ip:   nil,
+			want: true,
+		},
 	}
 
 	for _, tc := range tcs {
@@ -408,6 +553,20 @@ func TestSSRFGuard(t *testing.T) {
 	}
 	if guardAllowIPA.IsIPBlocked(net.ParseIP("192.0.0.1")) {
 		t.Error("expected IETF protocol assignment IP to be allowed when explicitly whitelisted via AllowedRanges")
+	}
+
+	// Test that an explicit allowedIpRanges override lets a NAT64 prefix through.
+	guardAllowNAT64 := &SSRFGuard{
+		AllowedRanges:        mustParseCIDRs(t, []string{"64:ff9b::/96"}),
+		AllowPrivateNetworks: false,
+	}
+	if guardAllowNAT64.IsIPBlocked(net.ParseIP("64:ff9b::a9fe:a9fe")) {
+		t.Error("expected NAT64 IP to be allowed when explicitly whitelisted via AllowedRanges")
+	}
+
+	// Test zoned IPv6 parsing in parseIP blocks link-local addresses.
+	if zonedIP := parseIP("fe80::1%eth0"); zonedIP == nil || !guard.IsIPBlocked(zonedIP) {
+		t.Errorf("expected zoned link-local IPv6 fe80::1%%eth0 to parse and be blocked, got %v", zonedIP)
 	}
 }
 
@@ -538,4 +697,274 @@ func TestRedirectLoopbackIntegration(t *testing.T) {
 	if strings.Contains(err.Error(), "SSRF mitigation: redirect") {
 		t.Errorf("unexpected redirect block error: %v", err)
 	}
+}
+
+func TestCheckRedirectCrossOriginHeaderStripping(t *testing.T) {
+	captureHeaders := func(ch chan<- nethttp.Header) nethttp.HandlerFunc {
+		return func(w nethttp.ResponseWriter, r *nethttp.Request) {
+			ch <- r.Header.Clone()
+			w.WriteHeader(nethttp.StatusOK)
+		}
+	}
+
+	t.Run("same-origin redirect preserves sensitive and custom headers", func(t *testing.T) {
+		gotHeaders := make(chan nethttp.Header, 1)
+		var serverURL string
+		srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+			if r.URL.Path == "/start" {
+				nethttp.Redirect(w, r, serverURL+"/target", nethttp.StatusFound)
+				return
+			}
+			captureHeaders(gotHeaders)(w, r)
+		}))
+		defer srv.Close()
+		serverURL = srv.URL
+
+		guard := &SSRFGuard{
+			AllowedRanges: mustParseCIDRs(t, []string{"127.0.0.1", "::1"}),
+		}
+		client, err := createHTTPClient(5*time.Second, &nethttp.Transport{}, guard, nil)
+		if err != nil {
+			t.Fatalf("failed to create client: %v", err)
+		}
+
+		req, _ := nethttp.NewRequest(nethttp.MethodGet, srv.URL+"/start", nil)
+		req.Header.Set("X-Api-Key", "secret-api-key")
+		req.Header.Set("Authorization", "Bearer secret-token")
+		req.Header.Set("Cookie", "session=secret")
+		req.Header.Set("X-Custom-Header", "custom-val")
+		req.Header.Set("User-Agent", "mcp-toolbox-test/1.0")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Accept-Encoding", "gzip")
+		req.Header.Set("Accept-Language", "en-US")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		resp.Body.Close()
+
+		h := <-gotHeaders
+		for k, want := range map[string]string{
+			"X-Api-Key":       "secret-api-key",
+			"Authorization":   "Bearer secret-token",
+			"Cookie":          "session=secret",
+			"X-Custom-Header": "custom-val",
+			"User-Agent":      "mcp-toolbox-test/1.0",
+			"Accept":          "application/json",
+			"Accept-Encoding": "gzip",
+			"Accept-Language": "en-US",
+		} {
+			if got := h.Get(k); got != want {
+				t.Errorf("header %s = %q, want %q", k, got, want)
+			}
+		}
+	})
+
+	t.Run("cross-origin redirect strips custom and auth headers while keeping safe negotiation headers", func(t *testing.T) {
+		gotHeaders := make(chan nethttp.Header, 1)
+		serverB := httptest.NewServer(captureHeaders(gotHeaders))
+		defer serverB.Close()
+
+		serverA := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+			nethttp.Redirect(w, r, serverB.URL+"/target", nethttp.StatusFound)
+		}))
+		defer serverA.Close()
+
+		guard := &SSRFGuard{
+			AllowedRanges: mustParseCIDRs(t, []string{"127.0.0.1", "::1"}),
+		}
+		client, err := createHTTPClient(5*time.Second, &nethttp.Transport{}, guard, nil)
+		if err != nil {
+			t.Fatalf("failed to create client: %v", err)
+		}
+
+		req, _ := nethttp.NewRequest(nethttp.MethodGet, serverA.URL+"/start", nil)
+		req.Header.Set("X-Api-Key", "secret-api-key")
+		req.Header.Set("Authorization", "Bearer secret-token")
+		req.Header.Set("Cookie", "session=secret")
+		req.Header.Set("X-Custom-Header", "custom-val")
+		req.Header.Set("User-Agent", "mcp-toolbox-test/1.0")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Accept-Encoding", "gzip")
+		req.Header.Set("Accept-Language", "en-US")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		resp.Body.Close()
+
+		h := <-gotHeaders
+		for _, stripped := range []string{"X-Api-Key", "Authorization", "Cookie", "X-Custom-Header"} {
+			if got := h.Get(stripped); got != "" {
+				t.Errorf("expected cross-origin header %s to be stripped, got %q", stripped, got)
+			}
+		}
+		for k, want := range map[string]string{
+			"User-Agent":      "mcp-toolbox-test/1.0",
+			"Accept":          "application/json",
+			"Accept-Encoding": "gzip",
+			"Accept-Language": "en-US",
+		} {
+			if got := h.Get(k); got != want {
+				t.Errorf("expected negotiation header %s = %q, got %q", k, got, want)
+			}
+		}
+	})
+
+	t.Run("bounce redirect A -> B -> A does not re-attach stripped headers", func(t *testing.T) {
+		gotHeaders := make(chan nethttp.Header, 1)
+		var serverAURL string
+		var serverBURL string
+
+		serverB := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+			nethttp.Redirect(w, r, serverAURL+"/final", nethttp.StatusFound)
+		}))
+		defer serverB.Close()
+		serverBURL = serverB.URL
+
+		serverA := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+			if r.URL.Path == "/start" {
+				nethttp.Redirect(w, r, serverBURL+"/hop", nethttp.StatusFound)
+				return
+			}
+			captureHeaders(gotHeaders)(w, r)
+		}))
+		defer serverA.Close()
+		serverAURL = serverA.URL
+
+		guard := &SSRFGuard{
+			AllowedRanges: mustParseCIDRs(t, []string{"127.0.0.1", "::1"}),
+		}
+		client, err := createHTTPClient(5*time.Second, &nethttp.Transport{}, guard, nil)
+		if err != nil {
+			t.Fatalf("failed to create client: %v", err)
+		}
+
+		req, _ := nethttp.NewRequest(nethttp.MethodGet, serverA.URL+"/start", nil)
+		req.Header.Set("X-Api-Key", "secret-api-key")
+		req.Header.Set("Authorization", "Bearer secret-token")
+		req.Header.Set("Cookie", "session=secret")
+		req.Header.Set("User-Agent", "mcp-toolbox-test/1.0")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		resp.Body.Close()
+
+		h := <-gotHeaders
+		for _, stripped := range []string{"X-Api-Key", "Authorization", "Cookie"} {
+			if got := h.Get(stripped); got != "" {
+				t.Errorf("expected bounced header %s to remain stripped, got %q", stripped, got)
+			}
+		}
+		if got := h.Get("User-Agent"); got != "mcp-toolbox-test/1.0" {
+			t.Errorf("expected User-Agent to be preserved, got %q", got)
+		}
+	})
+
+	t.Run("CheckRedirect origin edge cases (default ports, scheme change, subdomain, IPv6)", func(t *testing.T) {
+		mockRes := &mockResolver{
+			lookupFunc: func(ctx context.Context, host string) ([]string, error) {
+				return []string{"8.8.8.8"}, nil
+			},
+		}
+		guard := &SSRFGuard{Resolver: mockRes}
+		client, err := createHTTPClient(5*time.Second, &nethttp.Transport{}, guard, mockRes)
+		if err != nil {
+			t.Fatalf("failed to create client: %v", err)
+		}
+
+		newReqWithCreds := func(rawURL string) *nethttp.Request {
+			r, _ := nethttp.NewRequest(nethttp.MethodGet, rawURL, nil)
+			r.Header.Set("X-Api-Key", "secret")
+			r.Header.Set("Authorization", "Bearer tok")
+			r.Header.Set("Cookie", "c=1")
+			r.Header.Set("User-Agent", "ua")
+			return r
+		}
+
+		cases := []struct {
+			name      string
+			viaURLs   []string
+			targetURL string
+			wantStrip bool
+		}{
+			{
+				name:      "implicit and explicit http default port 80 are same-origin",
+				viaURLs:   []string{"http://safe.example.com/a"},
+				targetURL: "http://safe.example.com:80/b",
+				wantStrip: false,
+			},
+			{
+				name:      "implicit and explicit https default port 443 are same-origin",
+				viaURLs:   []string{"https://safe.example.com:443/a"},
+				targetURL: "https://safe.example.com/b",
+				wantStrip: false,
+			},
+			{
+				name:      "case-insensitive host and scheme are same-origin",
+				viaURLs:   []string{"HTTPS://Safe.Example.COM/a"},
+				targetURL: "https://safe.example.com/b",
+				wantStrip: false,
+			},
+			{
+				name:      "scheme downgrade https to http is cross-origin",
+				viaURLs:   []string{"https://safe.example.com/a"},
+				targetURL: "http://safe.example.com/b",
+				wantStrip: true,
+			},
+			{
+				name:      "subdomain redirect is cross-origin",
+				viaURLs:   []string{"http://safe.example.com/a"},
+				targetURL: "http://sub.safe.example.com/b",
+				wantStrip: true,
+			},
+			{
+				name:      "IPv6 literal same port is same-origin",
+				viaURLs:   []string{"http://[2001:4860:4860::8888]/a"},
+				targetURL: "http://[2001:4860:4860::8888]:80/b",
+				wantStrip: false,
+			},
+			{
+				name:      "IPv6 literal port change is cross-origin",
+				viaURLs:   []string{"http://[2001:4860:4860::8888]:80/a"},
+				targetURL: "http://[2001:4860:4860::8888]:8080/b",
+				wantStrip: true,
+			},
+			{
+				name:      "multi-hop A -> B -> A -> A stays cross-origin tainted",
+				viaURLs:   []string{"http://a.example.com/1", "http://b.example.com/2", "http://a.example.com/3"},
+				targetURL: "http://a.example.com/4",
+				wantStrip: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var via []*nethttp.Request
+				for _, u := range tc.viaURLs {
+					via = append(via, newReqWithCreds(u))
+				}
+				target := newReqWithCreds(tc.targetURL)
+				if err := client.CheckRedirect(target, via); err != nil {
+					t.Fatalf("unexpected CheckRedirect error: %v", err)
+				}
+				for _, k := range []string{"X-Api-Key", "Authorization", "Cookie"} {
+					got := target.Header.Get(k)
+					if tc.wantStrip && got != "" {
+						t.Errorf("expected %s to be stripped, got %q", k, got)
+					}
+					if !tc.wantStrip && got == "" {
+						t.Errorf("expected %s to be preserved, got empty", k)
+					}
+				}
+				if got := target.Header.Get("User-Agent"); got != "ua" {
+					t.Errorf("expected User-Agent to always be preserved, got %q", got)
+				}
+			})
+		}
+	})
 }

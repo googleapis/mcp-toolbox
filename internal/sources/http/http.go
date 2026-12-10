@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"syscall"
@@ -35,25 +36,40 @@ import (
 const SourceType string = "http"
 const maxErrorBodyLogBytes = 1024
 
-// cgnatRange is the RFC 6598 shared address space (100.64.0.0/10). It is not
-// globally routable, so net.IP.IsPrivate reports false for it, but cloud
-// providers and Kubernetes CNIs use it for internal node and Pod networking.
-// The default SSRF guard treats it as private and blocks it.
-var cgnatRange = mustParseCIDR("100.64.0.0/10")
+// nonGlobalIPPrefixes lists IANA special-purpose, transition, and non-global
+// address blocks not already covered by netip.Addr.IsGlobalUnicast or IsPrivate.
+// The default SSRF guard blocks them unless AllowPrivateNetworks is true or
+// they are explicitly allowed via AllowedRanges.
+var nonGlobalIPPrefixes = []netip.Prefix{
+	// IPv4 special-purpose / non-global ranges
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 Shared Address Space (CGNAT)
+	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF Protocol Assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 Reserved / Limited Broadcast
 
-// ietfProtocolAssignmentRange is the RFC 6890 "IETF Protocol Assignments"
-// space (192.0.0.0/24). It is not globally routable, so net.IP.IsPrivate
-// reports false for it, but it hosts special-purpose protocol machinery such
-// as the NAT64/DNS64 discovery anycast addresses (RFC 8880) rather than
-// ordinary endpoints. The default SSRF guard treats it as private and blocks it.
-var ietfProtocolAssignmentRange = mustParseCIDR("192.0.0.0/24")
+	// IPv6 special-purpose / non-global / transition ranges
+	netip.MustParsePrefix("::/96"),          // RFC 4291 deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("64:ff9b::/96"),   // RFC 6052 NAT64 Well-Known Prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"), // RFC 8215 NAT64 Local-Use Prefix
+	netip.MustParsePrefix("100::/64"),       // RFC 6666 Discard-Only Prefix
+	netip.MustParsePrefix("2001::/23"),      // RFC 2928 IETF Protocol Assignments (incl. Teredo 2001::/32)
+	netip.MustParsePrefix("2001:db8::/32"),  // RFC 3849 Documentation
+	netip.MustParsePrefix("2002::/16"),      // RFC 3056 6to4
+	netip.MustParsePrefix("fec0::/10"),      // RFC 3879 deprecated Site-Local
+}
 
-func mustParseCIDR(cidr string) *net.IPNet {
-	_, ipNet, err := net.ParseCIDR(cidr)
-	if err != nil {
-		panic(fmt.Sprintf("invalid CIDR %q: %v", cidr, err))
-	}
-	return ipNet
+// safeRedirectHeaders are the only request headers retained when following a
+// cross-origin HTTP redirect so credentials and custom auth headers are never
+// forwarded to a different origin.
+var safeRedirectHeaders = map[string]bool{
+	"User-Agent":      true,
+	"Accept":          true,
+	"Accept-Encoding": true,
+	"Accept-Language": true,
 }
 
 // validate interface
@@ -141,7 +157,7 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 	}
 
 	// Quick fast-fail check for direct IP configurations in the YAML
-	if ip := net.ParseIP(parsedURL.Hostname()); ip != nil {
+	if ip := parseIP(parsedURL.Hostname()); ip != nil {
 		if guard.IsIPBlocked(ip) {
 			return nil, fmt.Errorf("invalid BaseURL %s: points to a blocked internal IP address", r.BaseURL)
 		}
@@ -269,7 +285,20 @@ type SSRFGuard struct {
 	Resolver             dnsResolver
 }
 
+func parseIP(host string) net.IP {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return nil
+	}
+	return net.IP(addr.WithZone("").AsSlice())
+}
+
 func (g *SSRFGuard) IsIPBlocked(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+
 	// Check explicit whitelist overrides first
 	for _, r := range g.AllowedRanges {
 		if r.Contains(ip) {
@@ -284,14 +313,65 @@ func (g *SSRFGuard) IsIPBlocked(ip net.IP) bool {
 		}
 	}
 
-	// Default strict RFC 1918 / Link-Local / Loopback protection
+	// Default strict RFC 1918 / Link-Local / Loopback / IANA special-purpose protection
 	if !g.AllowPrivateNetworks {
-		if !ip.IsGlobalUnicast() || ip.IsPrivate() || cgnatRange.Contains(ip) || ietfProtocolAssignmentRange.Contains(ip) {
+		addr = addr.Unmap()
+		if !addr.IsGlobalUnicast() || addr.IsPrivate() {
 			return true
+		}
+		for _, prefix := range nonGlobalIPPrefixes {
+			if prefix.Contains(addr) {
+				return true
+			}
 		}
 	}
 
 	return false
+}
+
+func normalizedPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func isSameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Scheme == "" || !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	hostA, hostB := a.Hostname(), b.Hostname()
+	if hostA == "" || !strings.EqualFold(hostA, hostB) {
+		return false
+	}
+	return normalizedPort(a) == normalizedPort(b)
+}
+
+func isCrossOriginRedirect(target *url.URL, via []*http.Request) bool {
+	for _, prev := range via {
+		if prev == nil || !isSameOrigin(prev.URL, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripCrossOriginHeaders(h http.Header) {
+	for k := range h {
+		if !safeRedirectHeaders[http.CanonicalHeaderKey(k)] {
+			delete(h, k)
+		}
+	}
 }
 
 func parseCIDRs(list []string) ([]*net.IPNet, error) {
@@ -339,8 +419,7 @@ func createHTTPClient(duration time.Duration, tr *http.Transport, guard *SSRFGua
 			if err != nil {
 				return err
 			}
-			ip := net.ParseIP(host)
-			if ip != nil {
+			if ip := parseIP(host); ip != nil {
 				if guard.IsIPBlocked(ip) {
 					return fmt.Errorf("connection to blocked IP %s denied", ip)
 				}
@@ -364,24 +443,27 @@ func createHTTPClient(duration time.Duration, tr *http.Transport, guard *SSRFGua
 			}
 
 			hostname := req.URL.Hostname()
-			if ip := net.ParseIP(hostname); ip != nil {
+			if ip := parseIP(hostname); ip != nil {
 				if guard.IsIPBlocked(ip) {
 					return fmt.Errorf("redirect to blocked IP %s denied", ip)
 				}
-				return nil
-			}
+			} else {
+				addrs, err := resolver.LookupHost(req.Context(), hostname)
+				if err != nil {
+					return fmt.Errorf("failed to resolve redirect host %s: %w", hostname, err)
+				}
 
-			addrs, err := resolver.LookupHost(req.Context(), hostname)
-			if err != nil {
-				return fmt.Errorf("failed to resolve redirect host %s: %w", hostname, err)
-			}
-
-			for _, addr := range addrs {
-				if ip := net.ParseIP(addr); ip != nil {
-					if guard.IsIPBlocked(ip) {
-						return fmt.Errorf("redirect host %s resolves to blocked IP %s", hostname, addr)
+				for _, addr := range addrs {
+					if ip := parseIP(addr); ip != nil {
+						if guard.IsIPBlocked(ip) {
+							return fmt.Errorf("redirect host %s resolves to blocked IP %s", hostname, addr)
+						}
 					}
 				}
+			}
+
+			if isCrossOriginRedirect(req.URL, via) {
+				stripCrossOriginHeaders(req.Header)
 			}
 
 			return nil
