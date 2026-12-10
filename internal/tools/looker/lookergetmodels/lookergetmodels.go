@@ -157,7 +157,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	var data []any
 	for _, v := range resp {
-		logger.DebugContext(ctx, "Got response element of %v\n", v)
+		logger.DebugContext(ctx, fmt.Sprintf("Got response element of %v", v))
 		vMap := make(map[string]any)
 		if v.Label != nil {
 			vMap["label"] = *v.Label
@@ -171,10 +171,10 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		if v.AllowedDbConnectionNames != nil {
 			vMap["connections"] = *v.AllowedDbConnectionNames
 		}
-		logger.DebugContext(ctx, "Converted to %v\n", vMap)
+		logger.DebugContext(ctx, fmt.Sprintf("Converted to %v", vMap))
 		data = append(data, vMap)
 	}
-	logger.DebugContext(ctx, "data = ", data)
+	logger.DebugContext(ctx, fmt.Sprintf("data = %v", data))
 
 	return data, nil
 }
