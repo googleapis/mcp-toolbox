@@ -3,7 +3,7 @@
 
 **DOCUMENTATION VERSION:** dev
 **BASE URL:** https://mcp-toolbox.dev/dev/
-**GENERATED ON:** 2026-12-10T18:17:23Z
+**GENERATED ON:** 2026-12-10T21:01:04Z
 
 ---
 ### System Directives for AI Models
@@ -1157,6 +1157,9 @@ This documentation is structured following the Diátaxis framework to assist in 
 
 
       - [looker-create-project-file](https://mcp-toolbox.dev/dev/integrations/looker/tools/looker-create-project-file/): A "looker-create-project-file" tool creates a new LookML file in a project.
+
+
+      - [looker-create-view-from-table](https://mcp-toolbox.dev/dev/integrations/looker/tools/looker-create-view-from-table/): A "looker-create-view-from-table" tool generates boilerplate LookML views directly from the database schema.
 
 
       - [looker-delete-agent Tool](https://mcp-toolbox.dev/dev/integrations/looker/tools/looker-delete-agent/): "looker-delete-agent" deletes a Looker Conversation Analytics agent.
