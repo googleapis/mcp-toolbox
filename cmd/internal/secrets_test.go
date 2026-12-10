@@ -16,17 +16,17 @@ package internal
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/safetext/yamltemplate"
 	"github.com/googleapis/gax-go/v2"
 	"github.com/googleapis/mcp-toolbox/internal/prompts/custom"
 	httpsrc "github.com/googleapis/mcp-toolbox/internal/sources/http"
@@ -36,13 +36,17 @@ import (
 	"google.golang.org/api/option"
 )
 
+// fakeSecretManagerClient is safe for concurrent use, because secrets are fetched in parallel.
 type fakeSecretManagerClient struct {
+	mu       sync.Mutex
 	secrets  map[string]*secretmanagerpb.SecretPayload
 	accessed []string
 	closed   bool
 }
 
 func (f *fakeSecretManagerClient) AccessSecretVersion(_ context.Context, req *secretmanagerpb.AccessSecretVersionRequest, _ ...gax.CallOption) (*secretmanagerpb.AccessSecretVersionResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.accessed = append(f.accessed, req.GetName())
 	payload, ok := f.secrets[req.GetName()]
 	if !ok {
@@ -55,8 +59,38 @@ func (f *fakeSecretManagerClient) AccessSecretVersion(_ context.Context, req *se
 }
 
 func (f *fakeSecretManagerClient) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.closed = true
 	return nil
+}
+
+// fakeFactory returns a client factory that always returns c.
+func fakeFactory(c *fakeSecretManagerClient) secretManagerClientFactory {
+	return func(context.Context, string, ...option.ClientOption) (SecretManagerClient, error) {
+		return c, nil
+	}
+}
+
+// failingFactory returns a client factory that fails the test if it is called.
+func failingFactory(t *testing.T) secretManagerClientFactory {
+	t.Helper()
+	return func(context.Context, string, ...option.ClientOption) (SecretManagerClient, error) {
+		t.Errorf("Secret Manager client factory must not be called")
+		return nil, fmt.Errorf("Secret Manager client factory must not be called")
+	}
+}
+
+// notOnCloudRunOrGKE is a region detector for tests that run outside Cloud Run and GKE.
+func notOnCloudRunOrGKE(context.Context) (string, error) {
+	return "", nil
+}
+
+// runningIn returns a region detector for tests that run on Cloud Run or GKE in region.
+func runningIn(region string) runtimeRegionFunc {
+	return func(context.Context) (string, error) {
+		return region, nil
+	}
 }
 
 func makeSecretPayload(val string) *secretmanagerpb.SecretPayload {
@@ -69,6 +103,13 @@ func makeSecretPayloadBytes(data []byte) *secretmanagerpb.SecretPayload {
 		Data:       data,
 		DataCrc32C: &crc,
 	}
+}
+
+// sortedCopy returns a sorted copy of s, because parallel fetches have no fixed order.
+func sortedCopy(s []string) []string {
+	out := slices.Clone(s)
+	slices.Sort(out)
+	return out
 }
 
 func TestParseInlineSecretRef(t *testing.T) {
@@ -85,15 +126,6 @@ func TestParseInlineSecretRef(t *testing.T) {
 				Project:  "project1",
 				SecretID: "pass",
 				Version:  "latest",
-			},
-		},
-		{
-			desc:  "escaped double-quoted reference from double-quoted YAML scalar",
-			input: `\"//secretmanager.googleapis.com/projects/project1/secrets/pass/versions/3\"`,
-			want: SecretRef{
-				Project:  "project1",
-				SecretID: "pass",
-				Version:  "3",
 			},
 		},
 		{
@@ -138,6 +170,31 @@ func TestParseInlineSecretRef(t *testing.T) {
 			desc:    "locations/global is rejected",
 			input:   `"//secretmanager.googleapis.com/projects/project1/locations/global/secrets/pass/versions/latest"`,
 			wantErr: `global secrets must omit '/locations/global'`,
+		},
+		{
+			desc:    "uppercase locations/GLOBAL is rejected",
+			input:   `"//secretmanager.googleapis.com/projects/project1/locations/GLOBAL/secrets/pass/versions/latest"`,
+			wantErr: `global secrets must omit '/locations/global'`,
+		},
+		{
+			desc:    "underscore in location is rejected",
+			input:   `"//secretmanager.googleapis.com/projects/project1/locations/us_central1/secrets/pass/versions/1"`,
+			wantErr: `invalid location "us_central1"`,
+		},
+		{
+			desc:    "uppercase location is rejected",
+			input:   `"//secretmanager.googleapis.com/projects/project1/locations/US-CENTRAL1/secrets/pass/versions/1"`,
+			wantErr: `invalid location "US-CENTRAL1"`,
+		},
+		{
+			desc:    "location ending in hyphen is rejected",
+			input:   `"//secretmanager.googleapis.com/projects/project1/locations/us-central1-/secrets/pass/versions/1"`,
+			wantErr: `invalid location "us-central1-"`,
+		},
+		{
+			desc:    "location starting with digit is rejected",
+			input:   `"//secretmanager.googleapis.com/projects/project1/locations/1us-central/secrets/pass/versions/1"`,
+			wantErr: `invalid location "1us-central"`,
 		},
 		{
 			desc:    "whitespace inside resource segment is rejected",
@@ -219,7 +276,7 @@ func TestSecretRefResourceNameAndRegionalEndpoint(t *testing.T) {
 	}
 }
 
-func TestParseConfig_InlineSecretResolutionWithSafetext(t *testing.T) {
+func TestParseConfig_InlineSecretResolution(t *testing.T) {
 	clientsByLocation := map[string]*fakeSecretManagerClient{
 		"": {
 			secrets: map[string]*secretmanagerpb.SecretPayload{
@@ -240,16 +297,17 @@ func TestParseConfig_InlineSecretResolutionWithSafetext(t *testing.T) {
 			},
 		},
 	}
+	// Clients are created sequentially before the parallel fetches start, so
+	// appending here without a lock is safe.
 	var initLocations []string
-	restore := SetSecretManagerClientFactoryForTest(func(_ context.Context, location string, _ ...option.ClientOption) (SecretManagerClient, error) {
+	factory := func(_ context.Context, location string, _ ...option.ClientOption) (SecretManagerClient, error) {
 		initLocations = append(initLocations, location)
 		c, ok := clientsByLocation[location]
 		if !ok {
 			return nil, fmt.Errorf("unexpected client location %q", location)
 		}
 		return c, nil
-	})
-	t.Cleanup(restore)
+	}
 
 	t.Setenv("PROJECT_ID", "project1")
 	t.Setenv("EMBEDDED_REF", `__REF__("//secretmanager.googleapis.com/projects/project1/secrets/pass/versions/3")`)
@@ -322,7 +380,7 @@ prompts:
         description: Code to review
 `
 
-	parser := &ConfigParser{}
+	parser := &ConfigParser{runtimeRegion: notOnCloudRunOrGKE, secretClientFactory: factory}
 	cfg, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
 	if err != nil {
 		t.Fatalf("ParseConfig failed: %v", err)
@@ -414,26 +472,27 @@ prompts:
 		t.Errorf("initialized client locations mismatch (-want +got):\n%s", diff)
 	}
 
-	// Verify deduplication across global and regional clients, and verify all clients are closed.
+	// Verify each unique secret is fetched exactly once, and all clients are closed.
+	// Fetches run in parallel, so compare sorted lists.
 	wantGlobalAccessed := []string{
-		"projects/project1/secrets/pass/versions/latest",
-		"projects/project1/secrets/pass/versions/3",
 		"projects/project1/secrets/num/versions/1",
+		"projects/project1/secrets/pass/versions/3",
+		"projects/project1/secrets/pass/versions/latest",
 		"projects/project3/secrets/pass/versions/latest",
 	}
-	if diff := cmp.Diff(wantGlobalAccessed, clientsByLocation[""].accessed); diff != "" {
+	if diff := cmp.Diff(wantGlobalAccessed, sortedCopy(clientsByLocation[""].accessed)); diff != "" {
 		t.Errorf("global accessed secrets mismatch (-want +got):\n%s", diff)
 	}
 	wantUSC1Accessed := []string{
 		"projects/project1/locations/us-central1/secrets/pass/versions/latest",
 	}
-	if diff := cmp.Diff(wantUSC1Accessed, clientsByLocation["us-central1"].accessed); diff != "" {
+	if diff := cmp.Diff(wantUSC1Accessed, sortedCopy(clientsByLocation["us-central1"].accessed)); diff != "" {
 		t.Errorf("us-central1 accessed secrets mismatch (-want +got):\n%s", diff)
 	}
 	wantEUW1Accessed := []string{
 		"projects/project2/locations/europe-west1/secrets/api-key/versions/2",
 	}
-	if diff := cmp.Diff(wantEUW1Accessed, clientsByLocation["europe-west1"].accessed); diff != "" {
+	if diff := cmp.Diff(wantEUW1Accessed, sortedCopy(clientsByLocation["europe-west1"].accessed)); diff != "" {
 		t.Errorf("europe-west1 accessed secrets mismatch (-want +got):\n%s", diff)
 	}
 	for loc, c := range clientsByLocation {
@@ -443,130 +502,110 @@ prompts:
 	}
 }
 
-func TestParseConfig_SafetextPreventsYAMLInjection(t *testing.T) {
-	tcs := []struct {
-		desc          string
-		yamlTemplate  string
-		secretPayload string
-	}{
-		{
-			desc: "unquoted colon-space map injection",
-			yamlTemplate: `
-sources:
-  pg1:
-    kind: postgres
-    host: 127.0.0.1
-    port: 5432
-    database: db
-    user: u
-    password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/s1/versions/1")
-`,
-			secretPayload: "yaml: injected",
-		},
-		{
-			desc: "unquoted newline key injection",
-			yamlTemplate: `
-sources:
-  pg1:
-    kind: postgres
-    host: 127.0.0.1
-    port: 5432
-    database: db
-    user: u
-    password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/s1/versions/1")
-`,
-			secretPayload: "secret\n    injectedKey: evil",
-		},
-		{
-			desc: "unquoted flow map injection",
-			yamlTemplate: `
-sources:
-  pg1:
-    kind: postgres
-    host: 127.0.0.1
-    port: 5432
-    database: db
-    user: u
-    password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/s1/versions/1")
-`,
-			secretPayload: "{injected: map}",
-		},
-		{
-			desc: "unquoted flow sequence injection",
-			yamlTemplate: `
-sources:
-  pg1:
-    kind: postgres
-    host: 127.0.0.1
-    port: 5432
-    database: db
-    user: u
-    password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/s1/versions/1")
-`,
-			secretPayload: "[injected1, injected2]",
-		},
-		{
-			desc: "single-quote breakout key injection",
-			yamlTemplate: `
-sources:
-  pg1:
-    kind: postgres
-    host: 127.0.0.1
-    port: 5432
-    database: db
-    user: u
-    password: '__REF__("//secretmanager.googleapis.com/projects/p1/secrets/s1/versions/1")'
-`,
-			secretPayload: "pass'\n    injectedKey: 'evil",
-		},
-		{
-			desc: "double-quote breakout key injection",
-			yamlTemplate: `
-sources:
-  pg1:
-    kind: postgres
-    host: 127.0.0.1
-    port: 5432
-    database: db
-    user: u
-    password: "__REF__(\"//secretmanager.googleapis.com/projects/p1/secrets/s1/versions/1\")"
-`,
-			secretPayload: "pass\"\n    injectedKey: \"evil",
-		},
+// TestParseConfig_SecretValuesAreInsertedVerbatim verifies that secret values
+// that contain YAML special characters are inserted exactly as they are, and
+// cannot change the structure of the config.
+func TestParseConfig_SecretValuesAreInsertedVerbatim(t *testing.T) {
+	payloads := []string{
+		"yaml: injected",
+		"secret\n    injectedKey: evil",
+		"{injected: map}",
+		"[injected1, injected2]",
+		"pass'\n    injectedKey: 'evil",
+		"pass\"\n    injectedKey: \"evil",
+		`{"key": "va\"lue"}`,
+		`p#ss \n\t back\slash`,
+		"tab\there\nnewline\n",
+		"  leading and trailing spaces  ",
+		"- list item",
+		"&anchor *alias !tag",
+		"null",
+		"123",
+		"true",
+	}
+	refStyles := []string{
+		`__REF__("//secretmanager.googleapis.com/projects/p1/secrets/s1/versions/1")`,
+		`'__REF__("//secretmanager.googleapis.com/projects/p1/secrets/s1/versions/1")'`,
+		`"__REF__(\"//secretmanager.googleapis.com/projects/p1/secrets/s1/versions/1\")"`,
 	}
 
-	for _, tc := range tcs {
-		t.Run(tc.desc, func(t *testing.T) {
-			restore := SetSecretManagerClientFactoryForTest(func(context.Context, string, ...option.ClientOption) (SecretManagerClient, error) {
-				return &fakeSecretManagerClient{
+	for i, payload := range payloads {
+		for j, ref := range refStyles {
+			t.Run(fmt.Sprintf("payload%d/style%d", i, j), func(t *testing.T) {
+				fake := &fakeSecretManagerClient{
 					secrets: map[string]*secretmanagerpb.SecretPayload{
-						"projects/p1/secrets/s1/versions/1": makeSecretPayload(tc.secretPayload),
+						"projects/p1/secrets/s1/versions/1": makeSecretPayload(payload),
 					},
-				}, nil
-			})
-			t.Cleanup(restore)
+				}
+				yamlInput := `
+kind: source
+name: pg1
+type: postgres
+host: 127.0.0.1
+port: 5432
+database: db
+user: u
+password: ` + ref + "\n"
 
-			parser := &ConfigParser{}
-			_, err := parser.ParseConfig(context.Background(), []byte(tc.yamlTemplate))
-			if err == nil {
-				t.Fatalf("expected ErrYAMLInjection error, got nil")
-			}
-			if !errors.Is(err, yamltemplate.ErrYAMLInjection) {
-				t.Fatalf("expected error wrapping yamltemplate.ErrYAMLInjection, got: %v", err)
-			}
-			if strings.Contains(err.Error(), tc.secretPayload) {
-				t.Fatalf("error message leaked secret payload: %v", err)
-			}
-		})
+				parser := &ConfigParser{runtimeRegion: notOnCloudRunOrGKE, secretClientFactory: fakeFactory(fake)}
+				cfg, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
+				if err != nil {
+					t.Fatalf("ParseConfig failed: %v", err)
+				}
+				pg, ok := cfg.Sources["pg1"].(pgsrc.Config)
+				if !ok {
+					t.Fatalf("expected pgsrc.Config for pg1, got %T", cfg.Sources["pg1"])
+				}
+				if pg.Password != payload {
+					t.Errorf("password = %q, want %q", pg.Password, payload)
+				}
+				if pg.User != "u" || pg.Database != "db" || pg.Host != "127.0.0.1" {
+					t.Errorf("config structure changed: user=%q database=%q host=%q", pg.User, pg.Database, pg.Host)
+				}
+			})
+		}
+	}
+}
+
+func TestParseConfig_InvalidConfigFailsBeforeFetchingSecrets(t *testing.T) {
+	const secretValue = "super-secret-value"
+	fakeCalled := false
+	factory := func(context.Context, string, ...option.ClientOption) (SecretManagerClient, error) {
+		fakeCalled = true
+		return &fakeSecretManagerClient{
+			secrets: map[string]*secretmanagerpb.SecretPayload{
+				"projects/p1/secrets/s1/versions/1": makeSecretPayload(secretValue),
+			},
+		}, nil
+	}
+
+	// "databse" is a typo for "database", so strict decoding fails.
+	yamlInput := `
+kind: source
+name: pg1
+type: postgres
+host: 127.0.0.1
+port: 5432
+databse: db
+user: u
+password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/s1/versions/1")
+`
+	parser := &ConfigParser{runtimeRegion: notOnCloudRunOrGKE, secretClientFactory: factory}
+	_, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
+	if err == nil {
+		t.Fatalf("expected config validation error, got nil")
+	}
+	if fakeCalled {
+		t.Errorf("Secret Manager was called for an invalid config")
+	}
+	if strings.Contains(err.Error(), secretValue) {
+		t.Fatalf("error message leaked secret payload: %v", err)
 	}
 }
 
 func TestParseConfig_SecretResolutionFailFastErrors(t *testing.T) {
 	t.Run("missing secret fails fast", func(t *testing.T) {
-		restore := SetSecretManagerClientFactoryForTest(func(context.Context, string, ...option.ClientOption) (SecretManagerClient, error) {
-			return &fakeSecretManagerClient{secrets: map[string]*secretmanagerpb.SecretPayload{}}, nil
-		})
-		t.Cleanup(restore)
+		fake := &fakeSecretManagerClient{secrets: map[string]*secretmanagerpb.SecretPayload{}}
 
 		yamlInput := `
 kind: source
@@ -578,7 +617,7 @@ database: db
 user: u
 password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/missing/versions/latest")
 `
-		parser := &ConfigParser{}
+		parser := &ConfigParser{runtimeRegion: notOnCloudRunOrGKE, secretClientFactory: fakeFactory(fake)}
 		_, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
 		if err == nil || !strings.Contains(err.Error(), `failed to access secret "projects/p1/secrets/missing/versions/latest"`) {
 			t.Fatalf("expected missing secret error, got: %v", err)
@@ -587,17 +626,14 @@ password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/missing/ve
 
 	t.Run("corrupted CRC32C checksum fails fast", func(t *testing.T) {
 		badCRC := int64(99999)
-		restore := SetSecretManagerClientFactoryForTest(func(context.Context, string, ...option.ClientOption) (SecretManagerClient, error) {
-			return &fakeSecretManagerClient{
-				secrets: map[string]*secretmanagerpb.SecretPayload{
-					"projects/p1/secrets/corrupt/versions/1": {
-						Data:       []byte("secret-data"),
-						DataCrc32C: &badCRC,
-					},
+		fake := &fakeSecretManagerClient{
+			secrets: map[string]*secretmanagerpb.SecretPayload{
+				"projects/p1/secrets/corrupt/versions/1": {
+					Data:       []byte("secret-data"),
+					DataCrc32C: &badCRC,
 				},
-			}, nil
-		})
-		t.Cleanup(restore)
+			},
+		}
 
 		yamlInput := `
 kind: source
@@ -609,7 +645,7 @@ database: db
 user: u
 password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/corrupt/versions/1")
 `
-		parser := &ConfigParser{}
+		parser := &ConfigParser{runtimeRegion: notOnCloudRunOrGKE, secretClientFactory: fakeFactory(fake)}
 		_, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
 		if err == nil || !strings.Contains(err.Error(), "failed CRC32C integrity check") {
 			t.Fatalf("expected CRC32C integrity error, got: %v", err)
@@ -620,14 +656,11 @@ password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/corrupt/ve
 	})
 
 	t.Run("invalid UTF-8 secret payload fails fast", func(t *testing.T) {
-		restore := SetSecretManagerClientFactoryForTest(func(context.Context, string, ...option.ClientOption) (SecretManagerClient, error) {
-			return &fakeSecretManagerClient{
-				secrets: map[string]*secretmanagerpb.SecretPayload{
-					"projects/p1/secrets/invalid-utf8/versions/1": makeSecretPayloadBytes([]byte{0xe2, 0x8c}),
-				},
-			}, nil
-		})
-		t.Cleanup(restore)
+		fake := &fakeSecretManagerClient{
+			secrets: map[string]*secretmanagerpb.SecretPayload{
+				"projects/p1/secrets/invalid-utf8/versions/1": makeSecretPayloadBytes([]byte{0xe2, 0x8c}),
+			},
+		}
 
 		yamlInput := `
 kind: source
@@ -639,7 +672,7 @@ database: db
 user: u
 password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/invalid-utf8/versions/1")
 `
-		parser := &ConfigParser{}
+		parser := &ConfigParser{runtimeRegion: notOnCloudRunOrGKE, secretClientFactory: fakeFactory(fake)}
 		_, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
 		if err == nil || !strings.Contains(err.Error(), "not valid UTF-8") {
 			t.Fatalf("expected invalid UTF-8 error, got: %v", err)
@@ -647,14 +680,11 @@ password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/invalid-ut
 	})
 
 	t.Run("nil secret payload fails fast", func(t *testing.T) {
-		restore := SetSecretManagerClientFactoryForTest(func(context.Context, string, ...option.ClientOption) (SecretManagerClient, error) {
-			return &fakeSecretManagerClient{
-				secrets: map[string]*secretmanagerpb.SecretPayload{
-					"projects/p1/secrets/empty/versions/1": nil,
-				},
-			}, nil
-		})
-		t.Cleanup(restore)
+		fake := &fakeSecretManagerClient{
+			secrets: map[string]*secretmanagerpb.SecretPayload{
+				"projects/p1/secrets/empty/versions/1": nil,
+			},
+		}
 
 		yamlInput := `
 kind: source
@@ -666,7 +696,7 @@ database: db
 user: u
 password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/empty/versions/1")
 `
-		parser := &ConfigParser{}
+		parser := &ConfigParser{runtimeRegion: notOnCloudRunOrGKE, secretClientFactory: fakeFactory(fake)}
 		_, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
 		if err == nil || !strings.Contains(err.Error(), "returned an empty payload") {
 			t.Fatalf("expected empty payload error, got: %v", err)
@@ -674,10 +704,9 @@ password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/empty/vers
 	})
 
 	t.Run("client initialization error fails fast", func(t *testing.T) {
-		restore := SetSecretManagerClientFactoryForTest(func(context.Context, string, ...option.ClientOption) (SecretManagerClient, error) {
+		factory := func(context.Context, string, ...option.ClientOption) (SecretManagerClient, error) {
 			return nil, fmt.Errorf("ADC credentials unavailable")
-		})
-		t.Cleanup(restore)
+		}
 
 		yamlInput := `
 kind: source
@@ -689,7 +718,7 @@ database: db
 user: u
 password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/pass/versions/1")
 `
-		parser := &ConfigParser{}
+		parser := &ConfigParser{runtimeRegion: notOnCloudRunOrGKE, secretClientFactory: factory}
 		_, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
 		if err == nil || !strings.Contains(err.Error(), "failed to initialize Secret Manager client") {
 			t.Fatalf("expected client initialization error, got: %v", err)
@@ -707,7 +736,7 @@ database: db
 user: u
 password: '__REF__("//secretmanager.googleapis.com/projects/p1/secrets/pass/versions/1"'
 `
-		parser := &ConfigParser{}
+		parser := &ConfigParser{runtimeRegion: notOnCloudRunOrGKE, secretClientFactory: failingFactory(t)}
 		_, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
 		if err == nil || !strings.Contains(err.Error(), "unclosed __REF__(...) secret reference") {
 			t.Fatalf("expected unclosed __REF__ error, got: %v", err)
@@ -725,22 +754,33 @@ database: db
 user: u
 password: __REF__("invalid-uri")
 `
-		parser := &ConfigParser{}
+		parser := &ConfigParser{runtimeRegion: notOnCloudRunOrGKE, secretClientFactory: failingFactory(t)}
 		_, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
 		if err == nil || !strings.Contains(err.Error(), `invalid secret reference "invalid-uri"`) {
 			t.Fatalf("expected invalid secret reference error, got: %v", err)
 		}
 	})
+
+	t.Run("invalid location fails fast", func(t *testing.T) {
+		yamlInput := `
+kind: source
+name: pg1
+type: postgres
+host: 127.0.0.1
+port: 5432
+database: db
+user: u
+password: __REF__("//secretmanager.googleapis.com/projects/p1/locations/us_central1/secrets/pass/versions/1")
+`
+		parser := &ConfigParser{runtimeRegion: notOnCloudRunOrGKE, secretClientFactory: failingFactory(t)}
+		_, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
+		if err == nil || !strings.Contains(err.Error(), `invalid location "us_central1"`) {
+			t.Fatalf("expected invalid location error, got: %v", err)
+		}
+	})
 }
 
 func TestOfflineAndMigrateDoNotFetchSecrets(t *testing.T) {
-	clientCalled := false
-	restore := SetSecretManagerClientFactoryForTest(func(context.Context, string, ...option.ClientOption) (SecretManagerClient, error) {
-		clientCalled = true
-		return nil, fmt.Errorf("Secret Manager client should not be called")
-	})
-	t.Cleanup(restore)
-
 	nestedYAML := `sources:
   pg1:
     kind: postgres
@@ -756,9 +796,6 @@ func TestOfflineAndMigrateDoNotFetchSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ConvertConfig failed: %v", err)
 	}
-	if clientCalled {
-		t.Fatalf("ConvertConfig unexpectedly called Secret Manager client")
-	}
 	if !strings.Contains(string(converted), `//secretmanager.googleapis.com/projects/p1/secrets/pass/versions/latest`) {
 		t.Errorf("expected ConvertConfig output to retain secret reference, got:\n%s", string(converted))
 	}
@@ -773,11 +810,210 @@ func TestOfflineAndMigrateDoNotFetchSecrets(t *testing.T) {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
 	opts := &ToolboxOptions{Config: cfgPath}
-	offlineParser := &ConfigParser{AllowMissingEnvVars: true}
+	offlineParser := &ConfigParser{AllowMissingEnvVars: true, secretClientFactory: failingFactory(t)}
 	if _, err := opts.LoadConfig(ctx, offlineParser); err != nil {
 		t.Fatalf("LoadConfig in offline mode failed: %v", err)
 	}
-	if clientCalled {
-		t.Fatalf("offline LoadConfig unexpectedly called Secret Manager client")
+}
+
+func TestParseConfig_NoSecretRefsDoesNotCreateClient(t *testing.T) {
+	yamlInput := `
+# __REF__("//secretmanager.googleapis.com/projects/p1/secrets/s1/versions/1") in a comment only
+kind: source
+name: pg1
+type: postgres
+host: 127.0.0.1
+port: 5432
+database: db
+user: u
+password: plain-password
+`
+	parser := &ConfigParser{runtimeRegion: notOnCloudRunOrGKE, secretClientFactory: failingFactory(t)}
+	cfg, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
+	if err != nil {
+		t.Fatalf("ParseConfig failed: %v", err)
+	}
+	pg, ok := cfg.Sources["pg1"].(pgsrc.Config)
+	if !ok {
+		t.Fatalf("expected pgsrc.Config for pg1, got %T", cfg.Sources["pg1"])
+	}
+	if pg.Password != "plain-password" {
+		t.Errorf("password = %q, want %q", pg.Password, "plain-password")
+	}
+}
+
+func TestCheckSecretRegions(t *testing.T) {
+	global := SecretRef{Project: "p1", SecretID: "s1", Version: "1"}
+	usc1 := SecretRef{Project: "p1", Location: "us-central1", SecretID: "s1", Version: "1"}
+	euw1 := SecretRef{Project: "p1", Location: "europe-west1", SecretID: "s1", Version: "1"}
+
+	tcs := []struct {
+		desc         string
+		detectRegion runtimeRegionFunc
+		refs         []SecretRef
+		wantErr      string
+	}{
+		{
+			desc:         "not on Cloud Run or GKE allows any secret",
+			detectRegion: notOnCloudRunOrGKE,
+			refs:         []SecretRef{global, usc1, euw1},
+		},
+		{
+			desc:         "same region is allowed",
+			detectRegion: runningIn("us-central1"),
+			refs:         []SecretRef{usc1},
+		},
+		{
+			desc:         "different region is rejected",
+			detectRegion: runningIn("us-central1"),
+			refs:         []SecretRef{usc1, euw1},
+			wantErr:      `is in region "europe-west1", but Toolbox runs on Cloud Run or GKE in region "us-central1"`,
+		},
+		{
+			desc:         "global secret is rejected",
+			detectRegion: runningIn("us-central1"),
+			refs:         []SecretRef{global},
+			wantErr:      `is a global secret, but Toolbox runs on Cloud Run or GKE in region "us-central1"`,
+		},
+		{
+			desc: "region detection error is returned",
+			detectRegion: func(context.Context) (string, error) {
+				return "", fmt.Errorf("metadata server unavailable")
+			},
+			refs:    []SecretRef{usc1},
+			wantErr: "metadata server unavailable",
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			err := checkSecretRegions(context.Background(), tc.refs, tc.detectRegion)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestParseConfig_SecretRegionMismatchFailsBeforeFetch(t *testing.T) {
+	yamlInput := `
+kind: source
+name: pg1
+type: postgres
+host: 127.0.0.1
+port: 5432
+database: db
+user: u
+password: __REF__("//secretmanager.googleapis.com/projects/p1/locations/europe-west1/secrets/pass/versions/1")
+`
+	parser := &ConfigParser{runtimeRegion: runningIn("us-central1"), secretClientFactory: failingFactory(t)}
+	_, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
+	if err == nil || !strings.Contains(err.Error(), "the secret must be in the same region as Toolbox") {
+		t.Fatalf("expected region mismatch error, got: %v", err)
+	}
+}
+
+func TestParseConfig_SecretInSameRegionIsResolved(t *testing.T) {
+	fake := &fakeSecretManagerClient{
+		secrets: map[string]*secretmanagerpb.SecretPayload{
+			"projects/p1/locations/us-central1/secrets/pass/versions/1": makeSecretPayload("regional-pass"),
+		},
+	}
+	yamlInput := `
+kind: source
+name: pg1
+type: postgres
+host: 127.0.0.1
+port: 5432
+database: db
+user: u
+password: __REF__("//secretmanager.googleapis.com/projects/p1/locations/us-central1/secrets/pass/versions/1")
+`
+	parser := &ConfigParser{runtimeRegion: runningIn("us-central1"), secretClientFactory: fakeFactory(fake)}
+	cfg, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
+	if err != nil {
+		t.Fatalf("ParseConfig failed: %v", err)
+	}
+	pg, ok := cfg.Sources["pg1"].(pgsrc.Config)
+	if !ok {
+		t.Fatalf("expected pgsrc.Config for pg1, got %T", cfg.Sources["pg1"])
+	}
+	if pg.Password != "regional-pass" {
+		t.Errorf("password = %q, want %q", pg.Password, "regional-pass")
+	}
+}
+
+func TestOfflineSkipsSecretRegionCheck(t *testing.T) {
+	yamlInput := `
+kind: source
+name: pg1
+type: postgres
+host: 127.0.0.1
+port: 5432
+database: db
+user: u
+password: __REF__("//secretmanager.googleapis.com/projects/p1/secrets/pass/versions/1")
+`
+	parser := &ConfigParser{
+		AllowMissingEnvVars: true,
+		runtimeRegion: func(context.Context) (string, error) {
+			t.Errorf("region detection must not run in offline mode")
+			return "", nil
+		},
+		secretClientFactory: failingFactory(t),
+	}
+	if _, err := parser.ParseConfig(context.Background(), []byte(yamlInput)); err != nil {
+		t.Fatalf("ParseConfig in offline mode failed: %v", err)
+	}
+}
+
+func TestRegionFromZone(t *testing.T) {
+	tcs := []struct {
+		zone    string
+		want    string
+		wantErr bool
+	}{
+		{zone: "us-central1-a", want: "us-central1"},
+		{zone: "europe-west4-b", want: "europe-west4"},
+		{zone: "northamerica-northeast1-c", want: "northamerica-northeast1"},
+		{zone: "", wantErr: true},
+		{zone: "uscentral1", wantErr: true},
+		{zone: "us-central1-", wantErr: true},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.zone, func(t *testing.T) {
+			got, err := regionFromZone(tc.zone)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for zone %q, got region %q", tc.zone, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("regionFromZone(%q) = %q, want %q", tc.zone, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDetectRuntimeRegion_NotOnCloudRunOrGKE(t *testing.T) {
+	t.Setenv("K_SERVICE", "")
+	t.Setenv("CLOUD_RUN_JOB", "")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	region, err := detectRuntimeRegion(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if region != "" {
+		t.Errorf("region = %q, want empty", region)
 	}
 }

@@ -109,6 +109,14 @@ func (opts *ToolboxOptions) Setup(ctx context.Context) (context.Context, func(co
 	ctx = util.WithLogger(ctx, logger)
 	opts.Logger = logger
 
+	// Set the user agent before LoadConfig, so that Secret Manager calls made
+	// while parsing the config also send the Toolbox user agent.
+	userAgent := opts.Cfg.Version
+	if len(opts.Cfg.UserAgentMetadata) > 0 {
+		userAgent += "+" + strings.Join(opts.Cfg.UserAgentMetadata, "+")
+	}
+	ctx = util.WithUserAgent(ctx, userAgent)
+
 	ctx = util.WithIgnoreUnknownTools(ctx, opts.Cfg.IgnoreUnknownTools)
 
 	logger.InfoContext(ctx, fmt.Sprintf("Starting MCP Toolbox for Databases version %s", opts.Cfg.Version))
