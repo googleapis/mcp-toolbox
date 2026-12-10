@@ -207,6 +207,9 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 		if r.WriteMode == WriteModeProtected {
 			// session-based connections
 			s.SessionProvider = s.newBigQuerySessionProvider()
+			if logger, logErr := util.LoggerFromContext(ctx); logErr == nil {
+				logger.WarnContext(ctx, fmt.Sprintf("BigQuery source %q uses writeMode %q: all callers of this source share a single BigQuery session, so temporary tables and session state are visible to every caller. Do not use this mode for a source shared by multiple users.", r.Name, WriteModeProtected))
+			}
 		}
 	} else {
 		if strings.ToLower(r.UseClientOAuth) != "true" {
@@ -654,7 +657,7 @@ func (s *Source) RunSQL(ctx context.Context, bqClient *bigqueryapi.Client, state
 		schema := it.Schema
 		row := orderedmap.Row{}
 		for i, field := range schema {
-			row.Add(field.Name, NormalizeValue(val[i]))
+			row.Add(field.Name, NormalizeFieldValue(field, val[i]))
 		}
 		out = append(out, row)
 	}
@@ -682,6 +685,16 @@ func (s *Source) RunSQL(ctx context.Context, bqClient *bigqueryapi.Client, state
 func NormalizeValue(v any) any {
 	if v == nil {
 		return nil
+	}
+
+	// Handle INTERVAL. Return BigQuery's canonical string format
+	// (e.g. "1-2 3 4:5:6.789") instead of encoding the client's struct
+	// field by field.
+	if iv, ok := v.(*bigqueryapi.IntervalValue); ok {
+		if iv == nil {
+			return nil
+		}
+		return iv.String()
 	}
 
 	// Handle *big.Rat specifically.
@@ -724,6 +737,49 @@ func NormalizeValue(v any) any {
 	}
 
 	return v
+}
+
+// NormalizeFieldValue converts a BigQuery value using its schema field, so that
+// STRUCT (RECORD) values keep their field names. When a row is read into
+// []bigqueryapi.Value, the BigQuery client returns each RECORD as a positional
+// []bigqueryapi.Value and keeps the field names only in the schema. This walks
+// field.Schema to rebuild the names in schema order, recursing into nested and
+// repeated records. Every other value goes through NormalizeValue unchanged.
+//
+// A field counts as a record when it has a nested schema, the same check the
+// BigQuery client uses when it loads rows into a map. This covers both type
+// names the API uses for records, "RECORD" and its alias "STRUCT".
+func NormalizeFieldValue(field *bigqueryapi.FieldSchema, v any) any {
+	if v == nil || field == nil || len(field.Schema) == 0 {
+		return NormalizeValue(v)
+	}
+	if field.Repeated {
+		elems, ok := v.([]bigqueryapi.Value)
+		if !ok {
+			return NormalizeValue(v)
+		}
+		out := make([]any, len(elems))
+		for i, elem := range elems {
+			out[i] = recordToRow(field.Schema, elem)
+		}
+		return out
+	}
+	return recordToRow(field.Schema, v)
+}
+
+// recordToRow turns one positional RECORD value into an ordered row keyed by
+// the record's field names. It falls back to NormalizeValue if the value does
+// not match the schema.
+func recordToRow(schema bigqueryapi.Schema, v any) any {
+	vals, ok := v.([]bigqueryapi.Value)
+	if !ok || len(vals) != len(schema) {
+		return NormalizeValue(v)
+	}
+	row := orderedmap.Row{}
+	for i, f := range schema {
+		row.Add(f.Name, NormalizeFieldValue(f, vals[i]))
+	}
+	return row
 }
 
 // NormalizeEndpoint canonicalizes a raw endpoint string for use with option.WithEndpoint.
