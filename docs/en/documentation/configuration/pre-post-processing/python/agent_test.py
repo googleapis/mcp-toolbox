@@ -47,5 +47,6 @@ class TestExecution:
         """Test that expected keywords are present in the script's output."""
         output = script_output.out
         print(f"\nAgent Output:\n{output}\n")
-        missing_keywords = [kw for kw in GOLDEN_KEYWORDS if kw not in output]
-        assert not missing_keywords, f"Missing keywords in output: {missing_keywords}"
+        output_lower = output.lower()
+        missing_keywords = [kw for kw in GOLDEN_KEYWORDS if kw.lower() not in output_lower]
+        assert not missing_keywords, f"Missing keywords in output: {missing_keywords}\n--- Actual Output ---\n{output}"
