@@ -28,8 +28,9 @@ import (
 )
 
 type mockParameter struct {
-	name string
-	typ  string
+	name   string
+	typ    string
+	secure bool
 }
 
 func (m mockParameter) GetName() string                                { return m.name }
@@ -40,7 +41,7 @@ func (m mockParameter) GetRequired() bool                              { return 
 func (m mockParameter) GetAuthServices() []parameters.ParamAuthService { return nil }
 func (m mockParameter) GetEmbeddedBy() string                          { return "" }
 func (m mockParameter) GetValueFromParam() string                      { return "" }
-func (m mockParameter) GetSecure() bool                                { return false }
+func (m mockParameter) GetSecure() bool                                { return m.secure }
 func (m mockParameter) Parse(any) (any, error)                         { return nil, nil }
 func (m mockParameter) Manifest() parameters.ParameterManifest         { return parameters.ParameterManifest{} }
 func (m mockParameter) McpManifest() (parameters.ParameterMcpManifest, []string) {
@@ -476,6 +477,57 @@ func TestPopulateUrlParams(t *testing.T) {
 				t.Errorf("PopulateUrlParams() = %v, want %v", actual, tc.expected)
 			}
 			assertLogs(t, tc.expectedLogs, logger.logs)
+		})
+	}
+}
+
+func TestPopulateUrlParamsSecureRedaction(t *testing.T) {
+	types := []struct {
+		typ    string
+		secret string
+	}{
+		{typ: "integer", secret: "secret-bad-int-999"},
+		{typ: "boolean", secret: "secret-bad-bool-xyz"},
+		{typ: "float", secret: "secret-bad-float-3.14x"},
+		{typ: "array", secret: "[secret-bad-array"},
+		{typ: "map", secret: "{secret-bad-map"},
+	}
+
+	for _, tc := range types {
+		t.Run("secure "+tc.typ+" conversion failure redacts value and error", func(t *testing.T) {
+			logger := &mockLogger{}
+			ctx := util.WithLogger(context.Background(), logger)
+			ctx = util.WithUrlParams(ctx, map[string]string{"sec_param": tc.secret})
+
+			got, err := PopulateUrlParams(ctx, map[string]any{}, parameters.Parameters{
+				mockParameter{name: "sec_param", typ: tc.typ, secure: true},
+			})
+			if err != nil {
+				t.Fatalf("PopulateUrlParams() unexpected error = %v", err)
+			}
+			if got["sec_param"] != tc.secret {
+				t.Fatalf("got[sec_param] = %v, want %q", got["sec_param"], tc.secret)
+			}
+			if len(logger.logs) != 1 {
+				t.Fatalf("expected 1 log entry, got %d: %+v", len(logger.logs), logger.logs)
+			}
+			entry := logger.logs[0]
+			if entry.level != "WARN" {
+				t.Errorf("log level = %q, want WARN", entry.level)
+			}
+			wantMsg := "failed to convert URL parameter to " + tc.typ
+			if entry.msg != wantMsg {
+				t.Errorf("log msg = %q, want %q", entry.msg, wantMsg)
+			}
+			wantParams := []any{"parameter", "sec_param", "value", "[REDACTED]", "error", "redacted"}
+			if !reflect.DeepEqual(entry.params, wantParams) {
+				t.Errorf("log params = %#v, want %#v", entry.params, wantParams)
+			}
+			for _, p := range entry.params {
+				if s, ok := p.(string); ok && strings.Contains(s, tc.secret) {
+					t.Errorf("log param leaked secret %q: %q", tc.secret, s)
+				}
+			}
 		})
 	}
 }
