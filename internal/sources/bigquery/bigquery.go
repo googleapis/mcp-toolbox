@@ -17,6 +17,7 @@ package bigquery
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -35,6 +36,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/orderedmap"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -207,6 +209,9 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 		if r.WriteMode == WriteModeProtected {
 			// session-based connections
 			s.SessionProvider = s.newBigQuerySessionProvider()
+			if logger, logErr := util.LoggerFromContext(ctx); logErr == nil {
+				logger.WarnContext(ctx, fmt.Sprintf("BigQuery source %q uses writeMode %q: all callers of this source share a single BigQuery session, so temporary tables and session state are visible to every caller. Do not use this mode for a source shared by multiple users.", r.Name, WriteModeProtected))
+			}
 		}
 	} else {
 		if strings.ToLower(r.UseClientOAuth) != "true" {
@@ -609,6 +614,15 @@ func (s *Source) RetrieveClientAndService(accessToken tools.AccessToken) (*bigqu
 	return bqClient, restService, nil
 }
 
+// AppendJobLabels merges the SQLCommenter attributes into the given job
+// labels, honoring the source's sqlCommenter override. RunSQL applies it to
+// every query it executes; tools that build query jobs directly (e.g. the
+// model-creation statement in bigquery-analyze-contribution) call it to give
+// those jobs the same labels.
+func (s *Source) AppendJobLabels(ctx context.Context, labels map[string]string) map[string]string {
+	return sqlcommenter.AppendLabels(ctx, labels, SourceType, s.SQLCommenter)
+}
+
 func (s *Source) RunSQL(ctx context.Context, bqClient *bigqueryapi.Client, statement, statementType string, params []bigqueryapi.QueryParameter, connProps []*bigqueryapi.ConnectionProperty, labels map[string]string) (any, error) {
 	query := bqClient.Query(statement)
 	query.Location = bqClient.Location
@@ -621,7 +635,7 @@ func (s *Source) RunSQL(ctx context.Context, bqClient *bigqueryapi.Client, state
 	// BigQuery attaches SQLCommenter attributes as native job labels rather
 	// than SQL-text comments, so they surface in INFORMATION_SCHEMA.JOBS and
 	// billing exports without query text parsing.
-	labels = sqlcommenter.AppendLabels(ctx, labels, SourceType, s.SQLCommenter)
+	labels = s.AppendJobLabels(ctx, labels)
 	if labels != nil {
 		query.Labels = labels
 	}
@@ -654,7 +668,7 @@ func (s *Source) RunSQL(ctx context.Context, bqClient *bigqueryapi.Client, state
 		schema := it.Schema
 		row := orderedmap.Row{}
 		for i, field := range schema {
-			row.Add(field.Name, NormalizeValue(val[i]))
+			row.Add(field.Name, NormalizeFieldValue(field, val[i]))
 		}
 		out = append(out, row)
 	}
@@ -682,6 +696,31 @@ func (s *Source) RunSQL(ctx context.Context, bqClient *bigqueryapi.Client, state
 func NormalizeValue(v any) any {
 	if v == nil {
 		return nil
+	}
+
+	// Handle INTERVAL. Return BigQuery's canonical string format
+	// (e.g. "1-2 3 4:5:6.789") instead of encoding the client's struct
+	// field by field.
+	if iv, ok := v.(*bigqueryapi.IntervalValue); ok {
+		if iv == nil {
+			return nil
+		}
+		return iv.String()
+	}
+
+	// FLOAT64 NaN and ±Infinity have no JSON number form, so encoding/json
+	// fails on them. Return the strings BigQuery itself uses for these values
+	// in JSON ("NaN", "Infinity", "-Infinity"). Finite values are unchanged.
+	if f, ok := v.(float64); ok {
+		switch {
+		case math.IsNaN(f):
+			return "NaN"
+		case math.IsInf(f, 1):
+			return "Infinity"
+		case math.IsInf(f, -1):
+			return "-Infinity"
+		}
+		return v
 	}
 
 	// Handle *big.Rat specifically.
@@ -724,6 +763,49 @@ func NormalizeValue(v any) any {
 	}
 
 	return v
+}
+
+// NormalizeFieldValue converts a BigQuery value using its schema field, so that
+// STRUCT (RECORD) values keep their field names. When a row is read into
+// []bigqueryapi.Value, the BigQuery client returns each RECORD as a positional
+// []bigqueryapi.Value and keeps the field names only in the schema. This walks
+// field.Schema to rebuild the names in schema order, recursing into nested and
+// repeated records. Every other value goes through NormalizeValue unchanged.
+//
+// A field counts as a record when it has a nested schema, the same check the
+// BigQuery client uses when it loads rows into a map. This covers both type
+// names the API uses for records, "RECORD" and its alias "STRUCT".
+func NormalizeFieldValue(field *bigqueryapi.FieldSchema, v any) any {
+	if v == nil || field == nil || len(field.Schema) == 0 {
+		return NormalizeValue(v)
+	}
+	if field.Repeated {
+		elems, ok := v.([]bigqueryapi.Value)
+		if !ok {
+			return NormalizeValue(v)
+		}
+		out := make([]any, len(elems))
+		for i, elem := range elems {
+			out[i] = recordToRow(field.Schema, elem)
+		}
+		return out
+	}
+	return recordToRow(field.Schema, v)
+}
+
+// recordToRow turns one positional RECORD value into an ordered row keyed by
+// the record's field names. It falls back to NormalizeValue if the value does
+// not match the schema.
+func recordToRow(schema bigqueryapi.Schema, v any) any {
+	vals, ok := v.([]bigqueryapi.Value)
+	if !ok || len(vals) != len(schema) {
+		return NormalizeValue(v)
+	}
+	row := orderedmap.Row{}
+	for i, f := range schema {
+		row.Add(f.Name, NormalizeFieldValue(f, vals[i]))
+	}
+	return row
 }
 
 // NormalizeEndpoint canonicalizes a raw endpoint string for use with option.WithEndpoint.
@@ -1028,6 +1110,127 @@ func newDataplexClientCreator(
 	}
 }
 
+func searchCatalogParamStrings(params map[string]any, name string) ([]string, error) {
+	values, ok := params[name].([]any)
+	if !ok {
+		return nil, util.NewAgentError(fmt.Sprintf("invalid or missing '%s' parameter; expected an array", name), nil)
+	}
+	typed, err := parameters.ConvertAnySliceToTyped(values, "string")
+	if err != nil {
+		return nil, util.NewAgentError(fmt.Sprintf("can't convert %s to an array of strings", name), err)
+	}
+	return typed.([]string), nil
+}
+
+func searchCatalogAnyStrings(values []string) []any {
+	result := make([]any, len(values))
+	for i, value := range values {
+		result[i] = value
+	}
+	return result
+}
+
+// searchCatalogParams applies the allowlist before Dataplex truncates the
+// search page. Filtering only after ExecuteSearch can discard the entire page
+// while allowed matches exist on a later page.
+func (s *Source) searchCatalogParams(params map[string]any) (map[string]any, error) {
+	if len(s.AllowedDatasets) == 0 {
+		return params, nil
+	}
+	projectIDs, err := searchCatalogParamStrings(params, "projectIds")
+	if err != nil {
+		return nil, err
+	}
+	datasetIDs, err := searchCatalogParamStrings(params, "datasetIds")
+	if err != nil {
+		return nil, err
+	}
+	scoped := make(map[string]any, len(params))
+	for key, value := range params {
+		scoped[key] = value
+	}
+
+	if len(projectIDs) > 0 && len(datasetIDs) > 0 {
+		for _, projectID := range projectIDs {
+			for _, datasetID := range datasetIDs {
+				if !s.IsDatasetAllowed(projectID, datasetID) {
+					return nil, util.NewAgentError(fmt.Sprintf("access denied to dataset '%s' in project '%s' because it is not in the configured allowedDatasets list", datasetID, projectID), nil)
+				}
+			}
+		}
+		return scoped, nil
+	}
+
+	if len(projectIDs) > 0 {
+		allowedNames := make(map[string]struct{})
+		for _, projectID := range projectIDs {
+			found := false
+			for fullID := range s.AllowedDatasets {
+				project, dataset, _ := strings.Cut(fullID, ".")
+				if project == projectID {
+					allowedNames[dataset] = struct{}{}
+					found = true
+				}
+			}
+			if !found {
+				return nil, util.NewAgentError(fmt.Sprintf("project '%s' has no datasets in the configured allowedDatasets list", projectID), nil)
+			}
+		}
+		names := make([]string, 0, len(allowedNames))
+		for name := range allowedNames {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		scoped["datasetIds"] = searchCatalogAnyStrings(names)
+		return scoped, nil
+	}
+
+	if len(datasetIDs) > 0 {
+		allowedProjects := make(map[string]struct{})
+		for _, datasetID := range datasetIDs {
+			found := false
+			for fullID := range s.AllowedDatasets {
+				project, dataset, _ := strings.Cut(fullID, ".")
+				if dataset == datasetID {
+					allowedProjects[project] = struct{}{}
+					found = true
+				}
+			}
+			if !found {
+				return nil, util.NewAgentError(fmt.Sprintf("dataset '%s' is not in the configured allowedDatasets list", datasetID), nil)
+			}
+		}
+		projects := make([]string, 0, len(allowedProjects))
+		for project := range allowedProjects {
+			projects = append(projects, project)
+		}
+		sort.Strings(projects)
+		scoped["projectIds"] = searchCatalogAnyStrings(projects)
+		return scoped, nil
+	}
+
+	allowedProjects := make(map[string]struct{})
+	allowedNames := make(map[string]struct{})
+	for fullID := range s.AllowedDatasets {
+		project, dataset, _ := strings.Cut(fullID, ".")
+		allowedProjects[project] = struct{}{}
+		allowedNames[dataset] = struct{}{}
+	}
+	projects := make([]string, 0, len(allowedProjects))
+	for project := range allowedProjects {
+		projects = append(projects, project)
+	}
+	names := make([]string, 0, len(allowedNames))
+	for name := range allowedNames {
+		names = append(names, name)
+	}
+	sort.Strings(projects)
+	sort.Strings(names)
+	scoped["projectIds"] = searchCatalogAnyStrings(projects)
+	scoped["datasetIds"] = searchCatalogAnyStrings(names)
+	return scoped, nil
+}
+
 func (s *Source) InvokeSearchCatalog(ctx context.Context, params map[string]any, tokenStr string) ([]searchcatalog.DataplexSearchResponse, error) {
 	typeMap := map[string]string{
 		"bigquery-connection":  "CONNECTION",
@@ -1038,13 +1241,17 @@ func (s *Source) InvokeSearchCatalog(ctx context.Context, params map[string]any,
 		"bigquery-table":       "TABLE",
 		"bigquery-view":        "VIEW",
 	}
+	scopedParams, err := s.searchCatalogParams(params)
+	if err != nil {
+		return nil, err
+	}
 	catalogClient, dataplexClientCreator, err := s.MakeDataplexCatalogClient()()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get dataplex client: %w", err)
 	}
-	return searchcatalog.InvokeSearchCatalog(
+	results, err := searchcatalog.InvokeSearchCatalog(
 		ctx,
-		params,
+		scopedParams,
 		tokenStr,
 		"bigquery",
 		"datasetIds",
@@ -1057,4 +1264,51 @@ func (s *Source) InvokeSearchCatalog(ctx context.Context, params map[string]any,
 			return catalogClient, nil
 		},
 	)
+	if err != nil {
+		return nil, err
+	}
+	return s.filterSearchCatalogByAllowedDatasets(results), nil
+}
+
+// bigQueryDatasetFromResource pulls the project and dataset out of a BigQuery
+// resource path like
+// "//bigquery.googleapis.com/projects/{project}/datasets/{dataset}/...".
+// ok is false for resources that aren't dataset-scoped, e.g. a connection or a
+// project-level policy.
+func bigQueryDatasetFromResource(resource string) (projectID, datasetID string, ok bool) {
+	path, found := strings.CutPrefix(resource, "//bigquery.googleapis.com/")
+	if !found {
+		return "", "", false
+	}
+	parts := strings.Split(path, "/")
+	// The project and dataset segments must both be present and non-empty; a path
+	// like `projects//datasets/d` or `projects/p/datasets/` is malformed and must
+	// not be treated as a valid dataset for allowlist filtering.
+	if len(parts) < 4 || parts[0] != "projects" || parts[2] != "datasets" || parts[1] == "" || parts[3] == "" {
+		return "", "", false
+	}
+	return parts[1], parts[3], true
+}
+
+// filterSearchCatalogByAllowedDatasets keeps only the results whose dataset is
+// permitted by the source's allowedDatasets. When an allowlist is configured,
+// entries that aren't dataset-scoped (connections, project-level policies) are
+// dropped too, since the allowlist is meant to confine access to those
+// datasets. The other BigQuery tools enforce the allowlist inline; search
+// results come back from Dataplex unfiltered, so this filters them on the way
+// out. InvokeSearchCatalog also scopes the Dataplex query itself so the first
+// page is collected from allowed datasets instead of being filled by other
+// datasets and discarded here.
+func (s *Source) filterSearchCatalogByAllowedDatasets(results []searchcatalog.DataplexSearchResponse) []searchcatalog.DataplexSearchResponse {
+	if len(s.AllowedDatasets) == 0 {
+		return results
+	}
+	filtered := make([]searchcatalog.DataplexSearchResponse, 0, len(results))
+	for _, r := range results {
+		projectID, datasetID, ok := bigQueryDatasetFromResource(r.Resource)
+		if ok && s.IsDatasetAllowed(projectID, datasetID) {
+			filtered = append(filtered, r)
+		}
+	}
+	return filtered
 }
