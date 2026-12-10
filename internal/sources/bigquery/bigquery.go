@@ -687,6 +687,16 @@ func NormalizeValue(v any) any {
 		return nil
 	}
 
+	// Handle INTERVAL. Return BigQuery's canonical string format
+	// (e.g. "1-2 3 4:5:6.789") instead of encoding the client's struct
+	// field by field.
+	if iv, ok := v.(*bigqueryapi.IntervalValue); ok {
+		if iv == nil {
+			return nil
+		}
+		return iv.String()
+	}
+
 	// Handle *big.Rat specifically.
 	if rat, ok := v.(*big.Rat); ok {
 		// Convert big.Rat to a decimal string.
