@@ -508,6 +508,17 @@ func parseSQL(
 					}
 				}
 
+				// Skip IF [NOT] EXISTS so the name after CREATE/DROP/ALTER TABLE|VIEW|MODEL is parsed as the table.
+				if expectingTable && len(parts) == 1 && runes[i] != '`' &&
+					(lastTableKeyword == "table" || lastTableKeyword == "view" || lastTableKeyword == "model") &&
+					((keyword == "if" && lastToken == lastTableKeyword) ||
+						(keyword == "not" && lastToken == "if") ||
+						(keyword == "exists" && (lastToken == "if" || lastToken == "not"))) {
+					lastToken = keyword
+					i += consumed
+					continue
+				}
+
 				// Resolve aliases and identify table references.
 				isKnownAlias := false
 				if _, ok := aliases[fullID]; ok {

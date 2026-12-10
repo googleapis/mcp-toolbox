@@ -1360,6 +1360,41 @@ func TestTableParserDetailed(t *testing.T) {
 			wantTableIDs:        []string{},
 			wantUnqualifiedRefs: []string{"secret_table"},
 		},
+		{
+			name:                "CREATE TABLE IF NOT EXISTS parses target table",
+			sql:                 "CREATE TABLE IF NOT EXISTS denied_ds.t (x INT64)",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.denied_ds.t"},
+			wantUnqualifiedRefs: []string{},
+		},
+		{
+			name:                "DROP TABLE IF EXISTS parses target table",
+			sql:                 "DROP TABLE IF EXISTS denied_ds.t",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.denied_ds.t"},
+			wantUnqualifiedRefs: []string{},
+		},
+		{
+			name:                "CREATE VIEW IF NOT EXISTS parses view and source table",
+			sql:                 "CREATE VIEW IF NOT EXISTS allowed_ds.v AS SELECT * FROM denied_ds.t",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.allowed_ds.v", "proj.denied_ds.t"},
+			wantUnqualifiedRefs: []string{},
+		},
+		{
+			name:                "CREATE TABLE backtick-quoted if is preserved as unqualified table",
+			sql:                 "CREATE TABLE `if` (x INT64)",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{},
+			wantUnqualifiedRefs: []string{"if"},
+		},
+		{
+			name:                "ALTER TABLE ADD COLUMN IF NOT EXISTS keeps target table",
+			sql:                 "ALTER TABLE allowed_ds.t ADD COLUMN IF NOT EXISTS c INT64",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.allowed_ds.t"},
+			wantUnqualifiedRefs: []string{},
+		},
 	}
 
 	for _, tc := range testCases {
