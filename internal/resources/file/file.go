@@ -31,6 +31,7 @@ import (
 
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/resources"
+	"github.com/googleapis/mcp-toolbox/internal/resources/skills"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 )
 
@@ -119,9 +120,10 @@ func (c *Config) Validate() error {
 	if err := c.ResourceConfigBase.Validate(); err != nil {
 		return err
 	}
-	parsed, _ := url.Parse(c.URI)
-	if !c.UI && parsed.Scheme != "file" {
-		return fmt.Errorf("invalid scheme for file resource %q: must be 'file'", c.Name)
+	if !c.UI {
+		if err := resources.ValidateScheme(c.URI, resourceType); err != nil {
+			return fmt.Errorf("invalid scheme for file resource %q: %w", c.Name, err)
+		}
 	}
 
 	if c.MaxSize != nil {
@@ -261,13 +263,27 @@ func (c *Config) Initialize(ctx context.Context) (resources.Resource, error) {
 	if size > *c.MaxSize {
 		size = *c.MaxSize
 	}
-	return &FileResource{
+	r := &FileResource{
 		Config:          *c,
 		Size:            size,
 		absPath:         absPath,
 		resolvedBaseDir: resolvedBaseDir,
 		isRelative:      isRelative,
-	}, nil
+	}
+
+	// SEP-2640 lists a SKILL.md under the name and description in its
+	// frontmatter, so read them now. If the frontmatter is invalid, keep the
+	// config values; skills.Validate will fail startup and explain why.
+	if skills.IsDoc(c.URI) {
+		content, err := r.Read(ctx, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read %s for resource %q: %w", c.URI, c.Name, err)
+		}
+		if s, ok := content.(string); ok {
+			r.skillName, r.skillDescription, _ = skills.DocIdentity(s)
+		}
+	}
+	return r, nil
 }
 
 // FileResource handles reading content from a local file.
@@ -278,6 +294,38 @@ type FileResource struct {
 	absPath         string
 	resolvedBaseDir string
 	isRelative      bool
+
+	// skillName and skillDescription come from a SKILL.md's frontmatter.
+	// They are empty for all other resources.
+	skillName        string
+	skillDescription string
+}
+
+// GetName returns the frontmatter name for a SKILL.md, and the config name
+// otherwise.
+func (r *FileResource) GetName() string {
+	if r.skillName != "" {
+		return r.skillName
+	}
+	return r.Name
+}
+
+// GetDescription returns the frontmatter description for a SKILL.md, and the
+// config description otherwise.
+func (r *FileResource) GetDescription() string {
+	if r.skillName != "" {
+		return r.skillDescription
+	}
+	return r.Description
+}
+
+// GetMimeType returns text/markdown for a SKILL.md, as SEP-2640 requires, and
+// the configured MIME type otherwise.
+func (r *FileResource) GetMimeType() string {
+	if r.skillName != "" {
+		return skills.DocMimeType
+	}
+	return r.MimeType
 }
 
 // GetSize returns the configured maximum size of the file.
@@ -470,9 +518,16 @@ func (c *TemplateConfig) Validate() error {
 	if err := c.ResourceTemplateConfigBase.Validate(); err != nil {
 		return err
 	}
-	parsed, _ := url.Parse(strings.ReplaceAll(c.URITemplate, "{path}", "path"))
-	if !c.UI && parsed.Scheme != "file" {
-		return fmt.Errorf("invalid scheme for file resource template %q: must be 'file'", c.Name)
+	if !c.UI {
+		// Only file:// is accepted. A skill:// template would look like part of
+		// a skill, but skills are built from resources only, so its files would
+		// never be listed or validated as part of one. ValidateScheme is not
+		// used because it also accepts skill://. url.Parse lowercases the
+		// scheme.
+		parsed, err := url.Parse(strings.ReplaceAll(c.URITemplate, "{path}", "path"))
+		if err != nil || parsed.Scheme != resourceType {
+			return fmt.Errorf("invalid scheme for file resource template %q: must be '%s'", c.Name, resourceType)
+		}
 	}
 
 	if c.MaxSize != nil {
@@ -545,6 +600,25 @@ type FileTemplate struct {
 
 var _ resources.ResourceTemplate = (*FileTemplate)(nil)
 
+func resolveTemplateURIPath(fullURI string) (string, error) {
+	parsed, err := url.Parse(fullURI)
+	if err != nil {
+		return "", err
+	}
+	base := parsed.Path
+	// Handle Windows drive letter quirks exclusively on Windows:
+	// If 2 slashes were used (e.g., file://C:/...), parsed.Host contains "C:".
+	// If 3 slashes were used (e.g., file:///C:/...), parsed.Path contains "/C:/...".
+	if runtime.GOOS == "windows" {
+		if len(parsed.Host) == 2 && parsed.Host[1] == ':' && ((parsed.Host[0] >= 'a' && parsed.Host[0] <= 'z') || (parsed.Host[0] >= 'A' && parsed.Host[0] <= 'Z')) {
+			base = parsed.Host + base
+		} else if len(base) > 2 && base[0] == '/' && base[2] == ':' && ((base[1] >= 'a' && base[1] <= 'z') || (base[1] >= 'A' && base[1] <= 'Z')) {
+			base = base[1:]
+		}
+	}
+	return filepath.FromSlash(base), nil
+}
+
 // Read retrieves the file content using template parameters.
 func (r *FileTemplate) Read(ctx context.Context, params map[string]any) (any, error) {
 	logger, err := util.LoggerFromContext(ctx)
@@ -568,33 +642,40 @@ func (r *FileTemplate) Read(ctx context.Context, params map[string]any) (any, er
 		return nil, fmt.Errorf("security violation: path contains backward traversal components (..) for resource template %q", r.Name)
 	}
 
-	// If the path is relative, reconstruct the full path
-	if !filepath.IsAbs(pathStr) {
-		uriTemplate := r.URITemplate
-		if strings.Contains(uriTemplate, "{path}") {
-			// Interpolate {path} back into the template to capture prefix AND suffix
-			escapedPath := url.PathEscape(pathStr)
-			fullURI := strings.Replace(uriTemplate, "{path}", escapedPath, 1)
-
-			parsed, err := url.Parse(fullURI)
+	// Reconstruct the full path whenever uriTemplate has a prefix or suffix around {path}
+	var templateBoundaryDir string
+	if _, afterScheme, hasScheme := strings.Cut(r.URITemplate, "://"); hasScheme && strings.Contains(afterScheme, "{path}") && afterScheme != "{path}" {
+		beforePath, _, _ := strings.Cut(afterScheme, "{path}")
+		if beforePath != "" && beforePath != "/" {
+			unescaped, err := url.PathUnescape(pathStr)
 			if err != nil {
-				logger.ErrorContext(ctx, fmt.Sprintf("invalid URI reconstructed from template %q: %v", r.Name, err))
-				return nil, fmt.Errorf("invalid URI reconstructed from resource template %q", r.Name)
+				unescaped = pathStr
 			}
+			if strings.HasPrefix(pathStr, "/") || strings.HasPrefix(pathStr, "\\") ||
+				strings.HasPrefix(unescaped, "/") || strings.HasPrefix(unescaped, "\\") ||
+				filepath.IsAbs(pathStr) || filepath.VolumeName(pathStr) != "" {
+				logger.ErrorContext(ctx, fmt.Sprintf("security violation: path %q must be relative for resource template %q", pathStr, r.Name))
+				return nil, fmt.Errorf("security violation: path must be relative for resource template %q", r.Name)
+			}
+		}
 
-			base := parsed.Path
+		escapedPath := url.PathEscape(pathStr)
+		if beforePath == "/" {
+			escapedPath = strings.TrimLeft(url.PathEscape(strings.TrimLeft(pathStr, "/")), "/")
+		}
+		reconstructed, err := resolveTemplateURIPath(strings.Replace(r.URITemplate, "{path}", escapedPath, 1))
+		if err != nil {
+			logger.ErrorContext(ctx, fmt.Sprintf("invalid URI reconstructed from template %q: %v", r.Name, err))
+			return nil, fmt.Errorf("invalid URI reconstructed from resource template %q", r.Name)
+		}
+		pathStr = reconstructed
 
-			// Handle Windows drive letter quirks exclusively on Windows:
-			// If 2 slashes were used (e.g., file://C:/...), parsed.Host contains "C:".
-			// If 3 slashes were used (e.g., file:///C:/...), parsed.Path contains "/C:/...".
-			if runtime.GOOS == "windows" {
-				if len(parsed.Host) == 2 && parsed.Host[1] == ':' && ((parsed.Host[0] >= 'a' && parsed.Host[0] <= 'z') || (parsed.Host[0] >= 'A' && parsed.Host[0] <= 'Z')) {
-					base = parsed.Host + base
-				} else if len(base) > 2 && base[0] == '/' && base[2] == ':' && ((base[1] >= 'a' && base[1] <= 'z') || (base[1] >= 'A' && base[1] <= 'Z')) {
-					base = base[1:]
+		if len(r.unresolvedAllowedPaths) == 0 && strings.Contains(beforePath, "/") && beforePath != "/" {
+			if tmplSample, err := resolveTemplateURIPath(strings.Replace(r.URITemplate, "{path}", "_", 1)); err == nil {
+				if dir, err := filepath.Abs(filepath.Dir(tmplSample)); err == nil {
+					templateBoundaryDir = dir
 				}
 			}
-			pathStr = filepath.FromSlash(base)
 		}
 	}
 
@@ -652,6 +733,16 @@ func (r *FileTemplate) Read(ctx context.Context, params map[string]any) (any, er
 	// Second security check on the resolved path to prevent symlink escape attacks
 	if err := checkSandbox(resolvedPath, r.resolvedAllowedPaths); err != nil {
 		return nil, err
+	}
+	if templateBoundaryDir != "" {
+		resolvedBoundary := templateBoundaryDir
+		if evalDir, err := filepath.EvalSymlinks(templateBoundaryDir); err == nil {
+			resolvedBoundary = evalDir
+		}
+		if rel, err := filepath.Rel(resolvedBoundary, resolvedPath); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			logger.ErrorContext(ctx, fmt.Sprintf("security violation: path %q is not within template directory %q for resource template %q", resolvedPath, resolvedBoundary, r.Name))
+			return nil, fmt.Errorf("security violation: path is not within template directory for resource template %q", r.Name)
+		}
 	}
 
 	// Security check for extension on BOTH the requested path and resolved target
