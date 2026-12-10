@@ -2514,7 +2514,7 @@ type mockTypedMCPAuthConfig struct {
 func (c mockTypedMCPAuthConfig) AuthServiceConfigType() string { return "mock-typed-mcp" }
 func (c mockTypedMCPAuthConfig) IsMCPEnabled() bool            { return true }
 func (c mockTypedMCPAuthConfig) Initialize() (auth.AuthService, error) {
-	return mockTypedMCPAuthService{name: c.name, tokenType: c.tokenType}, nil
+	return mockTypedMCPAuthService(c), nil
 }
 
 type mockTypedMCPAuthService struct {
@@ -2531,7 +2531,7 @@ func (s mockTypedMCPAuthService) GetClaimsFromHeader(context.Context, http.Heade
 	return nil, nil
 }
 func (s mockTypedMCPAuthService) ToConfig() auth.AuthServiceConfig {
-	return mockTypedMCPAuthConfig{name: s.name, tokenType: s.tokenType}
+	return mockTypedMCPAuthConfig(s)
 }
 func (s mockTypedMCPAuthService) IsMCPEnabled() bool          { return true }
 func (s mockTypedMCPAuthService) GetScopesRequired() []string { return nil }
