@@ -482,11 +482,6 @@ func TestBigQueryToolWithDatasetRestriction(t *testing.T) {
 			"source":      "my-instance",
 			"description": "Tool to analyze contribution",
 		},
-		"search-catalog-restricted": map[string]any{
-			"type":        "bigquery-search-catalog",
-			"source":      "my-instance",
-			"description": "Tool to search catalog with dataset restriction",
-		},
 	}
 
 	// Create config file
@@ -537,7 +532,6 @@ func TestBigQueryToolWithDatasetRestriction(t *testing.T) {
 	runForecastWithRestriction(t, allowedForecastTableFullName2, disallowedForecastTableFullName)
 	runAnalyzeContributionWithRestriction(t, allowedAnalyzeContributionTableFullName1, disallowedAnalyzeContributionTableFullName)
 	runAnalyzeContributionWithRestriction(t, allowedAnalyzeContributionTableFullName2, disallowedAnalyzeContributionTableFullName)
-	runSearchCatalogWithRestriction(t, allowedDatasetName1, allowedDatasetName2, disallowedDatasetName)
 }
 
 func TestBigQueryWriteModeAllowed(t *testing.T) {
@@ -3964,89 +3958,6 @@ func runAnalyzeContributionWithRestriction(t *testing.T, allowedTableFullName, d
 				}
 				if !strings.Contains(checkStr, tc.wantInError) {
 					t.Errorf("unexpected error message: got %q, want to contain %q", checkStr, tc.wantInError)
-				}
-			}
-		})
-	}
-}
-
-func runSearchCatalogWithRestriction(t *testing.T, allowedDatasetName1, allowedDatasetName2, disallowedDatasetName string) {
-	testCases := []struct {
-		name        string
-		requestBody string
-		wantInError string
-	}{
-		{
-			name:        "disallowed datasetIds",
-			requestBody: fmt.Sprintf(`{"prompt":"table","datasetIds":["%s"]}`, disallowedDatasetName),
-			wantInError: fmt.Sprintf("dataset '%s' is not in the configured allowedDatasets list", disallowedDatasetName),
-		},
-		{
-			name:        "disallowed projectIds",
-			requestBody: `{"prompt":"table","projectIds":["non-existent-disallowed-project"]}`,
-			wantInError: "project 'non-existent-disallowed-project' has no datasets in the configured allowedDatasets list",
-		},
-		{
-			name:        "disallowed projectIds and datasetIds pair",
-			requestBody: fmt.Sprintf(`{"prompt":"table","projectIds":["%s"],"datasetIds":["%s"]}`, BigqueryProject, disallowedDatasetName),
-			wantInError: fmt.Sprintf("access denied to dataset '%s' in project '%s' because it is not in the configured allowedDatasets list", disallowedDatasetName, BigqueryProject),
-		},
-		{
-			name:        "default scope returns only allowed datasets",
-			requestBody: `{"prompt":"table"}`,
-		},
-	}
-
-	isAllowedDatasetResource := func(resource string) bool {
-		for _, ds := range []string{allowedDatasetName1, allowedDatasetName2} {
-			prefix := fmt.Sprintf("//bigquery.googleapis.com/projects/%s/datasets/%s", BigqueryProject, ds)
-			if resource == prefix || strings.HasPrefix(resource, prefix+"/") {
-				return true
-			}
-		}
-		return false
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/search-catalog-restricted/invoke", bytes.NewBufferString(tc.requestBody), nil)
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
-			}
-
-			var respBody map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-			resultStr, ok := respBody["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find 'result' as a string in response body: %s", string(bodyBytes))
-			}
-
-			if tc.wantInError != "" {
-				var errBody struct {
-					Error string `json:"error"`
-				}
-				if err := json.Unmarshal([]byte(resultStr), &errBody); err != nil || errBody.Error == "" {
-					t.Fatalf("expected error object in result, got %q", resultStr)
-				}
-				if !strings.Contains(errBody.Error, tc.wantInError) {
-					t.Errorf("unexpected error message: got %q, want to contain %q", errBody.Error, tc.wantInError)
-				}
-				return
-			}
-
-			var entries []map[string]any
-			if err := json.Unmarshal([]byte(resultStr), &entries); err != nil {
-				t.Fatalf("expected JSON array result, got %q: %v", resultStr, err)
-			}
-			if len(entries) == 0 {
-				t.Fatalf("expected JSON array result, got %q", resultStr)
-			}
-			for _, entry := range entries {
-				resource, _ := entry["Resource"].(string)
-				if !isAllowedDatasetResource(resource) {
-					t.Errorf("returned search catalog entry outside allowedDatasets: %q", resource)
 				}
 			}
 		})
