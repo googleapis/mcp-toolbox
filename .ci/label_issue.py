@@ -524,9 +524,7 @@ def apply(args):
         for label in remove:
             github("DELETE", f"issues/{args.issue}/labels/{urllib.parse.quote(label, safe='')}")
         if add:
-            github("POST", f"issues/{args.issue}/labels", {"labels": add})
-        if product:
-            github("POST", f"issues/{args.issue}/labels", {"labels": [ASSIGN_LABEL]})
+            github("POST", f"issues/{args.issue}/labels", {"labels": add + [ASSIGN_LABEL] if product else add})
     lines = [f"- `{label}` not added: {reason}" for label, reason in skipped]
     shown = ", ".join(f"`{label}`" for label in add) or "(none)"
     lines.append(f"- {'[dry-run] would add' if dry_run else 'added'}: {shown}")

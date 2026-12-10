@@ -267,33 +267,29 @@ class ProductAssigneeTest(unittest.TestCase):
             label_issue.apply(mock.Mock(issue=7, labels=json.dumps(proposed)))
         return github.call_args_list, report.call_args.args[0]
 
-    def test_asks_for_an_assignee_after_adding_a_routed_product(self):
+    def test_asks_for_an_assignee_when_adding_a_routed_product(self):
         calls, lines = self.run_apply(["type: bug", "priority: p1", "product: postgres"])
-        self.assertEqual(
-            calls[1:],
-            [
-                mock.call("POST", "issues/7/labels", {"labels": ["type: bug", "priority: p1", "product: postgres"]}),
-                mock.call("POST", "issues/7/labels", {"labels": ["blunderbuss: assign"]}),
-            ],
-        )
+        added = ["type: bug", "priority: p1", "product: postgres", "blunderbuss: assign"]
+        self.assertEqual(calls[1:], [mock.call("POST", "issues/7/labels", {"labels": added})])
         self.assertEqual(
             lines[-1], "- asked Blunderbuss for an assignee for `product: postgres` with `blunderbuss: assign`"
         )
 
     def test_does_not_ask_for_a_product_that_is_not_routed(self):
         calls, lines = self.run_apply(["type: bug", "priority: p1", "product: sqlite"])
-        self.assertEqual(len(calls), 2)
+        added = ["type: bug", "priority: p1", "product: sqlite"]
+        self.assertEqual(calls[1:], [mock.call("POST", "issues/7/labels", {"labels": added})])
         self.assertNotIn("Blunderbuss", lines[-1])
 
     def test_does_not_ask_without_a_product(self):
         calls, _ = self.run_apply(["type: bug", "priority: p1"])
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1:], [mock.call("POST", "issues/7/labels", {"labels": ["type: bug", "priority: p1"]})])
 
     def test_does_not_ask_when_the_issue_already_had_the_product(self):
         calls, _ = self.run_apply(
             ["type: bug", "priority: p1", "product: postgres"], existing=["product: postgres"]
         )
-        self.assertNotIn(mock.call("POST", "issues/7/labels", {"labels": ["blunderbuss: assign"]}), calls)
+        self.assertEqual(calls[1:], [mock.call("POST", "issues/7/labels", {"labels": ["type: bug", "priority: p1"]})])
 
     def test_dry_run_only_reports(self):
         calls, lines = self.run_apply(["type: bug", "priority: p1", "product: postgres"], dry_run="true")
