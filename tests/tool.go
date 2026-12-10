@@ -2883,21 +2883,9 @@ func RunPostgresListDatabaseStatsTest(t *testing.T, ctx context.Context, pool *p
 			t.Fatalf("pg_stat_database did not report the rolled back transaction for %s", dbName1)
 		}
 
-		const api = "http://127.0.0.1:5000/api/tool/list_database_stats/invoke"
-		requestBody := bytes.NewBuffer([]byte(fmt.Sprintf(`{"database_name": "%s"}`, dbName1)))
-		resp, body := RunRequest(t, http.MethodPost, api, requestBody, nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, http.StatusOK, string(body))
-		}
-		var bodyWrapper struct {
-			Result json.RawMessage `json:"result"`
-		}
-		if err := json.Unmarshal(body, &bodyWrapper); err != nil {
-			t.Fatalf("error decoding response wrapper: %v", err)
-		}
-		var resultString string
-		if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
-			resultString = string(bodyWrapper.Result)
+		statusCode, resultString, _ := invokeToolForResult(t, "list_database_stats", map[string]any{"database_name": dbName1}, config.isMCP)
+		if statusCode != http.StatusOK {
+			t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, http.StatusOK, resultString)
 		}
 		var got []map[string]any
 		if err := json.Unmarshal([]byte(resultString), &got); err != nil {
