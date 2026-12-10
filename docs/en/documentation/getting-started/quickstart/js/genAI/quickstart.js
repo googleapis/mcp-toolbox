@@ -1,5 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import { ToolboxClient } from "@toolbox-sdk/core";
+import { fileURLToPath } from "url";
 
 
 const TOOLBOX_URL = "http://127.0.0.1:5000"; // Update if needed
@@ -115,4 +116,6 @@ export async function main() {
     }
 }
 
-main();
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  main();
+}
