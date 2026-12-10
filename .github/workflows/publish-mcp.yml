@@ -13,12 +13,18 @@
 # limitations under the License.
 
 name: Publish to MCP Registry
+run-name: Publish ${{ inputs.version_tag }} to MCP Registry
 
 on:
-  push:
-    tags: ["v*"]  # Triggers on version tags like v1.0.0
-  # allow manual triggering with no inputs required
+  # Triggered after Stage 2 promotes the container image to Artifact Registry
   workflow_dispatch:
+    inputs:
+      version_tag:
+        description: 'The release version tag to publish (e.g., v1.15.0)'
+        required: true
+        type: string
+
+permissions: {}
 
 jobs:
   publish:
@@ -28,37 +34,50 @@ jobs:
       contents: read
 
     steps:
-      - name: Delay workflow execution
-        run: sleep 1200
+      - name: Validate version_tag
+        id: validate_tag
+        shell: bash
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
+        run: |
+          if [[ ! "${VERSION_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+            echo "::error::Invalid version_tag '${VERSION_TAG}'."
+            exit 1
+          fi
+          echo "version_tag=${VERSION_TAG}" >> "${GITHUB_OUTPUT}"
 
       - name: Checkout code
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ steps.validate_tag.outputs.version_tag }}
           persist-credentials: false
 
       - name: Wait for image in Artifact Registry
         shell: bash
+        env:
+          VERSION_TAG: ${{ steps.validate_tag.outputs.version_tag }}
         run: |
+          set -euo pipefail
           MAX_ATTEMPTS=10
-          VERSION=$(jq -r '.version' server.json)
+          VERSION="${VERSION_TAG#v}"
           REGISTRY_URL="https://us-central1-docker.pkg.dev/v2/database-toolbox/toolbox/toolbox/manifests/${VERSION}"
+          ACCEPT_HEADER="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
 
-          # initially sleep time to wait for the version release
-          sleep 3m
-
-          for i in $(seq 1 ${MAX_ATTEMPTS}); do
+          for i in $(seq 1 "${MAX_ATTEMPTS}"); do
             echo "Attempt $i: Checking for image ${REGISTRY_URL}..."
-            # Use curl to check the manifest header
-            # Using -I to fetch headers only, -s silent, -f fail fast on errors.
-            curl -Isf "${REGISTRY_URL}" > /dev/null
-
-            if [ $? -eq 0 ]; then
-              echo "✅ Image found! Continuing to next steps."
+            if HEADERS=$(curl -fsSI -H "Accept: ${ACCEPT_HEADER}" "${REGISTRY_URL}"); then
+              DIGEST=$(printf '%s\n' "${HEADERS}" | tr -d '\r' | awk -F':' 'tolower($1) == "docker-content-digest" {sub(/^[^:]*:[[:space:]]*/, ""); gsub(/[[:space:]]+$/, ""); print; exit}')
+              if [[ ! "${DIGEST}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+                echo "::error::Missing or invalid docker-content-digest ('${DIGEST}')."
+                exit 1
+              fi
+              jq --arg digest "${DIGEST}" '(.packages[] | select(.registryType == "oci") | .identifier) |= "\(.)@\($digest)"' server.json > server.json.tmp && mv server.json.tmp server.json
+              echo "✅ Image found (${DIGEST}) and pinned in server.json."
               exit 0
             else
               echo "❌ Image not found (likely 404 error) on attempt $i."
-              if [ $i -lt ${MAX_ATTEMPTS} ]; then
-                echo "Sleeping for 5 minutes before next attempt..."
+              if [ "$i" -lt "${MAX_ATTEMPTS}" ]; then
+                echo "Sleeping for 2 minutes before next attempt..."
                 sleep 2m
               else
                 echo "Maximum attempts reached. Image not found."
@@ -68,8 +87,18 @@ jobs:
           done
 
       - name: Install MCP Publisher
+        shell: bash
+        env:
+          MCP_PUBLISHER_VERSION: v1.8.21
+          EXPECTED_SHA256: ca2e5b24e8fc2718be4bb58ab086b39b7d60c79840c24b2057bc3f36d6ab2a59
         run: |
-          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+          set -euo pipefail
+          TMPDIR=$(mktemp -d)
+          trap 'rm -rf "${TMPDIR}"' EXIT
+          TARBALL="${TMPDIR}/mcp-publisher.tar.gz"
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" -o "${TARBALL}"
+          echo "${EXPECTED_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar -xzf "${TARBALL}" -C . mcp-publisher
 
       - name: Login to MCP Registry
         run: ./mcp-publisher login github-oidc

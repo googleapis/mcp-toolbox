@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net/http"
 	"time"
@@ -27,6 +28,8 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/auth"
 	"github.com/googleapis/mcp-toolbox/internal/group"
 	"github.com/googleapis/mcp-toolbox/internal/prompts"
+	"github.com/googleapis/mcp-toolbox/internal/resources"
+	"github.com/googleapis/mcp-toolbox/internal/resources/skills"
 	"github.com/googleapis/mcp-toolbox/internal/server/mcp/jsonrpc"
 	mcputil "github.com/googleapis/mcp-toolbox/internal/server/mcp/util"
 	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
@@ -43,11 +46,17 @@ import (
 func ProcessMethod(ctx context.Context, id jsonrpc.RequestId, method string, g group.Group, primitiveMgr *primitives.PrimitiveManager, body []byte, header http.Header) (any, error) {
 	switch method {
 	case SERVER_DISCOVER:
-		return serverDiscoverHandler(ctx, id, body, header)
+		return serverDiscoverHandler(ctx, id, g, body, header)
 	case TOOLS_LIST:
 		return toolsListHandler(ctx, id, primitiveMgr, g, body, header)
 	case TOOLS_CALL:
 		return toolsCallHandler(ctx, id, g, primitiveMgr, body, header)
+	case RESOURCES_LIST:
+		return resourcesListHandler(ctx, id, primitiveMgr, g, body, header)
+	case RESOURCES_TEMPLATES_LIST:
+		return resourceTemplatesListHandler(ctx, id, primitiveMgr, g, body, header)
+	case RESOURCES_READ:
+		return resourcesReadHandler(ctx, id, primitiveMgr, g, body, header)
 	case PROMPTS_LIST:
 		return promptsListHandler(ctx, id, primitiveMgr, g, body, header)
 	case PROMPTS_GET:
@@ -56,6 +65,10 @@ func ProcessMethod(ctx context.Context, id jsonrpc.RequestId, method string, g g
 		return groupsListHandler(ctx, id, primitiveMgr, body, header)
 	case GROUPS_GET:
 		return groupsGetHandler(ctx, id, primitiveMgr, body, header)
+	case SKILLS_LIST:
+		return skillsListHandler(ctx, id, primitiveMgr, body, header)
+	case SKILLS_GET:
+		return skillsGetHandler(ctx, id, primitiveMgr, body, header)
 	default:
 		err := fmt.Errorf("invalid method %s", method)
 		return jsonrpc.NewError(id, jsonrpc.METHOD_NOT_FOUND, err.Error(), nil), err
@@ -124,13 +137,12 @@ func validateHeader(id jsonrpc.RequestId, header http.Header, method, name strin
 	return nil, nil
 }
 
-// validateToolboxExtension checks that the client negotiated the Toolbox
-// extension. Methods that are only part of the extension must not be served to
-// clients that did not declare it.
-func validateToolboxExtension(id jsonrpc.RequestId, params RequestParams, method string) (any, error) {
+// validateExtension rejects a method whose extension is not enabled on both
+// sides: declared by the client and not disabled on the server.
+func validateExtension(id jsonrpc.RequestId, params RequestParams, method, extURI string) (any, error) {
 	supportedExts := ParseSupportedExtensions(params.Meta.MetaClientCapabilities.Extensions)
-	if _, ok := supportedExts[ToolboxExtensionURI]; !ok {
-		err := fmt.Errorf("missing required client capability: method %q requires %s extension which is not supported by the client", method, ToolboxExtensionURI)
+	if _, ok := supportedExts[extURI]; !ok {
+		err := fmt.Errorf("missing required client capability: method %q requires %s extension which is not supported by the client", method, extURI)
 		return jsonrpc.NewError(id, jsonrpc.MISSING_REQUIRED_CLIENT_CAPABILITY, err.Error(), nil), err
 	}
 	return nil, nil
@@ -177,7 +189,11 @@ func getResultMetadata(ctx context.Context, curMeta map[string]any) (map[string]
 	return newMeta, nil
 }
 
-func serverDiscoverHandler(ctx context.Context, id jsonrpc.RequestId, body []byte, header http.Header) (any, error) {
+// serverDiscoverHandler generates a response for server/discover. The cache
+// hints (ttlMs and cacheScope) are required by the spec and are taken from the
+// group the client is connected to, matching tools/list and the other
+// cacheable results.
+func serverDiscoverHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, body []byte, header http.Header) (any, error) {
 	enableDraft, ok := util.EnableDraftSpecsFromContext(ctx)
 	if !ok {
 		err := fmt.Errorf("unable to retrieve enableDraftSpecs from context")
@@ -211,6 +227,10 @@ func serverDiscoverHandler(ctx context.Context, id jsonrpc.RequestId, body []byt
 				Meta: meta,
 			},
 		},
+		CacheableResult: CacheableResult{
+			TtlMs:      g.GetTTLMs(),
+			CacheScope: cacheScope(g.GetCacheScope()),
+		},
 		SupportedVersions: mcputil.GetSupportedVersions(enableDraft),
 		Capabilities: ServerCapabilities{
 			Extensions: ServerExtensions,
@@ -220,6 +240,10 @@ func serverDiscoverHandler(ctx context.Context, id jsonrpc.RequestId, body []byt
 			Prompts: &ListChanged{
 				ListChanged: &promptsListChanged,
 			},
+			Resources: &struct {
+				Subscribe   *bool `json:"subscribe,omitempty"`
+				ListChanged *bool `json:"listChanged,omitempty"`
+			}{},
 		},
 	}
 	res := jsonrpc.JSONRPCResponse{
@@ -246,9 +270,14 @@ func toolsListHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *p
 	}
 
 	urlParams, _ := util.UrlParamsFromContext(ctx)
-	supportedExts := ParseSupportedExtensions(req.Params.Meta.MetaClientCapabilities.Extensions)
+	var clientExts map[string]any
+	if req.Params.Meta != nil && req.Params.Meta.MetaClientCapabilities != nil {
+		clientExts = req.Params.Meta.MetaClientCapabilities.Extensions
+	}
+	supportedExts := ParseSupportedExtensions(clientExts)
 	_, hasSecureParamsSupport := supportedExts[ToolboxExtensionURI]
-	listToolsResult, err := GenerateListToolsResult(primitiveMgr, g, urlParams, hasSecureParamsSupport)
+	supportsUI := CheckUISupport(supportedExts)
+	listToolsResult, err := GenerateListToolsResult(primitiveMgr, g, urlParams, hasSecureParamsSupport, supportsUI)
 	if err != nil {
 		err = fmt.Errorf("error generating manifest: %w", err)
 		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
@@ -267,6 +296,12 @@ func toolsListHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *p
 
 // toolsCallHandler generate a response for tools call.
 func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, primitiveMgr *primitives.PrimitiveManager, body []byte, header http.Header) (any, error) {
+	if header != nil {
+		if clientIP := util.ExtractClientIP(header); clientIP != "" {
+			ctx = util.WithClientIP(ctx, clientIP)
+		}
+	}
+
 	authServices := primitiveMgr.AuthServices()
 
 	// retrieve logger from context
@@ -280,7 +315,7 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 	}
 
 	var req CallToolRequest
-	if err = json.Unmarshal(body, &req); err != nil {
+	if err = mcputil.UnmarshalJSON(body, &req); err != nil {
 		err = fmt.Errorf("invalid mcp tools call request: %w", err)
 		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
 	}
@@ -404,7 +439,7 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 
 	var data map[string]any
 	if toolArguments != nil {
-		aMarshal, err := json.Marshal(toolArguments)
+		aMarshal, err := mcputil.MarshalArguments(toolArguments)
 		if err != nil {
 			err = fmt.Errorf("unable to marshal tools argument: %w", err)
 			return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
@@ -456,7 +491,7 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 	}
 
 	// Check if any of the specified auth services is verified
-	isAuthorized := tool.Authorized(verifiedAuthServices)
+	isAuthorized := tools.IsAuthorized(tool.GetAuthRequired(), verifiedAuthServices)
 	if !isAuthorized {
 		err = util.NewClientServerError(
 			"unauthorized Tool call: Please make sure you specify correct auth headers",
@@ -496,6 +531,10 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 
 	params, err := parameters.ParseParams(toolParams, data, claimsFromAuth)
 	if err != nil {
+		var secErr *parameters.SecureParamError
+		if errors.As(err, &secErr) {
+			return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, secErr.Error(), nil), secErr
+		}
 		text := TextContent{
 			Type: "text",
 			Text: fmt.Sprintf("provided parameters were invalid: %s", err),
@@ -617,6 +656,12 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 		}
 	}
 
+	var structuredContent map[string]any
+	if structuredRes, ok := results.(tools.StructuredToolResult); ok {
+		structuredContent = structuredRes.StructuredContent
+		results = structuredRes.Content
+	}
+
 	content := make([]TextContent, 0)
 
 	sliceRes, ok := results.([]any)
@@ -645,7 +690,8 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 					Meta: meta,
 				},
 			},
-			Content: content,
+			Content:           content,
+			StructuredContent: structuredContent,
 		},
 	}, nil
 }
@@ -818,7 +864,7 @@ func groupsListHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *
 	if err != nil {
 		return validateErr, err
 	}
-	extErr, err := validateToolboxExtension(id, req.Params, GROUPS_LIST)
+	extErr, err := validateExtension(id, req.Params, GROUPS_LIST, ToolboxExtensionURI)
 	if err != nil {
 		return extErr, err
 	}
@@ -871,7 +917,7 @@ func groupsGetHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *p
 	if err != nil {
 		return validateErr, err
 	}
-	extErr, err := validateToolboxExtension(id, req.Params.RequestParams, GROUPS_GET)
+	extErr, err := validateExtension(id, req.Params.RequestParams, GROUPS_GET, ToolboxExtensionURI)
 	if err != nil {
 		return extErr, err
 	}
@@ -897,9 +943,15 @@ func groupsGetHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *p
 	}
 
 	urlParams, _ := util.UrlParamsFromContext(ctx)
-	// validateToolboxExtension above already established that the client
+	var clientExts map[string]any
+	if req.Params.Meta != nil && req.Params.Meta.MetaClientCapabilities != nil {
+		clientExts = req.Params.Meta.MetaClientCapabilities.Extensions
+	}
+	supportedExts := ParseSupportedExtensions(clientExts)
+	supportsUI := CheckUISupport(supportedExts)
+	// validateExtension above already established that the client
 	// declared the extension, so secure params are always supported here.
-	result, err := GenerateGetGroupResult(primitiveMgr, g, urlParams, true)
+	result, err := GenerateGetGroupResult(primitiveMgr, g, urlParams, true, supportsUI)
 	if err != nil {
 		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
 	}
@@ -908,6 +960,241 @@ func groupsGetHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *p
 		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
 	}
 	result.Meta = meta
+
+	return jsonrpc.JSONRPCResponse{
+		Jsonrpc: jsonrpc.JSONRPC_VERSION,
+		Id:      id,
+		Result:  result,
+	}, nil
+}
+
+// resourcesListHandler generates a response for resources/list.
+func resourcesListHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *primitives.PrimitiveManager, g group.Group, body []byte, header http.Header) (any, error) {
+	// retrieve logger from context
+	logger, err := util.LoggerFromContext(ctx)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	logger.DebugContext(ctx, "handling resources/list request")
+
+	var req ListResourcesRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		err = fmt.Errorf("invalid mcp resources list request: %w", err)
+		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
+	}
+	validateHeaderErr, err := validateHeader(id, header, RESOURCES_LIST, "")
+	if err != nil {
+		return validateHeaderErr, err
+	}
+	validateErr, err := validateMetadata(id, req.Params.RequestParams, header == nil)
+	if err != nil {
+		return validateErr, err
+	}
+
+	result, err := GenerateListResourcesResult(primitiveMgr, g)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	logger.DebugContext(ctx, fmt.Sprintf("returning %d resources", len(result.Resources)))
+
+	meta, err := getResultMetadata(ctx, result.Meta)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	result.Meta = meta
+
+	return jsonrpc.JSONRPCResponse{
+		Jsonrpc: jsonrpc.JSONRPC_VERSION,
+		Id:      id,
+		Result:  result,
+	}, nil
+}
+
+// resourceTemplatesListHandler generates a response for resources/templates/list.
+func resourceTemplatesListHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *primitives.PrimitiveManager, g group.Group, body []byte, header http.Header) (any, error) {
+	// retrieve logger from context
+	logger, err := util.LoggerFromContext(ctx)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	logger.DebugContext(ctx, "handling resources/templates/list request")
+
+	var req ListResourceTemplatesRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		err = fmt.Errorf("invalid mcp resource templates list request: %w", err)
+		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
+	}
+	validateHeaderErr, err := validateHeader(id, header, RESOURCES_TEMPLATES_LIST, "")
+	if err != nil {
+		return validateHeaderErr, err
+	}
+	validateErr, err := validateMetadata(id, req.Params.RequestParams, header == nil)
+	if err != nil {
+		return validateErr, err
+	}
+
+	result, err := GenerateListResourceTemplatesResult(primitiveMgr, g)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	logger.DebugContext(ctx, fmt.Sprintf("returning %d resource templates", len(result.ResourceTemplates)))
+
+	meta, err := getResultMetadata(ctx, result.Meta)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	result.Meta = meta
+
+	return jsonrpc.JSONRPCResponse{
+		Jsonrpc: jsonrpc.JSONRPC_VERSION,
+		Id:      id,
+		Result:  result,
+	}, nil
+}
+
+// getResourceOrTemplateByURI looks up a resource by exact URI match within a group.
+// If not found, it attempts to match against resource templates (e.g. file://{path}).
+// If still not found, it attempts to match against globally available UI resources/templates.
+// Returns the matched resource OR template, plus extracted params if a template was matched.
+func getResourceOrTemplateByURI(uri string, g group.Group, primitiveMgr *primitives.PrimitiveManager) (resources.Resource, resources.ResourceTemplate, map[string]any, error) {
+	for _, name := range g.ResourceNames {
+		if res, ok := primitiveMgr.GetResource(name); ok {
+			if res.GetURI() == uri {
+				return res, nil, nil, nil
+			}
+		}
+	}
+
+	for _, name := range g.ResourceTemplateNames {
+		if rt, ok := primitiveMgr.GetResourceTemplate(name); ok {
+			if params, ok := primitives.MatchResourceTemplateURI(rt.GetURITemplate(), uri); ok {
+				return nil, rt, params, nil
+			}
+		}
+	}
+
+	// UI resources and templates are globally accessible and not limited to specific groups.
+	if res, ok := primitiveMgr.GetUIResourceFromURI(uri); ok {
+		return res, nil, nil, nil
+	}
+
+	if rt, params, ok := primitiveMgr.GetUIResourceTemplateByURI(uri); ok {
+		return nil, rt, params, nil
+	}
+
+	return nil, nil, nil, fmt.Errorf("no resource or template found for URI: %s", uri)
+}
+
+// resourcesReadHandler generates a response for resources/read.
+func resourcesReadHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *primitives.PrimitiveManager, g group.Group, body []byte, header http.Header) (any, error) {
+	// retrieve logger from context
+	logger, err := util.LoggerFromContext(ctx)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	logger.DebugContext(ctx, "handling resources/read request")
+
+	var req ReadResourceRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		err = fmt.Errorf("invalid mcp resources read request: %w", err)
+		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
+	}
+	validateHeaderErr, err := validateHeader(id, header, RESOURCES_READ, req.Params.Uri)
+	if err != nil {
+		return validateHeaderErr, err
+	}
+	validateErr, err := validateMetadata(id, req.Params.RequestParams, header == nil)
+	if err != nil {
+		return validateErr, err
+	}
+	if header != nil {
+		ctx = util.WithRequestHeader(ctx, header)
+	}
+
+	uri := req.Params.Uri
+	logger.DebugContext(ctx, fmt.Sprintf("resource uri: %s", uri))
+
+	// Update span name and set gen_ai attributes
+	span := trace.SpanFromContext(ctx)
+	span.SetName(fmt.Sprintf("%s %s", RESOURCES_READ, uri))
+	span.SetAttributes(attribute.String("gen_ai.resource.name", uri))
+
+	// Populate gen_ai attributes for operation duration metric
+	if genAIAttrs := util.GenAIMetricAttrsFromContext(ctx); genAIAttrs != nil {
+		genAIAttrs.OperationName = "read_resource"
+	}
+
+	res, resTmpl, params, err := getResourceOrTemplateByURI(uri, g, primitiveMgr)
+	if err != nil {
+		err = fmt.Errorf("resource lookup failed: %w", err)
+		return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
+	}
+
+	var content any
+	var mimeType string
+
+	if res != nil {
+		content, err = res.Read(ctx, nil)
+		mimeType = res.GetMimeType()
+	} else {
+		content, err = resTmpl.Read(ctx, params)
+		mimeType = resTmpl.GetMimeType()
+	}
+
+	if err != nil {
+		err = fmt.Errorf("failed to read resource: %w", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
+		}
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+
+	// Only text content resource is supported
+	textContent, ok := content.(string)
+	if !ok {
+		err = fmt.Errorf("unsupported resource content type, expected string")
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	logger.DebugContext(ctx, "read resource successfully")
+
+	meta, err := getResultMetadata(ctx, nil)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+
+	var contentMeta map[string]any
+	var uiMeta any
+	if res != nil && res.IsUI() {
+		uiMeta = res.GetResourceUIMetadata()
+	} else if resTmpl != nil && resTmpl.IsUI() {
+		uiMeta = resTmpl.GetResourceUIMetadata()
+	}
+	if uiMeta != nil {
+		contentMeta = map[string]any{"ui": uiMeta}
+	}
+
+	result := &ReadResourceResult{
+		Result: Result{
+			ResultType: resultTypeComplete,
+			Result: jsonrpc.Result{
+				Meta: meta,
+			},
+		},
+		CacheableResult: CacheableResult{
+			TtlMs:      g.GetTTLMs(),
+			CacheScope: cacheScope(g.GetCacheScope()),
+		},
+		Contents: []TextResourceContents{
+			{
+				ResourceContents: ResourceContents{
+					Uri:      uri,
+					MimeType: mimeType,
+					Metadata: contentMeta,
+				},
+				Text: textContent,
+			},
+		},
+	}
 
 	return jsonrpc.JSONRPCResponse{
 		Jsonrpc: jsonrpc.JSONRPC_VERSION,
@@ -951,7 +1238,7 @@ func validateAndMergeSecureParams(ctx context.Context, req *CallToolRequest, par
 						if req.Params.SecureArguments == nil {
 							return nil, nil, fmt.Errorf("missing required secure parameter %q in secureArguments", name)
 						}
-						if _, ok := req.Params.SecureArguments[name]; !ok {
+						if val, ok := req.Params.SecureArguments[name]; !ok || val == nil {
 							return nil, nil, fmt.Errorf("missing required secure parameter %q in secureArguments", name)
 						}
 					}
@@ -970,4 +1257,129 @@ func validateAndMergeSecureParams(ctx context.Context, req *CallToolRequest, par
 	maps.Copy(toolArgument, req.Params.SecureArguments)
 
 	return toolArgument, nil, nil
+}
+
+// skillsListHandler serves skills/list. It returns every skill the server
+// declares.
+func skillsListHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *primitives.PrimitiveManager, body []byte, header http.Header) (any, error) {
+	logger, err := util.LoggerFromContext(ctx)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	logger.DebugContext(ctx, "handling skills/list request")
+
+	var req ListSkillsRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		err = fmt.Errorf("invalid mcp skills/list request: %w", err)
+		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
+	}
+	validateHeaderErr, err := validateHeader(id, header, SKILLS_LIST, "")
+	if err != nil {
+		return validateHeaderErr, err
+	}
+	validateErr, err := validateMetadata(id, req.Params, header == nil)
+	if err != nil {
+		return validateErr, err
+	}
+	extErr, err := validateExtension(id, req.Params, SKILLS_LIST, SkillsExtensionURI)
+	if err != nil {
+		return extErr, err
+	}
+
+	if genAIAttrs := util.GenAIMetricAttrsFromContext(ctx); genAIAttrs != nil {
+		genAIAttrs.OperationName = "list_skills"
+	}
+
+	// A file that has become unreadable since startup fails the whole request.
+	// The catalogue is reported complete or not at all.
+	result, err := GenerateListSkillsResult(ctx, primitiveMgr)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	logger.DebugContext(ctx, fmt.Sprintf("returning %d skills", len(result.Skills)))
+
+	meta, err := getResultMetadata(ctx, result.Meta)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	result.Meta = meta
+
+	return jsonrpc.JSONRPCResponse{
+		Jsonrpc: jsonrpc.JSONRPC_VERSION,
+		Id:      id,
+		Result:  result,
+	}, nil
+}
+
+// skillsGetHandler serves skills/get for one skill URI.
+func skillsGetHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *primitives.PrimitiveManager, body []byte, header http.Header) (any, error) {
+	logger, err := util.LoggerFromContext(ctx)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	logger.DebugContext(ctx, "handling skills/get request")
+
+	var req GetSkillRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		err = fmt.Errorf("invalid mcp skills/get request: %w", err)
+		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
+	}
+	validateHeaderErr, err := validateHeader(id, header, SKILLS_GET, req.Params.URI)
+	if err != nil {
+		return validateHeaderErr, err
+	}
+	validateErr, err := validateMetadata(id, req.Params.RequestParams, header == nil)
+	if err != nil {
+		return validateErr, err
+	}
+	extErr, err := validateExtension(id, req.Params.RequestParams, SKILLS_GET, SkillsExtensionURI)
+	if err != nil {
+		return extErr, err
+	}
+
+	uri := req.Params.URI
+	logger.DebugContext(ctx, fmt.Sprintf("skill uri: %s", uri))
+
+	span := trace.SpanFromContext(ctx)
+	span.SetName(fmt.Sprintf("%s %s", SKILLS_GET, uri))
+	span.SetAttributes(attribute.String("gen_ai.skill.uri", uri))
+
+	if genAIAttrs := util.GenAIMetricAttrsFromContext(ctx); genAIAttrs != nil {
+		genAIAttrs.OperationName = "get_skill"
+	}
+
+	resourcesMap, err := skillResources(primitiveMgr)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	entry, found, err := skills.Get(ctx, resourcesMap, uri)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	if !found {
+		err := fmt.Errorf("unknown skill: %s", uri)
+		return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
+	}
+
+	meta, err := getResultMetadata(ctx, nil)
+	if err != nil {
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	result := GetSkillResult{
+		Skill: generateSkillManifest(entry),
+		Result: Result{
+			ResultType: resultTypeComplete,
+		},
+		CacheableResult: CacheableResult{
+			TtlMs:      skillsTTLMs,
+			CacheScope: skillsCacheScope,
+		},
+	}
+	result.Meta = meta
+
+	return jsonrpc.JSONRPCResponse{
+		Jsonrpc: jsonrpc.JSONRPC_VERSION,
+		Id:      id,
+		Result:  result,
+	}, nil
 }

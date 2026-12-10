@@ -19,18 +19,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/googleapis/mcp-toolbox/internal/group"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/prompts"
+	"github.com/googleapis/mcp-toolbox/internal/resources"
 	"github.com/googleapis/mcp-toolbox/internal/server/mcp/jsonrpc"
 	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
 	"github.com/googleapis/mcp-toolbox/internal/telemetry"
@@ -119,8 +123,14 @@ var prompt2Args = []any{
 func TestMcpEndpointWithoutInitialized(t *testing.T) {
 	mockTools := []testutils.MockTool{testutils.MockTool1, testutils.MockTool2, testutils.MockTool3, testutils.MockTool4, testutils.MockTool5}
 	mockPrompts := []testutils.MockPrompt{testutils.MockPrompt1, testutils.MockPrompt2}
-	toolsMap, promptsMap, groups := testutils.SetUpResources(t, mockTools, mockPrompts)
-	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, groups)
+	mockResources := []testutils.MockResource{
+		testutils.NewMockResource("res1", "file:///res1", "", "", "", nil, nil),
+	}
+	mockTemplates := []testutils.MockResourceTemplate{
+		testutils.NewMockResourceTemplate("tmpl1", "file:///tmpl/{path}", "", "", "", nil),
+	}
+	toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups := testutils.SetUpPrimitives(t, mockTools, mockPrompts, mockResources, mockTemplates)
+	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups)
 	defer shutdown()
 	ts := runServer(r, false)
 	defer ts.Close()
@@ -181,6 +191,9 @@ func TestMcpEndpointWithoutInitialized(t *testing.T) {
 						map[string]any{
 							"name":        "unauthorized_tool",
 							"inputSchema": basicInputSchema,
+							"_meta": map[string]any{
+								"toolbox/authInvoke": []any{"mock-auth-service"},
+							},
 						},
 						map[string]any{
 							"name":        "require_client_auth_tool",
@@ -374,6 +387,73 @@ func TestMcpEndpointWithoutInitialized(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:  "resources/list",
+			url:   "/",
+			isErr: false,
+			body: jsonrpc.JSONRPCRequest{
+				Jsonrpc: jsonrpcVersion,
+				Id:      "resources-list",
+				Request: jsonrpc.Request{Method: "resources/list"},
+			},
+			want: map[string]any{
+				"jsonrpc": "2.0",
+				"id":      "resources-list",
+				"result": map[string]any{
+					"resources": []any{
+						map[string]any{
+							"name": "res1",
+							"uri":  "file:///res1",
+						},
+					},
+				},
+			},
+		},
+		{
+			name:  "resources/templates/list",
+			url:   "/",
+			isErr: false,
+			body: jsonrpc.JSONRPCRequest{
+				Jsonrpc: jsonrpcVersion,
+				Id:      "templates-list",
+				Request: jsonrpc.Request{Method: "resources/templates/list"},
+			},
+			want: map[string]any{
+				"jsonrpc": "2.0",
+				"id":      "templates-list",
+				"result": map[string]any{
+					"resourceTemplates": []any{
+						map[string]any{
+							"name":        "tmpl1",
+							"uriTemplate": "file:///tmpl/{path}",
+						},
+					},
+				},
+			},
+		},
+		{
+			name:  "resources/read",
+			url:   "/",
+			isErr: false,
+			body: jsonrpc.JSONRPCRequest{
+				Jsonrpc: jsonrpcVersion,
+				Id:      "resources-read",
+				Request: jsonrpc.Request{Method: "resources/read"},
+				Params:  map[string]any{"uri": "file:///res1"},
+			},
+			want: map[string]any{
+				"jsonrpc": "2.0",
+				"id":      "resources-read",
+				"result": map[string]any{
+					"contents": []any{
+						map[string]any{
+							"text": "mock resource data",
+							"uri":  "file:///res1",
+						},
+					},
+				},
+			},
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -464,12 +544,19 @@ func runInitializeLifecycle(t *testing.T, ts *httptest.Server, protocolVersion s
 func TestMcpEndpoint(t *testing.T) {
 	mockTools := []testutils.MockTool{testutils.MockTool1, testutils.MockTool2, testutils.MockTool3, testutils.MockTool4, testutils.MockTool5, testutils.MockToolUrlBinding}
 	mockPrompts := []testutils.MockPrompt{testutils.MockPrompt1, testutils.MockPrompt2}
-	toolsMap, promptsMap, groups := testutils.SetUpResources(t, mockTools, mockPrompts)
-	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, groups, withEnableDraftSpecs())
+	mockResources := []testutils.MockResource{
+		testutils.NewMockResource("res1", "file:///res1", "", "", "", nil, nil),
+	}
+	mockTemplates := []testutils.MockResourceTemplate{
+		testutils.NewMockResourceTemplate("tmpl1", "file:///tmpl/{path}", "", "", "", nil),
+	}
+	toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups := testutils.SetUpPrimitives(t, mockTools, mockPrompts, mockResources, mockTemplates)
+	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups, withEnableDraftSpecs())
 	defer shutdown()
 	ts := runServer(r, false)
 	defer ts.Close()
 
+	// TODO: Revisit the invalid method exemptions (Method Not Found exceptions) in upcoming JSON-RPC PRs
 	versTestCases := []struct {
 		name                                   string
 		protocol                               string
@@ -487,6 +574,9 @@ func TestMcpEndpoint(t *testing.T) {
 		wantToolsCallWithURLParam              map[string]any
 		wantToolsCallWithURLParamOverrideError map[string]any
 		wantToolsCallWithParamError            map[string]any
+		wantResourcesList                      map[string]any
+		wantTemplatesList                      map[string]any
+		wantResourcesRead                      map[string]any
 		wantGroupsList                         map[string]any
 		wantGroupsGet                          map[string]any
 	}{
@@ -500,14 +590,15 @@ func TestMcpEndpoint(t *testing.T) {
 				"result": map[string]any{
 					"protocolVersion": "2024-11-05",
 					"capabilities": map[string]any{
-						"tools":   map[string]any{"listChanged": false},
-						"prompts": map[string]any{"listChanged": false},
+						"tools":     map[string]any{"listChanged": false},
+						"prompts":   map[string]any{"listChanged": false},
+						"resources": map[string]any{},
 					},
 					"serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
 				},
 			},
 
-			invalidMethods: []string{"server/discover", "groups/list", "groups/get"},
+			invalidMethods: []string{"server/discover", "groups/list", "groups/get", "skills/list", "skills/get"},
 		},
 		{
 			name:     "version 2025-03-26",
@@ -519,13 +610,14 @@ func TestMcpEndpoint(t *testing.T) {
 				"result": map[string]any{
 					"protocolVersion": "2025-03-26",
 					"capabilities": map[string]any{
-						"tools":   map[string]any{"listChanged": false},
-						"prompts": map[string]any{"listChanged": false},
+						"tools":     map[string]any{"listChanged": false},
+						"prompts":   map[string]any{"listChanged": false},
+						"resources": map[string]any{},
 					},
 					"serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
 				},
 			},
-			invalidMethods: []string{"server/discover", "groups/list", "groups/get"},
+			invalidMethods: []string{"server/discover", "groups/list", "groups/get", "skills/list", "skills/get"},
 		},
 		{
 			name:      "version 2025-06-18",
@@ -538,13 +630,14 @@ func TestMcpEndpoint(t *testing.T) {
 				"result": map[string]any{
 					"protocolVersion": "2025-06-18",
 					"capabilities": map[string]any{
-						"tools":   map[string]any{"listChanged": false},
-						"prompts": map[string]any{"listChanged": false},
+						"tools":     map[string]any{"listChanged": false},
+						"prompts":   map[string]any{"listChanged": false},
+						"resources": map[string]any{},
 					},
 					"serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
 				},
 			},
-			invalidMethods: []string{"server/discover", "groups/list", "groups/get"},
+			invalidMethods: []string{"server/discover", "groups/list", "groups/get", "skills/list", "skills/get"},
 		},
 		{
 			name:      "version 2025-11-25",
@@ -557,13 +650,14 @@ func TestMcpEndpoint(t *testing.T) {
 				"result": map[string]any{
 					"protocolVersion": "2025-11-25",
 					"capabilities": map[string]any{
-						"tools":   map[string]any{"listChanged": false},
-						"prompts": map[string]any{"listChanged": false},
+						"tools":     map[string]any{"listChanged": false},
+						"prompts":   map[string]any{"listChanged": false},
+						"resources": map[string]any{},
 					},
 					"serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
 				},
 			},
-			invalidMethods: []string{"server/discover", "groups/list", "groups/get"},
+			invalidMethods: []string{"server/discover", "groups/list", "groups/get", "skills/list", "skills/get"},
 		},
 		{
 			name:           "version 2026-07-28",
@@ -601,6 +695,9 @@ func TestMcpEndpoint(t *testing.T) {
 						map[string]any{
 							"name":        "unauthorized_tool",
 							"inputSchema": basicInputSchema,
+							"_meta": map[string]any{
+								"com.google.cloud/authInvoke": []any{"mock-auth-service"},
+							},
 						},
 						map[string]any{
 							"name":        "require_client_auth_tool",
@@ -616,6 +713,60 @@ func TestMcpEndpoint(t *testing.T) {
 					"cacheScope": "public",
 					"_meta": map[string]any{
 						"io.modelcontextprotocol/serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
+					},
+				},
+			},
+			wantResourcesList: map[string]any{
+				"jsonrpc": "2.0",
+				"id":      "resources-list",
+				"result": map[string]any{
+					"resultType": "complete",
+					"resources": []any{
+						map[string]any{
+							"name": "res1",
+							"uri":  "file:///res1",
+						},
+					},
+					"ttlMs":      float64(300000),
+					"cacheScope": "public",
+					"_meta": map[string]any{
+						"io.modelcontextprotocol/serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
+					},
+				},
+			},
+			wantTemplatesList: map[string]any{
+				"jsonrpc": "2.0",
+				"id":      "templates-list",
+				"result": map[string]any{
+					"resultType": "complete",
+					"resourceTemplates": []any{
+						map[string]any{
+							"name":        "tmpl1",
+							"uriTemplate": "file:///tmpl/{path}",
+						},
+					},
+					"ttlMs":      float64(300000),
+					"cacheScope": "public",
+					"_meta": map[string]any{
+						"io.modelcontextprotocol/serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
+					},
+				},
+			},
+			wantResourcesRead: map[string]any{
+				"jsonrpc": "2.0",
+				"id":      "resources-read",
+				"result": map[string]any{
+					"resultType": "complete",
+					"_meta": map[string]any{
+						"io.modelcontextprotocol/serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
+					},
+					"cacheScope": "public",
+					"ttlMs":      float64(300000),
+					"contents": []any{
+						map[string]any{
+							"uri":  "file:///res1",
+							"text": "mock resource data",
+						},
 					},
 				},
 			},
@@ -715,6 +866,9 @@ func TestMcpEndpoint(t *testing.T) {
 						map[string]any{
 							"name":        "unauthorized_tool",
 							"inputSchema": basicInputSchema,
+							"_meta": map[string]any{
+								"com.google.cloud/authInvoke": []any{"mock-auth-service"},
+							},
 						},
 						map[string]any{
 							"name":        "require_client_auth_tool",
@@ -904,12 +1058,17 @@ func TestMcpEndpoint(t *testing.T) {
 						"result": map[string]any{
 							"resultType":        "complete",
 							"supportedVersions": []any{"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"},
+							"ttlMs":             300000.0,
+							"cacheScope":        "public",
 							"capabilities": map[string]any{
 								"extensions": map[string]any{
-									"com.google.cloud/toolbox.v1": map[string]any{},
+									"com.google.cloud/toolbox.v1":    map[string]any{},
+									"io.modelcontextprotocol/ui":     map[string]any{},
+									"io.modelcontextprotocol/skills": map[string]any{},
 								},
-								"tools":   map[string]any{"listChanged": false},
-								"prompts": map[string]any{"listChanged": false},
+								"tools":     map[string]any{"listChanged": false},
+								"prompts":   map[string]any{"listChanged": false},
+								"resources": map[string]any{},
 							},
 							"_meta": map[string]any{
 								"io.modelcontextprotocol/serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
@@ -950,6 +1109,9 @@ func TestMcpEndpoint(t *testing.T) {
 								map[string]any{
 									"name":        "unauthorized_tool",
 									"inputSchema": basicInputSchema,
+									"_meta": map[string]any{
+										"toolbox/authInvoke": []any{"mock-auth-service"},
+									},
 								},
 								map[string]any{
 									"name":        "require_client_auth_tool",
@@ -1146,14 +1308,14 @@ func TestMcpEndpoint(t *testing.T) {
 					url:   "/",
 					isErr: true,
 					batchBody: []jsonrpc.JSONRPCRequest{
-						jsonrpc.JSONRPCRequest{
+						{
 							Jsonrpc: "1.0",
 							Id:      "batch-requests1",
 							Request: jsonrpc.Request{
 								Method: "foo",
 							},
 						},
-						jsonrpc.JSONRPCRequest{
+						{
 							Jsonrpc: jsonrpcVersion,
 							Id:      "batch-requests2",
 							Request: jsonrpc.Request{
@@ -1281,6 +1443,9 @@ func TestMcpEndpoint(t *testing.T) {
 								map[string]any{
 									"name":        "unauthorized_tool",
 									"inputSchema": basicInputSchema,
+									"_meta": map[string]any{
+										"toolbox/authInvoke": []any{"mock-auth-service"},
+									},
 								},
 								map[string]any{
 									"name":        "require_client_auth_tool",
@@ -1361,6 +1526,79 @@ func TestMcpEndpoint(t *testing.T) {
 						},
 					},
 					wantOverwrite: vtc.wantToolsCallWithURLParam,
+				},
+				{
+					name:       "resources/list",
+					url:        "/",
+					methodName: "resources/list",
+					body: jsonrpc.JSONRPCRequest{
+						Jsonrpc: jsonrpcVersion,
+						Id:      "resources-list",
+						Request: jsonrpc.Request{Method: "resources/list"},
+					},
+					wantStatusCode: http.StatusOK,
+					want: map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "resources-list",
+						"result": map[string]any{
+							"resources": []any{
+								map[string]any{
+									"name": "res1",
+									"uri":  "file:///res1",
+								},
+							},
+						},
+					},
+					wantOverwrite: vtc.wantResourcesList,
+				},
+				{
+					name:       "resources/templates/list",
+					url:        "/",
+					methodName: "resources/templates/list",
+					body: jsonrpc.JSONRPCRequest{
+						Jsonrpc: jsonrpcVersion,
+						Id:      "templates-list",
+						Request: jsonrpc.Request{Method: "resources/templates/list"},
+					},
+					wantStatusCode: http.StatusOK,
+					want: map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "templates-list",
+						"result": map[string]any{
+							"resourceTemplates": []any{
+								map[string]any{
+									"name":        "tmpl1",
+									"uriTemplate": "file:///tmpl/{path}",
+								},
+							},
+						},
+					},
+					wantOverwrite: vtc.wantTemplatesList,
+				},
+				{
+					name:       "resources/read",
+					url:        "/",
+					methodName: "resources/read",
+					body: jsonrpc.JSONRPCRequest{
+						Jsonrpc: jsonrpcVersion,
+						Id:      "resources-read",
+						Request: jsonrpc.Request{Method: "resources/read"},
+						Params:  map[string]any{"uri": "file:///res1"},
+					},
+					wantStatusCode: http.StatusOK,
+					want: map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "resources-read",
+						"result": map[string]any{
+							"contents": []any{
+								map[string]any{
+									"uri":  "file:///res1",
+									"text": "mock resource data",
+								},
+							},
+						},
+					},
+					wantOverwrite: vtc.wantResourcesRead,
 				},
 				{
 					name: "tools/call with URL param override returns error",
@@ -1473,9 +1711,15 @@ func TestMcpEndpoint(t *testing.T) {
 					if slices.Contains(vtc.reqHeader, "Mcp-Method") {
 						header["Mcp-Method"] = tc.methodName
 					}
-					if slices.Contains(vtc.reqHeader, "Mcp-Name") && (tc.methodName == "tools/call" || tc.methodName == "prompts/get" || tc.methodName == "groups/get") {
-						params := tc.body.Params.(map[string]any)
-						header["Mcp-Name"] = params["name"].(string)
+					if slices.Contains(vtc.reqHeader, "Mcp-Name") {
+						if params, ok := tc.body.Params.(map[string]any); ok {
+							switch tc.methodName {
+							case "tools/call", "prompts/get", "groups/get":
+								header["Mcp-Name"] = params["name"].(string)
+							case "resources/read":
+								header["Mcp-Name"] = params["uri"].(string)
+							}
+						}
 					}
 					if vtc.meta != nil {
 						body := tc.body
@@ -1548,8 +1792,8 @@ func TestMcpEndpoint(t *testing.T) {
 // extensions.
 func TestMcpGroupsMethods(t *testing.T) {
 	mockTools := []testutils.MockTool{testutils.MockTool1, testutils.MockTool2}
-	toolsMap, promptsMap, groups := testutils.SetUpResources(t, mockTools, nil)
-	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, groups)
+	toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups := testutils.SetUpPrimitives(t, mockTools, nil, nil, nil)
+	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups)
 	defer shutdown()
 	ts := runServer(r, false)
 	defer ts.Close()
@@ -1604,10 +1848,12 @@ func TestMcpGroupsMethods(t *testing.T) {
 					"tools": []any{
 						map[string]any{"name": "no_params", "inputSchema": basicInputSchema},
 					},
-					"prompts":    []any{},
-					"ttlMs":      300000.0,
-					"cacheScope": "public",
-					"_meta":      serverInfoMeta,
+					"prompts":           []any{},
+					"resources":         []any{},
+					"resourceTemplates": []any{},
+					"ttlMs":             300000.0,
+					"cacheScope":        "public",
+					"_meta":             serverInfoMeta,
 				},
 			},
 		},
@@ -1655,8 +1901,14 @@ func TestMcpGroupsMethods(t *testing.T) {
 func TestMcpEndpointWithoutEnablingDraftSpecs(t *testing.T) {
 	mockTools := []testutils.MockTool{testutils.MockTool1, testutils.MockTool2, testutils.MockTool3, testutils.MockTool4, testutils.MockTool5}
 	mockPrompts := []testutils.MockPrompt{testutils.MockPrompt1, testutils.MockPrompt2}
-	toolsMap, promptsMap, groups := testutils.SetUpResources(t, mockTools, mockPrompts)
-	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, groups)
+	mockResources := []testutils.MockResource{
+		testutils.NewMockResource("res1", "file:///res1", "", "", "", nil, nil),
+	}
+	mockTemplates := []testutils.MockResourceTemplate{
+		testutils.NewMockResourceTemplate("tmpl1", "file:///tmpl/{path}", "", "", "", nil),
+	}
+	toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups := testutils.SetUpPrimitives(t, mockTools, mockPrompts, mockResources, mockTemplates)
+	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups)
 	defer shutdown()
 	ts := runServer(r, false)
 	defer ts.Close()
@@ -1739,8 +1991,14 @@ func TestMcpEndpointWithoutEnablingDraftSpecs(t *testing.T) {
 func TestInvalidProtocolVersionHeader(t *testing.T) {
 	mockTools := []testutils.MockTool{testutils.MockTool1, testutils.MockTool2, testutils.MockTool3, testutils.MockTool4, testutils.MockTool5}
 	mockPrompts := []testutils.MockPrompt{testutils.MockPrompt1}
-	toolsMap, promptsMap, groups := testutils.SetUpResources(t, mockTools, mockPrompts)
-	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, groups)
+	mockResources := []testutils.MockResource{
+		testutils.NewMockResource("res1", "file:///res1", "", "", "", nil, nil),
+	}
+	mockTemplates := []testutils.MockResourceTemplate{
+		testutils.NewMockResourceTemplate("tmpl1", "file:///tmpl/{path}", "", "", "", nil),
+	}
+	toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups := testutils.SetUpPrimitives(t, mockTools, mockPrompts, mockResources, mockTemplates)
+	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups)
 	defer shutdown()
 	ts := runServer(r, false)
 	defer ts.Close()
@@ -1785,7 +2043,7 @@ func TestInvalidProtocolVersionHeader(t *testing.T) {
 }
 
 func TestDeleteEndpoint(t *testing.T) {
-	r, shutdown := setUpServer(t, "mcp", nil, nil, nil)
+	r, shutdown := setUpServer(t, "mcp", nil, nil, nil, nil, nil)
 	defer shutdown()
 	ts := runServer(r, false)
 	defer ts.Close()
@@ -1800,7 +2058,7 @@ func TestDeleteEndpoint(t *testing.T) {
 }
 
 func TestGetEndpoint(t *testing.T) {
-	r, shutdown := setUpServer(t, "mcp", nil, nil, nil)
+	r, shutdown := setUpServer(t, "mcp", nil, nil, nil, nil, nil)
 	defer shutdown()
 	ts := runServer(r, false)
 	defer ts.Close()
@@ -1823,7 +2081,7 @@ func TestGetEndpoint(t *testing.T) {
 }
 
 func TestMcpRequestBodyLimit(t *testing.T) {
-	r, shutdown := setUpServer(t, "mcp", nil, nil, nil)
+	r, shutdown := setUpServer(t, "mcp", nil, nil, nil, nil, nil)
 	defer shutdown()
 	ts := runServer(r, false)
 	defer ts.Close()
@@ -1855,7 +2113,7 @@ func TestMcpRequestBodyLimit(t *testing.T) {
 
 func TestMcpRequestBodyLimitOverride(t *testing.T) {
 	customLimit := int64(1 << 20)
-	r, shutdown := setUpServer(t, "mcp", nil, nil, nil, withHTTPMaxRequestBytes(customLimit))
+	r, shutdown := setUpServer(t, "mcp", nil, nil, nil, nil, nil, withHTTPMaxRequestBytes(customLimit))
 	defer shutdown()
 	ts := runServer(r, false)
 	defer ts.Close()
@@ -1885,7 +2143,7 @@ func TestMcpRequestBodyLimitOverride(t *testing.T) {
 }
 
 func TestSseEndpoint(t *testing.T) {
-	r, shutdown := setUpServer(t, "mcp", nil, nil, nil)
+	r, shutdown := setUpServer(t, "mcp", nil, nil, nil, nil, nil)
 	defer shutdown()
 	ts := runServer(r, false)
 	defer ts.Close()
@@ -2048,7 +2306,7 @@ func TestSseHandlerWriterWithoutFlusher(t *testing.T) {
 		logger:          testLogger,
 		instrumentation: instrumentation,
 		sseManager:      newSseManager(ctx),
-		PrimitiveMgr:    primitives.NewPrimitiveManager(nil, nil, nil, nil, nil, nil),
+		PrimitiveMgr:    primitives.NewPrimitiveManager(nil, nil, nil, nil, nil, nil, nil, nil),
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/sse", nil).WithContext(ctx)
@@ -2067,7 +2325,13 @@ func TestStdioSession(t *testing.T) {
 
 	mockTools := []testutils.MockTool{testutils.MockTool1, testutils.MockTool2, testutils.MockTool3}
 	mockPrompts := []testutils.MockPrompt{testutils.MockPrompt1, testutils.MockPrompt2}
-	toolsMap, promptsMap, groups := testutils.SetUpResources(t, mockTools, mockPrompts)
+	mockResources := []testutils.MockResource{
+		testutils.NewMockResource("res1", "file:///res1", "", "", "", nil, nil),
+	}
+	mockTemplates := []testutils.MockResourceTemplate{
+		testutils.NewMockResourceTemplate("tmpl1", "file:///tmpl/{path}", "", "", "", nil),
+	}
+	toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups := testutils.SetUpPrimitives(t, mockTools, mockPrompts, mockResources, mockTemplates)
 
 	pr, pw, err := os.Pipe()
 	if err != nil {
@@ -2097,7 +2361,7 @@ func TestStdioSession(t *testing.T) {
 
 	sseManager := newSseManager(ctx)
 
-	primitiveManager := primitives.NewPrimitiveManager(nil, nil, nil, toolsMap, promptsMap, groups)
+	primitiveManager := primitives.NewPrimitiveManager(nil, nil, nil, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups)
 
 	server := &Server{
 		version:         testutils.MockVersionString,
@@ -2139,6 +2403,48 @@ func TestStdioSession(t *testing.T) {
 	want := fmt.Sprintf(`"%s"`, write) + "\n"
 	if read != want {
 		t.Fatalf("unexpected read: got %s, want %s", read, want)
+	}
+}
+
+// notifyingReader closes started on its first Read.
+type notifyingReader struct {
+	r       io.Reader
+	once    sync.Once
+	started chan struct{}
+}
+
+func (n *notifyingReader) Read(p []byte) (int, error) {
+	n.once.Do(func() { close(n.started) })
+	return n.r.Read(p)
+}
+
+// TestStdioSessionReadLineAfterCancel checks that a line arriving after readLine
+// returned on a cancelled context doesn't panic the reading goroutine.
+func TestStdioSessionReadLineAfterCancel(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		pr, pw := io.Pipe()
+		reader := &notifyingReader{r: pr, started: make(chan struct{})}
+		session := &stdioSession{reader: bufio.NewReader(reader)}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := make(chan error, 1)
+		go func() {
+			_, err := session.readLine(ctx)
+			errc <- err
+		}()
+
+		// Cancel only once the reading goroutine is blocked in ReadString.
+		<-reader.started
+		cancel()
+		if err := <-errc; !errors.Is(err, context.Canceled) {
+			t.Fatalf("readLine() error = %v, want %v", err, context.Canceled)
+		}
+
+		// Hand the still-blocked goroutine a line. Write returns once it has been read.
+		if _, err := pw.Write([]byte("{}\n")); err != nil {
+			t.Fatalf("error writing into pipe: %s", err)
+		}
+		pw.Close()
 	}
 }
 
@@ -2293,44 +2599,59 @@ func TestExtractMeta(t *testing.T) {
 	}
 }
 
-// TestMcpPromptScopingByGroup is an end-to-end HTTP test that a `prompts/list`
-// request sent to a group's MCP endpoint returns only the prompts belonging to
+// TestMcpScopingByGroup is an end-to-end HTTP test that `prompts/list` and `resources/list`
+// requests sent to a group's MCP endpoint return only the prompts and resources belonging to
 // that group. It stands up the real server with two groups (each scoped to a
-// different prompt) and asserts each route surfaces just its own prompt.
-func TestMcpPromptScopingByGroup(t *testing.T) {
+// different prompt and resource) and asserts each route surfaces just its own primitives.
+func TestMcpScopingByGroup(t *testing.T) {
 	toolsMap := map[string]tools.Tool{}
 	promptsMap := map[string]prompts.Prompt{
 		testutils.MockPrompt1.Name: testutils.MockPrompt1,
 		testutils.MockPrompt2.Name: testutils.MockPrompt2,
 	}
-	groupA, err := group.GroupConfig{Name: "group_a", PromptNames: []string{testutils.MockPrompt1.Name}}.Initialize(toolsMap, promptsMap)
+	resourcesMap := map[string]resources.Resource{
+		"res1": testutils.NewMockResource("res1", "file:///res1", "", "", "", nil, nil),
+		"res2": testutils.NewMockResource("res2", "file:///res2", "Title 2", "Title 2", "application/json", nil, nil),
+	}
+	groupA, err := group.GroupConfig{
+		Name:          "group_a",
+		PromptNames:   []string{testutils.MockPrompt1.Name},
+		ResourceNames: []string{"res1"},
+	}.Initialize(toolsMap, promptsMap, resourcesMap, nil)
 	if err != nil {
 		t.Fatalf("unable to initialize group_a: %s", err)
 	}
-	groupB, err := group.GroupConfig{Name: "group_b", PromptNames: []string{testutils.MockPrompt2.Name}}.Initialize(toolsMap, promptsMap)
+	groupB, err := group.GroupConfig{
+		Name:          "group_b",
+		PromptNames:   []string{testutils.MockPrompt2.Name},
+		ResourceNames: []string{"res2"},
+	}.Initialize(toolsMap, promptsMap, resourcesMap, nil)
 	if err != nil {
 		t.Fatalf("unable to initialize group_b: %s", err)
 	}
 	groups := map[string]group.Group{"group_a": groupA, "group_b": groupB}
-	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, groups)
+	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, resourcesMap, nil, groups)
 	defer shutdown()
 	ts := runServer(r, false)
 	defer ts.Close()
 
 	testCases := []struct {
-		name        string
-		url         string
-		wantPrompts []any
+		name          string
+		url           string
+		wantPrompts   []any
+		wantResources []any
 	}{
 		{
-			name:        "group_a scopes to its own prompt",
-			url:         "/group_a",
-			wantPrompts: []any{map[string]any{"name": "prompt1"}},
+			name:          "group_a scopes to its own prompt and resource",
+			url:           "/group_a",
+			wantPrompts:   []any{map[string]any{"name": "prompt1"}},
+			wantResources: []any{map[string]any{"name": "res1", "uri": "file:///res1"}},
 		},
 		{
-			name:        "group_b scopes to its own prompt",
-			url:         "/group_b",
-			wantPrompts: []any{map[string]any{"name": "prompt2", "arguments": prompt2Args}},
+			name:          "group_b scopes to its own prompt and resource",
+			url:           "/group_b",
+			wantPrompts:   []any{map[string]any{"name": "prompt2", "arguments": prompt2Args}},
+			wantResources: []any{map[string]any{"name": "res2", "uri": "file:///res2", "title": "Title 2", "description": "Title 2", "mimeType": "application/json"}},
 		},
 	}
 	for _, tc := range testCases {
@@ -2347,14 +2668,175 @@ func TestMcpPromptScopingByGroup(t *testing.T) {
 			if resp.StatusCode != http.StatusOK {
 				t.Errorf("StatusCode mismatch: got %d, want %d", resp.StatusCode, http.StatusOK)
 			}
-			var got map[string]any
-			if err := json.Unmarshal(body, &got); err != nil {
+			var gotPrompts map[string]any
+			if err := json.Unmarshal(body, &gotPrompts); err != nil {
 				t.Fatalf("unexpected error unmarshalling body: %s", err)
 			}
-			want := map[string]any{"jsonrpc": "2.0", "id": "prompts-list", "result": map[string]any{"prompts": tc.wantPrompts}}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("unexpected response: got %#v, want %#v", got, want)
+			wantPrompts := map[string]any{"jsonrpc": "2.0", "id": "prompts-list", "result": map[string]any{"prompts": tc.wantPrompts}}
+			if !reflect.DeepEqual(gotPrompts, wantPrompts) {
+				t.Fatalf("unexpected response: got %#v, want %#v", gotPrompts, wantPrompts)
+			}
+
+			resReqBody := jsonrpc.JSONRPCRequest{Jsonrpc: jsonrpcVersion, Id: "resources-list", Request: jsonrpc.Request{Method: "resources/list"}, Params: map[string]any{"_meta": map[string]any{"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": map[string]any{"name": "test-client", "version": "1.0.0"}, "io.modelcontextprotocol/clientCapabilities": map[string]any{}}}}
+			resMarshal, err := json.Marshal(resReqBody)
+			if err != nil {
+				t.Fatalf("unexpected error marshaling body: %s", err)
+			}
+			resResp, resBody, err := runRequest(ts, http.MethodPost, tc.url, bytes.NewBuffer(resMarshal), map[string]string{"MCP-Protocol-Version": "2026-07-28", "MCP-Method": "resources/list"})
+			if err != nil {
+				t.Fatalf("unexpected error during request: %s", err)
+			}
+			if resResp.StatusCode != http.StatusOK {
+				t.Errorf("StatusCode mismatch: got %d, want %d", resResp.StatusCode, http.StatusOK)
+			}
+			var gotResources map[string]any
+			if err := json.Unmarshal(resBody, &gotResources); err != nil {
+				t.Fatalf("unexpected error unmarshalling body: %s", err)
+			}
+			wantResources := map[string]any{"jsonrpc": "2.0", "id": "resources-list", "result": map[string]any{"resources": tc.wantResources, "_meta": map[string]any{"io.modelcontextprotocol/serverInfo": map[string]any{"name": "Toolbox", "version": "0.0.0"}}, "cacheScope": "public", "resultType": "complete", "ttlMs": float64(300000)}}
+			if !reflect.DeepEqual(gotResources, wantResources) {
+				t.Fatalf("unexpected response: got %#v, want %#v", gotResources, wantResources)
 			}
 		})
 	}
+}
+
+// TestMcpSkillsMethods drives skills/list and skills/get over HTTP. Digests are
+// asserted by shape rather than value, because they are recomputed per call and
+// a literal would pin the fixture's bytes rather than the behaviour.
+func TestMcpSkillsMethods(t *testing.T) {
+	skillURI := "skill://analytics-guide/SKILL.md"
+	refURI := "skill://analytics-guide/references/queries.md"
+	resourcesMap := map[string]resources.Resource{
+		"guide": testutils.NewMockTextResource("guide", skillURI,
+			"---\nname: analytics-guide\ndescription: Query the warehouse\n---\n\n# analytics-guide\n"),
+		"queries": testutils.NewMockTextResource("queries", refURI, "# Common queries\n"),
+	}
+	// Tools only exist so the default group does: SetUpPrimitives builds no
+	// groups without them, and the request path resolves a group before
+	// dispatch.
+	mockTools := []testutils.MockTool{testutils.MockTool1, testutils.MockTool2}
+	toolsMap, promptsMap, _, resourceTemplatesMap, groups := testutils.SetUpPrimitives(t, mockTools, nil, nil, nil)
+	// Skills read their files through the default group, which server startup
+	// seeds with every non-UI resource.
+	defaultCfg := groups[""].GroupConfig
+	defaultCfg.ResourceNames = []string{"guide", "queries"}
+	groups[""] = group.NewGroup(defaultCfg)
+	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups)
+	defer shutdown()
+	ts := runServer(r, false)
+	defer ts.Close()
+
+	meta := map[string]any{
+		"io.modelcontextprotocol/protocolVersion": protocolVersion20260728,
+		"io.modelcontextprotocol/clientInfo": map[string]any{
+			"version": "client-temp-version",
+			"name":    "client-name",
+		},
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{
+			"extensions": map[string]any{"io.modelcontextprotocol/skills": map[string]any{}},
+		},
+	}
+
+	call := func(t *testing.T, method string, params map[string]any, mcpName string) map[string]any {
+		t.Helper()
+		body := map[string]any{"jsonrpc": "2.0", "id": "skills-req", "method": method, "params": params}
+		reqMarshal, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("unexpected error during marshaling of body: %s", err)
+		}
+		header := map[string]string{
+			"Mcp-Protocol-Version": protocolVersion20260728,
+			"Mcp-Method":           method,
+		}
+		if mcpName != "" {
+			header["Mcp-Name"] = mcpName
+		}
+		_, respBody, err := runRequest(ts, http.MethodPost, "/", bytes.NewBuffer(reqMarshal), header)
+		if err != nil {
+			t.Fatalf("unexpected error during request: %s", err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(respBody, &got); err != nil {
+			t.Fatalf("unexpected error unmarshalling body: %s", err)
+		}
+		return got
+	}
+
+	t.Run("skills/list", func(t *testing.T) {
+		got := call(t, "skills/list", map[string]any{"_meta": meta}, "")
+		result, ok := got["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("no result in %#v", got)
+		}
+		if result["resultType"] != "complete" {
+			t.Errorf("resultType = %v, want complete", result["resultType"])
+		}
+		// The extension requires both on every skills/list result.
+		if result["ttlMs"] != float64(300000) || result["cacheScope"] != "public" {
+			t.Errorf("ttlMs/cacheScope = %v/%v, want 300000/public", result["ttlMs"], result["cacheScope"])
+		}
+		list, ok := result["skills"].([]any)
+		if !ok || len(list) != 1 {
+			t.Fatalf("skills = %#v, want exactly one skill", result["skills"])
+		}
+		entry := list[0].(map[string]any)
+		if entry["uri"] != skillURI {
+			t.Errorf("uri = %v, want %q", entry["uri"], skillURI)
+		}
+		fm := entry["frontmatter"].(map[string]any)
+		if fm["name"] != "analytics-guide" || fm["description"] != "Query the warehouse" {
+			t.Errorf("frontmatter = %#v, want the SKILL.md values", fm)
+		}
+		refs := entry["resources"].([]any)
+		if len(refs) != 2 {
+			t.Fatalf("got %d refs, want 2", len(refs))
+		}
+		wantRefURIs := []string{skillURI, refURI}
+		for i, raw := range refs {
+			ref := raw.(map[string]any)
+			if ref["uri"] != wantRefURIs[i] {
+				t.Errorf("ref %d uri = %v, want %q", i, ref["uri"], wantRefURIs[i])
+			}
+			digest, _ := ref["digest"].(string)
+			if !strings.HasPrefix(digest, "sha256:") || len(digest) != len("sha256:")+64 {
+				t.Errorf("ref %d digest = %q, want sha256: and 64 hex characters", i, digest)
+			}
+			if _, ok := ref["size"].(float64); !ok {
+				t.Errorf("ref %d has no numeric size: %#v", i, ref["size"])
+			}
+		}
+	})
+
+	t.Run("skills/get returns one skill", func(t *testing.T) {
+		got := call(t, "skills/get", map[string]any{"uri": skillURI, "_meta": meta}, skillURI)
+		result, ok := got["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("no result in %#v", got)
+		}
+		skill := result["skill"].(map[string]any)
+		if skill["uri"] != skillURI {
+			t.Errorf("uri = %v, want %q", skill["uri"], skillURI)
+		}
+		// The extension requires both on skills/get too.
+		if result["ttlMs"] != float64(300000) || result["cacheScope"] != "public" {
+			t.Errorf("ttlMs/cacheScope = %v/%v, want 300000/public", result["ttlMs"], result["cacheScope"])
+		}
+	})
+
+	t.Run("skills/get on an unknown uri", func(t *testing.T) {
+		unknown := "skill://nope/SKILL.md"
+		got := call(t, "skills/get", map[string]any{"uri": unknown, "_meta": meta}, unknown)
+		want := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "skills-req",
+			"error": map[string]any{
+				"code":    float64(-32602),
+				"message": "unknown skill: " + unknown,
+			},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("unexpected response: got %#v, want %#v", got, want)
+		}
+	})
 }

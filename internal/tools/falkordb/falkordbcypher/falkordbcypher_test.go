@@ -72,12 +72,64 @@ func TestParseFromYamlFalkorDB(t *testing.T) {
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
 			// Parse contents
-			_, _, _, got, _, _, err := server.UnmarshalPrimitiveConfig(ctx, testutils.FormatYaml(tc.in))
+			_, _, _, got, _, _, _, _, err := server.UnmarshalPrimitiveConfig(ctx, testutils.FormatYaml(tc.in))
 			if err != nil {
 				t.Fatalf("unable to unmarshal: %s", err)
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Fatalf("incorrect parse: diff %v", diff)
+			}
+		})
+	}
+}
+
+func TestAnnotations(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	boolTrue := true
+	boolFalse := false
+	tcs := []struct {
+		desc string
+		cfg  Config
+		want *tools.ToolAnnotations
+	}{
+		{
+			desc: "default annotations",
+			cfg: Config{
+				ConfigBase: tools.ConfigBase{Name: "example_tool", Description: "some tool description"},
+				Type:       "falkordb-cypher",
+				Source:     "my-falkordb-instance",
+				Statement:  "MATCH (n) RETURN n;",
+			},
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolFalse, DestructiveHint: &boolTrue},
+		},
+		{
+			desc: "custom annotations override default",
+			cfg: Config{
+				ConfigBase: tools.ConfigBase{
+					Name:        "example_tool",
+					Description: "some tool description",
+					Annotations: &tools.ToolAnnotations{ReadOnlyHint: &boolTrue},
+				},
+				Type:      "falkordb-cypher",
+				Source:    "my-falkordb-instance",
+				Statement: "MATCH (n) RETURN n;",
+			},
+			want: &tools.ToolAnnotations{ReadOnlyHint: &boolTrue},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			tl, err := tc.cfg.Initialize(ctx)
+			if err != nil {
+				t.Fatalf("failed to initialize tool: %s", err)
+			}
+			if diff := cmp.Diff(tc.want, tl.GetAnnotations(nil)); diff != "" {
+				t.Fatalf("unexpected annotations (-want +got):\n%s", diff)
 			}
 		})
 	}

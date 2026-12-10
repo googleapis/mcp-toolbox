@@ -63,9 +63,8 @@ type compatibleSource interface {
 
 type Config struct {
 	tools.ConfigBase `yaml:",inline"`
-	Type             string                 `yaml:"type" validate:"required"`
-	Source           string                 `yaml:"source" validate:"required"`
-	Annotations      *tools.ToolAnnotations `yaml:"annotations,omitempty"`
+	Type             string `yaml:"type" validate:"required"`
+	Source           string `yaml:"source" validate:"required"`
 }
 
 // validate interface
@@ -73,6 +72,10 @@ var _ tools.ToolConfig = Config{}
 
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
@@ -100,10 +103,6 @@ type Tool struct {
 	tools.BaseTool[Config]
 }
 
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
-}
-
 func (t Tool) ToConfig() tools.ToolConfig {
 	return t.Cfg
 }
@@ -128,7 +127,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewAgentError(fmt.Sprintf("unable to cast input_data parameter %s", paramsMap["input_data"]), nil)
 	}
 
-	bqClient, _, err := source.RetrieveClientAndService(accessToken)
+	bqClient, restService, err := source.RetrieveClientAndService(accessToken)
 	if err != nil {
 		return nil, util.NewClientServerError("failed to retrieve BigQuery client", http.StatusInternalServerError, err)
 	}
@@ -187,9 +186,9 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	var inputDataSource string
 	trimmedUpperInputData := strings.TrimSpace(strings.ToUpper(inputData))
-	if strings.HasPrefix(trimmedUpperInputData, "SELECT") || strings.HasPrefix(trimmedUpperInputData, "WITH") {
-		inputDataSource = fmt.Sprintf("(%s)", inputData)
-	} else {
+	isQuery := strings.HasPrefix(trimmedUpperInputData, "SELECT") || strings.HasPrefix(trimmedUpperInputData, "WITH")
+
+	if !isQuery {
 		if !bqutil.ValidTableID(inputData) {
 			return nil, util.NewAgentError(fmt.Sprintf("invalid table identifier for 'input_data': %q; expected 'dataset.table' or 'project.dataset.table'", inputData), nil)
 		}
@@ -211,6 +210,49 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		inputDataSource = fmt.Sprintf("SELECT * FROM `%s`", inputData)
 	}
 
+	logger, err := util.LoggerFromContext(ctx)
+	if err != nil {
+		return nil, util.NewClientServerError("error getting logger", http.StatusInternalServerError, err)
+	}
+
+	session, err := source.BigQuerySession()(ctx)
+	if err != nil {
+		return nil, util.NewClientServerError("failed to get BigQuery session", http.StatusInternalServerError, err)
+	}
+	var connProps []*bigqueryapi.ConnectionProperty
+	if session != nil {
+		connProps = []*bigqueryapi.ConnectionProperty{
+			{Key: "session_id", Value: session.ID},
+		}
+	}
+
+	if isQuery {
+		// When input_data is a query, we perform a dry run on input_data first to validate
+		// that it is a single SELECT statement before embedding it in the CREATE TEMP MODEL
+		// statement, whether or not allowedDatasets is configured.
+		logger.DebugContext(ctx, fmt.Sprintf("executing `%s` tool query: %s", resourceType, inputData))
+		var dryRunJob *bigqueryrestapi.Job
+		if len(source.BigQueryAllowedDatasets()) > 0 {
+			var validationErr util.ToolboxError
+			dryRunJob, validationErr = bqutil.ValidateQueryAgainstAllowedDatasets(ctx, restService, bqClient.Project(), bqClient.Location, inputData, nil, connProps, source, source.GetMaximumBytesBilled(), false)
+			if validationErr != nil {
+				return nil, validationErr
+			}
+		} else {
+			dryRunJob, err = bqutil.DryRunQuery(ctx, restService, bqClient.Project(), bqClient.Location, inputData, nil, connProps, source.GetMaximumBytesBilled(), false)
+			if err != nil {
+				return nil, util.ProcessGcpError(err)
+			}
+		}
+		if dryRunJob == nil || dryRunJob.Statistics == nil || dryRunJob.Statistics.Query == nil {
+			return nil, util.NewAgentError("dry run failed to return query statistics", nil)
+		}
+		if dryRunJob.Statistics.Query.StatementType != "SELECT" {
+			return nil, util.NewAgentError(fmt.Sprintf("the 'input_data' parameter only supports a table ID or a SELECT query. The provided query has statement type '%s'", dryRunJob.Statistics.Query.StatementType), nil)
+		}
+		inputDataSource = fmt.Sprintf("(%s\n)", inputData)
+	}
+
 	// Use temp model to skip the clean up at the end. To use TEMP MODEL, queries have to be
 	// in the same BigQuery session.
 	createModelSQL := fmt.Sprintf("CREATE TEMP MODEL %s OPTIONS(%s) AS %s",
@@ -219,45 +261,39 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		inputDataSource,
 	)
 
+	logger.DebugContext(ctx, fmt.Sprintf("executing `%s` tool query: %s", resourceType, createModelSQL))
+
 	createModelQuery := bqClient.Query(createModelSQL)
 	createModelQuery.Labels = source.AppendJobLabels(ctx, map[string]string{"mcp-toolbox-tool": resourceType})
 
-	// Get session from provider if in protected mode.
-	// Otherwise, a new session will be created by the first query.
-	session, err := source.BigQuerySession()(ctx)
-	if err != nil {
-		return nil, util.NewClientServerError("failed to get BigQuery session", http.StatusInternalServerError, err)
-	}
-
 	if session != nil {
-		createModelQuery.ConnectionProperties = []*bigqueryapi.ConnectionProperty{
-			{Key: "session_id", Value: session.ID},
-		}
+		createModelQuery.ConnectionProperties = connProps
 	} else {
 		// If not in protected mode, create a session for this invocation.
 		createModelQuery.CreateSession = true
 	}
+
 	if len(source.BigQueryAllowedDatasets()) > 0 {
-		createModelQuery.DryRun = true
-		dryRunJob, err := createModelQuery.Run(ctx)
-		if err != nil {
-			return nil, util.ProcessGcpError(err)
+		_, validationErr := bqutil.ValidateQueryAgainstAllowedDatasets(
+			ctx,
+			restService,
+			bqClient.Project(),
+			bqClient.Location,
+			createModelSQL,
+			nil,
+			createModelQuery.ConnectionProperties,
+			source,
+			source.GetMaximumBytesBilled(),
+			createModelQuery.CreateSession,
+			bqutil.WithSessionTempObject(modelID),
+		)
+		if validationErr != nil {
+			return nil, validationErr
 		}
-		status := dryRunJob.LastStatus()
-		if status.Statistics != nil {
-			if qStats, ok := status.Statistics.Details.(*bigqueryapi.QueryStatistics); ok {
-				for _, tableRef := range qStats.ReferencedTables {
-					if !source.IsDatasetAllowed(tableRef.ProjectID, tableRef.DatasetID) {
-						return nil, util.NewAgentError(fmt.Sprintf("query accesses dataset '%s.%s', which is not in the allowed list", tableRef.ProjectID, tableRef.DatasetID), nil)
-					}
-				}
-			} else {
-				return nil, util.NewAgentError("could not get query statistics details during dry run validation", nil)
-			}
-		} else {
-			return nil, util.NewAgentError("could not dry run model creation query to validate allowed datasets", nil)
-		}
-		createModelQuery.DryRun = false
+	}
+
+	if maxBytes := source.GetMaximumBytesBilled(); maxBytes > 0 {
+		createModelQuery.MaxBytesBilled = maxBytes
 	}
 
 	createModelJob, err := createModelQuery.Run(ctx)
@@ -285,9 +321,10 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 
 	getInsightsSQL := fmt.Sprintf("SELECT * FROM ML.GET_INSIGHTS(MODEL %s)", modelID)
-	connProps := []*bigqueryapi.ConnectionProperty{{Key: "session_id", Value: sessionID}}
+	insightsConnProps := []*bigqueryapi.ConnectionProperty{{Key: "session_id", Value: sessionID}}
+	logger.DebugContext(ctx, fmt.Sprintf("executing `%s` tool query: %s", resourceType, getInsightsSQL))
 
-	resp, err := source.RunSQL(ctx, bqClient, getInsightsSQL, "SELECT", nil, connProps, map[string]string{"mcp-toolbox-tool": resourceType})
+	resp, err := source.RunSQL(ctx, bqClient, getInsightsSQL, "SELECT", nil, insightsConnProps, map[string]string{"mcp-toolbox-tool": resourceType})
 	if err != nil {
 		return nil, util.ProcessGcpError(err)
 	}
