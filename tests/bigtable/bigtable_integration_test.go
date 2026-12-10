@@ -32,6 +32,7 @@ import (
 
 	"cloud.google.com/go/bigtable"
 	"github.com/google/uuid"
+	bigtablesrc "github.com/googleapis/mcp-toolbox/internal/sources/bigtable"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/googleapis/mcp-toolbox/tests"
@@ -205,6 +206,19 @@ func TestBigtableToolEndpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
 	defer cancel()
 
+	// Reuse a single data client across all seed tables and retry transient
+	// PingAndWarm FailedPrecondition ("Table currently being created") races
+	// caused by concurrent CI runs creating tables on the shared instance.
+	dataClient, err := bigtablesrc.NewClientWithRetry(ctx, sourceConfig["project"].(string), sourceConfig["instance"].(string))
+	if err != nil {
+		t.Fatalf("Could not create data operations client: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := dataClient.Close(); err != nil {
+			t.Logf("Failed to close Bigtable data client: %v", err)
+		}
+	})
+
 	tableName := "param_table_" + createdAt + "_" + resourceID
 	tableNameAuth := "auth_table_" + createdAt + "_" + resourceID
 	tableNameTemplateParam := "tmpl_param_table_" + createdAt + "_" + resourceID
@@ -221,15 +235,15 @@ func TestBigtableToolEndpoints(t *testing.T) {
 		"SELECT TO_INT64(cf['id']) AS id, CAST(cf['name'] AS string) AS name FROM %s WHERE TO_INT64(cf['id']) IN UNNEST(@idArray) AND CAST(cf['name'] AS string) IN UNNEST(@nameArray);",
 		tableName,
 	)
-	setupBtTable(t, adminClient, ctx, sourceConfig["project"].(string), sourceConfig["instance"].(string), tableName, columnFamilyName, muts, rowKeys)
+	setupBtTable(t, adminClient, dataClient, ctx, tableName, columnFamilyName, muts, rowKeys)
 
 	// Do not change the shape of statement without checking tests/common_test.go.
 	// The structure and value of seed data has to match https://github.com/googleapis/mcp-toolbox/blob/4dba0df12dc438eca3cb476ef52aa17cdf232c12/tests/common_test.go#L200-L251
 	authToolStatement := fmt.Sprintf("SELECT CAST(cf['name'] AS string) as name FROM %s WHERE CAST(cf['email'] AS string) = @email;", tableNameAuth)
-	setupBtTable(t, adminClient, ctx, sourceConfig["project"].(string), sourceConfig["instance"].(string), tableNameAuth, columnFamilyName, muts, rowKeys)
+	setupBtTable(t, adminClient, dataClient, ctx, tableNameAuth, columnFamilyName, muts, rowKeys)
 
 	mutsTmpl, rowKeysTmpl := getTestDataTemplateParam(columnFamilyName)
-	setupBtTable(t, adminClient, ctx, sourceConfig["project"].(string), sourceConfig["instance"].(string), tableNameTemplateParam, columnFamilyName, mutsTmpl, rowKeysTmpl)
+	setupBtTable(t, adminClient, dataClient, ctx, tableNameTemplateParam, columnFamilyName, mutsTmpl, rowKeysTmpl)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, BigtableToolType, paramTestStatement, idParamTestStatement, nameParamTestStatement, arrayTestStatement, authToolStatement)
@@ -242,8 +256,10 @@ func TestBigtableToolEndpoints(t *testing.T) {
 	}
 	defer cleanup()
 
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+	// Allow enough headroom for Bigtable client priming retries (up to 30s)
+	// if another CI run is creating a table while Toolbox starts.
+	waitCtx, waitCancel := context.WithTimeout(ctx, 45*time.Second)
+	defer waitCancel()
 	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
 	if err != nil {
 		t.Logf("toolbox command logs: \n%s", out)
@@ -366,14 +382,7 @@ func getTestDataTemplateParam(columnFamilyName string) ([]*bigtable.Mutation, []
 	return muts, rowKeys
 }
 
-func setupBtTable(t *testing.T, adminClient *bigtable.AdminClient, ctx context.Context, projectId string, instance string, tableName string, columnFamilyName string, muts []*bigtable.Mutation, rowKeys []string) {
-
-	client, err := bigtable.NewClient(ctx, projectId, instance)
-	if err != nil {
-		t.Fatalf("Could not create data operations client: %v", err)
-	}
-	defer client.Close()
-
+func setupBtTable(t *testing.T, adminClient *bigtable.AdminClient, client *bigtable.Client, ctx context.Context, tableName string, columnFamilyName string, muts []*bigtable.Mutation, rowKeys []string) {
 	// Creating tables
 	tables, err := adminClient.Tables(ctx)
 	if err != nil {
