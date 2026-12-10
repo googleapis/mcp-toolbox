@@ -3115,22 +3115,9 @@ func RunPostgresListRolesTest(t *testing.T, ctx context.Context, pool *pgxpool.P
 			t.Skipf("unable to grant %s to %s a second time with another grantor: %v", groupRole, memberRole, err)
 		}
 
-		const api = "http://127.0.0.1:5000/api/tool/list_roles/invoke"
-		requestBody := bytes.NewBufferString(fmt.Sprintf(`{"role_name": "%s"}`, suffix))
-		resp, respBody := RunRequest(t, http.MethodPost, api, requestBody, nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, http.StatusOK, string(respBody))
-		}
-
-		var bodyWrapper struct {
-			Result json.RawMessage `json:"result"`
-		}
-		if err := json.Unmarshal(respBody, &bodyWrapper); err != nil {
-			t.Fatalf("error decoding response wrapper: %v", err)
-		}
-		var resultString string
-		if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
-			resultString = string(bodyWrapper.Result)
+		statusCode, resultString, _ := invokeToolForResult(t, "list_roles", map[string]any{"role_name": suffix}, config.isMCP)
+		if statusCode != http.StatusOK {
+			t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, http.StatusOK, resultString)
 		}
 		var got []map[string]any
 		if err := json.Unmarshal([]byte(resultString), &got); err != nil {
