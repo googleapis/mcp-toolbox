@@ -657,7 +657,7 @@ func (s *Source) RunSQL(ctx context.Context, bqClient *bigqueryapi.Client, state
 		schema := it.Schema
 		row := orderedmap.Row{}
 		for i, field := range schema {
-			row.Add(field.Name, NormalizeValue(val[i]))
+			row.Add(field.Name, NormalizeFieldValue(field, val[i]))
 		}
 		out = append(out, row)
 	}
@@ -737,6 +737,49 @@ func NormalizeValue(v any) any {
 	}
 
 	return v
+}
+
+// NormalizeFieldValue converts a BigQuery value using its schema field, so that
+// STRUCT (RECORD) values keep their field names. When a row is read into
+// []bigqueryapi.Value, the BigQuery client returns each RECORD as a positional
+// []bigqueryapi.Value and keeps the field names only in the schema. This walks
+// field.Schema to rebuild the names in schema order, recursing into nested and
+// repeated records. Every other value goes through NormalizeValue unchanged.
+//
+// A field counts as a record when it has a nested schema, the same check the
+// BigQuery client uses when it loads rows into a map. This covers both type
+// names the API uses for records, "RECORD" and its alias "STRUCT".
+func NormalizeFieldValue(field *bigqueryapi.FieldSchema, v any) any {
+	if v == nil || field == nil || len(field.Schema) == 0 {
+		return NormalizeValue(v)
+	}
+	if field.Repeated {
+		elems, ok := v.([]bigqueryapi.Value)
+		if !ok {
+			return NormalizeValue(v)
+		}
+		out := make([]any, len(elems))
+		for i, elem := range elems {
+			out[i] = recordToRow(field.Schema, elem)
+		}
+		return out
+	}
+	return recordToRow(field.Schema, v)
+}
+
+// recordToRow turns one positional RECORD value into an ordered row keyed by
+// the record's field names. It falls back to NormalizeValue if the value does
+// not match the schema.
+func recordToRow(schema bigqueryapi.Schema, v any) any {
+	vals, ok := v.([]bigqueryapi.Value)
+	if !ok || len(vals) != len(schema) {
+		return NormalizeValue(v)
+	}
+	row := orderedmap.Row{}
+	for i, f := range schema {
+		row.Add(f.Name, NormalizeFieldValue(f, vals[i]))
+	}
+	return row
 }
 
 // NormalizeEndpoint canonicalizes a raw endpoint string for use with option.WithEndpoint.
