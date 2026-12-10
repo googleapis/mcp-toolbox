@@ -61,9 +61,8 @@ type compatibleSource interface {
 
 type Config struct {
 	tools.ConfigBase `yaml:",inline"`
-	Type             string                 `yaml:"type" validate:"required"`
-	Source           string                 `yaml:"source" validate:"required"`
-	Annotations      *tools.ToolAnnotations `yaml:"annotations,omitempty"`
+	Type             string `yaml:"type" validate:"required"`
+	Source           string `yaml:"source" validate:"required"`
 }
 
 // validate interface
@@ -71,6 +70,10 @@ var _ tools.ToolConfig = Config{}
 
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
@@ -96,10 +99,6 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -165,15 +164,54 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		}
 	}
 
-	bqClient, _, err := source.RetrieveClientAndService(accessToken)
+	bqClient, restService, err := source.RetrieveClientAndService(accessToken)
 	if err != nil {
 		return nil, util.NewClientServerError("failed to retrieve BigQuery client", http.StatusInternalServerError, err)
+	}
+
+	logger, err := util.LoggerFromContext(ctx)
+	if err != nil {
+		return nil, util.NewClientServerError("error getting logger", http.StatusInternalServerError, err)
+	}
+
+	session, err := source.BigQuerySession()(ctx)
+	if err != nil {
+		return nil, util.NewClientServerError("failed to get BigQuery session", http.StatusInternalServerError, err)
+	}
+	var connProps []*bigqueryapi.ConnectionProperty
+	if session != nil {
+		connProps = []*bigqueryapi.ConnectionProperty{
+			{Key: "session_id", Value: session.ID},
+		}
 	}
 
 	var historyDataSource string
 	trimmedUpperHistoryData := strings.TrimSpace(strings.ToUpper(historyData))
 	if strings.HasPrefix(trimmedUpperHistoryData, "SELECT") || strings.HasPrefix(trimmedUpperHistoryData, "WITH") {
-		historyDataSource = fmt.Sprintf("(%s)", historyData)
+		// When history_data is a query, we perform a dry run on history_data first to validate
+		// that it is a single SELECT statement before embedding it in the AI.FORECAST query,
+		// whether or not allowedDatasets is configured.
+		logger.DebugContext(ctx, fmt.Sprintf("executing `%s` tool query: %s", resourceType, historyData))
+		var dryRunJob *bigqueryrestapi.Job
+		if len(source.BigQueryAllowedDatasets()) > 0 {
+			var validationErr util.ToolboxError
+			dryRunJob, validationErr = bqutil.ValidateQueryAgainstAllowedDatasets(ctx, restService, bqClient.Project(), bqClient.Location, historyData, nil, connProps, source, source.GetMaximumBytesBilled(), false)
+			if validationErr != nil {
+				return nil, validationErr
+			}
+		} else {
+			dryRunJob, err = bqutil.DryRunQuery(ctx, restService, bqClient.Project(), bqClient.Location, historyData, nil, connProps, source.GetMaximumBytesBilled(), false)
+			if err != nil {
+				return nil, util.ProcessGcpError(err)
+			}
+		}
+		if dryRunJob == nil || dryRunJob.Statistics == nil || dryRunJob.Statistics.Query == nil {
+			return nil, util.NewAgentError("dry run failed to return query statistics", nil)
+		}
+		if dryRunJob.Statistics.Query.StatementType != "SELECT" {
+			return nil, util.NewAgentError(fmt.Sprintf("the 'history_data' parameter only supports a table ID or a SELECT query. The provided query has statement type '%s'", dryRunJob.Statistics.Query.StatementType), nil)
+		}
+		historyDataSource = fmt.Sprintf("(%s\n)", historyData)
 	} else {
 		if !bqutil.ValidTableID(historyData) {
 			return nil, util.NewAgentError(fmt.Sprintf("invalid table identifier for 'history_data': %q; expected 'dataset.table' or 'project.dataset.table'", historyData), nil)
@@ -213,51 +251,15 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
             horizon => %d%s)`,
 		historyDataSource, dataCol, timestampCol, horizon, idColsArg)
 
-	session, err := source.BigQuerySession()(ctx)
-	if err != nil {
-		return nil, util.NewClientServerError("failed to get BigQuery session", http.StatusInternalServerError, err)
-	}
-	var connProps []*bigqueryapi.ConnectionProperty
-	if session != nil {
-		// Add session ID to the connection properties for subsequent calls.
-		connProps = []*bigqueryapi.ConnectionProperty{
-			{Key: "session_id", Value: session.ID},
-		}
-	}
+	// Log the query executed for debugging.
+	logger.DebugContext(ctx, fmt.Sprintf("executing `%s` tool query: %s", resourceType, sql))
 
 	if len(source.BigQueryAllowedDatasets()) > 0 {
-		dryRunQuery := bqClient.Query(sql)
-		dryRunQuery.Location = bqClient.Location
-		if connProps != nil {
-			dryRunQuery.ConnectionProperties = connProps
-		}
-		dryRunQuery.DryRun = true
-		dryRunJob, err := dryRunQuery.Run(ctx)
-		if err != nil {
-			return nil, util.ProcessGcpError(err)
-		}
-		status := dryRunJob.LastStatus()
-		if status.Statistics != nil {
-			if qStats, ok := status.Statistics.Details.(*bigqueryapi.QueryStatistics); ok {
-				for _, tableRef := range qStats.ReferencedTables {
-					if !source.IsDatasetAllowed(tableRef.ProjectID, tableRef.DatasetID) {
-						return nil, util.NewAgentError(fmt.Sprintf("query accesses dataset '%s.%s', which is not in the allowed list", tableRef.ProjectID, tableRef.DatasetID), nil)
-					}
-				}
-			} else {
-				return nil, util.NewAgentError("could not get query statistics details during dry run validation", nil)
-			}
-		} else {
-			return nil, util.NewAgentError("could not dry run final query to validate allowed datasets", nil)
+		_, validationErr := bqutil.ValidateQueryAgainstAllowedDatasets(ctx, restService, bqClient.Project(), bqClient.Location, sql, nil, connProps, source, source.GetMaximumBytesBilled(), false)
+		if validationErr != nil {
+			return nil, validationErr
 		}
 	}
-
-	// Log the query executed for debugging.
-	logger, err := util.LoggerFromContext(ctx)
-	if err != nil {
-		return nil, util.NewClientServerError("error getting logger", http.StatusInternalServerError, err)
-	}
-	logger.DebugContext(ctx, fmt.Sprintf("executing `%s` tool query: %s", resourceType, sql))
 
 	resp, err := source.RunSQL(ctx, bqClient, sql, "SELECT", nil, connProps, map[string]string{"mcp-toolbox-tool": resourceType})
 	if err != nil {

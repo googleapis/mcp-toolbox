@@ -25,6 +25,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 
+	"github.com/googleapis/mcp-toolbox/internal/tools/looker/lookercommon"
 	"github.com/looker-open-source/sdk-codegen/go/rtl"
 	v4 "github.com/looker-open-source/sdk-codegen/go/sdk/v4"
 )
@@ -55,9 +56,8 @@ type compatibleSource interface {
 
 type Config struct {
 	tools.ConfigBase `yaml:",inline"`
-	Type             string                 `yaml:"type" validate:"required"`
-	Source           string                 `yaml:"source" validate:"required"`
-	Annotations      *tools.ToolAnnotations `yaml:"annotations,omitempty"`
+	Type             string `yaml:"type" validate:"required"`
+	Source           string `yaml:"source" validate:"required"`
 }
 
 // validate interface
@@ -67,18 +67,27 @@ func (cfg Config) ToolConfigType() string {
 	return resourceType
 }
 
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if cfg.Description == "" {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
 	}
 
-	allParameters := parameters.Parameters{}
+	showSelfServiceModelsParameter := parameters.NewBooleanParameter(
+		"show_selfservice_models",
+		"Whether to include Looker self-service models (such as models created from CSV/Excel uploads, Google Sheets, database tables, or Visual Modeling). Defaults to false.",
+		parameters.WithBooleanDefault(false),
+	)
+	allParameters := parameters.Parameters{showSelfServiceModelsParameter}
 
 	// finish tool setup
 	return Tool{
 		BaseTool: tools.NewBaseTool(
 			cfg,
-			tools.GetAnnotationsOrDefault(cfg.Annotations, tools.NewReadOnlyAnnotations),
+			lookercommon.ReadOnlyAnnotations(cfg.Annotations),
 			tools.Manifest{Description: cfg.Description, Parameters: allParameters.Manifest(), AuthRequired: cfg.AuthRequired},
 			allParameters,
 		),
@@ -90,10 +99,6 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -108,10 +113,6 @@ func (t Tool) ValidateSource(source sources.Source) error {
 	return nil
 }
 
-func (t Tool) EmbedParams(ctx context.Context, paramValues parameters.ParamValues, pMgr tools.PrimitiveManagerI) (parameters.ParamValues, error) {
-	return parameters.ParamValues{}, nil
-}
-
 func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.ParamValues, accessToken tools.AccessToken) (any, util.ToolboxError) {
 	source, ok := s.(compatibleSource)
 	if !ok {
@@ -120,6 +121,16 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	logger, err := util.LoggerFromContext(ctx)
 	if err != nil {
 		return nil, util.NewClientServerError("unable to get logger from ctx", http.StatusInternalServerError, err)
+	}
+
+	paramsMap := params.AsMap()
+	includeSelfService := false
+	if val, exists := paramsMap["show_selfservice_models"]; exists && val != nil {
+		v, ok := val.(bool)
+		if !ok {
+			return nil, util.NewAgentError(fmt.Sprintf("'show_selfservice_models' must be a boolean, got %T", val), nil)
+		}
+		includeSelfService = v
 	}
 
 	excludeEmpty := false
@@ -131,9 +142,10 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewClientServerError(fmt.Sprintf("error getting sdk: %v", err), http.StatusInternalServerError, err)
 	}
 	req := v4.RequestAllLookmlModels{
-		ExcludeEmpty:    &excludeEmpty,
-		ExcludeHidden:   &excludeHidden,
-		IncludeInternal: &includeInternal,
+		ExcludeEmpty:       &excludeEmpty,
+		ExcludeHidden:      &excludeHidden,
+		IncludeInternal:    &includeInternal,
+		IncludeSelfService: &includeSelfService,
 	}
 	resp, err := sdk.AllLookmlModels(req, source.LookerApiSettings())
 	if err != nil {
@@ -145,16 +157,24 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	var data []any
 	for _, v := range resp {
-		logger.DebugContext(ctx, "Got response element of %v\n", v)
+		logger.DebugContext(ctx, fmt.Sprintf("Got response element of %v", v))
 		vMap := make(map[string]any)
-		vMap["label"] = *v.Label
-		vMap["name"] = *v.Name
-		vMap["project_name"] = *v.ProjectName
-		vMap["connections"] = *v.AllowedDbConnectionNames
-		logger.DebugContext(ctx, "Converted to %v\n", vMap)
+		if v.Label != nil {
+			vMap["label"] = *v.Label
+		}
+		if v.Name != nil {
+			vMap["name"] = *v.Name
+		}
+		if v.ProjectName != nil {
+			vMap["project_name"] = *v.ProjectName
+		}
+		if v.AllowedDbConnectionNames != nil {
+			vMap["connections"] = *v.AllowedDbConnectionNames
+		}
+		logger.DebugContext(ctx, fmt.Sprintf("Converted to %v", vMap))
 		data = append(data, vMap)
 	}
-	logger.DebugContext(ctx, "data = ", data)
+	logger.DebugContext(ctx, fmt.Sprintf("data = %v", data))
 
 	return data, nil
 }

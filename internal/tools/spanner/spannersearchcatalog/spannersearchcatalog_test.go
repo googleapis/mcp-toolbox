@@ -64,7 +64,7 @@ func TestParseFromYamlSpannerSearch(t *testing.T) {
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
 			// Parse contents
-			_, _, _, got, _, _, err := server.UnmarshalPrimitiveConfig(ctx, testutils.FormatYaml(tc.in))
+			_, _, _, got, _, _, _, _, err := server.UnmarshalPrimitiveConfig(ctx, testutils.FormatYaml(tc.in))
 			if err != nil {
 				t.Fatalf("unable to unmarshal: %s", err)
 			}
@@ -159,5 +159,46 @@ func TestTool_Invoke(t *testing.T) {
 
 	if len(results) != 1 || results[0].DataplexEntry != "test-entry" {
 		t.Errorf("unexpected results: %v", results)
+	}
+}
+
+func TestTool_GetAuthTokenHeaderName(t *testing.T) {
+	cfg := spannersearchcatalog.Config{
+		ConfigBase: tools.ConfigBase{
+			Name: "test-tool",
+		},
+		Type:   "spanner-search-catalog",
+		Source: "test-source",
+	}
+	tool, err := cfg.Initialize(context.Background())
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+
+	tcs := []struct {
+		desc           string
+		useClientOAuth bool
+	}{
+		{
+			desc:           "useClientOAuth enabled",
+			useClientOAuth: true,
+		},
+		{
+			desc:           "useClientOAuth disabled",
+			useClientOAuth: false,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			src := mockSpannerSource{useClientAuthorization: tc.useClientOAuth}
+			got, err := tool.GetAuthTokenHeaderName(src)
+			if err != nil {
+				t.Fatalf("GetAuthTokenHeaderName failed: %v", err)
+			}
+			if got != "Authorization" {
+				t.Errorf("GetAuthTokenHeaderName() = %q, want %q", got, "Authorization")
+			}
+		})
 	}
 }

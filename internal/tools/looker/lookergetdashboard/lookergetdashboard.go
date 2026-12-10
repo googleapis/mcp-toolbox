@@ -25,6 +25,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 
+	"github.com/googleapis/mcp-toolbox/internal/tools/looker/lookercommon"
 	"github.com/looker-open-source/sdk-codegen/go/rtl"
 	v4 "github.com/looker-open-source/sdk-codegen/go/sdk/v4"
 )
@@ -54,9 +55,8 @@ type compatibleSource interface {
 
 type Config struct {
 	tools.ConfigBase `yaml:",inline"`
-	Type             string                 `yaml:"type" validate:"required"`
-	Source           string                 `yaml:"source" validate:"required"`
-	Annotations      *tools.ToolAnnotations `yaml:"annotations,omitempty"`
+	Type             string `yaml:"type" validate:"required"`
+	Source           string `yaml:"source" validate:"required"`
 }
 
 // validate interface
@@ -64,6 +64,10 @@ var _ tools.ToolConfig = Config{}
 
 func (cfg Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
 }
 
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
@@ -79,7 +83,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	return Tool{
 		BaseTool: tools.NewBaseTool(
 			cfg,
-			tools.GetAnnotationsOrDefault(cfg.Annotations, tools.NewReadOnlyAnnotations),
+			lookercommon.ReadOnlyAnnotations(cfg.Annotations),
 			tools.Manifest{Description: cfg.Description, Parameters: params.Manifest(), AuthRequired: cfg.AuthRequired},
 			params,
 		),
@@ -91,10 +95,6 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -139,9 +139,10 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		"title",
 		"description",
 		"view_count",
+		"certification_metadata",
 		"dashboard_filters(id,name,title,type,default_value,model,explore,dimension,row,listens_to_filters,required)",
 		"dashboard_layouts(id,label,active,type,dashboard_layout_components(id,dashboard_element_id,row,column,width,height,granular_row,granular_column,granular_width,granular_height))",
-		"dashboard_elements(id,title,type,query,result_maker,look_id,body_text,subtitle_text,title_text)",
+		"dashboard_elements(id,title,type,query,result_maker,look_id,body_text,subtitle_text,title_text,rich_content_json,note_text,note_display,note_state,title_hidden,refresh_interval)",
 	}, ",")
 
 	dashboard, err := sdk.Dashboard(dashboardId, fields, source.LookerApiSettings())
