@@ -97,6 +97,43 @@ func TestParseEnv(t *testing.T) {
 			want: "bar",
 		},
 		{
+			desc:      "without default with empty env",
+			env:       map[string]string{"FOO": ""},
+			in:        "${FOO}",
+			want:      "",
+			err:       true,
+			errString: `environment variable not found: "FOO" (set but empty, line 1, column 1)`,
+		},
+		{
+			desc:      "empty and unset required vars reported together",
+			env:       map[string]string{"USER_NAME": ""},
+			in:        "host: ${HOST}, user: ${USER_NAME}",
+			want:      "host: , user: ",
+			err:       true,
+			errString: "environment variables not found:\n  - \"HOST\" (line 1, column 7)\n  - \"USER_NAME\" (set but empty, line 1, column 22)",
+		},
+		{
+			desc:    "without default with empty env, lenient",
+			env:     map[string]string{"FOO": ""},
+			in:      "${FOO}",
+			want:    "FOO",
+			lenient: true,
+		},
+		{
+			desc:         "empty optional with empty env",
+			env:          map[string]string{"FOO": ""},
+			in:           "${FOO:}",
+			want:         "",
+			wantOptional: []string{"FOO"},
+		},
+		{
+			desc:         "with default with empty env",
+			env:          map[string]string{"FOO": ""},
+			in:           "${FOO:bar}",
+			want:         "bar",
+			wantOptional: []string{"FOO"},
+		},
+		{
 			desc: "skip commented out env var",
 			in:   "# ${FOO}",
 			want: "# ${FOO}",
@@ -1893,6 +1930,7 @@ func TestPrebuiltTools(t *testing.T) {
 	elasticsearch_config, _ := prebuiltconfigs.Get("elasticsearch")
 	firestoreconfig, _ := prebuiltconfigs.Get("firestore")
 	looker_config, _ := prebuiltconfigs.Get("looker")
+	looker_agents_config, _ := prebuiltconfigs.Get("looker-agents")
 	looker_dev_config, _ := prebuiltconfigs.Get("looker-dev")
 	lookerca_config, _ := prebuiltconfigs.Get("looker-conversational-analytics")
 	mindsdb_config, _ := prebuiltconfigs.Get("mindsdb")
@@ -2403,7 +2441,7 @@ func TestPrebuiltTools(t *testing.T) {
 			wantGroups: server.GroupConfigs{
 				"data": group.GroupConfig{
 					Name:      "data",
-					ToolNames: []string{"execute_sql", "list_tables"},
+					ToolNames: []string{"execute_sql", "list_tables", "get_database_object_source_code"},
 				},
 			},
 		},
@@ -2414,7 +2452,7 @@ func TestPrebuiltTools(t *testing.T) {
 				"looker_tools": group.GroupConfig{
 					Name:        "looker_tools",
 					Description: "These skills are designed for data discovery and business intelligence.",
-					ToolNames:   []string{"get_models", "get_explores", "get_explore", "get_dimensions", "get_measures", "get_filters", "get_parameters", "get_field_value_suggestions", "query", "query_sql", "query_url", "get_looks", "run_look", "make_look", "get_dashboards", "run_dashboard", "make_dashboard", "import_dashboard_from_lookml", "add_dashboard_element", "add_dashboard_filter", "generate_embed_url", "get_dashboard", "update_dashboard_element", "create_dashboard_layout", "update_dashboard_layout_component"},
+					ToolNames:   []string{"get_models", "get_explores", "get_explore", "get_dimensions", "get_measures", "get_filters", "get_parameters", "get_field_value_suggestions", "query", "query_sql", "query_url", "get_looks", "run_look", "make_look", "get_dashboards", "run_dashboard", "make_dashboard", "import_dashboard_from_lookml", "add_dashboard_element", "add_dashboard_filter", "generate_embed_url", "get_dashboard", "update_dashboard", "update_dashboard_element", "create_dashboard_layout", "update_dashboard_layout", "update_dashboard_layout_component", "create_data_app_extension", "update_data_app_extension"},
 				},
 			},
 		},
@@ -2426,6 +2464,17 @@ func TestPrebuiltTools(t *testing.T) {
 					Name:        "looker_dev_tools",
 					Description: "These skills are built for LookML developers, data engineers, and administrators who manage the backbone of Looker.",
 					ToolNames:   []string{"health_pulse", "health_analyze", "health_vacuum", "dev_mode", "get_projects", "get_project_files", "get_project_file", "create_project_file", "update_project_file", "delete_project_file", "get_project_directories", "create_project_directory", "delete_project_directory", "validate_project", "get_connections", "get_connection_schemas", "get_connection_databases", "get_connection_tables", "get_connection_table_columns", "get_lookml_tests", "run_lookml_tests", "create_view_from_table", "list_git_branches", "get_git_branch", "create_git_branch", "switch_git_branch", "delete_git_branch"},
+				},
+			},
+		},
+		{
+			name: "looker agents prebuilt tools",
+			in:   looker_agents_config,
+			wantGroups: server.GroupConfigs{
+				"looker_agents_tools": group.GroupConfig{
+					Name:        "looker_agents_tools",
+					Description: "These skills are built for managing Looker Conversational Analytics Data Agents via the Looker API.",
+					ToolNames:   []string{"list_agents", "get_agent", "create_agent", "update_agent", "delete_agent"},
 				},
 			},
 		},
@@ -2710,6 +2759,66 @@ func TestPrebuiltTools(t *testing.T) {
 	}
 }
 
+func TestMergeLookerPrebuiltConfigs(t *testing.T) {
+	t.Setenv("LOOKER_BASE_URL", "https://looker.example.com")
+	t.Setenv("LOOKER_CLIENT_ID", "your_client_id")
+	t.Setenv("LOOKER_CLIENT_SECRET", "your_client_secret")
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	parser := ConfigParser{}
+	parsePrebuilt := func(name string) Config {
+		t.Helper()
+		raw, err := prebuiltconfigs.Get(name)
+		if err != nil {
+			t.Fatalf("failed to load prebuilt config %q: %v", name, err)
+		}
+		cfg, err := parser.ParseConfig(ctx, raw)
+		if err != nil {
+			t.Fatalf("failed to parse prebuilt config %q: %v", name, err)
+		}
+		return cfg
+	}
+
+	lookerCfg := parsePrebuilt("looker")
+	lookerDevCfg := parsePrebuilt("looker-dev")
+	lookerAgentsCfg := parsePrebuilt("looker-agents")
+
+	t.Run("merge looker and looker-agents", func(t *testing.T) {
+		merged, err := mergeConfigs(lookerCfg, lookerAgentsCfg)
+		if err != nil {
+			t.Fatalf("expected looker and looker-agents to merge without conflicts, got: %v", err)
+		}
+		if len(merged.Sources) != 1 {
+			t.Errorf("expected 1 shared source, got %d: %v", len(merged.Sources), merged.Sources)
+		}
+		if _, ok := merged.Groups["looker_tools"]; !ok {
+			t.Errorf("expected group looker_tools in merged config")
+		}
+		if _, ok := merged.Groups["looker_agents_tools"]; !ok {
+			t.Errorf("expected group looker_agents_tools in merged config")
+		}
+	})
+
+	t.Run("merge looker, looker-dev, and looker-agents", func(t *testing.T) {
+		merged, err := mergeConfigs(lookerCfg, lookerDevCfg, lookerAgentsCfg)
+		if err != nil {
+			t.Fatalf("expected looker, looker-dev, and looker-agents to merge without conflicts, got: %v", err)
+		}
+		if len(merged.Sources) != 1 {
+			t.Errorf("expected 1 shared source, got %d: %v", len(merged.Sources), merged.Sources)
+		}
+		for _, grp := range []string{"looker_tools", "looker_dev_tools", "looker_agents_tools"} {
+			if _, ok := merged.Groups[grp]; !ok {
+				t.Errorf("expected group %q in merged config", grp)
+			}
+		}
+	})
+}
+
 func TestPrebuiltConversationalAnalyticsReadOnly(t *testing.T) {
 	raw, err := prebuiltconfigs.Get("conversational-analytics-with-data-agent")
 	if err != nil {
@@ -2801,6 +2910,9 @@ func TestMergeConfigs(t *testing.T) {
 	fileMcp2 := Config{
 		AuthServices: server.AuthServiceConfigs{"generic2": generic.Config{Name: "generic2", McpEnabled: true}},
 	}
+	fileMcpGoogle := Config{
+		AuthServices: server.AuthServiceConfigs{"google1": google.Config{Name: "google1", McpEnabled: true}},
+	}
 
 	testCases := []struct {
 		name      string
@@ -2857,7 +2969,13 @@ func TestMergeConfigs(t *testing.T) {
 			name:      "merge multiple mcp enabled generic",
 			files:     []Config{fileMcp1, fileMcp2},
 			wantErr:   true,
-			errString: "multiple authServices with mcpEnabled=true detected",
+			errString: "multiple authServices with mcpEnabled=true detected: generic1, generic2",
+		},
+		{
+			name:      "merge mcp enabled google and generic",
+			files:     []Config{fileMcpGoogle, fileMcp1},
+			wantErr:   true,
+			errString: "multiple authServices with mcpEnabled=true detected: generic1, google1",
 		},
 		{
 			name:  "merge single file",
@@ -3183,5 +3301,31 @@ resourceTemplates:
 	}
 	if tmplContent != "anchored content" {
 		t.Fatalf("expected 'anchored content', got %v", tmplContent)
+	}
+}
+
+func TestLoadAndMergeConfigs_RejectsMultipleMCPEnabledInSingleFile(t *testing.T) {
+	yamlContent := `
+authServices:
+  google1:
+    type: google
+    clientId: testing-id
+    mcpEnabled: true
+  generic1:
+    type: generic
+    mcpEnabled: true
+    authorizationServer: https://auth.example.com
+    audience: https://mcp.example.com
+`
+	toolsYaml := filepath.Join(t.TempDir(), "tools.yaml")
+	if err := os.WriteFile(toolsYaml, []byte(yamlContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	parser := &ConfigParser{}
+	_, err := parser.LoadAndMergeConfigs(context.Background(), []string{toolsYaml})
+	want := "multiple authServices with mcpEnabled=true detected: generic1, google1"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected error containing %q, got: %v", want, err)
 	}
 }
