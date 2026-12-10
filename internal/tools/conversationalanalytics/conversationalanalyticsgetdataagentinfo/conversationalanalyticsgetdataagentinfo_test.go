@@ -12,17 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package conversationalanalyticsgetdataagentinfo_test
+package conversationalanalyticsgetdataagentinfo
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
-	"github.com/googleapis/mcp-toolbox/internal/tools/conversationalanalytics/conversationalanalyticsgetdataagentinfo"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
+	"golang.org/x/oauth2"
 )
+
+type fakeSource struct {
+	sources.Source
+	projectID string
+}
+
+func (f *fakeSource) GoogleCloudTokenSourceWithScope(ctx context.Context, scope string) (oauth2.TokenSource, error) {
+	return oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "fake-token"}), nil
+}
+func (f *fakeSource) GetProjectID() string         { return f.projectID }
+func (f *fakeSource) UseClientAuthorization() bool { return false }
 
 func TestParseFromYamlConversationalAnalyticsGetDataAgent(t *testing.T) {
 	ctx, err := testutils.ContextWithNewLogger()
@@ -44,7 +61,7 @@ func TestParseFromYamlConversationalAnalyticsGetDataAgent(t *testing.T) {
             description: some description
             `,
 			want: server.ToolConfigs{
-				"example_tool": conversationalanalyticsgetdataagentinfo.Config{
+				"example_tool": Config{
 					ConfigBase: tools.ConfigBase{
 						Name:         "example_tool",
 						Description:  "some description",
@@ -67,7 +84,7 @@ func TestParseFromYamlConversationalAnalyticsGetDataAgent(t *testing.T) {
                 - my-google-auth
             `,
 			want: server.ToolConfigs{
-				"example_tool": conversationalanalyticsgetdataagentinfo.Config{
+				"example_tool": Config{
 					ConfigBase: tools.ConfigBase{
 						Name:        "example_tool",
 						Description: "some description",
@@ -92,5 +109,55 @@ func TestParseFromYamlConversationalAnalyticsGetDataAgent(t *testing.T) {
 				t.Fatalf("incorrect parse: diff %v", diff)
 			}
 		})
+	}
+}
+
+func TestInvokeSendsToolAPIClientHeader(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	cfg := Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "get_data_agent_info",
+			Description: "Get data agent info tool",
+		},
+		Type:   resourceType,
+		Source: "my-gda-source",
+	}
+	tl, err := cfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("failed to initialize tool: %v", err)
+	}
+	tool := tl.(Tool)
+
+	var (
+		mu           sync.Mutex
+		gotAPIClient string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAPIClient = r.Header.Get("X-Goog-API-Client")
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"name":"projects/test-proj/locations/global/dataAgents/my-agent"}`))
+	}))
+	defer srv.Close()
+
+	tool.endpoint = srv.URL
+	tool.httpClient = srv.Client()
+
+	params := parameters.ParamValues{
+		{Name: "data_agent_id", Value: "my-agent"},
+	}
+	if _, tbErr := tool.Invoke(ctx, &fakeSource{projectID: "test-proj"}, params, ""); tbErr != nil {
+		t.Fatalf("unexpected error: %v", tbErr)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantHeader := "GENAI_TOOLBOX gda-tool/conversational-analytics-get-data-agent-info"
+	if gotAPIClient != wantHeader {
+		t.Fatalf("got X-Goog-API-Client %q, want %q", gotAPIClient, wantHeader)
 	}
 }
