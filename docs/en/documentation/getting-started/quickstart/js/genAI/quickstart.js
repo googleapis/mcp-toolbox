@@ -64,10 +64,10 @@ export async function main() {
     }];
 
 
-    const genAI = new GoogleGenAI({ apiKey: GOOGLE_API_KEY, apiVersion: "v1beta" });
+    const genAI = new GoogleGenAI({ apiKey: GOOGLE_API_KEY });
     
     const chat = genAI.chats.create({
-        model: "gemini-3-flash-preview",
+        model: "gemini-3.8-flash",
         config: {
             systemInstruction: prompt,
             tools: geminiTools,
