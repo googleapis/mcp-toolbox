@@ -46,7 +46,7 @@ import (
 func ProcessMethod(ctx context.Context, id jsonrpc.RequestId, method string, g group.Group, primitiveMgr *primitives.PrimitiveManager, body []byte, header http.Header) (any, error) {
 	switch method {
 	case SERVER_DISCOVER:
-		return serverDiscoverHandler(ctx, id, body, header)
+		return serverDiscoverHandler(ctx, id, g, body, header)
 	case TOOLS_LIST:
 		return toolsListHandler(ctx, id, primitiveMgr, g, body, header)
 	case TOOLS_CALL:
@@ -189,7 +189,11 @@ func getResultMetadata(ctx context.Context, curMeta map[string]any) (map[string]
 	return newMeta, nil
 }
 
-func serverDiscoverHandler(ctx context.Context, id jsonrpc.RequestId, body []byte, header http.Header) (any, error) {
+// serverDiscoverHandler generates a response for server/discover. The cache
+// hints (ttlMs and cacheScope) are required by the spec and are taken from the
+// group the client is connected to, matching tools/list and the other
+// cacheable results.
+func serverDiscoverHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, body []byte, header http.Header) (any, error) {
 	enableDraft, ok := util.EnableDraftSpecsFromContext(ctx)
 	if !ok {
 		err := fmt.Errorf("unable to retrieve enableDraftSpecs from context")
@@ -222,6 +226,10 @@ func serverDiscoverHandler(ctx context.Context, id jsonrpc.RequestId, body []byt
 			Result: jsonrpc.Result{
 				Meta: meta,
 			},
+		},
+		CacheableResult: CacheableResult{
+			TtlMs:      g.GetTTLMs(),
+			CacheScope: cacheScope(g.GetCacheScope()),
 		},
 		SupportedVersions: mcputil.GetSupportedVersions(enableDraft),
 		Capabilities: ServerCapabilities{
@@ -288,6 +296,12 @@ func toolsListHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *p
 
 // toolsCallHandler generate a response for tools call.
 func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, primitiveMgr *primitives.PrimitiveManager, body []byte, header http.Header) (any, error) {
+	if header != nil {
+		if clientIP := util.ExtractClientIP(header); clientIP != "" {
+			ctx = util.WithClientIP(ctx, clientIP)
+		}
+	}
+
 	authServices := primitiveMgr.AuthServices()
 
 	// retrieve logger from context
@@ -301,7 +315,7 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 	}
 
 	var req CallToolRequest
-	if err = json.Unmarshal(body, &req); err != nil {
+	if err = mcputil.UnmarshalJSON(body, &req); err != nil {
 		err = fmt.Errorf("invalid mcp tools call request: %w", err)
 		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
 	}
@@ -425,7 +439,7 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 
 	var data map[string]any
 	if toolArguments != nil {
-		aMarshal, err := json.Marshal(toolArguments)
+		aMarshal, err := mcputil.MarshalArguments(toolArguments)
 		if err != nil {
 			err = fmt.Errorf("unable to marshal tools argument: %w", err)
 			return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
@@ -517,6 +531,10 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 
 	params, err := parameters.ParseParams(toolParams, data, claimsFromAuth)
 	if err != nil {
+		var secErr *parameters.SecureParamError
+		if errors.As(err, &secErr) {
+			return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, secErr.Error(), nil), secErr
+		}
 		text := TextContent{
 			Type: "text",
 			Text: fmt.Sprintf("provided parameters were invalid: %s", err),
@@ -638,6 +656,12 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 		}
 	}
 
+	var structuredContent map[string]any
+	if structuredRes, ok := results.(tools.StructuredToolResult); ok {
+		structuredContent = structuredRes.StructuredContent
+		results = structuredRes.Content
+	}
+
 	content := make([]TextContent, 0)
 
 	sliceRes, ok := results.([]any)
@@ -666,7 +690,8 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 					Meta: meta,
 				},
 			},
-			Content: content,
+			Content:           content,
+			StructuredContent: structuredContent,
 		},
 	}, nil
 }
@@ -1082,6 +1107,9 @@ func resourcesReadHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMg
 	if err != nil {
 		return validateErr, err
 	}
+	if header != nil {
+		ctx = util.WithRequestHeader(ctx, header)
+	}
 
 	uri := req.Params.Uri
 	logger.DebugContext(ctx, fmt.Sprintf("resource uri: %s", uri))
@@ -1210,7 +1238,7 @@ func validateAndMergeSecureParams(ctx context.Context, req *CallToolRequest, par
 						if req.Params.SecureArguments == nil {
 							return nil, nil, fmt.Errorf("missing required secure parameter %q in secureArguments", name)
 						}
-						if _, ok := req.Params.SecureArguments[name]; !ok {
+						if val, ok := req.Params.SecureArguments[name]; !ok || val == nil {
 							return nil, nil, fmt.Errorf("missing required secure parameter %q in secureArguments", name)
 						}
 					}
