@@ -15,12 +15,18 @@
 package bigquery_test
 
 import (
+	"bytes"
 	"context"
 	"math/big"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
+	bigqueryapi "cloud.google.com/go/bigquery"
 	"github.com/google/go-cmp/cmp"
+	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/sources/bigquery"
@@ -574,6 +580,43 @@ func TestNormalizeValue(t *testing.T) {
 			input:    []byte("hello"),
 			expected: []byte("hello"),
 		},
+		{
+			name:     "INTERVAL",
+			input:    &bigqueryapi.IntervalValue{Days: 1},
+			expected: "0-0 1 0:0:0",
+		},
+		{
+			name: "INTERVAL with every part and fractional seconds",
+			input: &bigqueryapi.IntervalValue{
+				Years: 1, Months: 2, Days: 3, Hours: 4, Minutes: 5, Seconds: 6, SubSecondNanos: 789000000,
+			},
+			expected: "1-2 3 4:5:6.789",
+		},
+		{
+			name: "negative INTERVAL",
+			input: &bigqueryapi.IntervalValue{
+				Years: -1, Months: -2, Days: -3, Hours: -4, Minutes: -5, Seconds: -6,
+			},
+			expected: "-1-2 -3 -4:5:6",
+		},
+		{
+			name:     "non-canonical INTERVAL is canonicalized",
+			input:    &bigqueryapi.IntervalValue{Months: 14, Minutes: 90},
+			expected: "1-2 0 1:30:0",
+		},
+		{
+			name:     "nil INTERVAL pointer",
+			input:    (*bigqueryapi.IntervalValue)(nil),
+			expected: nil,
+		},
+		{
+			name: "ARRAY of INTERVAL",
+			input: []bigqueryapi.Value{
+				&bigqueryapi.IntervalValue{Days: 1},
+				&bigqueryapi.IntervalValue{Hours: 2},
+			},
+			expected: []any{"0-0 1 0:0:0", "0-0 0 2:0:0"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -776,6 +819,83 @@ func TestInitialize_ReadOnlyAndWriteModeValidation(t *testing.T) {
 			}
 			if bqSrc.IsReadOnly() != tt.wantReadOnly {
 				t.Errorf("IsReadOnly() = %v, want %v", bqSrc.IsReadOnly(), tt.wantReadOnly)
+			}
+		})
+	}
+}
+
+func TestBigQueryAllowedDatasets_Sorted(t *testing.T) {
+	emptySrc := &bigquery.Source{}
+	if got := emptySrc.BigQueryAllowedDatasets(); got != nil {
+		t.Fatalf("BigQueryAllowedDatasets() on empty source = %v, want nil", got)
+	}
+
+	src := &bigquery.Source{
+		AllowedDatasets: map[string]struct{}{
+			"my-project.zeta":  {},
+			"my-project.alpha": {},
+			"my-project.gamma": {},
+			"my-project.beta":  {},
+			"other-proj.delta": {},
+		},
+	}
+
+	want := []string{
+		"my-project.alpha",
+		"my-project.beta",
+		"my-project.gamma",
+		"my-project.zeta",
+		"other-proj.delta",
+	}
+
+	for i := 0; i < 20; i++ {
+		got := src.BigQueryAllowedDatasets()
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("iteration %d: BigQueryAllowedDatasets() mismatch (-want +got):\n%s", i, diff)
+		}
+	}
+}
+
+func TestInitialize_SharedSessionWarning(t *testing.T) {
+	credsFile := filepath.Join(t.TempDir(), "creds.json")
+	credsJSON := `{"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"token"}`
+	if err := os.WriteFile(credsFile, []byte(credsJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credsFile)
+
+	tests := []struct {
+		name      string
+		writeMode string
+		wantWarn  bool
+	}{
+		{name: "protected logs shared session warning", writeMode: bigquery.WriteModeProtected, wantWarn: true},
+		{name: "allowed does not log warning", writeMode: bigquery.WriteModeAllowed, wantWarn: false},
+		{name: "blocked does not log warning", writeMode: bigquery.WriteModeBlocked, wantWarn: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			logger, err := log.NewStdLogger(&out, &errOut, "warn")
+			if err != nil {
+				t.Fatalf("unable to create logger: %s", err)
+			}
+			ctx := util.WithUserAgent(util.WithLogger(context.Background(), logger), "test-agent")
+
+			cfg := bigquery.Config{
+				Name:      "test-source",
+				Type:      bigquery.SourceType,
+				Project:   "test-project",
+				WriteMode: tt.writeMode,
+			}
+			if _, err := cfg.Initialize(ctx, noop.NewTracerProvider().Tracer("")); err != nil {
+				t.Fatalf("Initialize() unexpected error: %s", err)
+			}
+
+			gotWarn := strings.Contains(out.String()+errOut.String(), "share a single BigQuery session")
+			if gotWarn != tt.wantWarn {
+				t.Errorf("shared session warning logged = %v, want %v (logs: %q)", gotWarn, tt.wantWarn, out.String()+errOut.String())
 			}
 		})
 	}

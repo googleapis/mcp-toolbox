@@ -25,13 +25,11 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/goccy/go-yaml"
 	"github.com/goccy/go-yaml/lexer"
 	"github.com/goccy/go-yaml/token"
 	"github.com/google/go-cmp/cmp"
-	"github.com/googleapis/mcp-toolbox/internal/auth/generic"
 	"github.com/googleapis/mcp-toolbox/internal/resources"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/util"
@@ -63,7 +61,9 @@ type ConfigParser struct {
 }
 
 // parseEnv replaces environment variables ${ENV_NAME} with their values.
-// also support ${ENV_NAME:default_value}.
+// A set-but-empty value ("") is treated the same as unset: ${ENV_NAME} errors,
+// ${ENV_NAME:default_value} falls back to default_value, and ${ENV_NAME:}
+// resolves to "".
 func (p *ConfigParser) parseEnv(input string) (string, error) {
 	re := regexp.MustCompile(`\$\{(\w+)(:([^}]*))?\}`)
 
@@ -71,26 +71,44 @@ func (p *ConfigParser) parseEnv(input string) (string, error) {
 		p.EnvVars = make(map[string]string)
 	}
 
-	tokens := lexer.Tokenize(input)
+	// Normalize CRLF to LF since goccy/go-yaml lexer counts \r inconsistently across OSes
+	input = strings.ReplaceAll(input, "\r\n", "\n")
+	input = strings.ReplaceAll(input, "\r", "\n")
+
+	// Pre-index comments: map[line]firstCommentStartColumn
+	// YAML comments are line-scoped, so everything from '#' to the end of that line is comment text.
+	commentColByLine := make(map[int]int)
+	for _, t := range lexer.Tokenize(input) {
+		if t.Type == token.CommentType && t.Position != nil {
+			if existingCol, exists := commentColByLine[t.Position.Line]; !exists || t.Position.Column < existingCol {
+				commentColByLine[t.Position.Line] = t.Position.Column
+			}
+		}
+	}
 
 	var missing []string
 	seenMissing := make(map[string]bool)
 	matches := re.FindAllStringSubmatchIndex(input, -1)
 	var output strings.Builder
 	lastIndex := 0
-	// The lexer reports token positions as 1-based rune offsets, while the regexp
-	// reports byte offsets. Track the rune offset alongside so both use the same
-	// coordinate space; matches are ordered, so this only walks the input once.
-	runeOffset := 1
+	line, column := 1, 1
 	scannedBytes := 0
+
 	for _, match := range matches {
 		start, end := match[0], match[1]
-
-		runeOffset += utf8.RuneCountInString(input[scannedBytes:start])
+		// Scan only from last scanned position since regex matches are in order
+		for _, r := range input[scannedBytes:start] {
+			if r == '\n' {
+				line++
+				column = 1
+			} else {
+				column++
+			}
+		}
 		scannedBytes = start
 
-		// Skip substitution if the variable is inside a comment
-		if isInsideComment(tokens, runeOffset) {
+		// checks if the placeholder is on or after the '#' on this line
+		if commentCol, ok := commentColByLine[line]; ok && column >= commentCol {
 			output.WriteString(input[lastIndex:end])
 			lastIndex = end
 			continue
@@ -111,7 +129,10 @@ func (p *ConfigParser) parseEnv(input string) (string, error) {
 			p.requiredEnvVars = append(p.requiredEnvVars, variableName)
 		}
 
-		if value, found := os.LookupEnv(variableName); found {
+		value, found := os.LookupEnv(variableName)
+		// Treat set-but-empty env vars the same as unset: fall back to the default
+		// if provided (${VAR:default} or ${VAR:}), otherwise error for required ${VAR}.
+		if found && value != "" {
 			p.EnvVars[variableName] = value
 			output.WriteString(value)
 		} else if defaultProvided {
@@ -123,8 +144,11 @@ func (p *ConfigParser) parseEnv(input string) (string, error) {
 				output.WriteString(variableName)
 			} else if !seenMissing[variableName] {
 				seenMissing[variableName] = true
-				line, column := lineColumnAt(input, start)
-				missing = append(missing, fmt.Sprintf("%q (line %d, column %d)", variableName, line, column))
+				if found {
+					missing = append(missing, fmt.Sprintf("%q (set but empty, line %d, column %d)", variableName, line, column))
+				} else {
+					missing = append(missing, fmt.Sprintf("%q (line %d, column %d)", variableName, line, column))
+				}
 			}
 		}
 
@@ -151,41 +175,6 @@ func (p *ConfigParser) parseEnv(input string) (string, error) {
 	}
 
 	return output.String(), err
-}
-
-// isInsideComment checks if the given 1-based rune offset in the YAML input is
-// within a comment token. Token positions from the lexer are 1-based rune
-// offsets, so callers must convert byte offsets before calling this.
-func isInsideComment(tokens token.Tokens, runeOffset int) bool {
-	for _, t := range tokens {
-		if t.Type == token.CommentType && t.Position != nil {
-			// Position.Offset points at the "#", but Origin also carries any
-			// indentation that precedes it, so measure the length from the "#".
-			length := utf8.RuneCountInString(strings.TrimLeft(t.Origin, " \t"))
-			if runeOffset >= t.Position.Offset && runeOffset < t.Position.Offset+length {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// ParseConfig parses the provided yaml into appropriate configs.
-func lineColumnAt(input string, index int) (int, int) {
-	line := 1
-	column := 1
-	for i, r := range input {
-		if i >= index {
-			break
-		}
-		if r == '\n' {
-			line++
-			column = 1
-		} else {
-			column++
-		}
-	}
-	return line, column
 }
 
 func (p *ConfigParser) ParseConfig(ctx context.Context, raw []byte) (Config, error) {
@@ -535,11 +524,11 @@ func mergeConfigs(files ...Config) (Config, error) {
 	// Ensure only one authService has mcpEnabled = true
 	var mcpEnabledAuthServers []string
 	for name, authService := range merged.AuthServices {
-		// Only generic type has McpEnabled right now
-		if genericService, ok := authService.(generic.Config); ok && genericService.McpEnabled {
+		if authService.IsMCPEnabled() {
 			mcpEnabledAuthServers = append(mcpEnabledAuthServers, name)
 		}
 	}
+	slices.Sort(mcpEnabledAuthServers)
 	if len(mcpEnabledAuthServers) > 1 {
 		return Config{}, fmt.Errorf("multiple authServices with mcpEnabled=true detected: %s. Only one MCP authorization server is currently supported", strings.Join(mcpEnabledAuthServers, ", "))
 	}
@@ -573,14 +562,11 @@ func (p *ConfigParser) LoadAndMergeConfigs(ctx context.Context, filePaths []stri
 	if len(configs) == 0 {
 		return Config{}, fmt.Errorf("no YAML files found")
 	}
-	if len(configs) > 1 {
-		mergedFile, err := mergeConfigs(configs...)
-		if err != nil {
-			return Config{}, fmt.Errorf("unable to merge config files: %w", err)
-		}
-		return mergedFile, nil
+	mergedFile, err := mergeConfigs(configs...)
+	if err != nil {
+		return Config{}, fmt.Errorf("unable to merge config files: %w", err)
 	}
-	return configs[0], nil
+	return mergedFile, nil
 }
 
 // GetPathsFromConfigFolder loads all YAML files from a directory and merges them

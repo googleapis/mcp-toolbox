@@ -9,11 +9,11 @@ This file (symlinked as `CLAUDE.md`, `AGENTS.md`, and `.gemini/styleguide.md`) p
 
 ## Tech Stack
 
--   **Language:** Go (1.23+)
+-   **Language:** Go (1.27+)
 -   **Documentation:** Hugo (Extended Edition v0.146.0+)
 -   **Containerization:** Docker
 -   **CI/CD:** GitHub Actions, Google Cloud Build
--   **Linting:** `golangci-lint`
+-   **Linting:** `golangci-lint`, `zizmor` (GitHub Actions workflows)
 
 ## Key Directories
 
@@ -35,8 +35,10 @@ This file (symlinked as `CLAUDE.md`, `AGENTS.md`, and `.gemini/styleguide.md`) p
 
 ### Prerequisites
 
--   Go 1.23 or later.
+-   Go 1.27 or later.
 -   Docker (for building container images and running some tests).
+-   `golangci-lint` (for Go linting).
+-   `zizmor` (for GitHub Actions workflow security linting).
 -   Access to necessary Google Cloud resources for integration testing (if applicable).
 
 ### Building and Running
@@ -53,7 +55,26 @@ This file (symlinked as `CLAUDE.md`, `AGENTS.md`, and `.gemini/styleguide.md`) p
     -   Run specific source tests: `go test -race -v ./tests/<source_dir>`
     -   Example: `go test -race -v ./tests/alloydbpg`
     -   Add new sources to `.ci/integration.cloudbuild.yaml`
--   **Linting:** `golangci-lint run --fix`
+
+### Linting
+
+-   **Go Changes:** Always run `golangci-lint` after any changes to Go files (`*.go`, `go.mod`, `go.sum`):
+    ```bash
+    golangci-lint run --fix
+    ```
+-   **GitHub Actions Workflow Changes:** Always run `zizmor` for any changes to `.github/workflows`:
+    ```bash
+    zizmor .github/workflows
+    ```
+    Or audit a specific workflow file:
+    ```bash
+    zizmor .github/workflows/<workflow_file>.yaml
+    ```
+    If an intentional pattern is flagged that is verified to be safe, document the rationale and suppress it with an inline ignore comment:
+    ```yaml
+    # zizmor flags <rule>, but <reason why it is safe>.
+    # zizmor: ignore[<rule>]
+    ```
 
 
 ## Developing Documentation
@@ -153,6 +174,18 @@ A concise description of the changes (bug or feature), its impact, and a summary
 **3. Issue Reference**
 Use the format: `Fixes #<issue_number> 🦕`
 
+## Security
+
+Before proposing or making a change, check it for the vulnerability classes most relevant to this codebase:
+
+-   **SQL/query injection:** Never build a query by concatenating or `fmt.Sprintf`-ing a user-supplied tool parameter into a query string. Bind parameters using the source's parameterized-query API instead.
+-   **Credentials and secrets:** Never log, hardcode, or echo back a credential, API key, connection string, or token. Read secrets from config/environment, not from tool parameters.
+-   **Path/command injection:** Treat any user-supplied string used to build a file path or a shell/subprocess argument as untrusted; validate or reject it rather than passing it through unchecked.
+-   **Auth bypass:** The server enforces each tool's `authRequired`/`scopesRequired` (read via `GetAuthRequired`/`GetScopesRequired`) for every invocation. Do not override these getters or add a code path that skips the checks.
+-   **CI/CD workflow security:** When modifying GitHub Actions workflows under `.github/workflows/`, audit for security vulnerabilities (e.g., dangerous triggers, script injection, cache poisoning) by running `zizmor .github/workflows`.
+
+If a change touches a `source` or `tool` implementation, call out the relevant point(s) above explicitly in the PR description rather than leaving them implicit.
+
 ## Adding New Features
 
 ### Adding a New Data Source
@@ -163,13 +196,14 @@ Use the format: `Fixes #<issue_number> 🦕`
 4.  Implement `Source` interface (`SourceType`, `ToConfig`).
 5.  Implement `init()` to register the source.
 6.  Add unit tests in `internal/sources/<newdb>/<newdb>_test.go`.
+7.  **Google Cloud Databases:** For every Google Cloud database, ensure a corresponding `product: <database>` label is added to `.github/labels.yaml`, routing is configured in `.github/blunderbuss.yml` (under both `assign_issues_by` and `assign_prs_by`), and the GitHub team is team-synced from an MDB group with write access to the repo.
 
 ### Adding a New Tool
 
 1.  Create a new directory: `internal/tools/<newdb>/<toolname>`.
-2.  Define a `Config` struct that **embeds `tools.ConfigBase`** (with `yaml:",inline"`). This supplies the shared `name`, `description`, `authRequired`, and `scopesRequired` fields and their getters — add only tool-specific fields and do not redeclare the shared ones.
-3.  Define a `Tool` struct that **embeds `tools.BaseTool[Config]`**. Do *not* re-declare the boilerplate `Tool` methods (`GetName`, `GetDescription`, `Manifest`, `GetParameters`, `Authorized`, `RequiresClientAuthorization`, `GetAuthTokenHeaderName`, `EmbedParams`, etc.) — they are inherited from `BaseTool`.
-4.  Implement `ToolConfig` interface (`ToolConfigType`, `Initialize`). In `Initialize`, construct the tool via `tools.NewBaseTool(cfg, annotations, manifest, staticParameters)`.
+2.  Define a `Config` struct that **embeds `tools.ConfigBase`** (with `yaml:",inline"`). This supplies the shared `name`, `description`, `authRequired`, `scopesRequired`, and `annotations` fields and the applicable getters — add only tool-specific fields and do not redeclare the shared ones.
+3.  Define a `Tool` struct that **embeds `tools.BaseTool[Config]`**. Do *not* re-declare the boilerplate `Tool` methods (`GetName`, `GetSourceName`, `GetDescription`, `Manifest`, `GetParameters`, `RequiresClientAuthorization`, `GetAuthTokenHeaderName`, `EmbedParams`, etc.) — they are inherited from `BaseTool`.
+4.  Implement `ToolConfig` interface (`ToolConfigType`, `GetSourceName`, `Initialize`). `GetSourceName` returns the config's `Source` (or `""` for a tool without a source); `BaseTool` forwards `Tool.GetSourceName` to it. In `Initialize`, construct the tool via `tools.NewBaseTool(cfg, annotations, manifest, staticParameters)`.
 5.  Implement only the methods `BaseTool` does not provide: `Invoke` and `ToConfig`. Override an inherited method (e.g. `EmbedParams`, `RequiresClientAuthorization`, `GetAuthTokenHeaderName`) **only** when the tool's behavior differs from the default.
 6.  Implement `init()` to register the tool.
 7.  Add unit tests.
@@ -248,4 +282,3 @@ Sample code is aggregated visually in the UI via the Samples section, but the ph
 ##### Asset Constraints (`docs/`)
 
 1.  **File Size Limits:** Never add files larger than 24MB to the `docs/` directory.
-

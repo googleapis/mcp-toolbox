@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -206,6 +207,9 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 		if r.WriteMode == WriteModeProtected {
 			// session-based connections
 			s.SessionProvider = s.newBigQuerySessionProvider()
+			if logger, logErr := util.LoggerFromContext(ctx); logErr == nil {
+				logger.WarnContext(ctx, fmt.Sprintf("BigQuery source %q uses writeMode %q: all callers of this source share a single BigQuery session, so temporary tables and session state are visible to every caller. Do not use this mode for a source shared by multiple users.", r.Name, WriteModeProtected))
+			}
 		}
 	} else {
 		if strings.ToLower(r.UseClientOAuth) != "true" {
@@ -426,6 +430,7 @@ func (s *Source) newBigQuerySessionProvider() BigQuerySessionProvider {
 				DryRun: true,
 				Query: &bigqueryrestapi.JobConfigurationQuery{
 					Query:         "SELECT 1",
+					UseLegacySql:  new(bool),
 					CreateSession: true,
 				},
 			},
@@ -527,6 +532,7 @@ func (s *Source) BigQueryAllowedDatasets() []string {
 	for d := range s.AllowedDatasets {
 		datasets = append(datasets, d)
 	}
+	sort.Strings(datasets)
 	return datasets
 }
 
@@ -681,6 +687,16 @@ func NormalizeValue(v any) any {
 		return nil
 	}
 
+	// Handle INTERVAL. Return BigQuery's canonical string format
+	// (e.g. "1-2 3 4:5:6.789") instead of encoding the client's struct
+	// field by field.
+	if iv, ok := v.(*bigqueryapi.IntervalValue); ok {
+		if iv == nil {
+			return nil
+		}
+		return iv.String()
+	}
+
 	// Handle *big.Rat specifically.
 	if rat, ok := v.(*big.Rat); ok {
 		// Convert big.Rat to a decimal string.
@@ -784,12 +800,20 @@ func initBigQueryConnection(
 	}
 
 	if impersonateServiceAccount != "" {
+		baseCred, err := sources.NewReloadingDefaultCredentials(ctx, sources.ADCReloadParams{
+			Name:                  name,
+			Scopes:                []string{CloudPlatformScope},
+			SkipQuotaProjectGuard: true,
+		})
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to prepare base credentials to impersonate %q: %w", impersonateServiceAccount, err)
+		}
 		// Create impersonated credentials token source
 		// This broader scope is needed for tools like conversational analytics
 		cloudPlatformTokenSource, err := impersonate.CredentialsTokenSource(ctx, impersonate.CredentialsConfig{
 			TargetPrincipal: impersonateServiceAccount,
 			Scopes:          credScopes,
-		})
+		}, option.WithCredentials(baseCred))
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to create impersonated credentials for %q: %w", impersonateServiceAccount, err)
 		}
@@ -800,9 +824,13 @@ func initBigQueryConnection(
 		}
 	} else {
 		// Use default credentials
-		cred, err := google.FindDefaultCredentials(ctx, credScopes...)
+		cred, err := sources.NewReloadingDefaultCredentials(ctx, sources.ADCReloadParams{
+			Name:            name,
+			Scopes:          credScopes,
+			QuotaProjectPin: quotaProject,
+		})
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to find default Google Cloud credentials with scopes %v: %w", credScopes, err)
+			return nil, nil, nil, fmt.Errorf("failed to prepare default credentials for BigQuery source %q: %w", name, err)
 		}
 		tokenSource = cred.TokenSource
 		opts = []option.ClientOption{
@@ -940,11 +968,19 @@ func initDataplexConnection(
 		}
 
 		if impersonateServiceAccount != "" {
+			baseCred, err := sources.NewReloadingDefaultCredentials(ctx, sources.ADCReloadParams{
+				Name:                  name,
+				Scopes:                []string{CloudPlatformScope},
+				SkipQuotaProjectGuard: true,
+			})
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to prepare base credentials to impersonate %q: %w", impersonateServiceAccount, err)
+			}
 			// Create impersonated credentials token source
 			ts, err := impersonate.CredentialsTokenSource(ctx, impersonate.CredentialsConfig{
 				TargetPrincipal: impersonateServiceAccount,
 				Scopes:          credScopes,
-			})
+			}, option.WithCredentials(baseCred))
 			if err != nil {
 				return nil, nil, fmt.Errorf("failed to create impersonated credentials for %q: %w", impersonateServiceAccount, err)
 			}
@@ -954,9 +990,12 @@ func initDataplexConnection(
 			}
 		} else {
 			// Use default credentials
-			cred, err := google.FindDefaultCredentials(ctx, credScopes...)
+			cred, err := sources.NewReloadingDefaultCredentials(ctx, sources.ADCReloadParams{
+				Name:   name,
+				Scopes: credScopes,
+			})
 			if err != nil {
-				return nil, nil, fmt.Errorf("failed to find default Google Cloud credentials: %w", err)
+				return nil, nil, fmt.Errorf("failed to prepare default credentials for the Dataplex client of source %q: %w", name, err)
 			}
 			opts = []option.ClientOption{
 				option.WithUserAgent(userAgent),

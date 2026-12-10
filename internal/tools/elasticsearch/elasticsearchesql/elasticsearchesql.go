@@ -44,19 +44,22 @@ type compatibleSource interface {
 
 type Config struct {
 	tools.ConfigBase `yaml:",inline"`
-	Type             string                 `yaml:"type" validate:"required"`
-	Source           string                 `yaml:"source" validate:"required"`
-	Query            string                 `yaml:"query" validate:"required"`
-	Format           string                 `yaml:"format"`
-	Timeout          int                    `yaml:"timeout"`
-	Parameters       parameters.Parameters  `yaml:"parameters"`
-	Annotations      *tools.ToolAnnotations `yaml:"annotations,omitempty"`
+	Type             string                `yaml:"type" validate:"required"`
+	Source           string                `yaml:"source" validate:"required"`
+	Query            string                `yaml:"query" validate:"required"`
+	Format           string                `yaml:"format"`
+	Timeout          int                   `yaml:"timeout"`
+	Parameters       parameters.Parameters `yaml:"parameters"`
 }
 
 var _ tools.ToolConfig = Config{}
 
 func (c Config) ToolConfigType() string {
 	return resourceType
+}
+
+func (c Config) GetSourceName() string {
+	return c.Source
 }
 
 func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.ToolConfig, error) {
@@ -86,10 +89,6 @@ func (c Config) Initialize(context.Context) (tools.Tool, error) {
 			c.Parameters,
 		),
 	}, nil
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {

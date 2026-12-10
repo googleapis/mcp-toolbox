@@ -16,7 +16,8 @@ details about node labels, relationships, properties, constraints, and indexes.
 The tool automatically detects if the APOC (Awesome Procedures on Cypher)
 library is available. If so, it uses APOC procedures like `apoc.meta.schema` for
 a highly detailed overview of the database structure; otherwise, it falls back
-to using native Cypher queries.
+to using native Cypher queries. The native Cypher fallback requires Neo4j 5.26
+or later.
 
 The extracted schema is **cached** to improve performance for subsequent
 requests. The output is a structured JSON object containing all the schema
