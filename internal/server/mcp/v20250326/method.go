@@ -58,7 +58,7 @@ func ProcessMethod(ctx context.Context, id jsonrpc.RequestId, method string, g g
 	case RESOURCES_TEMPLATES_LIST:
 		return resourceTemplatesListHandler(ctx, id, primitiveMgr, g, body)
 	case RESOURCES_READ:
-		return resourcesReadHandler(ctx, id, primitiveMgr, g, body, header)
+		return resourcesReadHandler(ctx, id, primitiveMgr, g, body)
 	case PROMPTS_LIST:
 		return promptsListHandler(ctx, id, primitiveMgr, g, body)
 	case PROMPTS_GET:
@@ -684,7 +684,7 @@ func getResourceOrTemplateByURI(uri string, g group.Group, primitiveMgr *primiti
 }
 
 // resourcesReadHandler generates a response for resources/read.
-func resourcesReadHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *primitives.PrimitiveManager, g group.Group, body []byte, header http.Header) (any, error) {
+func resourcesReadHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *primitives.PrimitiveManager, g group.Group, body []byte) (any, error) {
 	// retrieve logger from context
 	logger, err := util.LoggerFromContext(ctx)
 	if err != nil {
@@ -716,11 +716,6 @@ func resourcesReadHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMg
 	if err != nil {
 		err = fmt.Errorf("resource lookup failed: %w", err)
 		return jsonrpc.NewError(id, jsonrpc.RESOURCE_NOT_FOUND, err.Error(), nil), err
-	}
-
-	ctx, err = mcputil.AuthorizeResourceRead(ctx, primitiveMgr, res, resTmpl, header, logger)
-	if err != nil {
-		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
 	}
 
 	var content any
