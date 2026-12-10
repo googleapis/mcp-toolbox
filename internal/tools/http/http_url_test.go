@@ -236,6 +236,38 @@ func TestGetURLPathValidation(t *testing.T) {
 			expectedPath: "/base/users/a?b#c/d/details",
 			expectedRaw:  "https://api.good.com/base/users/a%3Fb%23c%2Fd/details",
 		},
+		{
+			name:         "static fragment in path template is allowed",
+			baseURL:      "https://api.good.com/base/",
+			path:         "users/{{.pathParam}}#about",
+			pathParam:    "alice",
+			expectError:  false,
+			expectedPath: "/base/users/alice",
+			expectedRaw:  "https://api.good.com/base/users/alice#about",
+		},
+		{
+			name:        "fragment injection into path with static fragment is rejected",
+			baseURL:     "https://api.good.com/base/",
+			path:        "users/{{.pathParam}}#about",
+			pathParam:   "alice#evil",
+			expectError: true,
+		},
+		{
+			name:         "static fragment in query template is allowed",
+			baseURL:      "https://api.good.com/base/",
+			path:         "search?q={{.pathParam}}#results",
+			pathParam:    "foo",
+			expectError:  false,
+			expectedPath: "/base/search",
+			expectedRaw:  "https://api.good.com/base/search?q=foo#results",
+		},
+		{
+			name:        "fragment injection into query with static fragment is rejected",
+			baseURL:     "https://api.good.com/base/",
+			path:        "search?q={{.pathParam}}#results",
+			pathParam:   "foo#evil",
+			expectError: true,
+		},
 	}
 
 	pathParams := parameters.Parameters{parameters.NewStringParameter("pathParam", "path")}

@@ -188,7 +188,7 @@ func getURL(baseURL, path string, pathParams, queryParams parameters.Parameters,
 	if strings.Contains(renderedPath, "?") {
 		return "", fmt.Errorf("path parameter cannot inject query string (?)")
 	}
-	if strings.Contains(renderedPath, "#") {
+	if strings.Count(renderedPath, "#") > strings.Count(pathTemplate, "#") {
 		return "", fmt.Errorf("path parameter cannot inject fragment (#)")
 	}
 
@@ -203,7 +203,7 @@ func getURL(baseURL, path string, pathParams, queryParams parameters.Parameters,
 			return "", fmt.Errorf("error replacing query pathParams: %s", err)
 		}
 		renderedQuery := templatedQuery.String()
-		if !strings.Contains(queryTemplate, "#") && strings.Contains(renderedQuery, "#") {
+		if strings.Count(renderedQuery, "#") > strings.Count(queryTemplate, "#") {
 			return "", fmt.Errorf("path parameter cannot inject fragment (#)")
 		}
 		relativePath = renderedPath + "?" + renderedQuery
