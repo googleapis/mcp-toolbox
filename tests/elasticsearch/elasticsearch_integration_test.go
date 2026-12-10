@@ -201,7 +201,6 @@ type ElasticsearchWants struct {
 	Select1               string
 	MyToolId3NameAlice    string
 	MyToolById4           string
-	Null                  string
 	McpMyFailTool         string
 	McpMyToolId3NameAlice string
 	McpSelect1            string
@@ -252,7 +251,6 @@ func TestElasticsearchToolEndpoints(t *testing.T) {
 
 		tests.WithMyToolId3NameAliceWant(wants.MyToolId3NameAlice),
 		tests.WithMyToolById4Want(wants.MyToolById4),
-		tests.WithNullWant(wants.Null),
 	)
 	tests.RunMCPToolCallMethod(t, wants.McpMyFailTool, wants.McpSelect1, tests.WithMcpMyToolId3NameAliceWant(wants.McpMyToolId3NameAlice))
 
@@ -265,7 +263,7 @@ func TestElasticsearchToolEndpoints(t *testing.T) {
 func getElasticsearchQueries(index string) (string, string, string, string, string) {
 	paramToolStatement := fmt.Sprintf(`FROM %s | WHERE id == ?id OR name == ?name | SORT id ASC | KEEP id, name, name.keyword, email, email.keyword`, index)
 	idParamToolStatement := fmt.Sprintf(`FROM %s | WHERE id == ?id | KEEP id, name, name.keyword, email, email.keyword`, index)
-	nameParamToolStatement := fmt.Sprintf(`FROM %s | WHERE name == ?name | KEEP id, name, name.keyword, email, email.keyword`, index)
+	nameParamToolStatement := fmt.Sprintf(`FROM %s | WHERE name.keyword == TO_STRING(?name) | KEEP id, name, name.keyword, email, email.keyword`, index)
 	authToolStatement := fmt.Sprintf(`FROM %s | WHERE email == ?email | KEEP name`, index)
 	return paramToolStatement, idParamToolStatement, nameParamToolStatement, "", authToolStatement
 }
@@ -274,7 +272,6 @@ func getElasticsearchWants() ElasticsearchWants {
 	select1Want := fmt.Sprintf(`[{"email":"%[1]s","email.keyword":"%[1]s","id":1,"name":"Alice","name.keyword":"Alice"},{"email":"janedoe@gmail.com","email.keyword":"janedoe@gmail.com","id":2,"name":"Jane","name.keyword":"Jane"},{"email":null,"email.keyword":null,"id":3,"name":"Sid","name.keyword":"Sid"},{"email":null,"email.keyword":null,"id":4,"name":"null","name.keyword":"null"},{"email":null,"email.keyword":null,"id":5,"name":"Semantic","name.keyword":"Semantic"}]`, tests.ServiceAccountEmail)
 	myToolId3NameAliceWant := fmt.Sprintf(`[{"email":"%[1]s","email.keyword":"%[1]s","id":1,"name":"Alice","name.keyword":"Alice"},{"email":null,"email.keyword":null,"id":3,"name":"Sid","name.keyword":"Sid"}]`, tests.ServiceAccountEmail)
 	myToolById4Want := `[{"email":null,"email.keyword":null,"id":4,"name":"null","name.keyword":"null"}]`
-	nullWant := `{"error":"error processing request: elasticsearch error: status 400 Bad Request: {\"error\":{\"root_cause\":[{\"type\":\"verification_exception\",\"reason\":\"Found 1 problem\\nline 1:25: first argument of [name == ?name] is [text] so second argument must also be [text] but was [null]\"}],\"type\":\"verification_exception\",\"reason\":\"Found 1 problem\\nline 1:25: first argument of [name == ?name] is [text] so second argument must also be [text] but was [null]\"},\"status\":400}"}`
 	mcpMyFailToolWant := `{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":"error processing request: elasticsearch error: status 400 Bad Request: {\"error\":{\"root_cause\":[{\"type\":\"parsing_exception\",\"reason\":\"line 1:1: mismatched input 'SELEC' expecting {, 'row', 'from', 'ts', 'set', 'show'}\"}],\"type\":\"parsing_exception\",\"reason\":\"line 1:1: mismatched input 'SELEC' expecting {, 'row', 'from', 'ts', 'set', 'show'}\",\"caused_by\":{\"type\":\"input_mismatch_exception\",\"reason\":null}},\"status\":400}"}],"isError":true}}`
 	mcpMyToolId3NameAliceWant := fmt.Sprintf(`{"jsonrpc":"2.0","id":"my-tool","result":{"content":[{"type":"text","text":"[{\"email\":\"%[1]s\",\"email.keyword\":\"%[1]s\",\"id\":1,\"name\":\"Alice\",\"name.keyword\":\"Alice\"},{\"email\":null,\"email.keyword\":null,\"id\":3,\"name\":\"Sid\",\"name.keyword\":\"Sid\"}]"}]}}`, tests.ServiceAccountEmail)
 	mcpSelect1Want := fmt.Sprintf(`{"jsonrpc":"2.0","id":"invoke my-auth-required-tool","result":{"content":[{"type":"text","text":"[{\"email\":\"%[1]s\",\"email.keyword\":\"%[1]s\",\"id\":1,\"name\":\"Alice\",\"name.keyword\":\"Alice\"},{\"email\":\"janedoe@gmail.com\",\"email.keyword\":\"janedoe@gmail.com\",\"id\":2,\"name\":\"Jane\",\"name.keyword\":\"Jane\"},{\"email\":null,\"email.keyword\":null,\"id\":3,\"name\":\"Sid\",\"name.keyword\":\"Sid\"},{\"email\":null,\"email.keyword\":null,\"id\":4,\"name\":\"null\",\"name.keyword\":\"null\"},{\"email\":null,\"email.keyword\":null,\"id\":5,\"name\":\"Semantic\",\"name.keyword\":\"Semantic\"}]"}]}}`, tests.ServiceAccountEmail)
@@ -283,7 +280,6 @@ func getElasticsearchWants() ElasticsearchWants {
 		Select1:               select1Want,
 		MyToolId3NameAlice:    myToolId3NameAliceWant,
 		MyToolById4:           myToolById4Want,
-		Null:                  nullWant,
 		McpMyFailTool:         mcpMyFailToolWant,
 		McpMyToolId3NameAlice: mcpMyToolId3NameAliceWant,
 		McpSelect1:            mcpSelect1Want,
