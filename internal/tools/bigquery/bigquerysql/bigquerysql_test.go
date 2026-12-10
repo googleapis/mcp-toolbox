@@ -27,6 +27,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/server"
+	bigqueryds "github.com/googleapis/mcp-toolbox/internal/sources/bigquery"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	bqutil "github.com/googleapis/mcp-toolbox/internal/tools/bigquery/bigquerycommon"
@@ -411,5 +412,210 @@ func TestInvokeLogsDebugQuery(t *testing.T) {
 	wantLog := "executing `bigquery-sql` tool query: SELECT * FROM `my_dataset.my_table` WHERE id = @id"
 	if !strings.Contains(outBuf.String(), wantLog) {
 		t.Errorf("expected debug log output to contain %q, got %q", wantLog, outBuf.String())
+	}
+}
+
+func TestInvokeSourceRestrictions(t *testing.T) {
+	const (
+		selectSecretResp  = `{"statistics":{"query":{"statementType":"SELECT","referencedTables":[{"projectId":"testproj","datasetId":"secret_ds","tableId":"users"}]}}}`
+		selectAllowedResp = `{"statistics":{"query":{"statementType":"SELECT","referencedTables":[{"projectId":"testproj","datasetId":"allowed_ds","tableId":"users"}]}}}`
+		scriptResp        = `{"statistics":{"query":{"statementType":"SCRIPT"}}}`
+		deleteResp        = `{"statistics":{"query":{"statementType":"DELETE"}}}`
+		insertSessionResp = `{"configuration":{"query":{"destinationTable":{"projectId":"testproj","datasetId":"_anon_session_ds","tableId":"temp_t"}}},"statistics":{"query":{"statementType":"INSERT"}}}`
+	)
+
+	tcs := []struct {
+		desc            string
+		statement       string
+		params          parameters.Parameters
+		templateParams  parameters.Parameters
+		args            map[string]any
+		allowedDatasets []string
+		writeMode       string
+		session         *bigqueryds.Session
+		dryRunResponse  string
+		wantErrSub      string
+		wantSQL         string
+	}{
+		{
+			desc:            "allowedDatasets rejects template parameter targeting disallowed dataset",
+			statement:       "SELECT * FROM {{.table}}",
+			templateParams:  parameters.Parameters{parameters.NewStringParameter("table", "table name")},
+			args:            map[string]any{"table": "testproj.secret_ds.users"},
+			allowedDatasets: []string{"testproj.allowed_ds"},
+			dryRunResponse:  selectSecretResp,
+			wantErrSub:      "access to dataset 'testproj.secret_ds' is not allowed",
+		},
+		{
+			desc:            "allowedDatasets rejects static statement on disallowed dataset",
+			statement:       "SELECT * FROM `testproj.secret_ds.users`",
+			allowedDatasets: []string{"testproj.allowed_ds"},
+			dryRunResponse:  selectSecretResp,
+			wantErrSub:      "access to dataset 'testproj.secret_ds' is not allowed",
+		},
+		{
+			desc:            "allowedDatasets rejects injected statement on disallowed dataset",
+			statement:       "SELECT * FROM {{.table}}",
+			templateParams:  parameters.Parameters{parameters.NewStringParameter("table", "table name")},
+			args:            map[string]any{"table": "testproj.allowed_ds.users; DROP TABLE testproj.denied_ds.victim"},
+			allowedDatasets: []string{"testproj.allowed_ds"},
+			dryRunResponse:  scriptResp,
+			wantErrSub:      "access to dataset 'testproj.denied_ds' is not allowed",
+		},
+		{
+			desc:           "blocked rejects injected script",
+			statement:      "SELECT * FROM {{.table}} WHERE id = @id",
+			params:         parameters.Parameters{parameters.NewIntParameter("id", "row id")},
+			templateParams: parameters.Parameters{parameters.NewStringParameter("table", "table name")},
+			args:           map[string]any{"table": "testproj.allowed_ds.users; DROP TABLE testproj.allowed_ds.victim --", "id": 42},
+			writeMode:      bigqueryds.WriteModeBlocked,
+			dryRunResponse: scriptResp,
+			wantErrSub:     "write mode is 'blocked', only SELECT statements are allowed",
+		},
+		{
+			desc:           "blocked rejects DML statement",
+			statement:      "DELETE FROM `testproj.allowed_ds.users` WHERE id = @id",
+			params:         parameters.Parameters{parameters.NewIntParameter("id", "row id")},
+			args:           map[string]any{"id": 42},
+			writeMode:      bigqueryds.WriteModeBlocked,
+			dryRunResponse: deleteResp,
+			wantErrSub:     "write mode is 'blocked', only SELECT statements are allowed",
+		},
+		{
+			desc:            "blocked runs SELECT on allowed dataset",
+			statement:       "SELECT * FROM {{.table}} WHERE id = @id",
+			params:          parameters.Parameters{parameters.NewIntParameter("id", "row id")},
+			templateParams:  parameters.Parameters{parameters.NewStringParameter("table", "table name")},
+			args:            map[string]any{"table": "testproj.allowed_ds.users", "id": 42},
+			allowedDatasets: []string{"testproj.allowed_ds"},
+			writeMode:       bigqueryds.WriteModeBlocked,
+			dryRunResponse:  selectAllowedResp,
+			wantSQL:         "SELECT * FROM testproj.allowed_ds.users WHERE id = @id",
+		},
+		{
+			desc:           "allowed runs DML statement",
+			statement:      "DELETE FROM `testproj.allowed_ds.users` WHERE id = @id",
+			params:         parameters.Parameters{parameters.NewIntParameter("id", "row id")},
+			args:           map[string]any{"id": 42},
+			dryRunResponse: deleteResp,
+			wantSQL:        "DELETE FROM `testproj.allowed_ds.users` WHERE id = @id",
+		},
+		{
+			desc:           "protected rejects injected script",
+			statement:      "SELECT * FROM {{.table}} WHERE id = @id",
+			params:         parameters.Parameters{parameters.NewIntParameter("id", "row id")},
+			templateParams: parameters.Parameters{parameters.NewStringParameter("table", "table name")},
+			args:           map[string]any{"table": "testproj.allowed_ds.users; DROP TABLE testproj.allowed_ds.victim --", "id": 42},
+			writeMode:      bigqueryds.WriteModeProtected,
+			session:        &bigqueryds.Session{ID: "sess-123", ProjectID: "testproj", DatasetID: "_anon_session_ds"},
+			dryRunResponse: scriptResp,
+			wantErrSub:     "protected write mode only supports SELECT statements",
+		},
+		{
+			desc:           "protected runs write to session temp table",
+			statement:      "INSERT INTO temp_t (id) VALUES (@id)",
+			params:         parameters.Parameters{parameters.NewIntParameter("id", "row id")},
+			args:           map[string]any{"id": 42},
+			writeMode:      bigqueryds.WriteModeProtected,
+			session:        &bigqueryds.Session{ID: "sess-123", ProjectID: "testproj", DatasetID: "_anon_session_ds"},
+			dryRunResponse: insertSessionResp,
+			wantSQL:        "INSERT INTO temp_t (id) VALUES (@id)",
+		},
+		{
+			desc:           "protected fails closed on incomplete session before dry run",
+			statement:      "SELECT 1",
+			writeMode:      bigqueryds.WriteModeProtected,
+			session:        nil,
+			dryRunResponse: "",
+			wantErrSub:     "failed to get BigQuery session for protected mode: incomplete session metadata",
+		},
+		{
+			desc:           "dry run without query statistics fails closed",
+			statement:      "SELECT 1",
+			dryRunResponse: "{}",
+			wantErrSub:     "dry run failed to return query statistics",
+		},
+		{
+			desc:           "null dry run job fails closed",
+			statement:      "SELECT 1",
+			dryRunResponse: "null",
+			wantErrSub:     "dry run failed to return query statistics",
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.dryRunResponse == "" {
+					http.Error(w, "unexpected dry run request", http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.dryRunResponse))
+			}))
+			defer mockServer.Close()
+
+			ctx, err := testutils.ContextWithNewLogger()
+			if err != nil {
+				t.Fatalf("unexpected error creating logger context: %v", err)
+			}
+
+			bqClient, err := bigqueryapi.NewClient(ctx, "testproj", option.WithEndpoint(mockServer.URL), option.WithoutAuthentication())
+			if err != nil {
+				t.Fatalf("failed to create mocked BigQuery client: %v", err)
+			}
+			defer bqClient.Close()
+
+			restService, err := bigqueryrestapi.NewService(ctx, option.WithEndpoint(mockServer.URL), option.WithoutAuthentication())
+			if err != nil {
+				t.Fatalf("failed to create mocked BigQuery REST service: %v", err)
+			}
+
+			src := &bqutil.MockSource{
+				Client:          bqClient,
+				Service:         restService,
+				AllowedDatasets: tc.allowedDatasets,
+				WriteMode:       tc.writeMode,
+				Session:         tc.session,
+			}
+			cfg := Config{
+				ConfigBase:         tools.ConfigBase{Name: "my_bq_sql_tool", Description: "Run custom BigQuery SQL"},
+				Type:               "bigquery-sql",
+				Source:             "my-bq-source",
+				Statement:          tc.statement,
+				Parameters:         tc.params,
+				TemplateParameters: tc.templateParams,
+			}
+			tool, err := cfg.Initialize(ctx)
+			if err != nil {
+				t.Fatalf("failed to initialize tool: %v", err)
+			}
+			toolParams, err := tool.GetParameters(src)
+			if err != nil {
+				t.Fatalf("failed to get tool parameters: %v", err)
+			}
+			paramVals, err := parameters.ParseParams(toolParams, tc.args, nil)
+			if err != nil {
+				t.Fatalf("failed to parse parameters: %v", err)
+			}
+
+			_, tbErr := tool.Invoke(ctx, src, paramVals, "")
+			if tc.wantErrSub != "" {
+				if tbErr == nil || !strings.Contains(tbErr.Error(), tc.wantErrSub) {
+					t.Errorf("got error %v, want substring %q", tbErr, tc.wantErrSub)
+				}
+				if src.CalledSQL != "" {
+					t.Errorf("expected RunSQL not to be called, got SQL %q", src.CalledSQL)
+				}
+				return
+			}
+
+			if tbErr != nil {
+				t.Fatalf("unexpected error: %v", tbErr)
+			}
+			if src.CalledSQL != tc.wantSQL {
+				t.Errorf("got CalledSQL %q, want %q", src.CalledSQL, tc.wantSQL)
+			}
+		})
 	}
 }

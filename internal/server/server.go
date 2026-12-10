@@ -108,6 +108,13 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to get logger from context: %w", err)
 	}
 
+	// Check source and tool types against TOOLBOX_ALLOWED_SOURCES and
+	// TOOLBOX_DISALLOWED_TOOLS. This runs before any source opens a
+	// connection. When neither is set, nothing is restricted.
+	if err := checkRestrictions(ctx, cfg, l); err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+
 	// initialize and validate the sources from configs
 	sourcesMap := make(map[string]sources.Source)
 	for name, sc := range cfg.SourceConfigs {
@@ -300,12 +307,48 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 	}
 	l.InfoContext(ctx, fmt.Sprintf("Initialized %d resource templates: %s", len(resourceTemplatesMap), strings.Join(resourceTemplateNames, ", ")))
 
+	registerDynamicResources(ctx, toolsMap, resourcesMap, l)
+
 	groupsMap, err := initializeGroups(ctx, cfg, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, instrumentation, l)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 
 	return sourcesMap, authServicesMap, embeddingModelsMap, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groupsMap, nil
+}
+
+// registerDynamicResources registers dynamic UI resources exposed by tools implementing resources.ResourceProvider.
+func registerDynamicResources(ctx context.Context, toolsMap map[string]tools.Tool, resourcesMap map[string]resources.Resource, l log.Logger) {
+	for _, t := range toolsMap {
+		if rp, ok := t.(resources.ResourceProvider); ok {
+			for _, res := range rp.GetResources() {
+				name := res.GetName()
+				if name == "" {
+					l.WarnContext(ctx, fmt.Sprintf("Dynamic UI resource from tool %q has an empty name and was skipped", t.GetName()))
+					continue
+				}
+				uri := res.GetURI()
+				if uri == "" {
+					l.WarnContext(ctx, fmt.Sprintf("Dynamic UI resource %q from tool %q has an empty URI and was skipped", name, t.GetName()))
+					continue
+				}
+				parsed, err := url.Parse(uri)
+				if err != nil || parsed.Scheme == "" {
+					l.WarnContext(ctx, fmt.Sprintf("Dynamic UI resource %q from tool %q has an invalid URI %q and was skipped", name, t.GetName(), uri))
+					continue
+				}
+				if res.IsUI() && parsed.Scheme != "ui" {
+					l.WarnContext(ctx, fmt.Sprintf("Dynamic UI resource %q from tool %q has invalid scheme %q (expected 'ui') and was skipped", name, t.GetName(), parsed.Scheme))
+					continue
+				}
+				if _, exists := resourcesMap[name]; !exists {
+					resourcesMap[name] = res
+				} else {
+					l.WarnContext(ctx, fmt.Sprintf("Dynamic UI resource %q from tool %q conflicts with an existing resource and was skipped", name, t.GetName()))
+				}
+			}
+		}
+	}
 }
 
 // InitializeOfflineConfigs initializes only tools, prompts, and groups from the
@@ -325,6 +368,11 @@ func InitializeOfflineConfigs(ctx context.Context, cfg ServerConfig) (
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get logger from context: %w", err)
 	}
+
+	if err := checkRestrictions(ctx, cfg, l); err != nil {
+		return nil, nil, err
+	}
+
 	// Automatically skip source validation
 	cfg.SkipSourceValidation = true
 	toolsMap, err := initializeTools(ctx, cfg, map[string]sources.Source{}, instrumentation, l)
@@ -360,6 +408,8 @@ func InitializeOfflineConfigs(ctx context.Context, cfg ServerConfig) (
 		}
 		resourceTemplatesMap[name] = rt
 	}
+
+	registerDynamicResources(ctx, toolsMap, resourcesMap, l)
 
 	groupsMap, err := initializeGroups(ctx, cfg, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, instrumentation, l)
 	if err != nil {
@@ -707,6 +757,13 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 
 			prmHandler(s, w, req)
 		})
+	}
+
+	// OAuth discovery/token proxy for sources with client-side OAuth enabled
+	// (see sources.OAuthProxySource). No-op when no configured source needs
+	// it, so this is zero behavior change for the vast majority of setups.
+	if err := mountOAuthProxyRoutes(ctx, r, sourcesMap, cfg.OAuthProxyCACertFile, l); err != nil {
+		return nil, err
 	}
 
 	// control plane

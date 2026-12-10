@@ -68,6 +68,10 @@ func (cfg Config) ToolConfigType() string {
 	return resourceType
 }
 
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
+}
+
 func buildParams(allowedDatasets []string) parameters.Parameters {
 	projectDescription := "Array of project IDs."
 	datasetDescription := "Array of dataset IDs."
@@ -78,7 +82,6 @@ func buildParams(allowedDatasets []string) parameters.Parameters {
 		datasetDescription += " Leave empty to search the configured allowedDatasets: " + allowed + "."
 		typesDescription = "Array of dataset-scoped data types to filter by. Accepted values are: DATASET, MODEL, ROUTINE, TABLE, VIEW. CONNECTION and POLICY are excluded when allowedDatasets is configured."
 	}
-
 	prompt := parameters.NewStringParameter("prompt", "Prompt representing search intention. Do not rewrite the prompt.")
 	datasetIds := parameters.NewArrayParameter("datasetIds", datasetDescription, parameters.NewStringParameter("datasetId", "The IDs of the bigquery dataset."), parameters.WithArrayDefault([]any{}))
 	projectIds := parameters.NewArrayParameter("projectIds", projectDescription, parameters.NewStringParameter("projectId", "The IDs of the bigquery project."), parameters.WithArrayDefault([]any{}))
@@ -106,10 +109,6 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {

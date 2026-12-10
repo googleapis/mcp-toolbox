@@ -208,6 +208,9 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 		if r.WriteMode == WriteModeProtected {
 			// session-based connections
 			s.SessionProvider = s.newBigQuerySessionProvider()
+			if logger, logErr := util.LoggerFromContext(ctx); logErr == nil {
+				logger.WarnContext(ctx, fmt.Sprintf("BigQuery source %q uses writeMode %q: all callers of this source share a single BigQuery session, so temporary tables and session state are visible to every caller. Do not use this mode for a source shared by multiple users.", r.Name, WriteModeProtected))
+			}
 		}
 	} else {
 		if strings.ToLower(r.UseClientOAuth) != "true" {
@@ -683,6 +686,16 @@ func (s *Source) RunSQL(ctx context.Context, bqClient *bigqueryapi.Client, state
 func NormalizeValue(v any) any {
 	if v == nil {
 		return nil
+	}
+
+	// Handle INTERVAL. Return BigQuery's canonical string format
+	// (e.g. "1-2 3 4:5:6.789") instead of encoding the client's struct
+	// field by field.
+	if iv, ok := v.(*bigqueryapi.IntervalValue); ok {
+		if iv == nil {
+			return nil
+		}
+		return iv.String()
 	}
 
 	// Handle *big.Rat specifically.

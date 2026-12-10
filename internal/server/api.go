@@ -282,6 +282,13 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		var secErr *parameters.SecureParamError
+		if errors.As(err, &secErr) {
+			s.logger.DebugContext(ctx, fmt.Sprintf("secure parameter validation error: %v", secErr))
+			_ = render.Render(w, r, newErrResponse(secErr, http.StatusBadRequest))
+			return
+		}
+
 		var agentErr *util.AgentError
 		if errors.As(err, &agentErr) {
 			s.logger.DebugContext(ctx, fmt.Sprintf("agent validation error: %v", err))
@@ -354,6 +361,14 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 			s.logger.ErrorContext(ctx, fmt.Sprintf("Tool invocation unknown error: %v", err))
 			_ = render.Render(w, r, newErrResponse(err, http.StatusInternalServerError))
 			return
+		}
+	}
+
+	if structuredRes, ok := res.(tools.StructuredToolResult); ok {
+		if structuredRes.StructuredContent != nil {
+			res = structuredRes.StructuredContent
+		} else {
+			res = structuredRes.Content
 		}
 	}
 
