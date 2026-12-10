@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"os"
@@ -70,10 +69,12 @@ func getServerlessSparkVars(t *testing.T) map[string]any {
 	}
 }
 
-func TestServerlessSparkToolEndpoints(t *testing.T) {
+// setupServerlessSparkServer starts a Toolbox server serving the Serverless
+// Spark tools, passing args to the server command. The server is stopped via
+// t.Cleanup when the calling test finishes.
+func setupServerlessSparkServer(t *testing.T, ctx context.Context, args ...string) {
+	t.Helper()
 	sourceConfig := getServerlessSparkVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
 
 	toolsFile := map[string]any{
 		"sources": map[string]any{
@@ -191,12 +192,11 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 		},
 	}
 
-	args := []string{"--enable-api"}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -205,7 +205,22 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
+}
 
+// TestServerlessSparkToolEndpoints runs the Serverless Spark tool tests against
+// the legacy /api endpoint.
+func TestServerlessSparkToolEndpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	t.Cleanup(cancel)
+
+	setupServerlessSparkServer(t, ctx, "--enable-api")
+	runServerlessSparkToolTests(t, ctx)
+}
+
+// runServerlessSparkToolTests runs the Serverless Spark tool test cases against
+// an already running Toolbox server. By default tools are invoked through the
+// legacy /api endpoint; pass withMCP() to invoke them through /mcp instead.
+func runServerlessSparkToolTests(t *testing.T, ctx context.Context, opts ...invokeOption) {
 	endpoint := fmt.Sprintf("%s-dataproc.googleapis.com:443", serverlessSparkLocation)
 	batchClient, err := dataproc.NewBatchControllerClient(ctx, option.WithEndpoint(endpoint))
 	if err != nil {
@@ -228,7 +243,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 	t.Run("list-batches", func(t *testing.T) {
 		// list-batches is sensitive to state changes, so this test must run sequentially.
 		t.Run("success", func(t *testing.T) {
-			runListBatchesTest(t, batchClient, ctx)
+			runListBatchesTest(t, batchClient, ctx, opts...)
 		})
 		t.Run("errors", func(t *testing.T) {
 			t.Parallel()
@@ -257,20 +272,20 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 			for _, tc := range tcs {
 				t.Run(tc.name, func(t *testing.T) {
 					t.Parallel()
-					testError(t, tc.toolName, tc.request, tc.wantCode, tc.wantMsg)
+					testError(t, tc.toolName, tc.request, tc.wantCode, tc.wantMsg, opts...)
 				})
 			}
 		})
 		t.Run("auth", func(t *testing.T) {
 			t.Parallel()
-			runAuthTest(t, "list-batches-with-auth", map[string]any{"pageSize": 1}, http.StatusOK)
+			runAuthTest(t, "list-batches-with-auth", map[string]any{"pageSize": 1}, http.StatusOK, opts...)
 		})
 	})
 
 	t.Run("list-sessions", func(t *testing.T) {
 		t.Run("success", func(t *testing.T) {
 			// Just verify it runs without error, as we might not have sessions.
-			runListSessionsTest(t, sessionClient, ctx)
+			runListSessionsTest(t, sessionClient, ctx, opts...)
 		})
 		t.Run("errors", func(t *testing.T) {
 			t.Parallel()
@@ -299,13 +314,13 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 			for _, tc := range tcs {
 				t.Run(tc.name, func(t *testing.T) {
 					t.Parallel()
-					testError(t, tc.toolName, tc.request, tc.wantCode, tc.wantMsg)
+					testError(t, tc.toolName, tc.request, tc.wantCode, tc.wantMsg, opts...)
 				})
 			}
 		})
 		t.Run("auth", func(t *testing.T) {
 			t.Parallel()
-			runAuthTest(t, "list-sessions-with-auth", map[string]any{"pageSize": 1}, http.StatusOK)
+			runAuthTest(t, "list-sessions-with-auth", map[string]any{"pageSize": 1}, http.StatusOK, opts...)
 		})
 	})
 
@@ -316,7 +331,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 			fullName := listBatchesRpc(t, batchClient, ctx, "state = SUCCEEDED", 1, true)[0].Name
 			t.Run("success", func(t *testing.T) {
 				t.Parallel()
-				runGetBatchTest(t, batchClient, ctx, fullName)
+				runGetBatchTest(t, batchClient, ctx, fullName, opts...)
 			})
 			t.Run("errors", func(t *testing.T) {
 				t.Parallel()
@@ -346,13 +361,13 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 				for _, tc := range tcs {
 					t.Run(tc.name, func(t *testing.T) {
 						t.Parallel()
-						testError(t, tc.toolName, tc.request, tc.wantCode, tc.wantMsg)
+						testError(t, tc.toolName, tc.request, tc.wantCode, tc.wantMsg, opts...)
 					})
 				}
 			})
 			t.Run("auth", func(t *testing.T) {
 				t.Parallel()
-				runAuthTest(t, "get-batch-with-auth", map[string]any{"name": shortName(fullName)}, http.StatusOK)
+				runAuthTest(t, "get-batch-with-auth", map[string]any{"name": shortName(fullName)}, http.StatusOK, opts...)
 			})
 		})
 
@@ -364,11 +379,11 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 				fullName := sessions[0].Name
 				t.Run("success", func(t *testing.T) {
 					t.Parallel()
-					runGetSessionTest(t, sessionClient, ctx, fullName)
+					runGetSessionTest(t, sessionClient, ctx, fullName, opts...)
 				})
 				t.Run("auth", func(t *testing.T) {
 					t.Parallel()
-					runAuthTest(t, "get-session-with-auth", map[string]any{"name": shortName(fullName)}, http.StatusOK)
+					runAuthTest(t, "get-session-with-auth", map[string]any{"name": shortName(fullName)}, http.StatusOK, opts...)
 				})
 			}
 
@@ -400,7 +415,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 				for _, tc := range tcs {
 					t.Run(tc.name, func(t *testing.T) {
 						t.Parallel()
-						testError(t, tc.toolName, tc.request, tc.wantCode, tc.wantMsg)
+						testError(t, tc.toolName, tc.request, tc.wantCode, tc.wantMsg, opts...)
 					})
 				}
 			})
@@ -414,11 +429,11 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 				fullName := sessionTemplates[0].Name
 				t.Run("success", func(t *testing.T) {
 					t.Parallel()
-					runGetSessionTemplateTest(t, sessionTemplateClient, ctx, fullName)
+					runGetSessionTemplateTest(t, sessionTemplateClient, ctx, fullName, opts...)
 				})
 				t.Run("auth", func(t *testing.T) {
 					t.Parallel()
-					runAuthTest(t, "get-session-template-with-auth", map[string]any{"name": shortName(fullName)}, http.StatusOK)
+					runAuthTest(t, "get-session-template-with-auth", map[string]any{"name": shortName(fullName)}, http.StatusOK, opts...)
 				})
 			}
 
@@ -450,7 +465,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 				for _, tc := range tcs {
 					t.Run(tc.name, func(t *testing.T) {
 						t.Parallel()
-						testError(t, tc.toolName, tc.request, tc.wantCode, tc.wantMsg)
+						testError(t, tc.toolName, tc.request, tc.wantCode, tc.wantMsg, opts...)
 					})
 				}
 			})
@@ -513,7 +528,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 				for _, tc := range tcs {
 					t.Run(tc.name, func(t *testing.T) {
 						t.Parallel()
-						runCreateSparkBatchTest(t, batchClient, ctx, tc.toolName, tc.request, tc.waitForSuccess, tc.validate)
+						runCreateSparkBatchTest(t, batchClient, ctx, tc.toolName, tc.request, tc.waitForSuccess, tc.validate, opts...)
 					})
 				}
 			})
@@ -521,7 +536,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 			t.Run("auth", func(t *testing.T) {
 				t.Parallel()
 				// Batch creation succeeds even with an invalid main file, but will fail quickly once running.
-				runAuthTest(t, "create-pyspark-batch-with-auth", map[string]any{"mainFile": "file:///placeholder"}, http.StatusOK)
+				runAuthTest(t, "create-pyspark-batch-with-auth", map[string]any{"mainFile": "file:///placeholder"}, http.StatusOK, opts...)
 			})
 
 			t.Run("errors", func(t *testing.T) {
@@ -534,13 +549,13 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 					{
 						name:    "missing main file",
 						request: map[string]any{},
-						wantMsg: `{"error":"parameter \"mainFile\" is required"}`,
+						wantMsg: `parameter "mainFile" is required`,
 					},
 				}
 				for _, tc := range tcs {
 					t.Run(tc.name, func(t *testing.T) {
 						t.Parallel()
-						testError(t, "create-pyspark-batch", tc.request, http.StatusOK, tc.wantMsg)
+						testError(t, "create-pyspark-batch", tc.request, http.StatusOK, tc.wantMsg, opts...)
 					})
 				}
 			})
@@ -618,7 +633,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 				for _, tc := range tcs {
 					t.Run(tc.name, func(t *testing.T) {
 						t.Parallel()
-						runCreateSparkBatchTest(t, batchClient, ctx, tc.toolName, tc.request, tc.waitForSuccess, tc.validate)
+						runCreateSparkBatchTest(t, batchClient, ctx, tc.toolName, tc.request, tc.waitForSuccess, tc.validate, opts...)
 					})
 				}
 			})
@@ -626,7 +641,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 			t.Run("auth", func(t *testing.T) {
 				t.Parallel()
 				// Batch creation succeeds even with an invalid main file, but will fail quickly once running.
-				runAuthTest(t, "create-spark-batch-with-auth", map[string]any{"mainJarFile": "file:///placeholder"}, http.StatusOK)
+				runAuthTest(t, "create-spark-batch-with-auth", map[string]any{"mainJarFile": "file:///placeholder"}, http.StatusOK, opts...)
 			})
 
 			t.Run("errors", func(t *testing.T) {
@@ -660,7 +675,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 				for _, tc := range tcs {
 					t.Run(tc.name, func(t *testing.T) {
 						t.Parallel()
-						testError(t, "create-spark-batch", tc.request, http.StatusOK, tc.wantMsg)
+						testError(t, "create-spark-batch", tc.request, http.StatusOK, tc.wantMsg, opts...)
 					})
 				}
 			})
@@ -691,7 +706,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 				for _, tc := range tcs {
 					t.Run(tc.name, func(t *testing.T) {
 						t.Parallel()
-						runCancelBatchTest(t, batchClient, ctx, tc.getBatchName(t))
+						runCancelBatchTest(t, batchClient, ctx, tc.getBatchName(t), opts...)
 					})
 				}
 			})
@@ -712,7 +727,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 						toolName: "cancel-batch",
 						request:  map[string]any{},
 						wantCode: http.StatusOK,
-						wantMsg:  `{"error":"parameter \"operation\" is required"}`,
+						wantMsg:  `parameter "operation" is required`,
 					},
 					{
 						name:     "nonexistent op",
@@ -732,13 +747,13 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 				for _, tc := range tcs {
 					t.Run(tc.name, func(t *testing.T) {
 						t.Parallel()
-						testError(t, tc.toolName, tc.request, tc.wantCode, tc.wantMsg)
+						testError(t, tc.toolName, tc.request, tc.wantCode, tc.wantMsg, opts...)
 					})
 				}
 			})
 			t.Run("auth", func(t *testing.T) {
 				t.Parallel()
-				runAuthTest(t, "cancel-batch-with-auth", map[string]any{"operation": "INVALID_OPERATION"}, http.StatusOK)
+				runAuthTest(t, "cancel-batch-with-auth", map[string]any{"operation": "INVALID_OPERATION"}, http.StatusOK, opts...)
 			})
 		})
 	})
@@ -822,7 +837,7 @@ func createBatch(t *testing.T, client *dataproc.BatchControllerClient, ctx conte
 	return meta.Batch
 }
 
-func runCancelBatchTest(t *testing.T, client *dataproc.BatchControllerClient, ctx context.Context, batchName string) {
+func runCancelBatchTest(t *testing.T, client *dataproc.BatchControllerClient, ctx context.Context, batchName string, opts ...invokeOption) {
 	// First get the batch details directly from the Go proto API.
 	batch, err := client.GetBatch(ctx, &dataprocpb.GetBatchRequest{Name: batchName})
 	if err != nil {
@@ -830,16 +845,7 @@ func runCancelBatchTest(t *testing.T, client *dataproc.BatchControllerClient, ct
 	}
 
 	request := map[string]any{"operation": shortName(batch.Operation)}
-	resp, err := invokeTool("cancel-batch", request, nil)
-	if err != nil {
-		t.Fatalf("invokeTool failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-	}
+	invokeToolResult(t, "cancel-batch", request, opts...)
 
 	if batch.State != dataprocpb.Batch_SUCCEEDED {
 		waitForBatch(t, client, ctx, batchName, []dataprocpb.Batch_State{dataprocpb.Batch_CANCELLING, dataprocpb.Batch_CANCELLED}, 2*time.Minute)
@@ -849,7 +855,7 @@ func runCancelBatchTest(t *testing.T, client *dataproc.BatchControllerClient, ct
 // runListBatchesTest invokes the running list-batches tool and ensures it returns the correct
 // number of results. It can run successfully against any GCP project that contains at least 2 total
 // Serverless Spark batches.
-func runListBatchesTest(t *testing.T, client *dataproc.BatchControllerClient, ctx context.Context) {
+func runListBatchesTest(t *testing.T, client *dataproc.BatchControllerClient, ctx context.Context, opts ...invokeOption) {
 	batch2 := listBatchesRpc(t, client, ctx, "", 2, true)
 	batch20 := listBatchesRpc(t, client, ctx, "", 20, false)
 
@@ -894,26 +900,7 @@ func runListBatchesTest(t *testing.T, client *dataproc.BatchControllerClient, ct
 					request["pageSize"] = tc.pageSize
 				}
 
-				resp, err := invokeTool("list-batches", request, nil)
-				if err != nil {
-					t.Fatalf("invokeTool failed: %v", err)
-				}
-				defer resp.Body.Close()
-
-				if resp.StatusCode != http.StatusOK {
-					bodyBytes, _ := io.ReadAll(resp.Body)
-					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-				}
-
-				var body map[string]any
-				if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-					t.Fatalf("error parsing response body: %v", err)
-				}
-
-				result, ok := body["result"].(string)
-				if !ok {
-					t.Fatalf("unable to find result in response body")
-				}
+				result := invokeToolResult(t, "list-batches", request, opts...)
 
 				var listResponse serverlessspark.ListBatchesResponse
 				if err := json.Unmarshal([]byte(result), &listResponse); err != nil {
@@ -973,7 +960,7 @@ func listBatchesRpc(t *testing.T, client *dataproc.BatchControllerClient, ctx co
 	return batches
 }
 
-func runAuthTest(t *testing.T, toolName string, request map[string]any, wantStatus int) {
+func runAuthTest(t *testing.T, toolName string, request map[string]any, wantStatus int, opts ...invokeOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -1003,21 +990,15 @@ func runAuthTest(t *testing.T, toolName string, request map[string]any, wantStat
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			resp, err := invokeTool(toolName, request, tc.headers)
-			if err != nil {
-				t.Fatalf("invokeTool failed: %v", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != tc.wantStatus {
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not %d, got %d: %s", tc.wantStatus, resp.StatusCode, string(bodyBytes))
+			resp := invokeTool(t, toolName, request, tc.headers, opts...)
+			if resp.statusCode != tc.wantStatus {
+				t.Fatalf("response status code is not %d, got %d: %s", tc.wantStatus, resp.statusCode, resp.result)
 			}
 		})
 	}
 }
 
-func runGetBatchTest(t *testing.T, client *dataproc.BatchControllerClient, ctx context.Context, fullName string) {
+func runGetBatchTest(t *testing.T, client *dataproc.BatchControllerClient, ctx context.Context, fullName string, opts ...invokeOption) {
 	tcs := []struct {
 		name      string
 		batchName string
@@ -1052,23 +1033,7 @@ func runGetBatchTest(t *testing.T, client *dataproc.BatchControllerClient, ctx c
 			}
 
 			request := map[string]any{"name": tc.batchName}
-			resp, err := invokeTool("get-batch", request, nil)
-			if err != nil {
-				t.Fatalf("invokeTool failed: %v", err)
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-			}
-			var body map[string]any
-			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-			result, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
-			}
+			result := invokeToolResult(t, "get-batch", request, opts...)
 			var wrappedResult map[string]any
 			if err := json.Unmarshal([]byte(result), &wrappedResult); err != nil {
 				t.Fatalf("error unmarshalling result: %s", err)
@@ -1118,27 +1083,9 @@ func runCreateSparkBatchTest(
 	request map[string]any,
 	waitForSuccess bool,
 	validate func(t *testing.T, b *dataprocpb.Batch),
+	opts ...invokeOption,
 ) {
-	resp, err := invokeTool(toolName, request, nil)
-	if err != nil {
-		t.Fatalf("invokeTool failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-	}
-
-	var body map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("error parsing response body: %v", err)
-	}
-
-	result, ok := body["result"].(string)
-	if !ok {
-		t.Fatalf("unable to find result in response body")
-	}
+	result := invokeToolResult(t, toolName, request, opts...)
 
 	var resultMap map[string]any
 	if err := json.Unmarshal([]byte(result), &resultMap); err != nil {
@@ -1178,59 +1125,138 @@ func runCreateSparkBatchTest(
 	}
 }
 
-func testError(t *testing.T, toolName string, request map[string]any, wantCode int, wantMsg string) {
-	resp, err := invokeTool(toolName, request, nil)
-	if err != nil {
-		t.Fatalf("invokeTool failed: %v", err)
+func testError(t *testing.T, toolName string, request map[string]any, wantCode int, wantMsg string, opts ...invokeOption) {
+	t.Helper()
+	resp := invokeTool(t, toolName, request, nil, opts...)
+	if resp.statusCode != wantCode {
+		t.Fatalf("response status code is not %d, got %d: %s", wantCode, resp.statusCode, resp.result)
 	}
-	defer resp.Body.Close()
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("failed to read response body: %v", err)
+	if !resp.isError {
+		t.Fatalf("expected an error containing %q, got result %q", wantMsg, resp.result)
 	}
-
-	if resp.StatusCode != wantCode {
-		t.Fatalf("response status code is not %d, got %d: %s", wantCode, resp.StatusCode, string(bodyBytes))
-	}
-
-	var body map[string]any
-	if err := json.Unmarshal(bodyBytes, &body); err != nil {
-		t.Fatalf("failed to unmarshal outer response: %v", err)
-	}
-
-	var resultStr string
-	if res, ok := body["result"].(string); ok {
-		resultStr = res
-	} else if errMsg, ok := body["error"].(string); ok {
-		resultStr = errMsg
-	} else {
-		// If neither exists, check the raw bytes as a last resort
-		resultStr = string(bodyBytes)
-	}
-
-	if !strings.Contains(resultStr, wantMsg) {
-		t.Fatalf("result string %q does not contain expected message %q", resultStr, wantMsg)
+	if !strings.Contains(resp.result, wantMsg) {
+		t.Fatalf("result string %q does not contain expected message %q", resp.result, wantMsg)
 	}
 }
 
-func invokeTool(toolName string, request map[string]any, headers map[string]string) (*http.Response, error) {
+// invokeConfig selects the endpoint a tool is invoked through. The zero value
+// uses the legacy /api endpoint.
+type invokeConfig struct {
+	mcp bool
+}
+
+// invokeOption configures how invokeTool calls a tool.
+type invokeOption func(*invokeConfig)
+
+// withMCP routes tool invocations through the /mcp endpoint instead of the
+// legacy /api endpoint.
+func withMCP() invokeOption {
+	return func(c *invokeConfig) {
+		c.mcp = true
+	}
+}
+
+// toolResponse is the endpoint-independent outcome of a tool invocation.
+type toolResponse struct {
+	statusCode int
+	// result is the tool output, or the error message when isError is set.
+	result  string
+	isError bool
+}
+
+// invokeTool invokes toolName through the legacy /api endpoint, or through
+// /mcp when withMCP() is passed.
+func invokeTool(t *testing.T, toolName string, request map[string]any, headers map[string]string, opts ...invokeOption) toolResponse {
+	t.Helper()
+	cfg := &invokeConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	if cfg.mcp {
+		return invokeMCPTool(t, toolName, request, headers)
+	}
+	return invokeAPITool(t, toolName, request, headers)
+}
+
+// invokeToolResult invokes toolName and returns its result, failing the test
+// unless the invocation succeeded.
+func invokeToolResult(t *testing.T, toolName string, request map[string]any, opts ...invokeOption) string {
+	t.Helper()
+	resp := invokeTool(t, toolName, request, nil, opts...)
+	if resp.statusCode != http.StatusOK {
+		t.Fatalf("response status code is not 200, got %d: %s", resp.statusCode, resp.result)
+	}
+	if resp.isError {
+		t.Fatalf("%s returned an error: %s", toolName, resp.result)
+	}
+	return resp.result
+}
+
+func invokeAPITool(t *testing.T, toolName string, request map[string]any, headers map[string]string) toolResponse {
+	t.Helper()
 	requestBytes, err := json.Marshal(request)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
+		t.Fatalf("failed to marshal request: %v", err)
 	}
 
 	url := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewBuffer(requestBytes))
-	if err != nil {
-		return nil, fmt.Errorf("unable to create request: %w", err)
-	}
-	req.Header.Add("Content-type", "application/json")
-	for k, v := range headers {
-		req.Header.Add(k, v)
-	}
+	resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(requestBytes), headers)
 
-	return http.DefaultClient.Do(req)
+	res := toolResponse{
+		statusCode: resp.StatusCode,
+		result:     string(bodyBytes),
+		isError:    resp.StatusCode != http.StatusOK,
+	}
+	var body map[string]any
+	if err := json.Unmarshal(bodyBytes, &body); err != nil {
+		return res
+	}
+	if errMsg, ok := body["error"].(string); ok {
+		res.result = errMsg
+		res.isError = true
+		return res
+	}
+	result, ok := body["result"].(string)
+	if !ok {
+		// A response without a result is never a successful invocation.
+		res.isError = true
+		return res
+	}
+	res.result = result
+	// Tool and parameter errors are returned with 200 OK as a JSON-encoded
+	// {"error": "..."} result.
+	var errResult map[string]any
+	if err := json.Unmarshal([]byte(result), &errResult); err == nil && len(errResult) == 1 {
+		if errMsg, ok := errResult["error"].(string); ok {
+			res.result = errMsg
+			res.isError = true
+		}
+	}
+	return res
+}
+
+func invokeMCPTool(t *testing.T, toolName string, request map[string]any, headers map[string]string) toolResponse {
+	t.Helper()
+	statusCode, mcpResp, err := tests.InvokeMCPTool(t, toolName, request, headers)
+	res := toolResponse{statusCode: statusCode}
+	switch {
+	case err != nil:
+		res.result = err.Error()
+		res.isError = true
+	case mcpResp.Error != nil:
+		res.result = mcpResp.Error.Message
+		res.isError = true
+	default:
+		var texts []string
+		for _, content := range mcpResp.Result.Content {
+			if content.Type == "text" {
+				texts = append(texts, content.Text)
+			}
+		}
+		res.result = strings.Join(texts, "")
+		res.isError = mcpResp.Result.IsError
+	}
+	return res
 }
 
 func shortName(fullName string) string {
@@ -1238,32 +1264,13 @@ func shortName(fullName string) string {
 	return parts[len(parts)-1]
 }
 
-func runListSessionsTest(t *testing.T, client *dataproc.SessionControllerClient, ctx context.Context) {
+func runListSessionsTest(t *testing.T, client *dataproc.SessionControllerClient, ctx context.Context, opts ...invokeOption) {
 	expected := listSessionsRpc(t, client, ctx, "", 20, false)
 
 	request := map[string]any{
 		"pageSize": 20,
 	}
-	resp, err := invokeTool("list-sessions", request, nil)
-	if err != nil {
-		t.Fatalf("invokeTool failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-	}
-
-	var body map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("error parsing response body: %v", err)
-	}
-
-	result, ok := body["result"].(string)
-	if !ok {
-		t.Fatalf("unable to find result in response body")
-	}
+	result := invokeToolResult(t, "list-sessions", request, opts...)
 
 	var listResponse serverlessspark.ListSessionsResponse
 	if err := json.Unmarshal([]byte(result), &listResponse); err != nil {
@@ -1322,7 +1329,7 @@ func listSessionsRpc(t *testing.T, client *dataproc.SessionControllerClient, ctx
 	return sessions
 }
 
-func runGetSessionTest(t *testing.T, client *dataproc.SessionControllerClient, ctx context.Context, fullName string) {
+func runGetSessionTest(t *testing.T, client *dataproc.SessionControllerClient, ctx context.Context, fullName string, opts ...invokeOption) {
 	req := &dataprocpb.GetSessionRequest{
 		Name: fullName,
 	}
@@ -1341,23 +1348,7 @@ func runGetSessionTest(t *testing.T, client *dataproc.SessionControllerClient, c
 	}
 
 	request := map[string]any{"name": shortName(fullName)}
-	resp, err := invokeTool("get-session", request, nil)
-	if err != nil {
-		t.Fatalf("invokeTool failed: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-	}
-	var body map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("error parsing response body: %v", err)
-	}
-	result, ok := body["result"].(string)
-	if !ok {
-		t.Fatalf("unable to find result in response body")
-	}
+	result := invokeToolResult(t, "get-session", request, opts...)
 	var wrappedResult map[string]any
 	if err := json.Unmarshal([]byte(result), &wrappedResult); err != nil {
 		t.Fatalf("error unmarshalling result: %s", err)
@@ -1410,7 +1401,7 @@ func listSessionTemplatesRpc(t *testing.T, client *dataproc.SessionTemplateContr
 	return sessionTemplates
 }
 
-func runGetSessionTemplateTest(t *testing.T, client *dataproc.SessionTemplateControllerClient, ctx context.Context, fullName string) {
+func runGetSessionTemplateTest(t *testing.T, client *dataproc.SessionTemplateControllerClient, ctx context.Context, fullName string, opts ...invokeOption) {
 	req := &dataprocpb.GetSessionTemplateRequest{
 		Name: fullName,
 	}
@@ -1429,23 +1420,7 @@ func runGetSessionTemplateTest(t *testing.T, client *dataproc.SessionTemplateCon
 	}
 
 	request := map[string]any{"name": shortName(fullName)}
-	resp, err := invokeTool("get-session-template", request, nil)
-	if err != nil {
-		t.Fatalf("invokeTool failed: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-	}
-	var body map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("error parsing response body: %v", err)
-	}
-	result, ok := body["result"].(string)
-	if !ok {
-		t.Fatalf("unable to find result in response body")
-	}
+	result := invokeToolResult(t, "get-session-template", request, opts...)
 	var wrappedResult map[string]any
 	if err := json.Unmarshal([]byte(result), &wrappedResult); err != nil {
 		t.Fatalf("error unmarshalling result: %s", err)
