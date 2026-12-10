@@ -81,17 +81,18 @@ func initFirebirdConnection(host, port, user, pass, dbname string) (*sql.DB, err
 	return db, nil
 }
 
-func setupFirebirdTest(t *testing.T) string {
-	t.Helper()
+func TestFirebirdToolEndpoints(t *testing.T) {
 	sourceConfig := getFirebirdVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	t.Cleanup(cancel)
+	defer cancel()
+
+	args := []string{"--enable-api"}
 
 	db, err := initFirebirdConnection(FirebirdHost, FirebirdPort, FirebirdUser, FirebirdPass, FirebirdDatabase)
 	if err != nil {
 		t.Fatalf("unable to create firebird connection pool: %s", err)
 	}
-	t.Cleanup(func() { db.Close() })
+	defer db.Close()
 
 	shortUUID := strings.ReplaceAll(uuid.New().String(), "-", "")[:8]
 	tableNameParam := fmt.Sprintf("param_table_%s", shortUUID)
@@ -100,31 +101,22 @@ func setupFirebirdTest(t *testing.T) string {
 
 	createParamTableStmts, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getFirebirdParamToolInfo(tableNameParam)
 	teardownTable1 := setupFirebirdTable(t, ctx, db, createParamTableStmts, insertParamTableStmt, tableNameParam, paramTestParams)
-	t.Cleanup(func() { teardownTable1(t) })
+	defer teardownTable1(t)
 
 	createAuthTableStmts, insertAuthTableStmt, authToolStmt, authTestParams := getFirebirdAuthToolInfo(tableNameAuth)
 	teardownTable2 := setupFirebirdTable(t, ctx, db, createAuthTableStmts, insertAuthTableStmt, tableNameAuth, authTestParams)
-	t.Cleanup(func() { teardownTable2(t) })
+	defer teardownTable2(t)
 
 	toolsFile := getFirebirdToolsConfig(sourceConfig, FirebirdToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
 	toolsFile = addFirebirdExecuteSqlConfig(t, toolsFile)
 	tmplSelectCombined, tmplSelectFilterCombined := getFirebirdTmplToolStatement()
 	toolsFile = addFirebirdTemplateParamConfig(t, toolsFile, FirebirdToolType, tmplSelectCombined, tmplSelectFilterCombined)
 
-	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	t.Cleanup(func() {
-		cmd.Stop()
-		waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := cmd.Wait(waitCtx); err != nil {
-			t.Errorf("toolbox shutdown: %v", err)
-		}
-		cmd.Close()
-		cleanup()
-	})
+	defer cleanup()
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelWait()
@@ -134,26 +126,21 @@ func setupFirebirdTest(t *testing.T) string {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	return tableNameTemplateParam
-}
-
-func runFirebirdCallTests(t *testing.T, tableName string, invokeOptions []tests.InvokeTestOption, sqlOptions []tests.ExecuteSqlOption, templateOptions []tests.TemplateParamOption) {
+	// Get configs for tests
 	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := getFirebirdWants()
-	t.Run("invoke", func(t *testing.T) {
-		opts := []tests.InvokeTestOption{tests.WithNullWant(`[{"id":4,"name":null}]`), tests.DisableArrayTest()}
-		tests.RunToolInvokeTest(t, select1Want, append(opts, invokeOptions...)...)
-	})
-	t.Run("mcp_call", func(t *testing.T) {
-		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
-	})
-	t.Run("execute_sql", func(t *testing.T) {
-		opts := []tests.ExecuteSqlOption{tests.WithSelect1Statement(`SELECT 1 AS "constant" FROM RDB$DATABASE;`)}
-		tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, append(opts, sqlOptions...)...)
-	})
-	t.Run("template_parameters", func(t *testing.T) {
-		opts := []tests.TemplateParamOption{tests.WithCreateColArray(`["id INTEGER","name VARCHAR(255)","age INTEGER"]`)}
-		tests.RunToolInvokeWithTemplateParameters(t, tableName, append(opts, templateOptions...)...)
-	})
+	nullWant := `[{"id":4,"name":null}]`
+	select1Statement := `SELECT 1 AS "constant" FROM RDB$DATABASE;`
+	templateParamCreateColArray := `["id INTEGER","name VARCHAR(255)","age INTEGER"]`
+
+	// Run tests
+	tests.RunToolGetTest(t)
+	tests.RunToolInvokeTest(t, select1Want,
+		tests.WithNullWant(nullWant),
+		tests.DisableArrayTest())
+	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
+	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithSelect1Statement(select1Statement))
+	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam,
+		tests.WithCreateColArray(templateParamCreateColArray))
 }
 
 func setupFirebirdTable(t *testing.T, ctx context.Context, db *sql.DB, createStatements []string, insertStatement, tableName string, params []any) func(*testing.T) {
