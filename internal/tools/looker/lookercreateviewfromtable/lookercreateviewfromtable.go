@@ -175,7 +175,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		var baseView *bool
 		var columns []lookercommon.ProjectGeneratorColumn
 
-		if s, ok := t["schema"].(string); ok {
+		if s, ok := t["schema"].(string); ok && s != "" {
 			schema = &s
 		}
 		if tn, ok := t["table_name"].(string); ok {
@@ -186,7 +186,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 			return nil, util.NewClientServerError("table_name is required in table map", http.StatusBadRequest, nil)
 		}
 
-		if pk, ok := t["primary_key"].(string); ok {
+		if pk, ok := t["primary_key"].(string); ok && pk != "" {
 			primaryKey = &pk
 		}
 		if bv, ok := t["base_view"].(bool); ok {
