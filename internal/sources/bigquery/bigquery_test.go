@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 
+	bigqueryapi "cloud.google.com/go/bigquery"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/server"
@@ -578,6 +579,43 @@ func TestNormalizeValue(t *testing.T) {
 			name:     "byte slice (BYTES)",
 			input:    []byte("hello"),
 			expected: []byte("hello"),
+		},
+		{
+			name:     "INTERVAL",
+			input:    &bigqueryapi.IntervalValue{Days: 1},
+			expected: "0-0 1 0:0:0",
+		},
+		{
+			name: "INTERVAL with every part and fractional seconds",
+			input: &bigqueryapi.IntervalValue{
+				Years: 1, Months: 2, Days: 3, Hours: 4, Minutes: 5, Seconds: 6, SubSecondNanos: 789000000,
+			},
+			expected: "1-2 3 4:5:6.789",
+		},
+		{
+			name: "negative INTERVAL",
+			input: &bigqueryapi.IntervalValue{
+				Years: -1, Months: -2, Days: -3, Hours: -4, Minutes: -5, Seconds: -6,
+			},
+			expected: "-1-2 -3 -4:5:6",
+		},
+		{
+			name:     "non-canonical INTERVAL is canonicalized",
+			input:    &bigqueryapi.IntervalValue{Months: 14, Minutes: 90},
+			expected: "1-2 0 1:30:0",
+		},
+		{
+			name:     "nil INTERVAL pointer",
+			input:    (*bigqueryapi.IntervalValue)(nil),
+			expected: nil,
+		},
+		{
+			name: "ARRAY of INTERVAL",
+			input: []bigqueryapi.Value{
+				&bigqueryapi.IntervalValue{Days: 1},
+				&bigqueryapi.IntervalValue{Hours: 2},
+			},
+			expected: []any{"0-0 1 0:0:0", "0-0 0 2:0:0"},
 		},
 	}
 
