@@ -4040,7 +4040,7 @@ func runSearchCatalogWithRestriction(t *testing.T, allowedDatasetName1, allowedD
 			if err := json.Unmarshal([]byte(resultStr), &entries); err != nil {
 				t.Fatalf("expected JSON array result, got %q: %v", resultStr, err)
 			}
-			len(entries) == 0 {
+			if len(entries) == 0 {
 				t.Fatalf("expected JSON array result, got %q", resultStr)
 			}
 			for _, entry := range entries {
