@@ -58,6 +58,7 @@ type compatibleSource interface {
 	BigQuerySession() bigqueryds.BigQuerySessionProvider
 	RetrieveClientAndService(tools.AccessToken) (*bigqueryapi.Client, *bigqueryrestapi.Service, error)
 	RunSQL(context.Context, *bigqueryapi.Client, string, string, []bigqueryapi.QueryParameter, []*bigqueryapi.ConnectionProperty, map[string]string) (any, error)
+	AppendJobLabels(context.Context, map[string]string) map[string]string
 }
 
 type Config struct {
@@ -263,7 +264,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	logger.DebugContext(ctx, fmt.Sprintf("executing `%s` tool query: %s", resourceType, createModelSQL))
 
 	createModelQuery := bqClient.Query(createModelSQL)
-	createModelQuery.Labels = map[string]string{"mcp-toolbox-tool": resourceType}
+	createModelQuery.Labels = source.AppendJobLabels(ctx, map[string]string{"mcp-toolbox-tool": resourceType})
 
 	if session != nil {
 		createModelQuery.ConnectionProperties = connProps
