@@ -1671,7 +1671,8 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 		},
 		{
 			name:           "invoke list_schemas counts partitioned tables",
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf(`{"schema_name": "%s"}`, partitionedSchemaName))),
+			toolName:       "list_schemas",
+			args:           map[string]any{"schema_name": partitionedSchemaName},
 			wantStatusCode: http.StatusOK,
 			want:           []map[string]any{wantPartitionedSchema},
 		},
