@@ -5674,20 +5674,9 @@ func RunPostgresListTableStatsTest(t *testing.T, ctx context.Context, pool *pgxp
 		})
 	}
 	t.Run("list table stats sorted by idx_scan puts NULL idx_scan last", func(t *testing.T) {
-		const api = "http://127.0.0.1:5000/api/tool/list_table_stats/invoke"
-		resp, respBody := RunRequest(t, http.MethodPost, api, bytes.NewBufferString(`{"sort_by": "idx_scan", "limit": 1}`), nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, http.StatusOK, string(respBody))
-		}
-		var bodyWrapper struct {
-			Result json.RawMessage `json:"result"`
-		}
-		if err := json.Unmarshal(respBody, &bodyWrapper); err != nil {
-			t.Fatalf("error decoding response wrapper: %v", err)
-		}
-		var resultString string
-		if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
-			resultString = string(bodyWrapper.Result)
+		statusCode, resultString, _ := invokeToolForResult(t, "list_table_stats", map[string]any{"sort_by": "idx_scan", "limit": 1}, config.isMCP)
+		if statusCode != http.StatusOK {
+			t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, http.StatusOK, resultString)
 		}
 		var got []tableStatsDetails
 		if err := json.Unmarshal([]byte(resultString), &got); err != nil {
