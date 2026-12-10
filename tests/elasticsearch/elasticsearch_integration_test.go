@@ -261,8 +261,14 @@ func getElasticsearchWants() ElasticsearchWants {
 	// error path: a 200 with an "error" result on /invoke, and isError over MCP.
 	nullEsError := `{"error":{"root_cause":[{"type":"verification_exception","reason":"Found 1 problem\nline 1:25: first argument of [name == ?name] is [text] so second argument must also be [text] but was [null]"}],"type":"verification_exception","reason":"Found 1 problem\nline 1:25: first argument of [name == ?name] is [text] so second argument must also be [text] but was [null]"},"status":400}`
 	failEsError := `{"error":{"root_cause":[{"type":"parsing_exception","reason":"line 1:1: mismatched input 'SELEC' expecting {, 'row', 'from', 'ts', 'set', 'show'}"}],"type":"parsing_exception","reason":"line 1:1: mismatched input 'SELEC' expecting {, 'row', 'from', 'ts', 'set', 'show'}","caused_by":{"type":"input_mismatch_exception","reason":null}},"status":400}`
-	nullWant := esqlInvokeErrorWant(nullEsError)
-	mcpMyFailToolWant := esqlMCPErrorWant("invoke-fail-tool", failEsError)
+	// Both wants are marshalled the same way the server marshals them, so the
+	// escaping of the Elasticsearch payload cannot drift from what it writes.
+	nullErrMsg := fmt.Sprintf("error processing request: elasticsearch error: status 400 Bad Request: %s", nullEsError)
+	failErrMsg := fmt.Sprintf("error processing request: elasticsearch error: status 400 Bad Request: %s", failEsError)
+	nullErrResult, _ := json.Marshal(map[string]string{"error": nullErrMsg})
+	failErrText, _ := json.Marshal(failErrMsg)
+	nullWant := string(nullErrResult)
+	mcpMyFailToolWant := fmt.Sprintf(`{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":%s}],"isError":true}}`, failErrText)
 	mcpMyToolId3NameAliceWant := fmt.Sprintf(`{"jsonrpc":"2.0","id":"my-tool","result":{"content":[{"type":"text","text":"[{\"email\":\"%[1]s\",\"email.keyword\":\"%[1]s\",\"id\":1,\"name\":\"Alice\",\"name.keyword\":\"Alice\"},{\"email\":null,\"email.keyword\":null,\"id\":3,\"name\":\"Sid\",\"name.keyword\":\"Sid\"}]"}]}}`, tests.ServiceAccountEmail)
 	mcpSelect1Want := fmt.Sprintf(`{"jsonrpc":"2.0","id":"invoke my-auth-required-tool","result":{"content":[{"type":"text","text":"[{\"email\":\"%[1]s\",\"email.keyword\":\"%[1]s\",\"id\":1,\"name\":\"Alice\",\"name.keyword\":\"Alice\"},{\"email\":\"janedoe@gmail.com\",\"email.keyword\":\"janedoe@gmail.com\",\"id\":2,\"name\":\"Jane\",\"name.keyword\":\"Jane\"},{\"email\":null,\"email.keyword\":null,\"id\":3,\"name\":\"Sid\",\"name.keyword\":\"Sid\"},{\"email\":null,\"email.keyword\":null,\"id\":4,\"name\":\"null\",\"name.keyword\":\"null\"},{\"email\":null,\"email.keyword\":null,\"id\":5,\"name\":\"Semantic\",\"name.keyword\":\"Semantic\"}]"}]}}`, tests.ServiceAccountEmail)
 
@@ -275,27 +281,6 @@ func getElasticsearchWants() ElasticsearchWants {
 		McpMyToolId3NameAlice: mcpMyToolId3NameAliceWant,
 		McpSelect1:            mcpSelect1Want,
 	}
-}
-
-// esqlErrorMessage is the message the server reports for an Elasticsearch error
-// response: the source returns the status and the body as an error, and the tool
-// layer wraps that as an agent error.
-func esqlErrorMessage(esError string) string {
-	return fmt.Sprintf("error processing request: elasticsearch error: status 400 Bad Request: %s", esError)
-}
-
-// esqlInvokeErrorWant is the /invoke result for such an error. It is built the
-// same way the server builds it, with json.Marshal, so the escaping of the
-// Elasticsearch payload cannot drift from what the server actually writes.
-func esqlInvokeErrorWant(esError string) string {
-	b, _ := json.Marshal(map[string]string{"error": esqlErrorMessage(esError)})
-	return string(b)
-}
-
-// esqlMCPErrorWant is the MCP tools/call response for such an error.
-func esqlMCPErrorWant(id, esError string) string {
-	text, _ := json.Marshal(esqlErrorMessage(esError))
-	return fmt.Sprintf(`{"jsonrpc":"2.0","id":%q,"result":{"content":[{"type":"text","text":%s}],"isError":true}}`, id, text)
 }
 
 func getElasticsearchToolsConfig(sourceConfig map[string]any, toolType, paramToolStatement, idParamToolStmt, nameParamToolStmt, arrayToolStatement, authToolStatement string) map[string]any {
