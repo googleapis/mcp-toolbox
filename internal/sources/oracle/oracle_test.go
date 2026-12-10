@@ -336,6 +336,19 @@ func TestValidateReadOnlySQL(t *testing.T) {
 			t.Errorf("validateReadOnlySQL(%q) = nil, expected error", q)
 		}
 	}
+
+	forUpdateQueries := []string{
+		"SELECT * FROM users FOR UPDATE",
+		"SELECT * FROM users FOR /* lock */ UPDATE NOWAIT",
+	}
+	for _, q := range forUpdateQueries {
+		if !isQuerySQL(q) {
+			t.Errorf("isQuerySQL(%q) = false, want true", q)
+		}
+	}
+	if isQuerySQL("UPDATE users SET name = 'x' WHERE id = 1") {
+		t.Errorf("isQuerySQL(UPDATE) = true, want false")
+	}
 }
 
 func TestRunSQLReadOnlyEnforcementAndReadWrite(t *testing.T) {
@@ -436,6 +449,7 @@ func TestRunSQLReadOnlyEnforcementAndReadWrite(t *testing.T) {
 
 type fakeGoOraState struct {
 	mu              sync.Mutex
+	readOnlyTxErr   error
 	readOnlyTxTried int
 	fallbackTxTried int
 	executedStmts   []string
@@ -482,6 +496,9 @@ func (c *fakeGoOraConn) BeginTx(_ context.Context, opts driver.TxOptions) (drive
 	defer c.state.mu.Unlock()
 	if opts.ReadOnly {
 		c.state.readOnlyTxTried++
+		if c.state.readOnlyTxErr != nil {
+			return nil, c.state.readOnlyTxErr
+		}
 		return nil, errors.New("readonly transaction is not supported")
 	}
 	c.state.fallbackTxTried++
@@ -533,6 +550,85 @@ func (r *fakeGoOraRows) Next(dest []driver.Value) error {
 func TestRunSQLReadOnlyFallbackForGoOraDriver(t *testing.T) {
 	t.Parallel()
 
+	tcs := []struct {
+		name         string
+		beginTxErr   error
+		wantFallback bool
+	}{
+		{
+			name:         "go-ora unsupported readonly tx error",
+			beginTxErr:   errors.New("readonly transaction is not supported"),
+			wantFallback: true,
+		},
+		{
+			name:         "stdlib database/sql unsupported read-only tx error",
+			beginTxErr:   errors.New("sql: driver does not support read-only transactions"),
+			wantFallback: true,
+		},
+		{
+			name:         "unrelated begin tx error does not fall back",
+			beginTxErr:   errors.New("connection refused"),
+			wantFallback: false,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			state := &fakeGoOraState{readOnlyTxErr: tc.beginTxErr}
+			db := sql.OpenDB(&fakeGoOraConnector{state: state})
+			defer db.Close()
+
+			src := &Source{
+				Config: Config{Name: "test-go-ora", Type: SourceType, User: "u"},
+				DB:     db,
+			}
+
+			got, err := src.RunSQL(context.Background(), "SELECT 'ok' AS VAL FROM DUAL", nil, true)
+			if !tc.wantFallback {
+				if err == nil {
+					t.Fatal("RunSQL(readOnly=true) succeeded, expected error")
+				}
+				state.mu.Lock()
+				defer state.mu.Unlock()
+				if state.fallbackTxTried != 0 {
+					t.Fatalf("fallbackTxTried = %d, want 0", state.fallbackTxTried)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RunSQL(readOnly=true) fallback failed: %v", err)
+			}
+			want := []any{map[string]any{"VAL": "ok"}}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Fatalf("RunSQL(readOnly=true) fallback result mismatch (-want +got):\n%s", diff)
+			}
+
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			if state.readOnlyTxTried != 1 {
+				t.Fatalf("readOnlyTxTried = %d, want 1", state.readOnlyTxTried)
+			}
+			if state.fallbackTxTried != 1 {
+				t.Fatalf("fallbackTxTried = %d, want 1", state.fallbackTxTried)
+			}
+			if diff := cmp.Diff([]string{"SET TRANSACTION READ ONLY"}, state.executedStmts); diff != "" {
+				t.Fatalf("executedStmts mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff([]string{"SELECT 'ok' AS VAL FROM DUAL"}, state.queriedStmts); diff != "" {
+				t.Fatalf("queriedStmts mismatch (-want +got):\n%s", diff)
+			}
+			if state.rolledBackTxCnt != 1 {
+				t.Fatalf("rolledBackTxCnt = %d, want 1", state.rolledBackTxCnt)
+			}
+		})
+	}
+}
+
+func TestRunSQLSelectForUpdateRouting(t *testing.T) {
+	t.Parallel()
+
 	state := &fakeGoOraState{}
 	db := sql.OpenDB(&fakeGoOraConnector{state: state})
 	defer db.Close()
@@ -542,30 +638,31 @@ func TestRunSQLReadOnlyFallbackForGoOraDriver(t *testing.T) {
 		DB:     db,
 	}
 
-	got, err := src.RunSQL(context.Background(), "SELECT 'ok' AS VAL FROM DUAL", nil, true)
+	const query = "SELECT * FROM users FOR UPDATE"
+
+	// When readOnly=false, SELECT ... FOR UPDATE must route to QueryContext and return rows.
+	got, err := src.RunSQL(context.Background(), query, nil, false)
 	if err != nil {
-		t.Fatalf("RunSQL(readOnly=true) fallback failed: %v", err)
+		t.Fatalf("RunSQL(readOnly=false, FOR UPDATE) failed: %v", err)
 	}
 	want := []any{map[string]any{"VAL": "ok"}}
 	if diff := cmp.Diff(want, got); diff != "" {
-		t.Fatalf("RunSQL(readOnly=true) fallback result mismatch (-want +got):\n%s", diff)
+		t.Fatalf("RunSQL(readOnly=false, FOR UPDATE) result mismatch (-want +got):\n%s", diff)
+	}
+
+	// When readOnly=true, SELECT ... FOR UPDATE must still be rejected.
+	if _, err := src.RunSQL(context.Background(), query, nil, true); err == nil {
+		t.Fatal("RunSQL(readOnly=true, FOR UPDATE) succeeded, expected error")
+	} else if !strings.Contains(err.Error(), "read-only mode violation") {
+		t.Fatalf("RunSQL(readOnly=true, FOR UPDATE) error = %q, want 'read-only mode violation'", err.Error())
 	}
 
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.readOnlyTxTried != 1 {
-		t.Fatalf("readOnlyTxTried = %d, want 1", state.readOnlyTxTried)
-	}
-	if state.fallbackTxTried != 1 {
-		t.Fatalf("fallbackTxTried = %d, want 1", state.fallbackTxTried)
-	}
-	if diff := cmp.Diff([]string{"SET TRANSACTION READ ONLY"}, state.executedStmts); diff != "" {
-		t.Fatalf("executedStmts mismatch (-want +got):\n%s", diff)
-	}
-	if diff := cmp.Diff([]string{"SELECT 'ok' AS VAL FROM DUAL"}, state.queriedStmts); diff != "" {
+	if diff := cmp.Diff([]string{query}, state.queriedStmts); diff != "" {
 		t.Fatalf("queriedStmts mismatch (-want +got):\n%s", diff)
 	}
-	if state.rolledBackTxCnt != 1 {
-		t.Fatalf("rolledBackTxCnt = %d, want 1", state.rolledBackTxCnt)
+	if len(state.executedStmts) != 0 {
+		t.Fatalf("executedStmts = %v, want empty", state.executedStmts)
 	}
 }

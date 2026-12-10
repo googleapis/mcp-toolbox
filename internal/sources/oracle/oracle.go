@@ -143,7 +143,7 @@ func (s *Source) OracleDB() *sql.DB {
 }
 
 func (s *Source) RunSQL(ctx context.Context, statement string, params []any, readOnly bool) (any, error) {
-	if !readOnly && validateReadOnlySQL(statement) != nil {
+	if !readOnly && !isQuerySQL(statement) {
 		result, err := s.OracleDB().ExecContext(ctx, statement, params...)
 		if err != nil {
 			return nil, fmt.Errorf("unable to execute DML statement: %w", err)
@@ -277,9 +277,22 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any, rea
 	return out, nil
 }
 
+func isReadOnlyTxUnsupportedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	errStr := strings.ToLower(err.Error())
+	isUnsupported := strings.Contains(errStr, "not supported") ||
+		strings.Contains(errStr, "does not support") ||
+		strings.Contains(errStr, "unsupported")
+	isReadOnlyErr := strings.Contains(errStr, "readonly") ||
+		strings.Contains(errStr, "read-only")
+	return isUnsupported && isReadOnlyErr
+}
+
 func (s *Source) beginReadOnlyTx(ctx context.Context) (*sql.Tx, error) {
 	tx, err := s.OracleDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "readonly transaction is not supported") {
+	if err == nil || !isReadOnlyTxUnsupportedErr(err) {
 		return tx, err
 	}
 	tx, err = s.OracleDB().BeginTx(ctx, nil)
@@ -312,10 +325,20 @@ func qQuoteEnd(open byte) byte {
 	}
 }
 
+// isQuerySQL reports whether s is a single SELECT or WITH query (including
+// locking queries such as SELECT ... FOR UPDATE) that returns result rows.
+func isQuerySQL(s string) bool {
+	return validateQuerySQL(s, true) == nil
+}
+
 // validateReadOnlySQL ensures the query starts with SELECT or WITH, has no
 // FOR UPDATE locking clause, and contains no non-trailing semicolons (blocking
 // DDL, PL/SQL blocks, WITH FUNCTION/PROCEDURE declarations, and stacked SQL).
 func validateReadOnlySQL(s string) error {
+	return validateQuerySQL(s, false)
+}
+
+func validateQuerySQL(s string, allowForUpdate bool) error {
 	firstWord, prevWord, prevDot, sawSemi := "", "", false, false
 	for i, n := 0, len(s); i < n; {
 		ch := s[i]
@@ -414,7 +437,7 @@ func validateReadOnlySQL(s string) error {
 			}
 			if !prevDot {
 				word := strings.ToUpper(s[start:i])
-				if prevWord == "FOR" && word == "UPDATE" {
+				if !allowForUpdate && prevWord == "FOR" && word == "UPDATE" {
 					return fmt.Errorf("FOR UPDATE locking clauses are not allowed in read-only mode")
 				}
 				prevWord = word
