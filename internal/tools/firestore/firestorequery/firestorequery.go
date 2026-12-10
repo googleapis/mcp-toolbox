@@ -191,7 +191,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	var filter firestoreapi.EntityFilter
 	// Process and apply filters if template is provided
 	if t.Cfg.Filters != "" {
-		// Apply template substitution to filters with JSON escaping for non-json actions
+		// Apply template substitution to filters, JSON-escaping actions inside quoted strings
 		filtersJSON, err := populateFiltersTemplate(t.Cfg.Filters, paramsMap)
 		if err != nil {
 			return nil, util.NewAgentError(fmt.Sprintf("failed to process filters template: %v", err), err)
@@ -204,7 +204,10 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		}
 
 		// Convert simplified filter to Firestore filter
-		filter = t.convertToFirestoreFilter(source, simplifiedFilter)
+		filter, err = t.convertToFirestoreFilter(source, simplifiedFilter)
+		if err != nil {
+			return nil, util.NewAgentError(fmt.Sprintf("invalid filter: %v", err), err)
+		}
 	}
 	// Process and apply ordering
 	orderBy, err := t.getOrderBy(paramsMap)
@@ -243,55 +246,89 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	return resp, nil
 }
 
-// convertToFirestoreFilter converts simplified filter format to Firestore EntityFilter
-func (t Tool) convertToFirestoreFilter(source compatibleSource, filter SimplifiedFilter) firestoreapi.EntityFilter {
+// convertToFirestoreFilter converts simplified filter format to Firestore EntityFilter.
+// It fails closed on malformed, ambiguous, or incomplete filter conditions rather than
+// silently dropping them.
+func (t Tool) convertToFirestoreFilter(source compatibleSource, filter SimplifiedFilter) (firestoreapi.EntityFilter, error) {
+	hasAnd := filter.And != nil
+	hasOr := filter.Or != nil
+	hasLeaf := filter.Field != "" || filter.Op != "" || filter.Value != nil
+
+	kindCount := 0
+	if hasAnd {
+		kindCount++
+	}
+	if hasOr {
+		kindCount++
+	}
+	if hasLeaf {
+		kindCount++
+	}
+	if kindCount == 0 {
+		return nil, fmt.Errorf("filter must specify 'and', 'or', or a field condition")
+	}
+	if kindCount > 1 {
+		return nil, fmt.Errorf("filter cannot combine 'and', 'or', and field condition fields")
+	}
+
 	// Handle AND filters
-	if len(filter.And) > 0 {
+	if hasAnd {
+		if len(filter.And) == 0 {
+			return nil, fmt.Errorf("filter 'and' must contain at least one condition")
+		}
 		filters := make([]firestoreapi.EntityFilter, 0, len(filter.And))
 		for _, f := range filter.And {
-			if converted := t.convertToFirestoreFilter(source, f); converted != nil {
-				filters = append(filters, converted)
+			converted, err := t.convertToFirestoreFilter(source, f)
+			if err != nil {
+				return nil, err
 			}
+			filters = append(filters, converted)
 		}
-		if len(filters) > 0 {
-			return firestoreapi.AndFilter{Filters: filters}
-		}
-		return nil
+		return firestoreapi.AndFilter{Filters: filters}, nil
 	}
 
 	// Handle OR filters
-	if len(filter.Or) > 0 {
+	if hasOr {
+		if len(filter.Or) == 0 {
+			return nil, fmt.Errorf("filter 'or' must contain at least one condition")
+		}
 		filters := make([]firestoreapi.EntityFilter, 0, len(filter.Or))
 		for _, f := range filter.Or {
-			if converted := t.convertToFirestoreFilter(source, f); converted != nil {
-				filters = append(filters, converted)
+			converted, err := t.convertToFirestoreFilter(source, f)
+			if err != nil {
+				return nil, err
 			}
+			filters = append(filters, converted)
 		}
-		if len(filters) > 0 {
-			return firestoreapi.OrFilter{Filters: filters}
-		}
-		return nil
+		return firestoreapi.OrFilter{Filters: filters}, nil
 	}
 
 	// Handle simple property filter
-	if filter.Field != "" && filter.Op != "" && filter.Value != nil {
-		if validOperators[filter.Op] {
-			// Convert the value using the Firestore native JSON converter
-			convertedValue, err := fsUtil.JSONToFirestoreValue(filter.Value, source.FirestoreClient())
-			if err != nil {
-				// If conversion fails, use the original value
-				convertedValue = filter.Value
-			}
-
-			return firestoreapi.PropertyFilter{
-				Path:     filter.Field,
-				Operator: filter.Op,
-				Value:    convertedValue,
-			}
-		}
+	if filter.Field == "" {
+		return nil, fmt.Errorf("filter is missing required 'field'")
+	}
+	if filter.Op == "" {
+		return nil, fmt.Errorf("filter for field %q is missing required 'op'", filter.Field)
+	}
+	if !validOperators[filter.Op] {
+		return nil, fmt.Errorf("unsupported filter operator %q for field %q", filter.Op, filter.Field)
+	}
+	if filter.Value == nil {
+		return nil, fmt.Errorf("filter for field %q is missing required 'value'", filter.Field)
 	}
 
-	return nil
+	// Convert the value using the Firestore native JSON converter
+	convertedValue, err := fsUtil.JSONToFirestoreValue(filter.Value, source.FirestoreClient())
+	if err != nil {
+		// If conversion fails, use the original value
+		convertedValue = filter.Value
+	}
+
+	return firestoreapi.PropertyFilter{
+		Path:     filter.Field,
+		Operator: filter.Op,
+		Value:    convertedValue,
+	}, nil
 }
 
 // processSelectFields processes the select fields with parameter substitution
@@ -397,10 +434,11 @@ func (t Tool) getLimit(params map[string]any) (int, error) {
 	return limit, nil
 }
 
-// populateFiltersTemplate evaluates the filters text/template after rewriting all
-// output actions (except those terminating in the json helper) to pass their
-// result through __jsonEscape, preventing unescaped JSON breakout from strings,
-// map keys, or nested values.
+// populateFiltersTemplate evaluates the filters text/template after rewriting
+// output actions that sit inside JSON string literals to pass through
+// __jsonEscape, preventing unescaped JSON breakout from quoted strings, map
+// keys, or nested values. Unquoted actions (such as raw JSON fragments or
+// explicit {{json .param}} calls) are left untouched.
 func populateFiltersTemplate(templateString string, data map[string]any) (string, error) {
 	tmpl := template.New("filters").Funcs(template.FuncMap{
 		"json":         convertParamToJSON,
@@ -413,10 +451,14 @@ func populateFiltersTemplate(templateString string, data map[string]any) (string
 	}
 
 	visited := make(map[*parse.Tree]bool)
+	if parsedTmpl.Tree != nil && parsedTmpl.Root != nil {
+		visited[parsedTmpl.Tree] = true
+		wrapActionsWithJSONEscape(parsedTmpl, parsedTmpl.Root, false, visited)
+	}
 	for _, sub := range parsedTmpl.Templates() {
 		if sub.Tree != nil && sub.Root != nil && !visited[sub.Tree] {
 			visited[sub.Tree] = true
-			wrapActionsWithJSONEscape(sub.Root)
+			wrapActionsWithJSONEscape(parsedTmpl, sub.Root, false, visited)
 		}
 	}
 
@@ -435,26 +477,44 @@ func convertParamToJSON(param any) (string, error) {
 	return string(jsonData), nil
 }
 
-func wrapActionsWithJSONEscape(node parse.Node) {
+// scanJSONStringState advances JSON double-quoted string state across literal
+// template text, respecting backslash escapes inside strings.
+func scanJSONStringState(text []byte, inString bool) bool {
+	for i := 0; i < len(text); i++ {
+		if inString && text[i] == '\\' {
+			i++
+			continue
+		}
+		if text[i] == '"' {
+			inString = !inString
+		}
+	}
+	return inString
+}
+
+func wrapActionsWithJSONEscape(root *template.Template, node parse.Node, inString bool, visited map[*parse.Tree]bool) bool {
 	if node == nil {
-		return
+		return inString
 	}
 	switch n := node.(type) {
 	case *parse.ListNode:
 		if n == nil {
-			return
+			return inString
 		}
 		for _, child := range n.Nodes {
-			wrapActionsWithJSONEscape(child)
+			inString = wrapActionsWithJSONEscape(root, child, inString, visited)
 		}
+		return inString
+	case *parse.TextNode:
+		return scanJSONStringState(n.Text, inString)
 	case *parse.ActionNode:
-		if n == nil || n.Pipe == nil || len(n.Pipe.Decl) > 0 || len(n.Pipe.Cmds) == 0 {
-			return
+		if !inString || n == nil || n.Pipe == nil || len(n.Pipe.Decl) > 0 || len(n.Pipe.Cmds) == 0 {
+			return inString
 		}
 		lastCmd := n.Pipe.Cmds[len(n.Pipe.Cmds)-1]
 		if lastCmd != nil && len(lastCmd.Args) > 0 {
 			if ident, ok := lastCmd.Args[0].(*parse.IdentifierNode); ok && (ident.Ident == "json" || ident.Ident == "__jsonEscape") {
-				return
+				return inString
 			}
 		}
 		n.Pipe.Cmds = append(n.Pipe.Cmds, &parse.CommandNode{
@@ -462,25 +522,41 @@ func wrapActionsWithJSONEscape(node parse.Node) {
 			Pos:      n.Pipe.Pos,
 			Args:     []parse.Node{parse.NewIdentifier("__jsonEscape")},
 		})
+		return inString
 	case *parse.IfNode:
 		if n == nil {
-			return
+			return inString
 		}
-		wrapActionsWithJSONEscape(n.List)
-		wrapActionsWithJSONEscape(n.ElseList)
+		return wrapBranchWithJSONEscape(root, n.List, n.ElseList, inString, visited)
 	case *parse.RangeNode:
 		if n == nil {
-			return
+			return inString
 		}
-		wrapActionsWithJSONEscape(n.List)
-		wrapActionsWithJSONEscape(n.ElseList)
+		return wrapBranchWithJSONEscape(root, n.List, n.ElseList, inString, visited)
 	case *parse.WithNode:
 		if n == nil {
-			return
+			return inString
 		}
-		wrapActionsWithJSONEscape(n.List)
-		wrapActionsWithJSONEscape(n.ElseList)
+		return wrapBranchWithJSONEscape(root, n.List, n.ElseList, inString, visited)
+	case *parse.TemplateNode:
+		if n == nil || root == nil {
+			return inString
+		}
+		if sub := root.Lookup(n.Name); sub != nil && sub.Tree != nil && sub.Root != nil && !visited[sub.Tree] {
+			visited[sub.Tree] = true
+			return wrapActionsWithJSONEscape(root, sub.Root, inString, visited)
+		}
+		return inString
 	}
+	return inString
+}
+
+func wrapBranchWithJSONEscape(root *template.Template, list, elseList *parse.ListNode, inString bool, visited map[*parse.Tree]bool) bool {
+	listOut := wrapActionsWithJSONEscape(root, list, inString, visited)
+	if elseList != nil {
+		wrapActionsWithJSONEscape(root, elseList, inString, visited)
+	}
+	return listOut
 }
 
 func jsonEscapeString(s string) string {

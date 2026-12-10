@@ -107,6 +107,15 @@ templates throughout the configuration.
 }
 ```
 
+#### Template Parameter Escaping
+
+- Parameters interpolated inside JSON string quotes (for example,
+  `"{{.status}}"`) are automatically JSON-escaped.
+- Parameters interpolated outside quotes (for example, `"value": {{.raw}}`) are
+  passed through as raw JSON without escaping. Only use unquoted parameters for
+  trusted inputs or pre-validated JSON structures; prefer `{{json .param}}` for
+  user-supplied values.
+
 ## Example
 
 ### Basic Configuration
@@ -425,7 +434,9 @@ curl -X POST http://localhost:5000/api/tool/your-tool-name/invoke \
 
 - Queries operate on a single collection (the standard Firestore pattern)
 - Maximum of 100 filters per query (configurable)
-- Template parameters must be properly escaped in JSON contexts
+- Quoted filter template parameters (`"{{.param}}"`) are automatically
+  JSON-escaped; unquoted parameters (`{{.param}}`) are passed through raw
+  (prefer `{{json .param}}` for user-supplied values)
 - Complex nested queries may require composite indexes
 
 ## Additional Resources

@@ -838,6 +838,194 @@ func TestInvokeFilterTemplateSubstitution(t *testing.T) {
 			},
 		},
 		{
+			name: "unquoted raw JSON parameter is passed through verbatim",
+			filters: `{
+				"and": [
+					{"field": "owner_email", "op": "==", "value": {"stringValue": "{{.user_email}}"}},
+					{"field": "status", "op": "==", "value": {{.raw}}}
+				]
+			}`,
+			params: parameters.ParamValues{
+				{Name: "user_email", Value: "alice@example.com"},
+				{Name: "raw", Value: `{"stringValue": "paid"}`},
+			},
+			wantFilter: firestoreapi.AndFilter{
+				Filters: []firestoreapi.EntityFilter{
+					firestoreapi.PropertyFilter{
+						Path:     "owner_email",
+						Operator: "==",
+						Value:    "alice@example.com",
+					},
+					firestoreapi.PropertyFilter{
+						Path:     "status",
+						Operator: "==",
+						Value:    "paid",
+					},
+				},
+			},
+		},
+		{
+			name: "firestore nullValue filter succeeds",
+			filters: `{
+				"field": "deletedAt",
+				"op": "==",
+				"value": {"nullValue": null}
+			}`,
+			wantFilter: firestoreapi.PropertyFilter{
+				Path:     "deletedAt",
+				Operator: "==",
+				Value:    nil,
+			},
+		},
+		{
+			name: "quoted template preceded by escaped quotes and backslashes still escapes parameter",
+			filters: `{
+				"and": [
+					{"field": "owner_email", "op": "==", "value": {"stringValue": "{{.user_email}}"}},
+					{"field": "note", "op": "==", "value": {"stringValue": "prefix \"quoted\" \\ {{.status}}"}}
+				]
+			}`,
+			params: parameters.ParamValues{
+				{Name: "user_email", Value: "alice@example.com"},
+				{Name: "status", Value: statusWithJSONSyntax},
+			},
+			wantFilter: firestoreapi.AndFilter{
+				Filters: []firestoreapi.EntityFilter{
+					firestoreapi.PropertyFilter{
+						Path:     "owner_email",
+						Operator: "==",
+						Value:    "alice@example.com",
+					},
+					firestoreapi.PropertyFilter{
+						Path:     "note",
+						Operator: "==",
+						Value:    `prefix "quoted" \ ` + statusWithJSONSyntax,
+					},
+				},
+			},
+		},
+		{
+			name: "quoted template inside if else branches escapes else branch",
+			filters: `{
+				"field": "status",
+				"op": "==",
+				"value": {"stringValue": "{{if .useA}}{{.a}}{{else}}{{.b}}{{end}}"}
+			}`,
+			params: parameters.ParamValues{
+				{Name: "useA", Value: false},
+				{Name: "a", Value: "open"},
+				{Name: "b", Value: statusWithJSONSyntax},
+			},
+			wantFilter: firestoreapi.PropertyFilter{
+				Path:     "status",
+				Operator: "==",
+				Value:    statusWithJSONSyntax,
+			},
+		},
+		{
+			name: "named subtemplate invoked inside quotes escapes parameter",
+			filters: `{{define "val"}}{{.status}}{{end}}{
+				"field": "status",
+				"op": "==",
+				"value": {"stringValue": "{{template "val" .}}"}
+			}`,
+			params: parameters.ParamValues{
+				{Name: "status", Value: statusWithJSONSyntax},
+			},
+			wantFilter: firestoreapi.PropertyFilter{
+				Path:     "status",
+				Operator: "==",
+				Value:    statusWithJSONSyntax,
+			},
+		},
+		{
+			name: "unquoted raw JSON parameter overriding op with unknown operator fails",
+			filters: `{
+				"field": "status",
+				"op": "==",
+				"value": {{.raw}}
+			}`,
+			params: parameters.ParamValues{
+				{Name: "raw", Value: `{"stringValue":"x"}, "op":"bogus"`},
+			},
+			wantErr: true,
+		},
+		{
+			name: "unquoted raw JSON parameter overwriting value with null fails",
+			filters: `{
+				"field": "status",
+				"op": "==",
+				"value": {{.raw}}
+			}`,
+			params: parameters.ParamValues{
+				{Name: "raw", Value: `{"stringValue":"x"}, "value": null`},
+			},
+			wantErr: true,
+		},
+		{
+			name: "unquoted raw JSON parameter combining leaf and and fails",
+			filters: `{
+				"field": "status",
+				"op": "==",
+				"value": {{.raw}}
+			}`,
+			params: parameters.ParamValues{
+				{Name: "raw", Value: `{"stringValue":"x"}, "and": [{"field": "status", "op": "==", "value": {"stringValue": "y"}}]`},
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing value in nested and filter fails",
+			filters: `{
+				"and": [
+					{"field": "owner_email", "op": "==", "value": {"stringValue": "alice@example.com"}},
+					{"field": "status", "op": "=="}
+				]
+			}`,
+			wantErr: true,
+		},
+		{
+			name: "unknown operator in nested or filter fails",
+			filters: `{
+				"or": [
+					{"field": "status", "op": "==", "value": {"stringValue": "paid"}},
+					{"field": "status", "op": "LIKE", "value": {"stringValue": "open"}}
+				]
+			}`,
+			wantErr: true,
+		},
+		{
+			name: "missing field in property filter fails",
+			filters: `{
+				"op": "==",
+				"value": {"stringValue": "paid"}
+			}`,
+			wantErr: true,
+		},
+		{
+			name: "missing operator in property filter fails",
+			filters: `{
+				"field": "status",
+				"value": {"stringValue": "paid"}
+			}`,
+			wantErr: true,
+		},
+		{
+			name:    "empty filter object fails",
+			filters: `{}`,
+			wantErr: true,
+		},
+		{
+			name:    "empty and filter array fails",
+			filters: `{"and": []}`,
+			wantErr: true,
+		},
+		{
+			name:    "empty or filter array fails",
+			filters: `{"or": []}`,
+			wantErr: true,
+		},
+		{
 			name: "unquoted template with trailing JSON payload fails",
 			filters: `{
 				"field": "age",
