@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/goccy/go-yaml"
 	_ "github.com/godror/godror"   // OCI driver
@@ -169,17 +170,16 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any, rea
 		if err = validateReadOnlySQL(statement); err != nil {
 			return nil, fmt.Errorf("read-only mode violation: %w", err)
 		}
-		tx, err = s.beginReadOnlyTx(ctx)
+		rows, tx, err = s.queryReadOnly(ctx, statement, params, readOnlyTableDefRetryInterval, readOnlyTableDefRetryTimeout)
 		if err != nil {
-			return nil, fmt.Errorf("unable to start read-only transaction: %w", err)
+			return nil, err
 		}
 		defer func() { _ = tx.Rollback() }()
-		rows, err = tx.QueryContext(ctx, statement, params...)
 	} else {
 		rows, err = s.OracleDB().QueryContext(ctx, statement, params...)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("unable to execute query: %w", err)
+		if err != nil {
+			return nil, fmt.Errorf("unable to execute query: %w", err)
+		}
 	}
 	defer rows.Close()
 
@@ -275,6 +275,60 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any, rea
 	}
 
 	return out, nil
+}
+
+const (
+	// Oracle read-only transactions (SET TRANSACTION READ ONLY) can fail with
+	// ORA-01466 for a brief window (~1-2s) right after a table is created or
+	// altered because the table DDL timestamp overlaps the transaction snapshot.
+	readOnlyTableDefRetryInterval = 100 * time.Millisecond
+	readOnlyTableDefRetryTimeout  = 4 * time.Second
+)
+
+func isReadOnlyTableDefChangedErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "ORA-01466")
+}
+
+func (s *Source) queryReadOnly(ctx context.Context, statement string, params []any, retryInterval, retryTimeout time.Duration) (*sql.Rows, *sql.Tx, error) {
+	deadline := time.Now().Add(retryTimeout)
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	for {
+		tx, err := s.beginReadOnlyTx(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("unable to start read-only transaction: %w", err)
+		}
+
+		rows, err := tx.QueryContext(ctx, statement, params...)
+		if err == nil {
+			return rows, tx, nil
+		}
+		_ = tx.Rollback()
+
+		if !isReadOnlyTableDefChangedErr(err) || !time.Now().Before(deadline) {
+			return nil, nil, fmt.Errorf("unable to execute query: %w", err)
+		}
+
+		wait := min(retryInterval, time.Until(deadline))
+		if wait <= 0 {
+			return nil, nil, fmt.Errorf("unable to execute query: %w", err)
+		}
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			timer.Reset(wait)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nil, fmt.Errorf("unable to execute query (%w): %w", err, ctx.Err())
+		case <-timer.C:
+		}
+	}
 }
 
 func isReadOnlyTxUnsupportedErr(err error) bool {

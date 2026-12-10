@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
@@ -450,6 +451,9 @@ func TestRunSQLReadOnlyEnforcementAndReadWrite(t *testing.T) {
 type fakeGoOraState struct {
 	mu              sync.Mutex
 	readOnlyTxErr   error
+	allowReadOnlyTx bool
+	queryErrs       []error
+	alwaysQueryErr  error
 	readOnlyTxTried int
 	fallbackTxTried int
 	executedStmts   []string
@@ -496,6 +500,9 @@ func (c *fakeGoOraConn) BeginTx(_ context.Context, opts driver.TxOptions) (drive
 	defer c.state.mu.Unlock()
 	if opts.ReadOnly {
 		c.state.readOnlyTxTried++
+		if c.state.allowReadOnlyTx {
+			return &fakeGoOraTx{state: c.state}, nil
+		}
 		if c.state.readOnlyTxErr != nil {
 			return nil, c.state.readOnlyTxErr
 		}
@@ -515,7 +522,17 @@ func (c *fakeGoOraConn) ExecContext(_ context.Context, query string, _ []driver.
 func (c *fakeGoOraConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	c.state.mu.Lock()
 	c.state.queriedStmts = append(c.state.queriedStmts, query)
+	var queryErr error
+	if len(c.state.queryErrs) > 0 {
+		queryErr = c.state.queryErrs[0]
+		c.state.queryErrs = c.state.queryErrs[1:]
+	} else {
+		queryErr = c.state.alwaysQueryErr
+	}
 	c.state.mu.Unlock()
+	if queryErr != nil {
+		return nil, queryErr
+	}
 	return &fakeGoOraRows{}, nil
 }
 
@@ -665,4 +682,143 @@ func TestRunSQLSelectForUpdateRouting(t *testing.T) {
 	if len(state.executedStmts) != 0 {
 		t.Fatalf("executedStmts = %v, want empty", state.executedStmts)
 	}
+}
+
+func TestRunSQLReadOnlyRetriesORA01466(t *testing.T) {
+	t.Parallel()
+
+	ora01466Err := errors.New("dpiStmt_execute: ORA-01466: unable to read data - table definition has changed")
+
+	t.Run("retries transient ORA-01466 and succeeds", func(t *testing.T) {
+		t.Parallel()
+
+		state := &fakeGoOraState{
+			allowReadOnlyTx: true,
+			queryErrs:       []error{ora01466Err, ora01466Err},
+		}
+		db := sql.OpenDB(&fakeGoOraConnector{state: state})
+		defer db.Close()
+
+		src := &Source{
+			Config: Config{Name: "test-ora-01466", Type: SourceType, User: "u"},
+			DB:     db,
+		}
+
+		got, err := src.RunSQL(context.Background(), "SELECT 'ok' AS VAL FROM DUAL", nil, true)
+		if err != nil {
+			t.Fatalf("RunSQL(readOnly=true) failed after ORA-01466 retries: %v", err)
+		}
+		want := []any{map[string]any{"VAL": "ok"}}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("RunSQL(readOnly=true) result mismatch (-want +got):\n%s", diff)
+		}
+
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.readOnlyTxTried != 3 {
+			t.Fatalf("readOnlyTxTried = %d, want 3", state.readOnlyTxTried)
+		}
+		if len(state.queriedStmts) != 3 {
+			t.Fatalf("len(queriedStmts) = %d, want 3", len(state.queriedStmts))
+		}
+		if state.rolledBackTxCnt != 3 {
+			t.Fatalf("rolledBackTxCnt = %d, want 3", state.rolledBackTxCnt)
+		}
+	})
+
+	t.Run("does not retry non-ORA-01466 query errors", func(t *testing.T) {
+		t.Parallel()
+
+		state := &fakeGoOraState{
+			allowReadOnlyTx: true,
+			queryErrs:       []error{errors.New("ORA-00942: table or view does not exist")},
+		}
+		db := sql.OpenDB(&fakeGoOraConnector{state: state})
+		defer db.Close()
+
+		src := &Source{
+			Config: Config{Name: "test-ora-00942", Type: SourceType, User: "u"},
+			DB:     db,
+		}
+
+		_, err := src.RunSQL(context.Background(), "SELECT 1 FROM missing_table", nil, true)
+		if err == nil || !strings.Contains(err.Error(), "ORA-00942") {
+			t.Fatalf("RunSQL(readOnly=true) err = %v, want ORA-00942", err)
+		}
+
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.readOnlyTxTried != 1 {
+			t.Fatalf("readOnlyTxTried = %d, want 1", state.readOnlyTxTried)
+		}
+		if state.rolledBackTxCnt != 1 {
+			t.Fatalf("rolledBackTxCnt = %d, want 1", state.rolledBackTxCnt)
+		}
+	})
+
+	t.Run("stops retrying when retry timeout expires", func(t *testing.T) {
+		t.Parallel()
+
+		state := &fakeGoOraState{
+			allowReadOnlyTx: true,
+			alwaysQueryErr:  ora01466Err,
+		}
+		db := sql.OpenDB(&fakeGoOraConnector{state: state})
+		defer db.Close()
+
+		src := &Source{
+			Config: Config{Name: "test-ora-01466-timeout", Type: SourceType, User: "u"},
+			DB:     db,
+		}
+
+		_, _, err := src.queryReadOnly(context.Background(), "SELECT 1 FROM DUAL", nil, 5*time.Millisecond, 25*time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), "ORA-01466") {
+			t.Fatalf("queryReadOnly() err = %v, want ORA-01466", err)
+		}
+
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.readOnlyTxTried < 2 {
+			t.Fatalf("readOnlyTxTried = %d, want >= 2", state.readOnlyTxTried)
+		}
+		if state.rolledBackTxCnt != state.readOnlyTxTried {
+			t.Fatalf("rolledBackTxCnt = %d, want %d", state.rolledBackTxCnt, state.readOnlyTxTried)
+		}
+	})
+
+	t.Run("stops retrying when context is canceled", func(t *testing.T) {
+		t.Parallel()
+
+		state := &fakeGoOraState{
+			allowReadOnlyTx: true,
+			alwaysQueryErr:  ora01466Err,
+		}
+		db := sql.OpenDB(&fakeGoOraConnector{state: state})
+		defer db.Close()
+
+		src := &Source{
+			Config: Config{Name: "test-ora-01466-cancel", Type: SourceType, User: "u"},
+			DB:     db,
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		_, _, err := src.queryReadOnly(ctx, "SELECT 1 FROM DUAL", nil, 10*time.Second, 20*time.Second)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queryReadOnly() err = %v, want context.DeadlineExceeded", err)
+		}
+		if !strings.Contains(err.Error(), "ORA-01466") {
+			t.Fatalf("queryReadOnly() err = %v, want ORA-01466 context", err)
+		}
+
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.readOnlyTxTried != 1 {
+			t.Fatalf("readOnlyTxTried = %d, want 1", state.readOnlyTxTried)
+		}
+		if state.rolledBackTxCnt != 1 {
+			t.Fatalf("rolledBackTxCnt = %d, want 1", state.rolledBackTxCnt)
+		}
+	})
 }
