@@ -177,10 +177,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 
 	datasetIds := []any{}
-	for {
-		if limit > 0 && len(datasetIds) >= limit {
-			break
-		}
+	for limit == 0 || len(datasetIds) < limit {
 		dataset, err := datasetIterator.Next()
 		if err == iterator.Done {
 			break

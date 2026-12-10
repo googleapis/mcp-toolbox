@@ -167,10 +167,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if limit > 0 && prefix == "" {
 		tableIterator.PageInfo().MaxSize = limit
 	}
-	for {
-		if limit > 0 && len(tableIds) >= limit {
-			break
-		}
+	for limit == 0 || len(tableIds) < limit {
 		table, err := tableIterator.Next()
 		if err == iterator.Done {
 			break
