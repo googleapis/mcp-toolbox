@@ -54,15 +54,19 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/sources/alloydbpg"
+	"github.com/googleapis/mcp-toolbox/internal/sources/cloudgda"
 	_ "github.com/googleapis/mcp-toolbox/internal/sources/postgres"
 	_ "github.com/googleapis/mcp-toolbox/internal/sources/sqlite"
 	"github.com/googleapis/mcp-toolbox/internal/telemetry"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	cloudgdatool "github.com/googleapis/mcp-toolbox/internal/tools/cloudgda"
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/http"
 	"github.com/googleapis/mcp-toolbox/internal/tools/mysql/mysqlexecutesql"
 	"github.com/googleapis/mcp-toolbox/internal/tools/postgres/postgresexecutesql"
 	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Helper function to create temporary self-signed certs for the test
@@ -2411,6 +2415,502 @@ func TestOpenAIAppsChallenge(t *testing.T) {
 		expectedSubstr := "failed to read openai token file at startup"
 		if !strings.Contains(err.Error(), expectedSubstr) {
 			t.Errorf("expected error containing %q, got %q", expectedSubstr, err.Error())
+		}
+	})
+}
+
+type mockClientOAuthSourceConfig struct {
+	name           string
+	useClientOAuth bool
+}
+
+func (c mockClientOAuthSourceConfig) SourceConfigType() string { return "mock-source" }
+func (c mockClientOAuthSourceConfig) Initialize(context.Context, trace.Tracer) (sources.Source, error) {
+	return mockClientOAuthSource{
+		MockSource:     testutils.MockSource{MockSourceConfig: testutils.MockSourceConfig{Name: c.name, Type: "mock-source"}},
+		useClientOAuth: c.useClientOAuth,
+	}, nil
+}
+
+type mockClientOAuthSource struct {
+	testutils.MockSource
+	useClientOAuth bool
+}
+
+func (s mockClientOAuthSource) UseClientAuthorization() bool {
+	return s.useClientOAuth
+}
+
+type mockClientAuthInvokeToolConfig struct {
+	tools.ConfigBase
+	source          string
+	authTokenHeader string
+	forceClientAuth bool
+	invoked         *bool
+	gotToken        *string
+}
+
+func (c mockClientAuthInvokeToolConfig) ToolConfigType() string { return "mock-client-auth-tool" }
+func (c mockClientAuthInvokeToolConfig) GetSourceName() string  { return c.source }
+func (c mockClientAuthInvokeToolConfig) Initialize(context.Context) (tools.Tool, error) {
+	return mockClientAuthInvokeTool{
+		BaseTool: tools.NewBaseTool(
+			c, nil,
+			tools.Manifest{Description: c.Description, AuthRequired: c.AuthRequired},
+			nil,
+		),
+		authTokenHeader: c.authTokenHeader,
+		forceClientAuth: c.forceClientAuth,
+		invoked:         c.invoked,
+		gotToken:        c.gotToken,
+	}, nil
+}
+
+type mockClientAuthInvokeTool struct {
+	tools.BaseTool[mockClientAuthInvokeToolConfig]
+	authTokenHeader string
+	forceClientAuth bool
+	invoked         *bool
+	gotToken        *string
+}
+
+func (t mockClientAuthInvokeTool) ToConfig() tools.ToolConfig { return t.Cfg }
+func (t mockClientAuthInvokeTool) ValidateSource(s sources.Source) error {
+	if s == nil {
+		return fmt.Errorf("missing source")
+	}
+	return nil
+}
+func (t mockClientAuthInvokeTool) RequiresClientAuthorization(s sources.Source) (bool, error) {
+	if t.forceClientAuth {
+		return true, nil
+	}
+	if cs, ok := s.(interface{ UseClientAuthorization() bool }); ok {
+		return cs.UseClientAuthorization(), nil
+	}
+	return false, nil
+}
+func (t mockClientAuthInvokeTool) GetAuthTokenHeaderName(_ sources.Source) (string, error) {
+	if t.authTokenHeader != "" {
+		return t.authTokenHeader, nil
+	}
+	return "Authorization", nil
+}
+func (t mockClientAuthInvokeTool) Invoke(_ context.Context, _ sources.Source, _ parameters.ParamValues, accessToken tools.AccessToken) (any, util.ToolboxError) {
+	if t.invoked != nil {
+		*t.invoked = true
+	}
+	if t.gotToken != nil {
+		*t.gotToken = string(accessToken)
+	}
+	return "ok", nil
+}
+
+type mockTypedMCPAuthConfig struct {
+	name      string
+	tokenType util.MCPAuthTokenType
+}
+
+func (c mockTypedMCPAuthConfig) AuthServiceConfigType() string { return "mock-typed-mcp" }
+func (c mockTypedMCPAuthConfig) IsMCPEnabled() bool            { return true }
+func (c mockTypedMCPAuthConfig) Initialize() (auth.AuthService, error) {
+	return mockTypedMCPAuthService{name: c.name, tokenType: c.tokenType}, nil
+}
+
+type mockTypedMCPAuthService struct {
+	name      string
+	tokenType util.MCPAuthTokenType
+}
+
+var _ auth.MCPAuthService = mockTypedMCPAuthService{}
+var _ auth.MCPTokenTypeValidator = mockTypedMCPAuthService{}
+
+func (s mockTypedMCPAuthService) AuthServiceType() string { return "mock-typed-mcp" }
+func (s mockTypedMCPAuthService) GetName() string         { return s.name }
+func (s mockTypedMCPAuthService) GetClaimsFromHeader(context.Context, http.Header) (map[string]any, error) {
+	return nil, nil
+}
+func (s mockTypedMCPAuthService) ToConfig() auth.AuthServiceConfig {
+	return mockTypedMCPAuthConfig{name: s.name, tokenType: s.tokenType}
+}
+func (s mockTypedMCPAuthService) IsMCPEnabled() bool          { return true }
+func (s mockTypedMCPAuthService) GetScopesRequired() []string { return nil }
+func (s mockTypedMCPAuthService) GetAuthorizationServer() string {
+	return "https://accounts.google.com"
+}
+func (s mockTypedMCPAuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[string]any, error) {
+	claims, _, err := s.ValidateMCPAuthWithTokenType(ctx, h)
+	return claims, err
+}
+func (s mockTypedMCPAuthService) ValidateMCPAuthWithTokenType(_ context.Context, h http.Header) (map[string]any, util.MCPAuthTokenType, error) {
+	if h.Get("Authorization") == "" {
+		return nil, util.MCPAuthTokenTypeUnknown, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: "missing access token"}
+	}
+	return map[string]any{"sub": "test-user"}, s.tokenType, nil
+}
+
+func TestInitializeConfigs_AuthRequiredAndUseClientOAuth(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("error setting up logger: %s", err)
+	}
+	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	ctx = util.WithInstrumentation(ctx, instrumentation)
+
+	t.Run("rejects tool with authRequired bound to cloudgda source with useClientOAuth", func(t *testing.T) {
+		cfg := server.ServerConfig{
+			Version: "0.0.0",
+			SourceConfigs: server.SourceConfigs{
+				"gda-oauth": cloudgda.Config{
+					Name:           "gda-oauth",
+					Type:           cloudgda.SourceType,
+					ProjectID:      "test-project",
+					UseClientOAuth: true,
+				},
+			},
+			ToolConfigs: server.ToolConfigs{
+				"gda-query": cloudgdatool.Config{
+					ConfigBase: tools.ConfigBase{
+						Name:         "gda-query",
+						Description:  "Query data",
+						AuthRequired: []string{"my-google-auth"},
+					},
+					Type:     "cloud-gemini-data-analytics-query-data",
+					Source:   "gda-oauth",
+					Location: "us-central1",
+				},
+			},
+		}
+
+		_, _, _, _, _, _, _, _, err := server.InitializeConfigs(ctx, cfg)
+		if err == nil {
+			t.Fatal("expected error when combining authRequired with useClientOAuth source, got nil")
+		}
+		if !strings.Contains(err.Error(), "`authRequired` and `useClientOAuth` are mutually exclusive") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects tool with authRequired bound to mock source with UseClientAuthorization true", func(t *testing.T) {
+		cfg := server.ServerConfig{
+			Version: "0.0.0",
+			SourceConfigs: server.SourceConfigs{
+				"oauth-src": mockClientOAuthSourceConfig{name: "oauth-src", useClientOAuth: true},
+			},
+			ToolConfigs: server.ToolConfigs{
+				"oauth-tool": testutils.NewMockTool("oauth-tool", "desc", "oauth-src", nil, true, false).ToConfig(),
+			},
+		}
+
+		_, _, _, _, _, _, _, _, err := server.InitializeConfigs(ctx, cfg)
+		if err == nil {
+			t.Fatal("expected error when combining authRequired with useClientOAuth source, got nil")
+		}
+		if !strings.Contains(err.Error(), "`authRequired` and `useClientOAuth` are mutually exclusive") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects tool with authRequired when RequiresClientAuthorization returns true", func(t *testing.T) {
+		cfg := server.ServerConfig{
+			Version: "0.0.0",
+			SourceConfigs: server.SourceConfigs{
+				"plain-src": testutils.MockSourceConfig{Name: "plain-src", Type: "mock-source"},
+			},
+			ToolConfigs: server.ToolConfigs{
+				"client-auth-tool": mockClientAuthInvokeToolConfig{
+					ConfigBase: tools.ConfigBase{
+						Name:         "client-auth-tool",
+						Description:  "desc",
+						AuthRequired: []string{"my-auth"},
+					},
+					source:          "plain-src",
+					forceClientAuth: true,
+				},
+			},
+		}
+
+		_, _, _, _, _, _, _, _, err := server.InitializeConfigs(ctx, cfg)
+		if err == nil {
+			t.Fatal("expected error when tool requires client auth and sets authRequired, got nil")
+		}
+		if !strings.Contains(err.Error(), "`authRequired` and `useClientOAuth` are mutually exclusive") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("allows tool without authRequired bound to useClientOAuth source", func(t *testing.T) {
+		cfg := server.ServerConfig{
+			Version: "0.0.0",
+			SourceConfigs: server.SourceConfigs{
+				"gda-oauth": cloudgda.Config{
+					Name:           "gda-oauth",
+					Type:           cloudgda.SourceType,
+					ProjectID:      "test-project",
+					UseClientOAuth: true,
+				},
+			},
+			ToolConfigs: server.ToolConfigs{
+				"gda-query": cloudgdatool.Config{
+					ConfigBase: tools.ConfigBase{
+						Name:         "gda-query",
+						Description:  "Query data",
+						AuthRequired: []string{},
+					},
+					Type:     "cloud-gemini-data-analytics-query-data",
+					Source:   "gda-oauth",
+					Location: "us-central1",
+				},
+			},
+		}
+
+		if _, _, _, _, _, _, _, _, err := server.InitializeConfigs(ctx, cfg); err != nil {
+			t.Fatalf("expected InitializeConfigs to succeed, got: %v", err)
+		}
+	})
+
+	t.Run("allows tool with authRequired bound to source with useClientOAuth false", func(t *testing.T) {
+		cfg := server.ServerConfig{
+			Version: "0.0.0",
+			SourceConfigs: server.SourceConfigs{
+				"non-oauth-src": mockClientOAuthSourceConfig{name: "non-oauth-src", useClientOAuth: false},
+			},
+			ToolConfigs: server.ToolConfigs{
+				"auth-tool": testutils.NewMockTool("auth-tool", "desc", "non-oauth-src", nil, true, false).ToConfig(),
+			},
+		}
+
+		if _, _, _, _, _, _, _, _, err := server.InitializeConfigs(ctx, cfg); err != nil {
+			t.Fatalf("expected InitializeConfigs to succeed, got: %v", err)
+		}
+	})
+}
+
+func TestInitializeConfigs_MultipleMCPEnabledAuthServices(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("error setting up logger: %s", err)
+	}
+	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	ctx = util.WithInstrumentation(ctx, instrumentation)
+
+	cfg := server.ServerConfig{
+		Version: "0.0.0",
+		AuthServiceConfigs: server.AuthServiceConfigs{
+			"auth-b": mockTypedMCPAuthConfig{name: "auth-b", tokenType: util.MCPAuthTokenTypeAccessToken},
+			"auth-a": mockTypedMCPAuthConfig{name: "auth-a", tokenType: util.MCPAuthTokenTypeIDToken},
+		},
+	}
+
+	_, _, _, _, _, _, _, _, err = server.InitializeConfigs(ctx, cfg)
+	if err == nil {
+		t.Fatal("expected error for multiple mcpEnabled auth services, got nil")
+	}
+	want := "multiple authServices with mcpEnabled=true detected: auth-a, auth-b. Only one MCP authorization server is currently supported"
+	if err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+}
+
+func TestMCPAuthMiddleware_ClientOAuthTokenTypeSeparation(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("error setting up logger: %s", err)
+	}
+	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	ctx = util.WithInstrumentation(ctx, instrumentation)
+
+	protocolVersions := []string{"2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"}
+
+	tests := []struct {
+		name            string
+		tokenType       util.MCPAuthTokenType
+		authTokenHeader string
+		extraHeaders    map[string]string
+		wantStatus      int
+		wantInvoked     bool
+		wantToken       string
+	}{
+		{
+			name:        "blocks OIDC ID token from forwarding on Authorization header",
+			tokenType:   util.MCPAuthTokenTypeIDToken,
+			wantStatus:  http.StatusUnauthorized,
+			wantInvoked: false,
+		},
+		{
+			name:        "allows OAuth access token on Authorization header",
+			tokenType:   util.MCPAuthTokenTypeAccessToken,
+			wantStatus:  http.StatusOK,
+			wantInvoked: true,
+			wantToken:   "Bearer test-access-token",
+		},
+		{
+			name:            "allows OIDC ID token when client OAuth uses separate header",
+			tokenType:       util.MCPAuthTokenTypeIDToken,
+			authTokenHeader: "X-Custom-Auth",
+			extraHeaders:    map[string]string{"X-Custom-Auth": "Bearer custom-header-token"},
+			wantStatus:      http.StatusOK,
+			wantInvoked:     true,
+			wantToken:       "Bearer custom-header-token",
+		},
+	}
+
+	for _, tc := range tests {
+		for _, protoVer := range protocolVersions {
+			t.Run(tc.name+"/"+protoVer, func(t *testing.T) {
+				var invoked bool
+				var gotToken string
+
+				cfg := server.ServerConfig{
+					Version:      "0.0.0",
+					Address:      "127.0.0.1",
+					Port:         0,
+					ToolboxUrl:   "http://127.0.0.1",
+					AllowedHosts: []string{"*"},
+					AuthServiceConfigs: server.AuthServiceConfigs{
+						"google-mcp": mockTypedMCPAuthConfig{name: "google-mcp", tokenType: tc.tokenType},
+					},
+					SourceConfigs: server.SourceConfigs{
+						"oauth-src": mockClientOAuthSourceConfig{name: "oauth-src", useClientOAuth: true},
+					},
+					ToolConfigs: server.ToolConfigs{
+						"oauth-tool": mockClientAuthInvokeToolConfig{
+							ConfigBase: tools.ConfigBase{
+								Name:        "oauth-tool",
+								Description: "Client OAuth test tool",
+							},
+							source:          "oauth-src",
+							authTokenHeader: tc.authTokenHeader,
+							invoked:         &invoked,
+							gotToken:        &gotToken,
+						},
+					},
+				}
+
+				s, err := server.NewServer(ctx, cfg)
+				if err != nil {
+					t.Fatalf("unable to initialize server: %v", err)
+				}
+				if err := s.Listen(ctx, "", ""); err != nil {
+					t.Fatalf("unable to start listener: %v", err)
+				}
+				go func() { _ = s.Serve(ctx) }()
+				defer func() { _ = s.Shutdown(ctx) }()
+
+				payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oauth-tool","arguments":{}}}`
+				if protoVer == "2026-07-28" {
+					payload = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oauth-tool","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"TestClient","version":"1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}`
+				}
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s/mcp", s.Addr()), strings.NewReader(payload))
+				if err != nil {
+					t.Fatalf("failed to create request: %v", err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				if protoVer == "2025-03-26" {
+					req.Header.Set("Mcp-Session-Id", "test-session")
+				} else {
+					req.Header.Set("MCP-Protocol-Version", protoVer)
+				}
+				if protoVer == "2026-07-28" {
+					req.Header.Set("Mcp-Method", "tools/call")
+					req.Header.Set("Mcp-Name", "oauth-tool")
+				}
+				if tc.tokenType == util.MCPAuthTokenTypeIDToken {
+					req.Header.Set("Authorization", "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig")
+				} else {
+					req.Header.Set("Authorization", "Bearer test-access-token")
+				}
+				for k, v := range tc.extraHeaders {
+					req.Header.Set(k, v)
+				}
+
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("request failed: %v", err)
+				}
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatalf("failed to read response body: %v", err)
+				}
+
+				if resp.StatusCode != tc.wantStatus {
+					t.Fatalf("status = %d, want %d; body = %s", resp.StatusCode, tc.wantStatus, string(body))
+				}
+				if invoked != tc.wantInvoked {
+					t.Errorf("tool invoked = %v, want %v", invoked, tc.wantInvoked)
+				}
+				if tc.wantInvoked && gotToken != tc.wantToken {
+					t.Errorf("forwarded token = %q, want %q", gotToken, tc.wantToken)
+				}
+				if !tc.wantInvoked && !strings.Contains(string(body), "cannot forward MCP OIDC ID token") {
+					t.Errorf("expected OIDC ID token error in body, got: %s", string(body))
+				}
+			})
+		}
+	}
+
+	t.Run("fails closed when multiple mcpEnabled auth services exist at runtime", func(t *testing.T) {
+		cfg := server.ServerConfig{
+			Version:      "0.0.0",
+			Address:      "127.0.0.1",
+			Port:         0,
+			ToolboxUrl:   "http://127.0.0.1",
+			AllowedHosts: []string{"*"},
+			AuthServiceConfigs: server.AuthServiceConfigs{
+				"auth-a": mockTypedMCPAuthConfig{name: "auth-a", tokenType: util.MCPAuthTokenTypeAccessToken},
+			},
+		}
+
+		s, err := server.NewServer(ctx, cfg)
+		if err != nil {
+			t.Fatalf("unable to initialize server: %v", err)
+		}
+		// Simulate a second MCP-enabled auth service injected into PrimitiveMgr.
+		s.PrimitiveMgr.SetPrimitives(
+			nil,
+			map[string]auth.AuthService{
+				"auth-a": mockTypedMCPAuthService{name: "auth-a", tokenType: util.MCPAuthTokenTypeAccessToken},
+				"auth-b": mockTypedMCPAuthService{name: "auth-b", tokenType: util.MCPAuthTokenTypeIDToken},
+			},
+			nil, nil, nil, nil, nil, nil,
+		)
+
+		if err := s.Listen(ctx, "", ""); err != nil {
+			t.Fatalf("unable to start listener: %v", err)
+		}
+		go func() { _ = s.Serve(ctx) }()
+		defer func() { _ = s.Shutdown(ctx) }()
+
+		payload := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s/mcp", s.Addr()), strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("failed to create request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer test-access-token")
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusInternalServerError {
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("status = %d, want %d; failed to read body: %v", resp.StatusCode, http.StatusInternalServerError, err)
+			}
+			t.Fatalf("status = %d, want %d; body = %s", resp.StatusCode, http.StatusInternalServerError, string(body))
 		}
 	})
 }

@@ -85,12 +85,18 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 	map[string]group.Group,
 	error,
 ) {
-	if cfg.EnableAPI {
-		for _, sc := range cfg.AuthServiceConfigs {
-			if sc.IsMCPEnabled() {
-				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("MCP Auth cannot be enabled together with the legacy HTTP API (EnableAPI)")
-			}
+	var mcpEnabledAuthServers []string
+	for name, sc := range cfg.AuthServiceConfigs {
+		if sc.IsMCPEnabled() {
+			mcpEnabledAuthServers = append(mcpEnabledAuthServers, name)
 		}
+	}
+	slices.Sort(mcpEnabledAuthServers)
+	if len(mcpEnabledAuthServers) > 1 {
+		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("multiple authServices with mcpEnabled=true detected: %s. Only one MCP authorization server is currently supported", strings.Join(mcpEnabledAuthServers, ", "))
+	}
+	if cfg.EnableAPI && len(mcpEnabledAuthServers) > 0 {
+		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("MCP Auth cannot be enabled together with the legacy HTTP API (EnableAPI)")
 	}
 
 	metadataStr := cfg.Version
@@ -451,6 +457,16 @@ func initializeTools(ctx context.Context, cfg ServerConfig, sourcesMap map[strin
 					return nil, err
 				}
 			}
+
+			if src != nil && len(t.GetAuthRequired()) > 0 {
+				clientAuth, err := sourceUsesClientOAuth(t, src, cfg.SkipSourceValidation)
+				if err != nil {
+					return nil, err
+				}
+				if clientAuth {
+					return nil, fmt.Errorf("tool %q cannot specify `authRequired` with source %q that has `useClientOAuth` enabled: `authRequired` and `useClientOAuth` are mutually exclusive", name, t.GetSourceName())
+				}
+			}
 			return t, nil
 		}()
 		if err != nil {
@@ -469,6 +485,20 @@ func initializeTools(ctx context.Context, cfg ServerConfig, sourcesMap map[strin
 	}
 	l.InfoContext(ctx, fmt.Sprintf("Initialized %d tools: %s", len(toolsMap), strings.Join(toolNames, ", ")))
 	return toolsMap, nil
+}
+
+type clientAuthorizationSource interface {
+	UseClientAuthorization() bool
+}
+
+func sourceUsesClientOAuth(t tools.Tool, src sources.Source, skipSourceValidation bool) (bool, error) {
+	if clientAuthSrc, ok := src.(clientAuthorizationSource); ok && clientAuthSrc.UseClientAuthorization() {
+		return true, nil
+	}
+	if skipSourceValidation {
+		return false, nil
+	}
+	return t.RequiresClientAuthorization(src)
 }
 
 // initializeGroups seeds a default nameless group containing all tools and all
@@ -822,12 +852,17 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 func mcpAuthMiddleware(s *Server) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Find McpEnabled auth service
+			// Find McpEnabled auth service and fail closed if more than one is configured
 			var mcpSvc auth.MCPAuthService
 			for _, authSvc := range s.PrimitiveMgr.AuthServices() {
 				if mSvc, ok := authSvc.(auth.MCPAuthService); ok && mSvc.IsMCPEnabled() {
+					if mcpSvc != nil {
+						s.logger.ErrorContext(r.Context(), "multiple MCP-enabled auth services configured; rejecting request")
+						render.Status(r, http.StatusInternalServerError)
+						render.JSON(w, r, jsonrpc.NewError(nil, jsonrpc.INTERNAL_ERROR, "Internal Server Error", nil))
+						return
+					}
 					mcpSvc = mSvc
-					break
 				}
 			}
 
@@ -837,7 +872,16 @@ func mcpAuthMiddleware(s *Server) func(http.Handler) http.Handler {
 				return
 			}
 
-			claims, err := mcpSvc.ValidateMCPAuth(r.Context(), r.Header)
+			var (
+				claims    map[string]any
+				tokenType util.MCPAuthTokenType
+				err       error
+			)
+			if typedSvc, ok := mcpSvc.(auth.MCPTokenTypeValidator); ok {
+				claims, tokenType, err = typedSvc.ValidateMCPAuthWithTokenType(r.Context(), r.Header)
+			} else {
+				claims, err = mcpSvc.ValidateMCPAuth(r.Context(), r.Header)
+			}
 			if err != nil {
 				var mcpErr *auth.MCPAuthError
 				if errors.As(err, &mcpErr) {
@@ -866,6 +910,9 @@ func mcpAuthMiddleware(s *Server) func(http.Handler) http.Handler {
 			}
 
 			ctx := util.WithAuthTokenClaims(r.Context(), claims)
+			if tokenType != util.MCPAuthTokenTypeUnknown {
+				ctx = util.WithMCPAuthTokenType(ctx, tokenType)
+			}
 			r = r.WithContext(ctx)
 
 			next.ServeHTTP(w, r)
