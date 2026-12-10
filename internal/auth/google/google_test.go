@@ -16,6 +16,7 @@ package google
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -262,7 +263,12 @@ func TestValidateMCPAuthWithTokenType(t *testing.T) {
 		}
 
 		header := http.Header{}
-		header.Set("Authorization", "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.signature")
+		fakeIDToken := strings.Join([]string{
+			base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`)),
+			base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"user-123"}`)),
+			"fake-sig",
+		}, ".")
+		header.Set("Authorization", "Bearer "+fakeIDToken)
 
 		claims, tokenType, err := a.ValidateMCPAuthWithTokenType(context.Background(), header)
 		if err != nil {

@@ -2825,7 +2825,7 @@ func TestMCPAuthMiddleware_ClientOAuthTokenTypeSeparation(t *testing.T) {
 					req.Header.Set("Mcp-Name", "oauth-tool")
 				}
 				if tc.tokenType == util.MCPAuthTokenTypeIDToken {
-					req.Header.Set("Authorization", "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig")
+					req.Header.Set("Authorization", "Bearer test-id-token")
 				} else {
 					req.Header.Set("Authorization", "Bearer test-access-token")
 				}
