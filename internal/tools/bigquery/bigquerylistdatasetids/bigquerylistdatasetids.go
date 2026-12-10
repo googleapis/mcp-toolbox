@@ -114,19 +114,51 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if !ok {
 		return nil, util.NewClientServerError("source used is not compatible with the tool", http.StatusInternalServerError, nil)
 	}
-	if len(source.BigQueryAllowedDatasets()) > 0 {
-		return source.BigQueryAllowedDatasets(), nil
-	}
 	mapParams := params.AsMap()
+
+	limit := 0
+	if rawLimit, exists := mapParams[limitKey]; exists && rawLimit != nil {
+		limit, ok = rawLimit.(int)
+		if !ok {
+			return nil, util.NewAgentError(fmt.Sprintf("invalid '%s' parameter; expected an integer", limitKey), nil)
+		}
+	}
+	if limit < 0 {
+		return nil, util.NewAgentError(fmt.Sprintf("invalid '%s' parameter: %d must be >= 0 (use 0 for no limit)", limitKey, limit), nil)
+	}
+	prefix := ""
+	if rawPrefix, exists := mapParams[prefixKey]; exists && rawPrefix != nil {
+		prefix, ok = rawPrefix.(string)
+		if !ok {
+			return nil, util.NewAgentError(fmt.Sprintf("invalid '%s' parameter; expected a string", prefixKey), nil)
+		}
+	}
+
+	if allowed := source.BigQueryAllowedDatasets(); len(allowed) > 0 {
+		if prefix == "" && (limit == 0 || limit >= len(allowed)) {
+			return allowed, nil
+		}
+		filtered := make([]string, 0, len(allowed))
+		for _, ds := range allowed {
+			if limit > 0 && len(filtered) >= limit {
+				break
+			}
+			dsID := ds
+			if idx := strings.LastIndex(ds, "."); idx != -1 {
+				dsID = ds[idx+1:]
+			}
+			if prefix != "" && !strings.HasPrefix(dsID, prefix) && !strings.HasPrefix(ds, prefix) {
+				continue
+			}
+			filtered = append(filtered, ds)
+		}
+		return filtered, nil
+	}
+
 	projectId, ok := mapParams[projectKey].(string)
 	if !ok {
 		return nil, util.NewAgentError(fmt.Sprintf("invalid or missing '%s' parameter; expected a string", projectKey), nil)
 	}
-	limit, _ := mapParams[limitKey].(int)
-	if limit < 0 {
-		return nil, util.NewAgentError(fmt.Sprintf("invalid '%s' parameter: %d must be >= 0 (use 0 for no limit)", limitKey, limit), nil)
-	}
-	prefix, _ := mapParams[prefixKey].(string)
 
 	bqClient, _, err := source.RetrieveClientAndService(accessToken)
 	if err != nil {
@@ -140,8 +172,11 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	datasetIterator := bqClient.Datasets(ctx)
 	datasetIterator.ProjectID = projectId
+	if limit > 0 && prefix == "" {
+		datasetIterator.PageInfo().MaxSize = limit
+	}
 
-	var datasetIds []any
+	datasetIds := []any{}
 	for {
 		if limit > 0 && len(datasetIds) >= limit {
 			break

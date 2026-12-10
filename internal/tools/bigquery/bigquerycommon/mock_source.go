@@ -28,23 +28,23 @@ import (
 // MockSource is a reusable mock implementation of sources.Source for BigQuery tool tests.
 type MockSource struct {
 	sources.Source
+	Project         string
 	CalledSQL       string
 	Client          *bigqueryapi.Client
 	Service         *bigqueryrestapi.Service
 	AllowedDatasets []string
-	Project         string
 	RunSQLResult    any
 	RunSQLError     error
 	WriteMode       string
 	Session         *bigqueryds.Session
 }
 
-func (m *MockSource) BigQueryClient() *bigqueryapi.Client {
-	return m.Client
-}
-
 func (m *MockSource) BigQueryProject() string {
 	return m.Project
+}
+
+func (m *MockSource) BigQueryClient() *bigqueryapi.Client {
+	return m.Client
 }
 
 func (m *MockSource) UseClientAuthorization() bool {

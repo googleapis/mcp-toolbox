@@ -131,11 +131,24 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if !source.IsDatasetAllowed(projectId, datasetId) {
 		return nil, util.NewAgentError(fmt.Sprintf("access denied to dataset '%s' because it is not in the configured list of allowed datasets for project '%s'", datasetId, projectId), nil)
 	}
-	limit, _ := mapParams[limitKey].(int)
+
+	limit := 0
+	if rawLimit, exists := mapParams[limitKey]; exists && rawLimit != nil {
+		limit, ok = rawLimit.(int)
+		if !ok {
+			return nil, util.NewAgentError(fmt.Sprintf("invalid '%s' parameter; expected an integer", limitKey), nil)
+		}
+	}
 	if limit < 0 {
 		return nil, util.NewAgentError(fmt.Sprintf("invalid '%s' parameter: %d must be >= 0 (use 0 for no limit)", limitKey, limit), nil)
 	}
-	prefix, _ := mapParams[prefixKey].(string)
+	prefix := ""
+	if rawPrefix, exists := mapParams[prefixKey]; exists && rawPrefix != nil {
+		prefix, ok = rawPrefix.(string)
+		if !ok {
+			return nil, util.NewAgentError(fmt.Sprintf("invalid '%s' parameter; expected a string", prefixKey), nil)
+		}
+	}
 
 	bqClient, _, err := source.RetrieveClientAndService(accessToken)
 	if err != nil {
@@ -149,8 +162,11 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	dsHandle := bqClient.DatasetInProject(projectId, datasetId)
 
-	var tableIds []any
+	tableIds := []any{}
 	tableIterator := dsHandle.Tables(ctx)
+	if limit > 0 && prefix == "" {
+		tableIterator.PageInfo().MaxSize = limit
+	}
 	for {
 		if limit > 0 && len(tableIds) >= limit {
 			break
