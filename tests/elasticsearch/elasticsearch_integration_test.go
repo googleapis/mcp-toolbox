@@ -96,52 +96,24 @@ func getElasticsearchVars(t *testing.T) map[string]any {
 	}
 }
 
-type ElasticsearchWants struct {
-	Select1               string
-	MyToolId3NameAlice    string
-	MyToolById4           string
-	Null                  string
-	McpMyFailTool         string
-	McpMyToolId3NameAlice string
-	McpSelect1            string
+// setupElasticsearchInstance starts an ephemeral Elasticsearch container and
+// points EsAddress at it. The container is terminated and EsAddress restored
+// on cleanup so each test gets its own container.
+func setupElasticsearchInstance(ctx context.Context, t *testing.T) {
+	t.Helper()
+	origAddress := EsAddress
+	t.Cleanup(func() { EsAddress = origAddress })
+
+	address, containerCleanup := setupElasticsearchContainer(ctx, t)
+	t.Cleanup(containerCleanup)
+	EsAddress = address
 }
 
-func TestElasticsearchToolEndpoints(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	var containerCleanup func()
-	EsAddress, containerCleanup = setupElasticsearchContainer(ctx, t)
-	defer containerCleanup()
-
-	args := []string{"--enable-api"}
-
-	sourceConfig := getElasticsearchVars(t)
-
-	index := "test-index"
-
-	paramToolStatement, idParamToolStatement, nameParamToolStatement, arrayParamToolStatement, authToolStatement := getElasticsearchQueries(index)
-
-	toolsConfig := getElasticsearchToolsConfig(sourceConfig, ElasticsearchToolType, paramToolStatement, idParamToolStatement, nameParamToolStatement, arrayParamToolStatement, authToolStatement)
-
-	searchStmt := fmt.Sprintf(`FROM %s | WHERE KNN(embedding, ?query) | LIMIT 1 | KEEP id, name`, index)
-	insertStmt := fmt.Sprintf("FROM %s | WHERE name == ?content | EVAL dummy = ?text_to_embed | LIMIT 0", index)
-	toolsConfig = tests.AddSemanticSearchConfig(t, toolsConfig, ElasticsearchToolType, insertStmt, searchStmt)
-
-	cmd, cleanup, err := tests.StartCmd(ctx, toolsConfig, args...)
-	if err != nil {
-		t.Fatalf("failed to start cmd: %v", err)
-	}
-	defer cleanup()
-
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
-	if err != nil {
-		t.Logf("toolbox command logs: \n%s", out)
-		t.Fatalf("toolbox didn't start successfully: %s", err)
-	}
-
+// seedElasticsearchIndex creates the test index (with a dense_vector mapping
+// for semantic search) and indexes the sample documents. The index is deleted
+// when the test finishes.
+func seedElasticsearchIndex(ctx context.Context, t *testing.T, index string) {
+	t.Helper()
 	esClient, err := elasticsearch.NewBase(
 		elasticsearch.WithAddresses(EsAddress),
 		elasticsearch.WithBasicAuth(EsUser, EsPass),
@@ -151,14 +123,14 @@ func TestElasticsearchToolEndpoints(t *testing.T) {
 	}
 
 	// Delete indices if already exists
-	defer func() {
+	t.Cleanup(func() {
 		_, err = esapi.IndicesDeleteRequest{
 			Index: []string{index},
 		}.Do(ctx, esClient)
 		if err != nil {
 			t.Errorf("error deleting indices: %s", err)
 		}
-	}()
+	})
 
 	alice := fmt.Sprintf(`{
                   "id": 1,
@@ -212,7 +184,7 @@ func TestElasticsearchToolEndpoints(t *testing.T) {
 	}
 	for _, doc := range sampleDocs {
 		res, err := esapi.IndexRequest{
-			Index:   "test-index",
+			Index:   index,
 			Body:    strings.NewReader(doc),
 			Refresh: "true",
 		}.Do(ctx, esClient)
@@ -223,6 +195,53 @@ func TestElasticsearchToolEndpoints(t *testing.T) {
 			t.Fatalf("error indexing document: %s", err)
 		}
 	}
+}
+
+type ElasticsearchWants struct {
+	Select1               string
+	MyToolId3NameAlice    string
+	MyToolById4           string
+	Null                  string
+	McpMyFailTool         string
+	McpMyToolId3NameAlice string
+	McpSelect1            string
+}
+
+func TestElasticsearchToolEndpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancel)
+
+	setupElasticsearchInstance(ctx, t)
+
+	args := []string{"--enable-api"}
+
+	sourceConfig := getElasticsearchVars(t)
+
+	index := "test-index"
+
+	paramToolStatement, idParamToolStatement, nameParamToolStatement, arrayParamToolStatement, authToolStatement := getElasticsearchQueries(index)
+
+	toolsConfig := getElasticsearchToolsConfig(sourceConfig, ElasticsearchToolType, paramToolStatement, idParamToolStatement, nameParamToolStatement, arrayParamToolStatement, authToolStatement)
+
+	searchStmt := fmt.Sprintf(`FROM %s | WHERE KNN(embedding, ?query) | LIMIT 1 | KEEP id, name`, index)
+	insertStmt := fmt.Sprintf("FROM %s | WHERE name == ?content | EVAL dummy = ?text_to_embed | LIMIT 0", index)
+	toolsConfig = tests.AddSemanticSearchConfig(t, toolsConfig, ElasticsearchToolType, insertStmt, searchStmt)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsConfig, args...)
+	if err != nil {
+		t.Fatalf("failed to start cmd: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	seedElasticsearchIndex(ctx, t, index)
 
 	// Get configs for tests
 	wants := getElasticsearchWants()
@@ -398,12 +417,56 @@ func getElasticsearchToolsConfig(sourceConfig map[string]any, toolType, paramToo
 	return toolsFile
 }
 
-func runExecuteEsqlTest(t *testing.T, index string) {
+type elasticsearchExecConfig struct {
+	isMCP bool
+}
+
+type elasticsearchExecOption func(*elasticsearchExecConfig)
+
+func withMCPExec() elasticsearchExecOption {
+	return func(c *elasticsearchExecConfig) {
+		c.isMCP = true
+	}
+}
+
+func runExecuteEsqlTest(t *testing.T, index string, opts ...elasticsearchExecOption) {
+	cfg := &elasticsearchExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+
 	t.Run("invoke my-execute-tool", func(t *testing.T) {
-		api := "http://127.0.0.1:5000/api/tool/my-execute-tool/invoke"
 		reqBody := map[string]any{
 			"query": fmt.Sprintf("FROM %s | KEEP id | SORT id ASC", index),
 		}
+		want := `[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5}]`
+
+		if cfg.isMCP {
+			statusCode, mcpResp, err := tests.InvokeMCPTool(t, "my-execute-tool", reqBody, nil)
+			if err != nil {
+				t.Fatalf("native error executing my-execute-tool: %s", err)
+			}
+			if statusCode != http.StatusOK {
+				t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
+			}
+			if mcpResp.Error != nil {
+				t.Fatalf("my-execute-tool returned JSON-RPC error: %v", mcpResp.Error)
+			}
+			if mcpResp.Result.IsError {
+				t.Fatalf("my-execute-tool returned error result: %v", mcpResp.Result)
+			}
+			// ES|QL results are returned as a single JSON document, which the MCP
+			// server sends as one text content block.
+			if len(mcpResp.Result.Content) != 1 {
+				t.Fatalf("my-execute-tool returned %d content blocks, want 1: %v", len(mcpResp.Result.Content), mcpResp.Result.Content)
+			}
+			if got := mcpResp.Result.Content[0].Text; got != want {
+				t.Fatalf("unexpected value: got %q, want %q", got, want)
+			}
+			return
+		}
+
+		api := "http://127.0.0.1:5000/api/tool/my-execute-tool/invoke"
 		bodyBytes, _ := json.Marshal(reqBody)
 		resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer(bodyBytes), nil)
 		if resp.StatusCode != http.StatusOK {
@@ -418,7 +481,6 @@ func runExecuteEsqlTest(t *testing.T, index string) {
 		if !ok {
 			t.Fatalf("unable to find result in response body")
 		}
-		want := `[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5}]`
 		if got != want {
 			t.Fatalf("unexpected value: got %q, want %q", got, want)
 		}

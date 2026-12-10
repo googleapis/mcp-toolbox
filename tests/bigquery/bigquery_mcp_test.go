@@ -18,13 +18,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -32,10 +30,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
-	"google.golang.org/api/googleapi"
 )
-
-const bigQueryMCPTeardownTimeout = 2 * time.Minute
 
 // bigQueryInvokeTestCase describes a tool invocation and its expected outcome on either endpoint.
 type bigQueryInvokeTestCase struct {
@@ -214,38 +209,6 @@ func (r mcpToolResult) String() string {
 	return fmt.Sprintf("status %d, result: %s", r.statusCode, r.resultJSON())
 }
 
-// registerBigQueryDatasetCleanup registers a bounded t.Cleanup that deletes the
-// given datasets (and all contents) in parallel, ignoring HTTP 404 and failing
-// the test on real teardown errors. Register this before creating datasets so
-// partial setups never leak cloud resources.
-func registerBigQueryDatasetCleanup(t *testing.T, client *bigqueryapi.Client, datasetNames ...string) {
-	t.Helper()
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), bigQueryMCPTeardownTimeout)
-		defer cancel()
-
-		errs := make([]error, len(datasetNames))
-		var wg sync.WaitGroup
-		for i, dsName := range datasetNames {
-			wg.Add(1)
-			go func(idx int, name string) {
-				defer wg.Done()
-				if err := client.Dataset(name).DeleteWithContents(cleanupCtx); err != nil {
-					var apiErr *googleapi.Error
-					if errors.As(err, &apiErr) && apiErr.Code == http.StatusNotFound {
-						return
-					}
-					errs[idx] = fmt.Errorf("delete dataset %s: %w", name, err)
-				}
-			}(i, dsName)
-		}
-		wg.Wait()
-		if err := errors.Join(errs...); err != nil {
-			t.Errorf("failed to cleanup BigQuery datasets: %v", err)
-		}
-	})
-}
-
 // setupBigQueryMCPServer seeds the test data and starts a Toolbox server serving the
 // BigQuery tools over the MCP endpoint. Every teardown step is registered with t.Cleanup
 // in LIFO order: server stops first, dataset is deleted with contents next, and the
@@ -257,14 +220,10 @@ func setupBigQueryMCPServer(t *testing.T, ctx context.Context) bigQueryMCPFixtur
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
 	t.Logf("Starting BigQuery MCP test with uniqueID: %s", uniqueID)
 
-	client, err := initBigQueryConnection(BigqueryProject)
-	if err != nil {
-		t.Fatalf("unable to create BigQuery client: %s", err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
+	client := newBigQueryTestClient(t, BigqueryProject)
 
 	f := bigQueryMCPFixture{
-		datasetName: fmt.Sprintf("temp_toolbox_test_%s", uniqueID),
+		datasetName: fmt.Sprintf("%smcp_%s", testDatasetPrefix, uniqueID),
 		tableName:   fmt.Sprintf("param_table_%s", uniqueID),
 	}
 	f.tableNameParam = fmt.Sprintf("`%s.%s.%s`", BigqueryProject, f.datasetName, f.tableName)
@@ -274,25 +233,22 @@ func setupBigQueryMCPServer(t *testing.T, ctx context.Context) bigQueryMCPFixtur
 	f.tableNameForecast = fmt.Sprintf("`%s.%s.forecast_table_%s`", BigqueryProject, f.datasetName, uniqueID)
 	f.tableNameAnalyzeContribution = fmt.Sprintf("`%s.%s.analyze_contribution_table_%s`", BigqueryProject, f.datasetName, uniqueID)
 
-	registerBigQueryDatasetCleanup(t, client, f.datasetName)
-	if err := client.Dataset(f.datasetName).Create(ctx, &bigqueryapi.DatasetMetadata{Name: f.datasetName}); err != nil {
-		t.Fatalf("Failed to create dataset %q: %v", f.datasetName, err)
-	}
+	createBigQueryDatasets(t, ctx, client, f.datasetName)
 
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getBigQueryParamToolInfo(f.tableNameParam)
-	setupBigQueryTable(t, ctx, client, createParamTableStmt, insertParamTableStmt, f.datasetName, f.tableNameParam, paramTestParams)
+	setupBigQueryTable(t, ctx, client, createParamTableStmt, insertParamTableStmt, f.tableNameParam, paramTestParams)
 
 	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := getBigQueryAuthToolInfo(tableNameAuth)
-	setupBigQueryTable(t, ctx, client, createAuthTableStmt, insertAuthTableStmt, f.datasetName, tableNameAuth, authTestParams)
+	setupBigQueryTable(t, ctx, client, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
 
 	createDataTypeTableStmt, insertDataTypeTableStmt, dataTypeToolStmt, arrayDataTypeToolStmt, dataTypeTestParams := getBigQueryDataTypeTestInfo(tableNameDataType)
-	setupBigQueryTable(t, ctx, client, createDataTypeTableStmt, insertDataTypeTableStmt, f.datasetName, tableNameDataType, dataTypeTestParams)
+	setupBigQueryTable(t, ctx, client, createDataTypeTableStmt, insertDataTypeTableStmt, tableNameDataType, dataTypeTestParams)
 
 	createForecastTableStmt, insertForecastTableStmt, forecastTestParams := getBigQueryForecastToolInfo(f.tableNameForecast)
-	setupBigQueryTable(t, ctx, client, createForecastTableStmt, insertForecastTableStmt, f.datasetName, f.tableNameForecast, forecastTestParams)
+	setupBigQueryTable(t, ctx, client, createForecastTableStmt, insertForecastTableStmt, f.tableNameForecast, forecastTestParams)
 
 	createAnalyzeContributionTableStmt, insertAnalyzeContributionTableStmt, analyzeContributionTestParams := getBigQueryAnalyzeContributionToolInfo(f.tableNameAnalyzeContribution)
-	setupBigQueryTable(t, ctx, client, createAnalyzeContributionTableStmt, insertAnalyzeContributionTableStmt, f.datasetName, f.tableNameAnalyzeContribution, analyzeContributionTestParams)
+	setupBigQueryTable(t, ctx, client, createAnalyzeContributionTableStmt, insertAnalyzeContributionTableStmt, f.tableNameAnalyzeContribution, analyzeContributionTestParams)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, BigqueryToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
@@ -302,8 +258,7 @@ func setupBigQueryMCPServer(t *testing.T, ctx context.Context) bigQueryMCPFixtur
 	tmplSelectCombined, tmplSelectFilterCombined := getBigQueryTmplToolStatement()
 	toolsFile = tests.AddTemplateParamConfig(t, toolsFile, BigqueryToolType, tmplSelectCombined, tmplSelectFilterCombined, "")
 
-	// Dataset teardown uses DeleteWithContents, so individual vector table teardown is unnecessary.
-	vectorTableName, _ := setupBigQueryVectorTable(t, ctx, client, f.datasetName)
+	vectorTableName := setupBigQueryVectorTable(t, ctx, client, f.datasetName)
 	insertStmt, searchStmt := getBigQueryVectorSearchStmts(vectorTableName)
 	toolsFile = tests.AddSemanticSearchConfig(t, toolsFile, BigqueryToolType, insertStmt, searchStmt)
 
@@ -412,14 +367,10 @@ func runBigQueryMCPDatasetRestriction(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	t.Cleanup(cancel)
 
-	client, err := initBigQueryConnection(BigqueryProject)
-	if err != nil {
-		t.Fatalf("unable to create BigQuery client: %s", err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
+	client := newBigQueryTestClient(t, BigqueryProject)
 
-	allowedDatasetName := fmt.Sprintf("allowed_dataset_mcp_%s", uniqueID)
-	disallowedDatasetName := fmt.Sprintf("disallowed_dataset_mcp_%s", uniqueID)
+	allowedDatasetName := fmt.Sprintf("%smcp_allowed_%s", testDatasetPrefix, uniqueID)
+	disallowedDatasetName := fmt.Sprintf("%smcp_disallowed_%s", testDatasetPrefix, uniqueID)
 	allowedTableName := "allowed_table"
 	disallowedTableName := "disallowed_table"
 	allowedForecastTableName := "allowed_forecast_table"
@@ -427,37 +378,31 @@ func runBigQueryMCPDatasetRestriction(t *testing.T) {
 	allowedAnalyzeContributionTableName := "allowed_analyze_contribution_table"
 	disallowedAnalyzeContributionTableName := "disallowed_analyze_contribution_table"
 
-	registerBigQueryDatasetCleanup(t, client, allowedDatasetName, disallowedDatasetName)
-	for _, dsName := range []string{allowedDatasetName, disallowedDatasetName} {
-		if err := client.Dataset(dsName).Create(ctx, &bigqueryapi.DatasetMetadata{Name: dsName}); err != nil {
-			t.Fatalf("Failed to create dataset %q: %v", dsName, err)
-		}
-	}
+	createBigQueryDatasets(t, ctx, client, allowedDatasetName, disallowedDatasetName)
 
 	allowedTableNameParam := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, allowedDatasetName, allowedTableName)
-	setupBigQueryTable(t, ctx, client, fmt.Sprintf("CREATE TABLE %s (id INT64)", allowedTableNameParam), "", allowedDatasetName, allowedTableNameParam, nil)
+	setupBigQueryTable(t, ctx, client, fmt.Sprintf("CREATE TABLE %s (id INT64)", allowedTableNameParam), "", allowedTableNameParam, nil)
 
 	disallowedTableNameParam := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, disallowedDatasetName, disallowedTableName)
-	setupBigQueryTable(t, ctx, client, fmt.Sprintf("CREATE TABLE %s (id INT64)", disallowedTableNameParam), "", disallowedDatasetName, disallowedTableNameParam, nil)
+	setupBigQueryTable(t, ctx, client, fmt.Sprintf("CREATE TABLE %s (id INT64)", disallowedTableNameParam), "", disallowedTableNameParam, nil)
 
 	allowedForecastTableFullName := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, allowedDatasetName, allowedForecastTableName)
 	createForecastStmt, insertForecastStmt, forecastParams := getBigQueryForecastToolInfo(allowedForecastTableFullName)
-	setupBigQueryTable(t, ctx, client, createForecastStmt, insertForecastStmt, allowedDatasetName, allowedForecastTableFullName, forecastParams)
+	setupBigQueryTable(t, ctx, client, createForecastStmt, insertForecastStmt, allowedForecastTableFullName, forecastParams)
 
 	disallowedForecastTableFullName := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, disallowedDatasetName, disallowedForecastTableName)
 	createDisallowedForecastStmt, insertDisallowedForecastStmt, disallowedForecastParams := getBigQueryForecastToolInfo(disallowedForecastTableFullName)
-	setupBigQueryTable(t, ctx, client, createDisallowedForecastStmt, insertDisallowedForecastStmt, disallowedDatasetName, disallowedForecastTableFullName, disallowedForecastParams)
+	setupBigQueryTable(t, ctx, client, createDisallowedForecastStmt, insertDisallowedForecastStmt, disallowedForecastTableFullName, disallowedForecastParams)
 
 	allowedAnalyzeContributionTableFullName := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, allowedDatasetName, allowedAnalyzeContributionTableName)
 	createAnalyzeContributionStmt, insertAnalyzeContributionStmt, analyzeContributionParams := getBigQueryAnalyzeContributionToolInfo(allowedAnalyzeContributionTableFullName)
-	setupBigQueryTable(t, ctx, client, createAnalyzeContributionStmt, insertAnalyzeContributionStmt, allowedDatasetName, allowedAnalyzeContributionTableFullName, analyzeContributionParams)
+	setupBigQueryTable(t, ctx, client, createAnalyzeContributionStmt, insertAnalyzeContributionStmt, allowedAnalyzeContributionTableFullName, analyzeContributionParams)
 
 	disallowedAnalyzeContributionTableFullName := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, disallowedDatasetName, disallowedAnalyzeContributionTableName)
 	createDisallowedAnalyzeContributionStmt, insertDisallowedAnalyzeContributionStmt, disallowedAnalyzeContributionParams := getBigQueryAnalyzeContributionToolInfo(disallowedAnalyzeContributionTableFullName)
-	setupBigQueryTable(t, ctx, client, createDisallowedAnalyzeContributionStmt, insertDisallowedAnalyzeContributionStmt, disallowedDatasetName, disallowedAnalyzeContributionTableFullName, disallowedAnalyzeContributionParams)
+	setupBigQueryTable(t, ctx, client, createDisallowedAnalyzeContributionStmt, insertDisallowedAnalyzeContributionStmt, disallowedAnalyzeContributionTableFullName, disallowedAnalyzeContributionParams)
 
 	// Setup authorized views in the allowed dataset pointing to disallowed tables.
-	// Dataset teardown uses DeleteWithContents, which removes these views along with the dataset.
 	viewInAllowedPointingToDisallowedForecastName := "auth_view_forecast"
 	viewInAllowedPointingToDisallowedAnalyzeName := "auth_view_analyze"
 
@@ -484,11 +429,24 @@ func runBigQueryMCPDatasetRestriction(t *testing.T) {
 	config := map[string]any{
 		"sources": map[string]any{"my-instance": sourceConfig},
 		"tools": map[string]any{
-			"list-dataset-ids-restricted":         map[string]any{"type": "bigquery-list-dataset-ids", "source": "my-instance", "description": "Tool to list dataset ids"},
-			"list-table-ids-restricted":           map[string]any{"type": "bigquery-list-table-ids", "source": "my-instance", "description": "Tool to list table within a dataset"},
-			"get-dataset-info-restricted":         map[string]any{"type": "bigquery-get-dataset-info", "source": "my-instance", "description": "Tool to get dataset info"},
-			"get-table-info-restricted":           map[string]any{"type": "bigquery-get-table-info", "source": "my-instance", "description": "Tool to get table info"},
-			"execute-sql-restricted":              map[string]any{"type": "bigquery-execute-sql", "source": "my-instance", "description": "Tool to execute SQL"},
+			"list-dataset-ids-restricted": map[string]any{"type": "bigquery-list-dataset-ids", "source": "my-instance", "description": "Tool to list dataset ids"},
+			"list-table-ids-restricted":   map[string]any{"type": "bigquery-list-table-ids", "source": "my-instance", "description": "Tool to list table within a dataset"},
+			"get-dataset-info-restricted": map[string]any{"type": "bigquery-get-dataset-info", "source": "my-instance", "description": "Tool to get dataset info"},
+			"get-table-info-restricted":   map[string]any{"type": "bigquery-get-table-info", "source": "my-instance", "description": "Tool to get table info"},
+			"execute-sql-restricted":      map[string]any{"type": "bigquery-execute-sql", "source": "my-instance", "description": "Tool to execute SQL"},
+			"sql-restricted": map[string]any{
+				"type":        "bigquery-sql",
+				"source":      "my-instance",
+				"description": "Tool to run SQL with dataset restriction",
+				"statement":   "SELECT * FROM {{.table}}",
+				"templateParameters": []any{
+					map[string]any{
+						"name":        "table",
+						"type":        "string",
+						"description": "Table name to query",
+					},
+				},
+			},
 			"conversational-analytics-restricted": map[string]any{"type": "bigquery-conversational-analytics", "source": "my-instance", "description": "Tool to ask BigQuery conversational analytics"},
 			"forecast-restricted":                 map[string]any{"type": "bigquery-forecast", "source": "my-instance", "description": "Tool to forecast"},
 			"analyze-contribution-restricted":     map[string]any{"type": "bigquery-analyze-contribution", "source": "my-instance", "description": "Tool to analyze contribution"},
@@ -503,6 +461,7 @@ func runBigQueryMCPDatasetRestriction(t *testing.T) {
 	runGetDatasetInfoWithRestriction(t, allowedDatasetName, disallowedDatasetName, withMCPExec())
 	runGetTableInfoWithRestriction(t, allowedDatasetName, disallowedDatasetName, allowedTableName, disallowedTableName, withMCPExec())
 	runExecuteSqlWithRestriction(t, allowedTableNameParam, disallowedTableNameParam, withMCPExec())
+	runBigQuerySqlWithRestriction(t, allowedTableNameParam, disallowedTableNameParam, withMCPExec())
 	runConversationalAnalyticsWithRestriction(t, allowedDatasetName, disallowedDatasetName, allowedTableName, disallowedTableName, withMCPExec())
 	runForecastWithRestriction(t, allowedForecastTableFullName, disallowedForecastTableFullName, withMCPExec())
 	runAnalyzeContributionWithRestriction(t, allowedAnalyzeContributionTableFullName, disallowedAnalyzeContributionTableFullName, withMCPExec())
@@ -515,17 +474,9 @@ func runBigQueryMCPWriteModeAllowed(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
 
-	datasetName := fmt.Sprintf("temp_toolbox_test_mcp_allowed_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
-	client, err := initBigQueryConnection(BigqueryProject)
-	if err != nil {
-		t.Fatalf("unable to create BigQuery connection: %s", err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
-	registerBigQueryDatasetCleanup(t, client, datasetName)
-
-	if err := client.Dataset(datasetName).Create(ctx, &bigqueryapi.DatasetMetadata{Name: datasetName}); err != nil {
-		t.Fatalf("Failed to create dataset %q: %v", datasetName, err)
-	}
+	datasetName := fmt.Sprintf("%smcp_write_allowed_%s", testDatasetPrefix, strings.ReplaceAll(uuid.New().String(), "-", ""))
+	client := newBigQueryTestClient(t, BigqueryProject)
+	createBigQueryDatasets(t, ctx, client, datasetName)
 
 	toolsFile := map[string]any{
 		"sources": map[string]any{"my-instance": sourceConfig},
@@ -545,28 +496,41 @@ func runBigQueryMCPWriteModeBlocked(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
 
-	datasetName := fmt.Sprintf("temp_toolbox_test_mcp_blocked_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	datasetName := fmt.Sprintf("%smcp_write_blocked_%s", testDatasetPrefix, strings.ReplaceAll(uuid.New().String(), "-", ""))
 	tableName := fmt.Sprintf("param_table_blocked_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 	tableNameParam := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, datasetName, tableName)
 
-	client, err := initBigQueryConnection(BigqueryProject)
-	if err != nil {
-		t.Fatalf("unable to create BigQuery connection: %s", err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
-	registerBigQueryDatasetCleanup(t, client, datasetName)
-
-	if err := client.Dataset(datasetName).Create(ctx, &bigqueryapi.DatasetMetadata{Name: datasetName}); err != nil {
-		t.Fatalf("Failed to create dataset %q: %v", datasetName, err)
-	}
+	client := newBigQueryTestClient(t, BigqueryProject)
+	createBigQueryDatasets(t, ctx, client, datasetName)
 
 	createParamTableStmt, insertParamTableStmt, _, _, _, _, paramTestParams := getBigQueryParamToolInfo(tableNameParam)
-	setupBigQueryTable(t, ctx, client, createParamTableStmt, insertParamTableStmt, datasetName, tableNameParam, paramTestParams)
+	setupBigQueryTable(t, ctx, client, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
 
 	toolsFile := map[string]any{
 		"sources": map[string]any{"my-instance": sourceConfig},
 		"tools": map[string]any{
 			"my-exec-sql-tool": map[string]any{"type": "bigquery-execute-sql", "source": "my-instance", "description": "Tool to execute sql"},
+			"my-sql-tool-blocked": map[string]any{
+				"type":        "bigquery-sql",
+				"source":      "my-instance",
+				"description": "Tool to run parameterized SQL in blocked write mode",
+				"statement":   "SELECT id, name FROM {{.table}} WHERE id = 1",
+				"templateParameters": []any{
+					map[string]any{
+						"name":        "table",
+						"type":        "string",
+						"description": "Table name to query",
+					},
+				},
+				"annotations": map[string]any{"readOnlyHint": true},
+			},
+			"my-sql-dml-tool-blocked": map[string]any{
+				"type":        "bigquery-sql",
+				"source":      "my-instance",
+				"description": "Tool attempting DML in blocked write mode",
+				"statement":   fmt.Sprintf("INSERT INTO %s (id, name) VALUES (10, 'test')", tableNameParam),
+				"annotations": map[string]any{"readOnlyHint": true},
+			},
 		},
 	}
 	startBigQueryMCPCmd(t, ctx, toolsFile)
@@ -581,18 +545,11 @@ func runBigQueryMCPWriteModeProtected(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	t.Cleanup(cancel)
 
-	permanentDatasetName := fmt.Sprintf("perm_dataset_mcp_protected_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
-	client, err := initBigQueryConnection(BigqueryProject)
-	if err != nil {
-		t.Fatalf("unable to create BigQuery connection: %s", err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
-	registerBigQueryDatasetCleanup(t, client, permanentDatasetName)
+	permanentDatasetName := fmt.Sprintf("%smcp_perm_protected_%s", testDatasetPrefix, strings.ReplaceAll(uuid.New().String(), "-", ""))
+	client := newBigQueryTestClient(t, BigqueryProject)
+	createBigQueryDatasets(t, ctx, client, permanentDatasetName)
 
 	dataset := client.Dataset(permanentDatasetName)
-	if err := dataset.Create(ctx, &bigqueryapi.DatasetMetadata{Name: permanentDatasetName}); err != nil {
-		t.Fatalf("Failed to create dataset %q: %v", permanentDatasetName, err)
-	}
 	if err := dataset.Table("perm_table").Create(ctx, &bigqueryapi.TableMetadata{
 		Schema: bigqueryapi.Schema{{Name: "x", Type: bigqueryapi.IntegerFieldType}},
 	}); err != nil {
@@ -620,6 +577,34 @@ func runBigQueryMCPWriteModeProtected(t *testing.T) {
 				"source":      "my-instance",
 				"description": "Tool to analyze contribution from session temp table",
 			},
+			"my-sql-perm-write-protected": map[string]any{
+				"type":        "bigquery-sql",
+				"source":      "my-instance",
+				"description": "Tool attempting permanent table write in protected write mode",
+				"statement":   fmt.Sprintf("INSERT INTO %s.perm_table (x) VALUES (1)", permanentDatasetName),
+				"annotations": map[string]any{"readOnlyHint": true},
+			},
+			"my-sql-template-protected": map[string]any{
+				"type":        "bigquery-sql",
+				"source":      "my-instance",
+				"description": "Tool with template parameter in protected write mode",
+				"statement":   "SELECT * FROM {{.table}}",
+				"templateParameters": []any{
+					map[string]any{
+						"name":        "table",
+						"type":        "string",
+						"description": "Table name to query",
+					},
+				},
+				"annotations": map[string]any{"readOnlyHint": true},
+			},
+			"my-sql-temp-insert-protected": map[string]any{
+				"type":        "bigquery-sql",
+				"source":      "my-instance",
+				"description": "Tool inserting into session temp table in protected write mode",
+				"statement":   "INSERT INTO my_shared_temp_table (x) VALUES (99)",
+				"annotations": map[string]any{"readOnlyHint": true},
+			},
 		},
 	}
 	startBigQueryMCPCmd(t, ctx, toolsFile)
@@ -638,19 +623,11 @@ func runBigQueryMCPReadOnlyVulnerabilityBlock(t *testing.T) {
 	t.Cleanup(cancel)
 
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
-	datasetName := fmt.Sprintf("temp_toolbox_test_mcp_vuln_%s", uniqueID)
+	datasetName := fmt.Sprintf("%smcp_vuln_%s", testDatasetPrefix, uniqueID)
 	tableName := fmt.Sprintf("vulnerability_test_%s", uniqueID)
 
-	client, err := initBigQueryConnection(BigqueryProject)
-	if err != nil {
-		t.Fatalf("unable to create BigQuery connection: %s", err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
-	registerBigQueryDatasetCleanup(t, client, datasetName)
-
-	if err := client.Dataset(datasetName).Create(ctx, &bigqueryapi.DatasetMetadata{Name: datasetName}); err != nil {
-		t.Fatalf("Failed to create dataset %q: %v", datasetName, err)
-	}
+	client := newBigQueryTestClient(t, BigqueryProject)
+	createBigQueryDatasets(t, ctx, client, datasetName)
 
 	toolsFile := map[string]any{
 		"sources": map[string]any{"my-readonly-bigquery-instance": sourceConfig},
@@ -836,6 +813,8 @@ func getBigQueryMCPExpectedTools() []tests.MCPToolManifest {
 			authDescription: "Tool to list dataset",
 			inputSchema: schema(map[string]any{
 				"project": projectParam("The Google Cloud project to list dataset ids."),
+				"limit":   withDefault(typed("integer", "Maximum number of dataset ids to return. A value of 0 (the default) returns every dataset id in the project."), float64(0)),
+				"prefix":  withDefault(typed("string", "Only return dataset ids that start with this prefix (case-sensitive). Empty (the default) returns every dataset id."), ""),
 			}),
 		},
 		{
@@ -854,6 +833,8 @@ func getBigQueryMCPExpectedTools() []tests.MCPToolManifest {
 			inputSchema: schema(map[string]any{
 				"project": projectParam("The Google Cloud project ID containing the dataset."),
 				"dataset": typed("string", "The dataset to list table ids."),
+				"limit":   withDefault(typed("integer", "Maximum number of table ids to return. A value of 0 (the default) returns every table id in the dataset."), float64(0)),
+				"prefix":  withDefault(typed("string", "Only return table ids that start with this prefix (case-sensitive). Empty (the default) returns every table id."), ""),
 			}, "dataset"),
 		},
 		{
@@ -883,7 +864,7 @@ func getBigQueryMCPExpectedTools() []tests.MCPToolManifest {
 				"prompt":     typed("string", "Prompt representing search intention. Do not rewrite the prompt."),
 				"datasetIds": withDefault(arrayOf("Array of dataset IDs.", "string", "The IDs of the bigquery dataset."), []any{}),
 				"projectIds": withDefault(arrayOf("Array of project IDs.", "string", "The IDs of the bigquery project."), []any{}),
-				"types":      withDefault(arrayOf("Array of data types to filter by.", "string", "The type of the data. Accepted values are: CONNECTION, POLICY, DATASET, MODEL, ROUTINE, TABLE, VIEW."), []any{}),
+				"types":      withDefault(arrayOf("Array of data types to filter by. Accepted values are: CONNECTION, POLICY, DATASET, MODEL, ROUTINE, TABLE, VIEW.", "string", "The type of the data."), []any{}),
 				"pageSize":   withDefault(typed("integer", "Number of results in the search page."), float64(5)),
 			}, "prompt"),
 		},
