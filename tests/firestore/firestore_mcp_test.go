@@ -16,15 +16,58 @@ package firestore
 
 import (
 	"context"
+	"fmt"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-// getFirestoreMCPManifests returns the expected tools/list entries for the
-// tools in getFirestoreToolsConfig.
-func getFirestoreMCPManifests() []tests.MCPToolManifest {
+func TestFirestoreMCPListTools(t *testing.T) {
+	sourceConfig := getFirestoreVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancel)
+
+	client, err := initFirestoreConnection(FirestoreProject, FirestoreDatabase)
+	if err != nil {
+		t.Fatalf("unable to create Firestore connection: %s", err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Logf("failed to close Firestore client: %v", err)
+		}
+	})
+
+	testCollectionName := fmt.Sprintf("test_collection_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	testSubCollectionName := fmt.Sprintf("test_subcollection_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	testDocID1 := fmt.Sprintf("doc_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	testDocID2 := fmt.Sprintf("doc_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	testDocID3 := fmt.Sprintf("doc_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+
+	teardown := setupFirestoreTestData(t, ctx, client, testCollectionName, testSubCollectionName,
+		testDocID1, testDocID2, testDocID3)
+	t.Cleanup(func() { teardown(t) })
+
+	toolsFile := getFirestoreToolsConfig(sourceConfig)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
 	addDocsSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -196,7 +239,7 @@ func getFirestoreMCPManifests() []tests.MCPToolManifest {
 		"required": []any{"source"},
 	}
 
-	return []tests.MCPToolManifest{
+	expectedTools := []tests.MCPToolManifest{
 		{Name: "my-simple-tool", Description: "Simple tool to test end to end functionality.", InputSchema: getDocsSchema},
 		{Name: "my-param-tool", Description: "Tool to get documents by paths", InputSchema: getDocsSchema},
 		{Name: "my-fail-tool", Description: "Tool that will fail", InputSchema: getDocsSchema},
@@ -211,29 +254,69 @@ func getFirestoreMCPManifests() []tests.MCPToolManifest {
 		{Name: "firestore-update-doc", Description: "Update a document in Firestore", InputSchema: updateDocSchema},
 		{Name: "firestore-validate-rules", Description: "Validate Firestore security rules", InputSchema: validateRulesSchema},
 	}
-}
-
-func TestFirestoreMCPListTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-
-	startFirestoreServer(t, ctx, getFirestoreToolsConfig(getFirestoreVars(t)), withMCPExec())
 
 	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
-		tests.RunMCPToolsListMethod(t, getFirestoreMCPManifests())
+		tests.RunMCPToolsListMethod(t, expectedTools)
 	})
 }
 
 func TestFirestoreMCPCallTool(t *testing.T) {
+	sourceConfig := getFirestoreVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 
-	toolsFile, d := setupFirestoreTest(t, ctx)
+	client, err := initFirestoreConnection(FirestoreProject, FirestoreDatabase)
+	if err != nil {
+		t.Fatalf("unable to create Firestore connection: %s", err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Logf("failed to close Firestore client: %v", err)
+		}
+	})
 
-	startFirestoreServer(t, ctx, toolsFile, withMCPExec())
+	testCollectionName := fmt.Sprintf("test_collection_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	testSubCollectionName := fmt.Sprintf("test_subcollection_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	testDocID1 := fmt.Sprintf("doc_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	testDocID2 := fmt.Sprintf("doc_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	testDocID3 := fmt.Sprintf("doc_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+
+	docPath1 := fmt.Sprintf("%s/%s", testCollectionName, testDocID1)
+	docPath2 := fmt.Sprintf("%s/%s", testCollectionName, testDocID2)
+	docPath3 := fmt.Sprintf("%s/%s", testCollectionName, testDocID3)
+
+	teardown := setupFirestoreTestData(t, ctx, client, testCollectionName, testSubCollectionName,
+		testDocID1, testDocID2, testDocID3)
+	t.Cleanup(func() { teardown(t) })
+
+	toolsFile := getFirestoreToolsConfig(sourceConfig)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
 
 	// Run Firestore-specific MCP test
-	runFirestoreMCPToolCallMethod(t, d.docPath1, d.docPath2)
+	runFirestoreMCPToolCallMethod(t, docPath1, docPath2)
 
-	runFirestoreTests(t, ctx, d, withMCPExec())
+	// Run specific Firestore tool tests over MCP
+	runFirestoreGetDocumentsTest(t, docPath1, docPath2, withMCPExec())
+	runFirestoreQueryCollectionTest(t, testCollectionName, withMCPExec())
+	runFirestoreQueryTest(t, testCollectionName, withMCPExec())
+	runFirestoreQuerySelectArrayTest(t, testCollectionName, withMCPExec())
+	runFirestoreListCollectionsTest(t, testCollectionName, testSubCollectionName, docPath1, withMCPExec())
+	runFirestoreAddDocumentsTest(t, testCollectionName, withMCPExec())
+	runFirestoreUpdateDocumentTest(t, testCollectionName, testDocID1, withMCPExec())
+	runFirestoreDeleteDocumentsTest(t, docPath3, withMCPExec())
+	runFirestoreGetRulesTest(t, withMCPExec())
+	runFirestoreValidateRulesTest(t, withMCPExec())
 }
