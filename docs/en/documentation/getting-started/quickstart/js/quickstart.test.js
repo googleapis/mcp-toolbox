@@ -12,56 +12,75 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { describe, test, before, after } from "node:test";
+import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import fs from "fs";
-import path from "path";
-import { fileURLToPath } from "url";
+import { execFile as execFileCb } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFile = promisify(execFileCb);
 
 const ORCH_NAME = process.env.ORCH_NAME;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const orchDir = path.join(__dirname, ORCH_NAME);
-const quickstartPath = path.join(orchDir, "quickstart.js");
-
-const { main: runAgent } = await import(quickstartPath);
-
 const GOLDEN_KEYWORDS = ["Hilton Basel", "Hyatt Regency", "book"];
+const TIMEOUT_MS = 5 * 60 * 1000;
+const MAX_BUFFER = 10 * 1024 * 1024;
 
 describe(`${ORCH_NAME} Quickstart Agent`, () => {
-  let capturedOutput = [];
-  let originalLog;
-
-  before(() => {
-    originalLog = console.log;
-    console.log = (msg) => {
-      capturedOutput.push(msg);
-    };
-  });
-
-  after(() => {
-    console.log = originalLog;
-  });
-
   test("outputContainsRequiredKeywords", async () => {
-    capturedOutput = [];
-    await runAgent();
-    const actualOutput = capturedOutput.join("\n");
+    assert.ok(ORCH_NAME, "ORCH_NAME environment variable is not set.");
+
+    const orchDir = path.resolve(__dirname, ORCH_NAME);
+    const rel = path.relative(__dirname, orchDir);
+    assert.ok(
+      rel &&
+        rel !== ".." &&
+        !rel.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(rel),
+      `Invalid ORCH_NAME: ${ORCH_NAME}`
+    );
+
+    const quickstartPath = path.join(orchDir, "quickstart.js");
+    assert.ok(
+      fs.existsSync(quickstartPath),
+      `Quickstart script not found: ${quickstartPath}`
+    );
+
+    let stdout;
+    let stderr;
+    try {
+      ({ stdout, stderr } = await execFile(process.execPath, [quickstartPath], {
+        cwd: orchDir,
+        timeout: TIMEOUT_MS,
+        maxBuffer: MAX_BUFFER,
+      }));
+    } catch (err) {
+      const status =
+        err.killed && err.signal
+          ? `killed by ${err.signal}`
+          : `exit code ${err.code}`;
+      assert.fail(
+        `Quickstart script failed (${status}): ${err.message}\n--- STDOUT ---\n${err.stdout || ""}\n--- STDERR ---\n${err.stderr || ""}`
+      );
+    }
 
     assert.ok(
-      actualOutput.length > 0,
-      "Assertion Failed: Script ran successfully but produced no output."
+      stdout.length > 0,
+      `Assertion Failed: Script ran successfully but produced no output.\n--- STDERR ---\n${stderr}`
     );
 
     const missingKeywords = [];
     for (const keyword of GOLDEN_KEYWORDS) {
-      if (!actualOutput.toLowerCase().includes(keyword.toLowerCase())) {
+      if (!stdout.toLowerCase().includes(keyword.toLowerCase())) {
         missingKeywords.push(keyword);
       }
     }
 
     assert.ok(
       missingKeywords.length === 0,
-      `Assertion Failed: The following keywords were missing from the output: [${missingKeywords.join(", ")}]`
+      `Assertion Failed: The following keywords were missing from the output: [${missingKeywords.join(", ")}]\n--- STDOUT ---\n${stdout}`
     );
   });
 });

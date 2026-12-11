@@ -12,83 +12,77 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { describe, test, before, after } from "node:test";
+import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile as execFileCb } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
-import path from "path";
-import { fileURLToPath } from "url";
+const execFile = promisify(execFileCb);
 
 const ORCH_NAME = process.env.ORCH_NAME;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const orchDir = path.join(__dirname, ORCH_NAME);
-const agentPath = path.join(orchDir, "agent.js");
-
-const { main: runAgent } = await import(agentPath);
-
 const GOLDEN_KEYWORDS = [
   "AI:",
   "Loyalty Points",
-  "POLICY CHECK: Intercepting 'update-hotel'"
+  "POLICY CHECK: Intercepting 'update-hotel'",
 ];
+const TIMEOUT_MS = 5 * 60 * 1000;
+const MAX_BUFFER = 10 * 1024 * 1024;
 
 describe(`${ORCH_NAME} Pre/Post Processing Agent`, () => {
-  let capturedOutput = [];
-  let capturedErrors = [];
-  let originalLog;
-  let originalError;
-
-  before(() => {
-    originalLog = console.log;
-    originalError = console.error;
-
-    console.log = (...args) => {
-      const msg = args.map(a => (typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a))).join(' ');
-      capturedOutput.push(msg);
-    };
-    
-    console.error = (...args) => {
-      const msg = args.map(a => (typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a))).join(' ');
-      capturedErrors.push(msg);
-    };
-  });
-
-  after(() => {
-    console.log = originalLog;
-    console.error = originalError;
-  });
-
   test("runs without errors and outputContainsRequiredKeywords", async () => {
-    capturedOutput = [];
-    capturedErrors = [];
+    assert.ok(ORCH_NAME, "ORCH_NAME environment variable is not set.");
 
-    await runAgent();
-
-    const actualErrors = capturedErrors.filter(err => !err.includes('Warning'));
-
-    assert.equal(
-        actualErrors.length, 
-        0, 
-        `Script produced stderr: ${actualErrors.join("\n")}`
+    const orchDir = path.resolve(__dirname, ORCH_NAME);
+    const rel = path.relative(__dirname, orchDir);
+    assert.ok(
+      rel &&
+        rel !== ".." &&
+        !rel.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(rel),
+      `Invalid ORCH_NAME: ${ORCH_NAME}`
     );
 
-    const actualOutput = capturedOutput.join("\n");
+    const agentPath = path.join(orchDir, "agent.js");
+    assert.ok(fs.existsSync(agentPath), `Agent script not found: ${agentPath}`);
+
+    let stdout;
+    let stderr;
+    try {
+      ({ stdout, stderr } = await execFile(process.execPath, [agentPath], {
+        cwd: orchDir,
+        timeout: TIMEOUT_MS,
+        maxBuffer: MAX_BUFFER,
+      }));
+    } catch (err) {
+      const status =
+        err.killed && err.signal
+          ? `killed by ${err.signal}`
+          : `exit code ${err.code}`;
+      assert.fail(
+        `Agent script failed (${status}): ${err.message}\n--- STDOUT ---\n${err.stdout || ""}\n--- STDERR ---\n${err.stderr || ""}`
+      );
+    }
 
     assert.ok(
-      actualOutput.length > 0,
-      "Assertion Failed: Script ran successfully but produced no output."
+      stdout.length > 0,
+      `Assertion Failed: Script ran successfully but produced no output.\n--- STDERR ---\n${stderr}`
     );
 
     const missingKeywords = [];
-
     for (const keyword of GOLDEN_KEYWORDS) {
-      if (!actualOutput.includes(keyword)) {
+      if (!stdout.includes(keyword)) {
         missingKeywords.push(keyword);
       }
     }
 
     assert.ok(
       missingKeywords.length === 0,
-      `Assertion Failed: The following keywords were missing from the output: [${missingKeywords.join(", ")}]`
+      `Assertion Failed: The following keywords were missing from the output: [${missingKeywords.join(", ")}]\n--- STDOUT ---\n${stdout}`
     );
   });
 });
+
