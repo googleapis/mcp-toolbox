@@ -16,7 +16,6 @@ package mongodb
 
 import (
 	"context"
-	"encoding/json"
 	"regexp"
 	"testing"
 	"time"
@@ -25,15 +24,26 @@ import (
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-// startMongoDBMCPServer starts a MongoDB container, seeds the test collection,
-// starts the toolbox server with the MongoDB tools config and waits until it is
-// ready to serve.
-func startMongoDBMCPServer(t *testing.T, ctx context.Context) {
-	t.Helper()
-	uri := setupMongoDBInstance(ctx, t)
-	seedMongoDB(ctx, t, uri)
+func TestMongoDBMCPListTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
 
-	cmd, cleanup, err := tests.StartCmd(ctx, getMongoDBToolsConfig(getMongoDBVars(uri), MongoDbToolType))
+	uri, cleanupContainer := setupMongoDBContainer(ctx, t)
+	t.Cleanup(cleanupContainer)
+
+	sourceConfig := getMongoDBVars(uri)
+
+	database, err := initMongoDbDatabase(ctx, uri, MongoDbDatabase)
+	if err != nil {
+		t.Fatalf("unable to create MongoDB connection: %s", err)
+	}
+
+	teardownDB := setupMongoDB(t, ctx, database)
+	t.Cleanup(func() { teardownDB(t) })
+
+	toolsFile := getMongoDBToolsConfig(sourceConfig, MongoDbToolType)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
@@ -46,92 +56,14 @@ func startMongoDBMCPServer(t *testing.T, ctx context.Context) {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
-}
 
-// mcpResultValue decodes the MCP content blocks into the value the REST
-// endpoint returns. The MCP server emits one block per element when a tool
-// returns a []any (e.g. query rows), so the blocks are parsed and flattened
-// into a single array.
-func mcpResultValue(t *testing.T, resp *tests.MCPCallToolResponse) []any {
-	t.Helper()
-	values := []any{}
-	for _, content := range resp.Result.Content {
-		var item any
-		if err := json.Unmarshal([]byte(content.Text), &item); err != nil {
-			values = append(values, content.Text)
-			continue
-		}
-		if slice, ok := item.([]any); ok {
-			values = append(values, slice...)
-		} else {
-			values = append(values, item)
-		}
-	}
-	return values
-}
-
-// wantResultValue decodes a REST result string into the flattened form
-// produced by mcpResultValue. A scalar result (e.g. a count or an inserted id)
-// is a single content block, so it is compared as a one-element array.
-func wantResultValue(t *testing.T, want string) []any {
-	t.Helper()
-	var value any
-	if err := json.Unmarshal([]byte(want), &value); err != nil {
-		t.Fatalf("unable to parse want %q: %s", want, err)
-	}
-	if slice, ok := value.([]any); ok {
-		return slice
-	}
-	return []any{value}
-}
-
-func TestMongoDBMCPListTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	startMongoDBMCPServer(t, ctx)
-
-	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
-		tests.RunMCPToolsListMethod(t, getMongoDBMCPExpectedTools())
-	})
-}
-
-// TestMongoDBMCPCallTool runs the shared tool invocation fixtures and the
-// MongoDB-specific tool invocations over MCP.
-func TestMongoDBMCPCallTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	startMongoDBMCPServer(t, ctx)
-
-	tests.RunToolInvokeTest(t, mongoDBSelect1Want,
-		tests.WithMCP(),
-		tests.WithMyToolId3NameAliceWant(mongoDBMyToolId3NameAliceWant),
-		tests.WithMyArrayToolWant(mongoDBMyToolId3NameAliceWant),
-		tests.WithMyToolById4Want(mongoDBMyToolById4Want),
-	)
-	tests.RunMCPToolCallMethod(t, mongoDBMcpMyFailToolWant, mongoDBSelect1Want,
-		tests.WithMcpMyToolId3NameAliceWant(mongoDBMcpMyToolId3NameAliceWant),
-		tests.WithMcpSelect1Want(mongoDBMcpAuthRequiredWant),
-	)
-
-	t.Run("mongodb specific tools", func(t *testing.T) {
-		runMongoDBInvokeTests(t, ctx, withMCPExec())
-	})
-}
-
-// getMongoDBMCPExpectedTools returns the MCP manifests for the tools loaded by
-// getMongoDBToolsConfig, built from tests.GetBaseMCPExpectedTools() with
-// MongoDB-specific overrides and additional tools. my-secure-tool is not listed
-// because tools with secure parameters are excluded from tools/list in this
-// protocol version.
-func getMongoDBMCPExpectedTools() []tests.MCPToolManifest {
-	expected := tests.GetBaseMCPExpectedTools()
-	for i := range expected {
-		switch expected[i].Name {
+	// Expected Manifest (my-secure-tool is excluded from tools/list in this protocol version)
+	expectedTools := tests.GetBaseMCPExpectedTools()
+	for i := range expectedTools {
+		switch expectedTools[i].Name {
 		case "my-array-tool":
-			expected[i].Description = "Tool to test invocation with array."
-			expected[i].InputSchema = map[string]any{
+			expectedTools[i].Description = "Tool to test invocation with array."
+			expectedTools[i].InputSchema = map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"nameArray": map[string]any{"description": "user names", "items": map[string]any{"description": "string item", "type": "string"}, "type": "array"},
@@ -139,12 +71,11 @@ func getMongoDBMCPExpectedTools() []tests.MCPToolManifest {
 				"required": []any{"nameArray"},
 			}
 		case "my-tool", "my-tool-by-id":
-			props := expected[i].InputSchema["properties"].(map[string]any)
+			props := expectedTools[i].InputSchema["properties"].(map[string]any)
 			props["id"].(map[string]any)["description"] = "user id"
 		}
 	}
-
-	return append(expected,
+	expectedTools = append(expectedTools,
 		tests.MCPToolManifest{
 			Name:        "my-aggregate-tool",
 			Description: "Tool to test an aggregation.",
@@ -247,4 +178,78 @@ func getMongoDBMCPExpectedTools() []tests.MCPToolManifest {
 			},
 		},
 	)
+
+	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
+		tests.RunMCPToolsListMethod(t, expectedTools)
+	})
+}
+
+func TestMongoDBMCPCallTool(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
+
+	uri, cleanupContainer := setupMongoDBContainer(ctx, t)
+	t.Cleanup(cleanupContainer)
+
+	sourceConfig := getMongoDBVars(uri)
+
+	database, err := initMongoDbDatabase(ctx, uri, MongoDbDatabase)
+	if err != nil {
+		t.Fatalf("unable to create MongoDB connection: %s", err)
+	}
+
+	teardownDB := setupMongoDB(t, ctx, database)
+	t.Cleanup(func() { teardownDB(t) })
+
+	toolsFile := getMongoDBToolsConfig(sourceConfig, MongoDbToolType)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	select1Want := `[{"_id":3,"id":3,"name":"Sid"}]`
+	myToolId3NameAliceWant := `[{"_id":5,"id":3,"name":"Alice"}]`
+	myToolById4Want := `[]`
+	mcpMyFailToolWant := `invalid JSON input: missing colon after key `
+	mcpMyToolId3NameAliceWant := `{"jsonrpc":"2.0","id":"my-tool","result":{"content":[{"type":"text","text":"{\"_id\":5,\"id\":3,\"name\":\"Alice\"}"}]}}`
+	mcpAuthRequiredWant := `{"jsonrpc":"2.0","id":"invoke my-auth-required-tool","result":{"content":[{"type":"text","text":"{\"_id\":3,\"id\":3,\"name\":\"Sid\"}"}]}}`
+
+	tests.RunToolInvokeTest(t, select1Want,
+		tests.WithMCP(),
+		tests.WithMyToolId3NameAliceWant(myToolId3NameAliceWant),
+		tests.WithMyArrayToolWant(myToolId3NameAliceWant),
+		tests.WithMyToolById4Want(myToolById4Want),
+	)
+	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, select1Want,
+		tests.WithMcpMyToolId3NameAliceWant(mcpMyToolId3NameAliceWant),
+		tests.WithMcpSelect1Want(mcpAuthRequiredWant),
+	)
+
+	delete1Want := "1"
+	deleteManyWant := "2"
+	runToolDeleteInvokeTest(t, delete1Want, deleteManyWant, withMCPExec())
+
+	insert1Want := `"68666e1035bb36bf1b4d47fb"`
+	insertManyWant := `["68667a6436ec7d0363668db7","68667a6436ec7d0363668db8","68667a6436ec7d0363668db9"]`
+	runToolInsertInvokeTest(t, insert1Want, insertManyWant, withMCPExec())
+
+	update1Want := "1"
+	updateManyWant := "[2,0,2]"
+	runToolUpdateInvokeTest(t, update1Want, updateManyWant, withMCPExec())
+
+	aggregate1Want := `[{"id":2}]`
+	aggregateManyWant := `[{"id":500},{"id":501}]`
+	runToolAggregateInvokeTest(t, aggregate1Want, aggregateManyWant, withMCPExec())
+
+	runToolRuntimeCollectionInvokeTest(t, select1Want, withMCPExec())
 }
