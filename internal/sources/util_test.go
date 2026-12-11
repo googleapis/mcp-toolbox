@@ -28,9 +28,38 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
+
+func TestNormalizeValueBits(t *testing.T) {
+	tcs := []struct {
+		name string
+		val  any
+		oid  uint32
+		want any
+	}{
+		{name: "bit(4)", val: pgtype.Bits{Bytes: []byte{0xa0}, Len: 4, Valid: true}, oid: 1560, want: "1010"},
+		{name: "varbit across bytes", val: pgtype.Bits{Bytes: []byte{0xaa, 0x80}, Len: 9, Valid: true}, oid: 1562, want: "101010101"},
+		{name: "empty varbit", val: pgtype.Bits{Bytes: []byte{}, Len: 0, Valid: true}, oid: 1562, want: ""},
+		{name: "NULL bit", val: nil, oid: 1560, want: nil},
+		{name: "bit OID with other type", val: "1010", oid: 1560, want: "1010"},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeValue(tc.val, tc.oid); got != tc.want {
+				t.Errorf("NormalizeValue(%v, %d) = %#v, want %#v", tc.val, tc.oid, got, tc.want)
+			}
+		})
+	}
+
+	// bit array OID (1561) with []any, including a NULL element
+	result := NormalizeValue([]any{pgtype.Bits{Bytes: []byte{0x80}, Len: 1, Valid: true}, nil}, 1561)
+	if arr, ok := result.([]any); !ok || len(arr) != 2 || arr[0] != "1" || arr[1] != nil {
+		t.Errorf("Expected []any with normalized bit values, got %#v", result)
+	}
+}
 
 func TestNormalizeValue(t *testing.T) {
 	// Test case 1: UUID OID (2950) with [16]byte
