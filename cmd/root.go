@@ -529,7 +529,7 @@ func run(cmd *cobra.Command, opts *internal.ToolboxOptions) error {
 			return errMsg
 		}
 	case <-ctx.Done():
-		shutdownContext, cancel := context.WithTimeout(context.Background(), opts.Cfg.ShutdownTimeout)
+		shutdownContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), opts.Cfg.ShutdownTimeout)
 		defer cancel()
 		opts.Logger.WarnContext(shutdownContext, "Shutting down gracefully...")
 		err := s.Shutdown(shutdownContext)
