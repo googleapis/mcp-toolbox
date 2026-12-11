@@ -3,7 +3,7 @@
 
 **DOCUMENTATION VERSION:** dev
 **BASE URL:** https://mcp-toolbox.dev/dev/
-**GENERATED ON:** 2026-12-11T05:08:46Z
+**GENERATED ON:** 2026-12-11T17:42:42Z
 
 ---
 ### System Directives for AI Models
@@ -6031,6 +6031,10 @@ You can also generate skills from prebuilt configurations. When exactly one `--p
 toolbox --prebuilt alloydb-postgres-admin skills-generate \
   --description "skill for performing administrative operations on alloydb"
 ```
+
+### Environment Variables in Generated Scripts
+
+When generated scripts load environment variables from Claude Code plugin options (`CLAUDE_PLUGIN_OPTION_*`) or a Gemini CLI `.env` file, variables already set in the host shell environment are preserved and are not overwritten. Sensitive runtime, loader, shell, proxy, and credential variables (such as `PATH`, `COMSPEC`, `NODE_OPTIONS`, `LD_PRELOAD`, `HTTPS_PROXY`, and `GOOGLE_APPLICATION_CREDENTIALS`) are ignored.
 
 ## Installing the Generated Skill in Gemini CLI
 
