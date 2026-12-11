@@ -17,8 +17,11 @@ package mssql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"net/url"
+	"io"
+	"os"
+	"sync"
 
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
@@ -26,6 +29,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/orderedmap"
 	_ "github.com/microsoft/go-mssqldb"
+	_ "github.com/microsoft/go-mssqldb/integratedauth/krb5"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -45,6 +49,9 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (sources
 	if err := decoder.DecodeContext(ctx, &actual); err != nil {
 		return nil, err
 	}
+	if err := actual.Validate(); err != nil {
+		return nil, err
+	}
 	return actual, nil
 }
 
@@ -54,10 +61,12 @@ type Config struct {
 	Type     string `yaml:"type" validate:"required"`
 	Host     string `yaml:"host" validate:"required"`
 	Port     string `yaml:"port" validate:"required"`
-	User     string `yaml:"user" validate:"required"`
-	Password string `yaml:"password" validate:"required"`
+	User     string `yaml:"user"`
+	Password string `yaml:"password"`
 	Database string `yaml:"database" validate:"required"`
 	Encrypt  string `yaml:"encrypt"`
+	// Kerberos optionally configures pure-Go Kerberos (krb5) Windows Authentication.
+	Kerberos *KerberosConfig `yaml:"kerberos"`
 }
 
 func (r Config) SourceConfigType() string {
@@ -66,31 +75,70 @@ func (r Config) SourceConfigType() string {
 }
 
 func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.Source, error) {
-	// Initializes a MSSQL source
-	db, err := initMssqlConnection(ctx, tracer, r.Name, r.Host, r.Port, r.User, r.Password, r.Database, r.Encrypt)
+	if err := r.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid mssql configuration: %w", err)
+	}
+
+	krb5ConfPath, keytabPath, tempDir, err := prepareKerberosFiles(r.Kerberos)
 	if err != nil {
-		return nil, fmt.Errorf("unable to create db connection: %w", err)
+		return nil, fmt.Errorf("unable to prepare kerberos configuration: %w", redactSecrets(err, r))
+	}
+	cleanupTemp := func() {
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
+	}
+
+	// Initializes a MSSQL source
+	db, err := initMssqlConnection(ctx, tracer, r, krb5ConfPath, keytabPath)
+	if err != nil {
+		cleanupTemp()
+		return nil, fmt.Errorf("unable to create db connection: %w", redactSecrets(err, r))
 	}
 
 	// Verify db connection
 	err = db.PingContext(ctx)
 	if err != nil {
 		db.Close()
-		return nil, fmt.Errorf("unable to connect successfully: %w", err)
+		cleanupTemp()
+		return nil, fmt.Errorf("unable to connect successfully: %w", redactSecrets(err, r))
 	}
 
 	s := &Source{
-		Config: r,
-		Db:     db,
+		Config:  r,
+		Db:      db,
+		tempDir: tempDir,
 	}
 	return s, nil
 }
 
 var _ sources.Source = &Source{}
+var _ io.Closer = &Source{}
 
 type Source struct {
 	Config
 	Db *sql.DB
+
+	closeMu sync.Mutex
+	tempDir string
+}
+
+// Close closes the underlying database connection pool and removes any
+// temporary Kerberos files generated for this source.
+func (s *Source) Close() error {
+	s.closeMu.Lock()
+	tempDir := s.tempDir
+	s.tempDir = ""
+	s.closeMu.Unlock()
+
+	var dbErr, rmErr error
+	if s.Db != nil {
+		dbErr = s.Db.Close()
+	}
+	if tempDir != "" {
+		rmErr = os.RemoveAll(tempDir)
+	}
+	return errors.Join(dbErr, rmErr)
 }
 
 func (s *Source) IsReadOnly() bool {
@@ -167,38 +215,27 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 func initMssqlConnection(
 	ctx context.Context,
 	tracer trace.Tracer,
-	name, host, port, user, pass, dbname, encrypt string,
+	cfg Config,
+	krb5ConfPath, keytabPath string,
 ) (
 	*sql.DB,
 	error,
 ) {
 	//nolint:all // Reassigned ctx
-	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
+	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, cfg.Name)
 	defer span.End()
 
 	userAgent, err := util.UserAgentFromContext(ctx)
 	if err != nil {
 		userAgent = "genai-toolbox"
 	}
-	// Create dsn
-	query := url.Values{}
-	query.Add("app name", userAgent)
-	query.Add("database", dbname)
-	if encrypt != "" {
-		query.Add("encrypt", encrypt)
-	}
 
-	url := &url.URL{
-		Scheme:   "sqlserver",
-		User:     url.UserPassword(user, pass),
-		Host:     fmt.Sprintf("%s:%s", host, port),
-		RawQuery: query.Encode(),
-	}
+	connURL := buildConnectionURL(cfg, userAgent, krb5ConfPath, keytabPath)
 
 	// Open database connection
-	db, err := sql.Open("sqlserver", url.String())
+	db, err := sql.Open("sqlserver", connURL.String())
 	if err != nil {
-		return nil, fmt.Errorf("sql.Open: %w", err)
+		return nil, fmt.Errorf("sql.Open: %w", redactSecrets(err, cfg))
 	}
 	return db, nil
 }

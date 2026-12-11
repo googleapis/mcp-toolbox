@@ -1,0 +1,56 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Builds and pushes the prebuilt Samba AD DC and SQL Server 2025/SSSD testcontainer
+# images consumed by tests/mssql Kerberos E2E tests. Can be run on demand or via
+# a scheduled Cloud Build trigger for periodic OS/CVE base-image upgrades.
+
+steps:
+  - id: "build-krb5-ad-dc"
+    name: "gcr.io/cloud-builders/docker"
+    waitFor: ["-"]
+    args:
+      - "build"
+      - "--pull"
+      - "--no-cache"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/krb5-ad-dc:${_TAG}"
+      - ".ci/mssql_kerberos/ad-dc"
+
+  - id: "build-krb5-mssql"
+    name: "gcr.io/cloud-builders/docker"
+    waitFor: ["-"]
+    args:
+      - "build"
+      - "--pull"
+      - "--no-cache"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/krb5-mssql:${_TAG}"
+      - ".ci/mssql_kerberos/mssql-krb5"
+
+images:
+  - "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/krb5-ad-dc:${_TAG}"
+  - "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/krb5-mssql:${_TAG}"
+
+options:
+  automapSubstitutions: true
+  dynamicSubstitutions: true
+  logging: CLOUD_LOGGING_ONLY
+  pool:
+    name: projects/$PROJECT_ID/locations/us-central1/workerPools/integration-testing
+
+substitutions:
+  _REGION: "us-central1"
+  _AR_REPO: "testcontainers"
+  _TAG: "v1"
