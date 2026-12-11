@@ -15,12 +15,20 @@
 package bigquery_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"math"
 	"math/big"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
+	bigqueryapi "cloud.google.com/go/bigquery"
 	"github.com/google/go-cmp/cmp"
+	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/sources/bigquery"
@@ -516,6 +524,36 @@ func TestNormalizeValue(t *testing.T) {
 			expected: "hello",
 		},
 		{
+			name:     "float64 finite",
+			input:    1.5,
+			expected: 1.5,
+		},
+		{
+			name:     "float64 NaN",
+			input:    math.NaN(),
+			expected: "NaN",
+		},
+		{
+			name:     "float64 +Infinity",
+			input:    math.Inf(1),
+			expected: "Infinity",
+		},
+		{
+			name:     "float64 -Infinity",
+			input:    math.Inf(-1),
+			expected: "-Infinity",
+		},
+		{
+			name:     "slice with NaN and Infinity (ARRAY or STRUCT values)",
+			input:    []any{1.0, math.NaN(), math.Inf(1), math.Inf(-1)},
+			expected: []any{1.0, "NaN", "Infinity", "-Infinity"},
+		},
+		{
+			name:     "nested slice with NaN (STRUCT inside ARRAY)",
+			input:    []any{[]any{math.NaN(), "a"}},
+			expected: []any{[]any{"NaN", "a"}},
+		},
+		{
 			name:     "int",
 			input:    123,
 			expected: 123,
@@ -573,6 +611,43 @@ func TestNormalizeValue(t *testing.T) {
 			name:     "byte slice (BYTES)",
 			input:    []byte("hello"),
 			expected: []byte("hello"),
+		},
+		{
+			name:     "INTERVAL",
+			input:    &bigqueryapi.IntervalValue{Days: 1},
+			expected: "0-0 1 0:0:0",
+		},
+		{
+			name: "INTERVAL with every part and fractional seconds",
+			input: &bigqueryapi.IntervalValue{
+				Years: 1, Months: 2, Days: 3, Hours: 4, Minutes: 5, Seconds: 6, SubSecondNanos: 789000000,
+			},
+			expected: "1-2 3 4:5:6.789",
+		},
+		{
+			name: "negative INTERVAL",
+			input: &bigqueryapi.IntervalValue{
+				Years: -1, Months: -2, Days: -3, Hours: -4, Minutes: -5, Seconds: -6,
+			},
+			expected: "-1-2 -3 -4:5:6",
+		},
+		{
+			name:     "non-canonical INTERVAL is canonicalized",
+			input:    &bigqueryapi.IntervalValue{Months: 14, Minutes: 90},
+			expected: "1-2 0 1:30:0",
+		},
+		{
+			name:     "nil INTERVAL pointer",
+			input:    (*bigqueryapi.IntervalValue)(nil),
+			expected: nil,
+		},
+		{
+			name: "ARRAY of INTERVAL",
+			input: []bigqueryapi.Value{
+				&bigqueryapi.IntervalValue{Days: 1},
+				&bigqueryapi.IntervalValue{Hours: 2},
+			},
+			expected: []any{"0-0 1 0:0:0", "0-0 0 2:0:0"},
 		},
 	}
 
@@ -810,5 +885,196 @@ func TestBigQueryAllowedDatasets_Sorted(t *testing.T) {
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Fatalf("iteration %d: BigQueryAllowedDatasets() mismatch (-want +got):\n%s", i, diff)
 		}
+	}
+}
+
+func TestInitialize_SharedSessionWarning(t *testing.T) {
+	credsFile := filepath.Join(t.TempDir(), "creds.json")
+	credsJSON := `{"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"token"}`
+	if err := os.WriteFile(credsFile, []byte(credsJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credsFile)
+
+	tests := []struct {
+		name      string
+		writeMode string
+		wantWarn  bool
+	}{
+		{name: "protected logs shared session warning", writeMode: bigquery.WriteModeProtected, wantWarn: true},
+		{name: "allowed does not log warning", writeMode: bigquery.WriteModeAllowed, wantWarn: false},
+		{name: "blocked does not log warning", writeMode: bigquery.WriteModeBlocked, wantWarn: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			logger, err := log.NewStdLogger(&out, &errOut, "warn")
+			if err != nil {
+				t.Fatalf("unable to create logger: %s", err)
+			}
+			ctx := util.WithUserAgent(util.WithLogger(context.Background(), logger), "test-agent")
+
+			cfg := bigquery.Config{
+				Name:      "test-source",
+				Type:      bigquery.SourceType,
+				Project:   "test-project",
+				WriteMode: tt.writeMode,
+			}
+			if _, err := cfg.Initialize(ctx, noop.NewTracerProvider().Tracer("")); err != nil {
+				t.Fatalf("Initialize() unexpected error: %s", err)
+			}
+
+			gotWarn := strings.Contains(out.String()+errOut.String(), "share a single BigQuery session")
+			if gotWarn != tt.wantWarn {
+				t.Errorf("shared session warning logged = %v, want %v (logs: %q)", gotWarn, tt.wantWarn, out.String()+errOut.String())
+			}
+		})
+	}
+}
+
+func TestSource_AppendJobLabels(t *testing.T) {
+	explicit := map[string]string{"mcp-toolbox-tool": "bigquery-analyze-contribution"}
+
+	tcs := []struct {
+		desc                string
+		global              bool
+		sqlCommenter        *bool
+		wantCommenterLabels bool
+	}{
+		{desc: "global off, override on", global: false, sqlCommenter: testutils.BoolPtr(true), wantCommenterLabels: true},
+		{desc: "global off, override off", global: false, sqlCommenter: testutils.BoolPtr(false), wantCommenterLabels: false},
+		{desc: "global off, override unset falls back to global", global: false, sqlCommenter: nil, wantCommenterLabels: false},
+		{desc: "global on, override unset falls back to global", global: true, sqlCommenter: nil, wantCommenterLabels: true},
+		{desc: "global on, override off wins", global: true, sqlCommenter: testutils.BoolPtr(false), wantCommenterLabels: false},
+		{desc: "global on, override on", global: true, sqlCommenter: testutils.BoolPtr(true), wantCommenterLabels: true},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			ctx := util.WithSQLCommenterEnabled(context.Background(), tc.global)
+			ctx = util.WithGenAIMetricAttrs(ctx, &util.GenAIMetricAttrs{ToolName: "analyze_contribution"})
+			s := &bigquery.Source{Config: bigquery.Config{SQLCommenter: tc.sqlCommenter}}
+			got := s.AppendJobLabels(ctx, explicit)
+			if got["mcp-toolbox-tool"] != "bigquery-analyze-contribution" {
+				t.Errorf("explicit label not preserved: %v", got)
+			}
+			if hasToolName := got["tool_name"] != ""; hasToolName != tc.wantCommenterLabels {
+				t.Errorf("tool_name present = %v, want %v (labels: %v)", hasToolName, tc.wantCommenterLabels, got)
+			}
+		})
+	}
+}
+
+func TestNormalizeFieldValue(t *testing.T) {
+	structAB := &bigqueryapi.FieldSchema{
+		Name: "s",
+		Type: bigqueryapi.RecordFieldType,
+		Schema: bigqueryapi.Schema{
+			{Name: "a", Type: bigqueryapi.IntegerFieldType},
+			{Name: "b", Type: bigqueryapi.StringFieldType},
+		},
+	}
+	tests := []struct {
+		name  string
+		field *bigqueryapi.FieldSchema
+		input any
+		want  string
+	}{
+		{
+			name:  "plain value is unchanged",
+			field: &bigqueryapi.FieldSchema{Name: "n", Type: bigqueryapi.IntegerFieldType},
+			input: int64(7),
+			want:  `7`,
+		},
+		{
+			name:  "NUMERIC outside a struct still becomes a decimal string",
+			field: &bigqueryapi.FieldSchema{Name: "n", Type: bigqueryapi.NumericFieldType},
+			input: new(big.Rat).SetFrac64(3, 2),
+			want:  `"1.5"`,
+		},
+		{
+			name:  "STRUCT keeps field names in schema order",
+			field: structAB,
+			input: []bigqueryapi.Value{int64(1), "x"},
+			want:  `{"a":1,"b":"x"}`,
+		},
+		{
+			name: "STRUCT reported with type name STRUCT",
+			field: &bigqueryapi.FieldSchema{
+				Name: "s",
+				Type: bigqueryapi.FieldType("STRUCT"),
+				Schema: bigqueryapi.Schema{
+					{Name: "a", Type: bigqueryapi.FieldType("INT64")},
+					{Name: "b", Type: bigqueryapi.FieldType("STRING")},
+				},
+			},
+			input: []bigqueryapi.Value{int64(1), "x"},
+			want:  `{"a":1,"b":"x"}`,
+		},
+		{
+			name:  "NULL STRUCT",
+			field: structAB,
+			input: nil,
+			want:  `null`,
+		},
+		{
+			name: "nested STRUCT",
+			field: &bigqueryapi.FieldSchema{
+				Name: "s",
+				Type: bigqueryapi.RecordFieldType,
+				Schema: bigqueryapi.Schema{
+					{
+						Name:   "inner_s",
+						Type:   bigqueryapi.RecordFieldType,
+						Schema: bigqueryapi.Schema{{Name: "inner_val", Type: bigqueryapi.IntegerFieldType}},
+					},
+					{Name: "b", Type: bigqueryapi.StringFieldType},
+				},
+			},
+			input: []bigqueryapi.Value{[]bigqueryapi.Value{int64(1)}, "x"},
+			want:  `{"inner_s":{"inner_val":1},"b":"x"}`,
+		},
+		{
+			name: "ARRAY of STRUCT",
+			field: &bigqueryapi.FieldSchema{
+				Name:     "arr",
+				Type:     bigqueryapi.RecordFieldType,
+				Repeated: true,
+				Schema: bigqueryapi.Schema{
+					{Name: "id", Type: bigqueryapi.IntegerFieldType},
+					{Name: "name", Type: bigqueryapi.StringFieldType},
+				},
+			},
+			input: []bigqueryapi.Value{
+				[]bigqueryapi.Value{int64(1), "x"},
+				[]bigqueryapi.Value{int64(2), "y"},
+			},
+			want: `[{"id":1,"name":"x"},{"id":2,"name":"y"}]`,
+		},
+		{
+			name: "STRUCT containing an ARRAY and a NUMERIC",
+			field: &bigqueryapi.FieldSchema{
+				Name: "s",
+				Type: bigqueryapi.RecordFieldType,
+				Schema: bigqueryapi.Schema{
+					{Name: "tags", Type: bigqueryapi.StringFieldType, Repeated: true},
+					{Name: "price", Type: bigqueryapi.NumericFieldType},
+				},
+			},
+			input: []bigqueryapi.Value{[]bigqueryapi.Value{"a", "b"}, new(big.Rat).SetFrac64(19, 2)},
+			want:  `{"tags":["a","b"],"price":"9.5"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := json.Marshal(bigquery.NormalizeFieldValue(tt.field, tt.input))
+			if err != nil {
+				t.Fatalf("json.Marshal() error: %v", err)
+			}
+			if string(got) != tt.want {
+				t.Errorf("NormalizeFieldValue() = %s, want %s", got, tt.want)
+			}
+		})
 	}
 }

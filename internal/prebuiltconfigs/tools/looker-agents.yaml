@@ -1,0 +1,108 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+kind: source
+name: looker-source
+type: looker
+base_url: ${LOOKER_BASE_URL}
+client_id: ${LOOKER_CLIENT_ID:}
+client_secret: ${LOOKER_CLIENT_SECRET:}
+verify_ssl: ${LOOKER_VERIFY_SSL:true}
+timeout: 600s
+use_client_oauth: ${LOOKER_USE_CLIENT_OAUTH:false}
+show_hidden_models: ${LOOKER_SHOW_HIDDEN_MODELS:true}
+show_hidden_explores: ${LOOKER_SHOW_HIDDEN_EXPLORES:true}
+show_hidden_fields: ${LOOKER_SHOW_HIDDEN_FIELDS:true}
+---
+kind: tool
+name: list_agents
+type: looker-list-agents
+source: looker-source
+description: |
+  This tool retrieves a list of Looker Conversational Analytics Data Agents
+  available to the current user via the Looker API.
+
+  Use this tool only when managing or inspecting Looker Data Agents. For
+  standard ad-hoc data questions, use `query`, `run_look`, or `run_dashboard`
+  instead.
+
+  This tool takes no parameters.
+---
+kind: tool
+name: get_agent
+type: looker-get-agent
+source: looker-source
+description: |
+  This tool retrieves detailed configuration for a specific Looker
+  Conversational Analytics Data Agent by ID, including its data sources,
+  instructions, and Code Interpreter setting.
+
+  Parameters:
+  - agent_id (required): The unique ID of the Looker Data Agent, obtained from `list_agents`.
+---
+kind: tool
+name: create_agent
+type: looker-create-agent
+source: looker-source
+description: |
+  This tool creates a new Looker Conversational Analytics Data Agent via the
+  Looker API.
+
+  Use `get_models` and `get_explores` (available when running with
+  `--prebuilt looker,looker-agents`) to discover valid model and explore names
+  before creating an agent.
+
+  Parameters:
+  - name (required): The name of the agent.
+  - sources (required): A list of model and explore objects (e.g., `[{"model": "my_model", "explore": "my_explore"}]`).
+  - description (optional): A short description of the agent's purpose and data scope.
+  - instructions (optional): The instructions (system prompt) guiding the agent's behavior, business terms, and filtering rules.
+  - code_interpreter (optional): Boolean enabling Code Interpreter (Advanced Analytics / Python) for this agent (defaults to `false`).
+---
+kind: tool
+name: update_agent
+type: looker-update-agent
+source: looker-source
+description: |
+  This tool updates an existing Looker Conversational Analytics Data Agent by
+  ID via the Looker API.
+
+  Parameters:
+  - agent_id (required): The unique ID of the Looker Data Agent to update, obtained from `list_agents`.
+  - name (optional): Updated name of the agent.
+  - description (optional): Updated description of the agent.
+  - instructions (optional): Updated instructions (system prompt) for the agent.
+  - sources (optional): Updated list of model and explore objects (e.g., `[{"model": "my_model", "explore": "my_explore"}]`).
+  - code_interpreter (optional): Boolean enabling or disabling Code Interpreter for this agent. Pass the desired value explicitly (for example, from `get_agent`), as omitting it defaults to `false`.
+---
+kind: tool
+name: delete_agent
+type: looker-delete-agent
+source: looker-source
+description: |
+  This tool deletes an existing Looker Conversational Analytics Data Agent by
+  ID via the Looker API.
+
+  Parameters:
+  - agent_id (required): The unique ID of the Looker Data Agent to delete, obtained from `list_agents`.
+---
+kind: group
+name: looker_agents_tools
+description: These skills are built for managing Looker Conversational Analytics Data Agents via the Looker API.
+tools:
+- list_agents
+- get_agent
+- create_agent
+- update_agent
+- delete_agent
