@@ -26,6 +26,7 @@ VERSION=$(cat ./cmd/version.txt)
 # Process IDs & Logs
 PROXY_PID=""
 TOOLBOX_PID=""
+TOOLBOX_YAML="/tools.yaml"
 PROXY_LOG="cloud_sql_proxy.log"
 TOOLBOX_LOG="toolbox_server.log"
 
@@ -64,21 +65,23 @@ start_cloud_sql_proxy() {
 
 setup_toolbox() {
   echo "Setting up Toolbox server..."
-  TOOLBOX_YAML="/tools.yaml"
-  echo "${TOOLS_YAML_CONTENT}" > "$TOOLBOX_YAML"
+  (umask 077 && printf '%s\n' "${TOOLS_YAML_CONTENT}" > "$TOOLBOX_YAML")
+  unset TOOLS_YAML_CONTENT
   wget -q "https://storage.googleapis.com/mcp-toolbox-for-databases/v${VERSION}/linux/amd64/toolbox" -O "/toolbox"
   chmod +x "/toolbox"
-  /toolbox --tools-file "$TOOLBOX_YAML" > "$TOOLBOX_LOG" 2>&1 &
+  /toolbox --tools-file "$TOOLBOX_YAML" --disable-reload > "$TOOLBOX_LOG" 2>&1 &
   TOOLBOX_PID=$!
   
   # Health Check
   for i in {1..15}; do
     if nc -z 127.0.0.1 5000; then
+      rm -f "$TOOLBOX_YAML"
       echo "Toolbox server is up and running."
       return
     fi
     sleep 1
   done
+  rm -f "$TOOLBOX_YAML"
   echo "ERROR: Toolbox server failed to start. Logs:"
   cat "$TOOLBOX_LOG"
   exit 1
@@ -90,16 +93,23 @@ setup_db_table() {
   envsubst < "$SQL_FILE" | psql -h 127.0.0.1 -p 5432 -U "$DB_USER" -d "$DATABASE_NAME"
 }
 
+# Strip DB and Toolbox config secrets inside sample subshells while keeping them
+# available in the parent shell for setup_db_table retries in run_with_retry.
+unset_db_secrets() {
+  unset DB_PASSWORD PGPASSWORD TOOLS_YAML_CONTENT DB_USER DATABASE_NAME CLOUD_SQL_INSTANCE PGHOST PGPORT
+}
+
 run_python_test() {
   local dir=$1
   local name=$(basename "$dir")
   echo "--- Running Python Test: $name ---"
   (
+    unset_db_secrets
     cd "$dir" || exit 1
     rm -rf .venv
     python3 -m venv .venv || exit 1
     source .venv/bin/activate || exit 1
-    pip install -q -r requirements.txt pytest || exit 1
+    env -u GOOGLE_API_KEY -u GEMINI_API_KEY pip install -q -r requirements.txt pytest || exit 1
     
     cd .. || exit 1
     local test_file=$(find . -maxdepth 1 -name "*test.py" | head -n 1)
@@ -124,8 +134,14 @@ run_js_test() {
   local name=$(basename "$dir")
   echo "--- Running JS Test: $name ---"
   (
+    unset_db_secrets
+    export npm_config_ignore_scripts=true
     cd "$dir" || exit 1
-    if [ -f "package-lock.json" ]; then npm ci -q || exit 1; else npm install -q || exit 1; fi
+    if [ -f "package-lock.json" ]; then
+      env -u GOOGLE_API_KEY -u GEMINI_API_KEY npm ci -q --ignore-scripts || exit 1
+    else
+      env -u GOOGLE_API_KEY -u GEMINI_API_KEY npm install -q --ignore-scripts || exit 1
+    fi
     
     cd .. || exit 1
     # Looking for a JS test file in the parent directory
@@ -156,9 +172,10 @@ run_go_test() {
 
   echo "--- Running Go Test: $name ---"
   (
+    unset_db_secrets
     cd "$dir" || exit 1
     if [ -f "go.mod" ]; then
-      go mod tidy || exit 1
+      env -u GOOGLE_API_KEY -u GEMINI_API_KEY go mod tidy || exit 1
     fi
     
     cd .. || exit 1
@@ -221,6 +238,7 @@ cleanup() {
   echo "Cleaning up background processes..."
   [ -n "$TOOLBOX_PID" ] && kill "$TOOLBOX_PID" || true
   [ -n "$PROXY_PID" ] && kill "$PROXY_PID" || true
+  rm -f "$TOOLBOX_YAML" || true
 }
 trap cleanup EXIT
 
