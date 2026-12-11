@@ -206,7 +206,7 @@ func (s *Source) RunQuery(ctx context.Context, graphName, cypherStr string, para
 
 // convertRecords converts a query result set into JSON-compatible rows.
 func convertRecords(results *falkordb.QueryResult) []map[string]any {
-	var out []map[string]any
+	out := []map[string]any{}
 	for results.Next() {
 		record := results.Record()
 		vMap := make(map[string]any)
