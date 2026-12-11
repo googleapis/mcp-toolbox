@@ -45,6 +45,7 @@ type Config struct {
 	McpEnabled             bool     `yaml:"mcpEnabled"`
 	AuthorizationServer    string   `yaml:"authorizationServer" validate:"required"`
 	ScopesRequired         []string `yaml:"scopesRequired"`
+	FilterToolsByScopes    bool     `yaml:"filterToolsByScopes"`
 	IntrospectionEndpoint  string   `yaml:"introspectionEndpoint"`
 	IntrospectionMethod    string   `yaml:"introspectionMethod"`
 	IntrospectionParamName string   `yaml:"introspectionParamName"`
@@ -73,6 +74,9 @@ func (cfg Config) Initialize() (auth.AuthService, error) {
 		}
 		if len(cfg.ScopesRequired) > 0 {
 			return nil, fmt.Errorf("`scopesRequired` is not allowed when `mcpEnabled` is false")
+		}
+		if cfg.FilterToolsByScopes {
+			return nil, fmt.Errorf("`filterToolsByScopes` is not allowed when `mcpEnabled` is false")
 		}
 	}
 	httpClient := newSecureHTTPClient()
@@ -210,6 +214,10 @@ func (a AuthService) IsMCPEnabled() bool {
 
 func (a AuthService) GetScopesRequired() []string {
 	return a.ScopesRequired
+}
+
+func (a AuthService) FiltersToolsByScopes() bool {
+	return a.FilterToolsByScopes
 }
 
 func (a AuthService) GetAuthorizationServer() string {

@@ -70,6 +70,17 @@ func TestInitialize_Validation(t *testing.T) {
 			wantError: true,
 		},
 		{
+			name: "filterToolsByScopes, mcpEnabled false (disallowed)",
+			config: Config{
+				Name:                "google-auth",
+				Type:                "google",
+				ClientID:            "my-client-id",
+				FilterToolsByScopes: true,
+				McpEnabled:          false,
+			},
+			wantError: true,
+		},
+		{
 			name: "scopesRequired, mcpEnabled true, with audience (allowed)",
 			config: Config{
 				Name:           "google-auth",

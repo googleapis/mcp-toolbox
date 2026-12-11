@@ -174,6 +174,19 @@ func TestInitialize_Validation(t *testing.T) {
 			wantError: true,
 			errString: "`scopesRequired` is not allowed when `mcpEnabled` is false",
 		},
+		{
+			name: "filterToolsByScopes disallowed with mcpEnabled false",
+			config: Config{
+				Name:                "generic-auth",
+				Type:                "generic",
+				Audience:            "my-audience",
+				AuthorizationServer: mockOIDC.URL,
+				McpEnabled:          false,
+				FilterToolsByScopes: true,
+			},
+			wantError: true,
+			errString: "`filterToolsByScopes` is not allowed when `mcpEnabled` is false",
+		},
 	}
 
 	for _, tc := range tests {
