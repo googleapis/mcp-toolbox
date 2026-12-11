@@ -20,7 +20,7 @@ import (
 	"fmt"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/tools/mysql/mysqlcommon"
@@ -162,28 +162,35 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 	return out, nil
 }
 
+// mindsdbDSN builds the MySQL driver DSN through mysql.Config so every config
+// value is escaped and passed as data.
+func mindsdbDSN(host, port, user, pass, dbname, queryTimeout string) (string, error) {
+	cfg := mysql.NewConfig()
+	cfg.User = user
+	cfg.Passwd = pass
+	cfg.Net = "tcp"
+	cfg.Addr = fmt.Sprintf("%s:%s", host, port)
+	cfg.DBName = dbname
+	cfg.ParseTime = true
+	if queryTimeout != "" {
+		timeout, err := time.ParseDuration(queryTimeout)
+		if err != nil {
+			return "", fmt.Errorf("invalid queryTimeout %q: %w", queryTimeout, err)
+		}
+		cfg.ReadTimeout = timeout
+	}
+	return cfg.FormatDSN(), nil
+}
+
 func initMindsDBConnectionPool(ctx context.Context, tracer trace.Tracer, name, host, port, user, pass, dbname, queryTimeout string) (*sql.DB, error) {
 	//nolint:all // Reassigned ctx
 	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
 	defer span.End()
 
 	// Configure the driver to connect to the database
-	var dsn string
-	if pass == "" {
-		// Connect without password
-		dsn = fmt.Sprintf("%s@tcp(%s:%s)/%s?parseTime=true", user, host, port, dbname)
-	} else {
-		// Connect with password
-		dsn = fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true", user, pass, host, port, dbname)
-	}
-
-	// Add query timeout to DSN if specified
-	if queryTimeout != "" {
-		timeout, err := time.ParseDuration(queryTimeout)
-		if err != nil {
-			return nil, fmt.Errorf("invalid queryTimeout %q: %w", queryTimeout, err)
-		}
-		dsn += "&readTimeout=" + timeout.String()
+	dsn, err := mindsdbDSN(host, port, user, pass, dbname, queryTimeout)
+	if err != nil {
+		return nil, err
 	}
 
 	// Interact with the driver directly as you normally would
