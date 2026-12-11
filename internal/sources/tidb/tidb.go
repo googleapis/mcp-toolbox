@@ -17,13 +17,13 @@ package tidb
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"regexp"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
+	"github.com/googleapis/mcp-toolbox/internal/tools/mysql/mysqlcommon"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -148,29 +148,12 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 				continue
 			}
 
-			// mysql driver return []uint8 type for "TEXT", "VARCHAR", and "NVARCHAR"
-			// we'll need to cast it back to string
-			switch colTypes[i].DatabaseTypeName() {
-			case "JSON":
-				// unmarshal JSON data before storing to prevent double
-				// marshaling
-				byteVal, ok := val.([]byte)
-				if !ok {
-					return nil, fmt.Errorf("expected []byte for JSON column, but got %T", val)
-				}
-				var unmarshaledData any
-				if err := json.Unmarshal(byteVal, &unmarshaledData); err != nil {
-					return nil, fmt.Errorf("unable to unmarshal json data %s", val)
-				}
-				vMap[name] = unmarshaledData
-			case "TEXT", "VARCHAR", "NVARCHAR":
-				byteVal, ok := val.([]byte)
-				if !ok {
-					return nil, fmt.Errorf("expected []byte for text-like column, but got %T", val)
-				}
-				vMap[name] = string(byteVal)
-			default:
-				vMap[name] = val
+			// The mysql driver returns []byte for DECIMAL, CHAR, ENUM, SET, TIME,
+			// TEXT and other string-like columns; convert them to strings so they
+			// are not base64-encoded in the JSON result.
+			vMap[name], err = mysqlcommon.ConvertToType(colTypes[i], val)
+			if err != nil {
+				return nil, fmt.Errorf("errors encountered when converting values: %w", err)
 			}
 		}
 		out = append(out, vMap)
