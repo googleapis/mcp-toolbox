@@ -16,38 +16,151 @@ package clickhouse
 
 import (
 	"context"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
 func TestClickHouseMCPListTools(t *testing.T) {
+	sourceConfig := getClickHouseVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 
-	_, toolsFile := setupClickHouseToolsTest(t, ctx)
-	startClickHouseServer(t, ctx, toolsFile, withMCPExec())
+	pool, err := initClickHouseConnectionPool(ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass, ClickHouseDatabase, ClickHouseProtocol)
+	if err != nil {
+		t.Fatalf("unable to create ClickHouse connection pool: %s", err)
+	}
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("unable to close ClickHouse connection pool: %s", err)
+		}
+	})
 
+	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	tableNameAuth := "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+
+	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getClickHouseSQLParamToolInfo(tableNameParam)
+	teardownTable1 := setupClickHouseSQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
+	t.Cleanup(func() { teardownTable1(t) })
+
+	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := getClickHouseSQLAuthToolInfo(tableNameAuth)
+	teardownTable2 := setupClickHouseSQLTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
+	t.Cleanup(func() { teardownTable2(t) })
+
+	toolsFile := tests.GetToolsConfig(sourceConfig, ClickHouseToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
+	toolsFile = addClickHouseExecuteSqlConfig(t, toolsFile)
+	tmplSelectCombined, tmplSelectFilterCombined := getClickHouseSQLTmplToolStatement()
+	toolsFile = addClickHouseTemplateParamConfig(t, toolsFile, ClickHouseToolType, tmplSelectCombined, tmplSelectFilterCombined)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	// Expected Manifest
 	expectedTools := tests.GetBaseMCPExpectedTools()
-	expectedTools = append(expectedTools, getClickHouseExecuteSQLMCPExpectedTools()...)
-	expectedTools = append(expectedTools, getClickHouseTemplateParamMCPExpectedTools()...)
+
+	execSQLTools := tests.GetExecuteSQLMCPExpectedTools()
+	for i := range execSQLTools {
+		props := execSQLTools[i].InputSchema["properties"].(map[string]any)
+		props["sql"].(map[string]any)["description"] = "The SQL statement to execute."
+		props["params"] = map[string]any{
+			"type": "object",
+			"description": "Optional query parameters for {name:Type} placeholders in the SQL statement, by name. ClickHouse binds them " +
+				"on the server. Each value is a string in ClickHouse's text format for its type (e.g. \"42\", " +
+				"\"2024-01-31\", \"['a','b']\").",
+			"additionalProperties": map[string]any{"type": "string"},
+		}
+	}
+	expectedTools = append(expectedTools, execSQLTools...)
+
+	tmplTools := tests.GetTemplateParamMCPExpectedTools()
+	for i := range tmplTools {
+		switch tmplTools[i].Name {
+		case "insert-table-templateParams-tool":
+			tmplTools[i].Description = "Insert table tool with template parameters"
+		case "select-templateParams-tool":
+			tmplTools[i].Description = "Select table tool with template parameters"
+		case "select-templateParams-combined-tool":
+			tmplTools[i].Description = "Select table tool with combined template parameters"
+		case "select-fields-templateParams-tool":
+			tmplTools[i].Description = "Select specific fields tool with template parameters"
+			props := tmplTools[i].InputSchema["properties"].(map[string]any)
+			delete(props, "fields")
+			tmplTools[i].InputSchema["required"] = []any{"tableName"}
+		case "select-filter-templateParams-combined-tool":
+			tmplTools[i].Description = "Select table tool with filter template parameters"
+			props := tmplTools[i].InputSchema["properties"].(map[string]any)
+			props["name"].(map[string]any)["description"] = "the name to filter by"
+		}
+	}
+	expectedTools = append(expectedTools, tmplTools...)
 
 	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
 		tests.RunMCPToolsListMethod(t, expectedTools)
 	})
 }
 
-// TestClickHouseMCPCallTool runs all ClickHouse tool invocation suites over
-// MCP as subtests so each subtest cleanly stops its toolbox server before the
-// next starts on port 5000.
 func TestClickHouseMCPCallTool(t *testing.T) {
 	t.Run("shared tools", func(t *testing.T) {
+		sourceConfig := getClickHouseVars(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
+		t.Cleanup(cancel)
 
-		tableNameTemplateParam, toolsFile := setupClickHouseToolsTest(t, ctx)
-		startClickHouseServer(t, ctx, toolsFile, withMCPExec())
+		pool, err := initClickHouseConnectionPool(ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass, ClickHouseDatabase, ClickHouseProtocol)
+		if err != nil {
+			t.Fatalf("unable to create ClickHouse connection pool: %s", err)
+		}
+		t.Cleanup(func() {
+			if err := pool.Close(); err != nil {
+				t.Errorf("unable to close ClickHouse connection pool: %s", err)
+			}
+		})
+
+		tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+		tableNameAuth := "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+		tableNameTemplateParam := "template_param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+
+		createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getClickHouseSQLParamToolInfo(tableNameParam)
+		teardownTable1 := setupClickHouseSQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
+		t.Cleanup(func() { teardownTable1(t) })
+
+		createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := getClickHouseSQLAuthToolInfo(tableNameAuth)
+		teardownTable2 := setupClickHouseSQLTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
+		t.Cleanup(func() { teardownTable2(t) })
+
+		toolsFile := tests.GetToolsConfig(sourceConfig, ClickHouseToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
+		toolsFile = addClickHouseExecuteSqlConfig(t, toolsFile)
+		tmplSelectCombined, tmplSelectFilterCombined := getClickHouseSQLTmplToolStatement()
+		toolsFile = addClickHouseTemplateParamConfig(t, toolsFile, ClickHouseToolType, tmplSelectCombined, tmplSelectFilterCombined)
+
+		cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+		if err != nil {
+			t.Fatalf("command initialization returned an error: %s", err)
+		}
+		t.Cleanup(cleanup)
+
+		waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer waitCancel()
+		out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+		if err != nil {
+			t.Logf("toolbox command logs: \n%s", out)
+			t.Fatalf("toolbox didn't start successfully: %s", err)
+		}
 
 		select1Want, mcpSelect1Want, mcpMyFailToolWant, createTableStatement, nilIdWant := getClickHouseWants()
 
@@ -76,53 +189,4 @@ func TestClickHouseMCPCallTool(t *testing.T) {
 	t.Run("clickhouse-list-tables tool", func(t *testing.T) {
 		runClickHouseListTablesToolTest(t, withMCPExec())
 	})
-}
-
-// getClickHouseExecuteSQLMCPExpectedTools returns the MCP manifests for the
-// tools loaded by addClickHouseExecuteSqlConfig, starting from
-// tests.GetExecuteSQLMCPExpectedTools() and applying ClickHouse-specific
-// schema differences.
-func getClickHouseExecuteSQLMCPExpectedTools() []tests.MCPToolManifest {
-	expected := tests.GetExecuteSQLMCPExpectedTools()
-	for i := range expected {
-		props := expected[i].InputSchema["properties"].(map[string]any)
-		props["sql"].(map[string]any)["description"] = "The SQL statement to execute."
-		props["params"] = map[string]any{
-			"type": "object",
-			"description": "Optional query parameters for {name:Type} placeholders in the SQL statement, by name. ClickHouse binds them " +
-				"on the server. Each value is a string in ClickHouse's text format for its type (e.g. \"42\", " +
-				"\"2024-01-31\", \"['a','b']\").",
-			"additionalProperties": map[string]any{"type": "string"},
-		}
-	}
-	return expected
-}
-
-// getClickHouseTemplateParamMCPExpectedTools returns the MCP manifests for the
-// ClickHouse-specific template parameter tools loaded by
-// addClickHouseTemplateParamConfig, starting from
-// tests.GetTemplateParamMCPExpectedTools() and applying ClickHouse-specific
-// overrides.
-func getClickHouseTemplateParamMCPExpectedTools() []tests.MCPToolManifest {
-	expected := tests.GetTemplateParamMCPExpectedTools()
-	for i := range expected {
-		switch expected[i].Name {
-		case "insert-table-templateParams-tool":
-			expected[i].Description = "Insert table tool with template parameters"
-		case "select-templateParams-tool":
-			expected[i].Description = "Select table tool with template parameters"
-		case "select-templateParams-combined-tool":
-			expected[i].Description = "Select table tool with combined template parameters"
-		case "select-fields-templateParams-tool":
-			expected[i].Description = "Select specific fields tool with template parameters"
-			props := expected[i].InputSchema["properties"].(map[string]any)
-			delete(props, "fields")
-			expected[i].InputSchema["required"] = []any{"tableName"}
-		case "select-filter-templateParams-combined-tool":
-			expected[i].Description = "Select table tool with filter template parameters"
-			props := expected[i].InputSchema["properties"].(map[string]any)
-			props["name"].(map[string]any)["description"] = "the name to filter by"
-		}
-	}
-	return expected
 }
