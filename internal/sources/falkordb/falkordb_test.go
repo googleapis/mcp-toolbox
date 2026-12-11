@@ -16,6 +16,7 @@ package falkordb
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	falkordbgo "github.com/FalkorDB/falkordb-go/v2"
@@ -283,5 +284,19 @@ func TestConvertValue(t *testing.T) {
 				t.Fatalf("incorrect conversion (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestConvertRecordsEmpty(t *testing.T) {
+	got := convertRecords(&falkordbgo.QueryResult{})
+	if got == nil {
+		t.Fatalf("convertRecords() returned nil slice, want non-nil empty slice")
+	}
+	b, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	if string(b) != "[]" {
+		t.Fatalf("json.Marshal(convertRecords(empty)) = %q, want \"[]\"", string(b))
 	}
 }
