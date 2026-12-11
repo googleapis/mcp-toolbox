@@ -45,6 +45,8 @@ jobs:
       - name: Prune old versions from cloudflare-pages
         run: |
           set -euo pipefail
+          # Remove the temporary checkout (and its persisted write credentials) before npm/Hugo steps run.
+          trap 'rm -rf "$GITHUB_WORKSPACE/cf-pages-branch"' EXIT
           
           # Extract the active versions from the Hugo Config file
           ACTIVE_VERSIONS=$(grep -oE 'version = "v?[0-9a-zA-Z.-]+"' .hugo/hugo.cloudflare.toml | cut -d'"' -f2)
@@ -107,7 +109,7 @@ jobs:
           node-version: "22"
 
       - name: Install Dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: .hugo
 
       - name: Build Hugo Site
