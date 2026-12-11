@@ -36,6 +36,8 @@ import (
 	"github.com/googleapis/mcp-toolbox/tests"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -288,8 +290,8 @@ func teardownTestLogs(t *testing.T, ctx context.Context, adminClient *logadmin.C
 	cleanupCtx, cancel := teardownTestLogsContext(ctx)
 	defer cancel()
 
-	if err := adminClient.DeleteLog(cleanupCtx, logName); err != nil {
-		t.Logf("failed to delete test log %s: %v", logName, err)
+	if err := adminClient.DeleteLog(cleanupCtx, logName); err != nil && status.Code(err) != codes.NotFound {
+		t.Errorf("failed to delete test log %s: %v", logName, err)
 	}
 }
 
