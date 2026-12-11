@@ -3072,6 +3072,92 @@ func RunPostgresListRolesTest(t *testing.T, ctx context.Context, pool *pgxpool.P
 			t.Errorf("expected role %q in the response, got: %s", pgPrefixedRole, resultString)
 		}
 	})
+
+	// Since PostgreSQL 16 the same membership can be granted by several
+	// grantors, and pg_auth_members stores one row per grantor. Each member
+	// must still be listed only once.
+	t.Run("list_roles lists a membership granted by two grantors once", func(t *testing.T) {
+		var serverVersion int
+		if err := pool.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&serverVersion); err != nil {
+			t.Fatalf("unable to read server_version_num: %v", err)
+		}
+		if serverVersion < 160000 {
+			t.Skip("a membership can have more than one grantor only on PostgreSQL 16 or later")
+		}
+
+		suffix := strings.ReplaceAll(uuid.New().String(), "-", "")
+		groupRole := "test_role_group_" + suffix
+		grantorRole := "test_role_grantor_" + suffix
+		memberRole := "test_role_member_" + suffix
+		for _, role := range []string{groupRole, grantorRole, memberRole} {
+			if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s NOLOGIN;", role)); err != nil {
+				t.Fatalf("unable to create role %s: %v", role, err)
+			}
+		}
+		defer func() {
+			cleanupCtx := context.WithoutCancel(ctx)
+			// Drop the member first: the grantor role cannot be dropped while
+			// a membership it granted still exists.
+			for _, role := range []string{memberRole, grantorRole, groupRole} {
+				if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", role)); err != nil {
+					t.Errorf("unable to drop role %s: %v", role, err)
+				}
+			}
+		}()
+
+		if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s WITH ADMIN OPTION;", groupRole, grantorRole)); err != nil {
+			t.Fatalf("unable to grant %s to %s: %v", groupRole, grantorRole, err)
+		}
+		if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s;", groupRole, memberRole)); err != nil {
+			t.Fatalf("unable to grant %s to %s: %v", groupRole, memberRole, err)
+		}
+		if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s GRANTED BY %s;", groupRole, memberRole, grantorRole)); err != nil {
+			t.Skipf("unable to grant %s to %s a second time with another grantor: %v", groupRole, memberRole, err)
+		}
+
+		statusCode, resultString, _ := invokeToolForResult(t, "list_roles", map[string]any{"role_name": suffix}, config.isMCP)
+		if statusCode != http.StatusOK {
+			t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, http.StatusOK, resultString)
+		}
+		var got []map[string]any
+		if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+			t.Fatalf("failed to unmarshal nested result string: %v, resultString: %s", err, resultString)
+		}
+
+		// Other roles (for example the role that created these roles) may
+		// also hold memberships, so check for duplicates and for the expected
+		// entries rather than for exact lists.
+		wantEntries := map[string]map[string]string{
+			groupRole:   {"direct_members": memberRole},
+			grantorRole: {"member_of": groupRole},
+			memberRole:  {"member_of": groupRole},
+		}
+		if len(got) != len(wantEntries) {
+			t.Fatalf("expected %d roles, got %d: %s", len(wantEntries), len(got), resultString)
+		}
+		for _, role := range got {
+			name, _ := role["role_name"].(string)
+			wantRole, ok := wantEntries[name]
+			if !ok {
+				t.Errorf("unexpected role %q in the response", name)
+				continue
+			}
+			for _, field := range []string{"direct_members", "member_of"} {
+				list, _ := role[field].([]any)
+				count := make(map[string]int)
+				for _, item := range list {
+					itemName, _ := item.(string)
+					count[itemName]++
+					if count[itemName] == 2 {
+						t.Errorf("role %q: %s lists %q more than once: %v", name, field, itemName, list)
+					}
+				}
+				if want, ok := wantRole[field]; ok && count[want] == 0 {
+					t.Errorf("role %q: %s does not contain %q: %v", name, field, want, list)
+				}
+			}
+		}
+	})
 }
 
 // RunMySQLListTablesTest run tests against the mysql-list-tables tool
