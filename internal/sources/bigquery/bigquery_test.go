@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -523,6 +524,36 @@ func TestNormalizeValue(t *testing.T) {
 			expected: "hello",
 		},
 		{
+			name:     "float64 finite",
+			input:    1.5,
+			expected: 1.5,
+		},
+		{
+			name:     "float64 NaN",
+			input:    math.NaN(),
+			expected: "NaN",
+		},
+		{
+			name:     "float64 +Infinity",
+			input:    math.Inf(1),
+			expected: "Infinity",
+		},
+		{
+			name:     "float64 -Infinity",
+			input:    math.Inf(-1),
+			expected: "-Infinity",
+		},
+		{
+			name:     "slice with NaN and Infinity (ARRAY or STRUCT values)",
+			input:    []any{1.0, math.NaN(), math.Inf(1), math.Inf(-1)},
+			expected: []any{1.0, "NaN", "Infinity", "-Infinity"},
+		},
+		{
+			name:     "nested slice with NaN (STRUCT inside ARRAY)",
+			input:    []any{[]any{math.NaN(), "a"}},
+			expected: []any{[]any{"NaN", "a"}},
+		},
+		{
 			name:     "int",
 			input:    123,
 			expected: 123,
@@ -897,6 +928,38 @@ func TestInitialize_SharedSessionWarning(t *testing.T) {
 			gotWarn := strings.Contains(out.String()+errOut.String(), "share a single BigQuery session")
 			if gotWarn != tt.wantWarn {
 				t.Errorf("shared session warning logged = %v, want %v (logs: %q)", gotWarn, tt.wantWarn, out.String()+errOut.String())
+			}
+		})
+	}
+}
+
+func TestSource_AppendJobLabels(t *testing.T) {
+	explicit := map[string]string{"mcp-toolbox-tool": "bigquery-analyze-contribution"}
+
+	tcs := []struct {
+		desc                string
+		global              bool
+		sqlCommenter        *bool
+		wantCommenterLabels bool
+	}{
+		{desc: "global off, override on", global: false, sqlCommenter: testutils.BoolPtr(true), wantCommenterLabels: true},
+		{desc: "global off, override off", global: false, sqlCommenter: testutils.BoolPtr(false), wantCommenterLabels: false},
+		{desc: "global off, override unset falls back to global", global: false, sqlCommenter: nil, wantCommenterLabels: false},
+		{desc: "global on, override unset falls back to global", global: true, sqlCommenter: nil, wantCommenterLabels: true},
+		{desc: "global on, override off wins", global: true, sqlCommenter: testutils.BoolPtr(false), wantCommenterLabels: false},
+		{desc: "global on, override on", global: true, sqlCommenter: testutils.BoolPtr(true), wantCommenterLabels: true},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			ctx := util.WithSQLCommenterEnabled(context.Background(), tc.global)
+			ctx = util.WithGenAIMetricAttrs(ctx, &util.GenAIMetricAttrs{ToolName: "analyze_contribution"})
+			s := &bigquery.Source{Config: bigquery.Config{SQLCommenter: tc.sqlCommenter}}
+			got := s.AppendJobLabels(ctx, explicit)
+			if got["mcp-toolbox-tool"] != "bigquery-analyze-contribution" {
+				t.Errorf("explicit label not preserved: %v", got)
+			}
+			if hasToolName := got["tool_name"] != ""; hasToolName != tc.wantCommenterLabels {
+				t.Errorf("tool_name present = %v, want %v (labels: %v)", hasToolName, tc.wantCommenterLabels, got)
 			}
 		})
 	}
