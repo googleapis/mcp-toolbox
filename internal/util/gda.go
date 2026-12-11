@@ -30,14 +30,27 @@ import (
 )
 
 const (
-	gdaDefaultEndpoint = "https://geminidataanalytics.googleapis.com"
-	gdaMTLSEndpoint    = "https://geminidataanalytics.mtls.googleapis.com"
+	gdaDefaultEndpoint       = "https://geminidataanalytics.googleapis.com"
+	gdaMTLSEndpoint          = "https://geminidataanalytics.mtls.googleapis.com"
+	gdaClientToolTokenPrefix = "gda-tool/"
 
 	defaultGDAPollInterval = 2 * time.Second
 	defaultGDAPollTimeout  = 60 * time.Second
 )
 
-var gdaPathSegmentRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+var (
+	gdaPathSegmentRegex    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+	gdaClientToolNameRegex = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+)
+
+// GDAAPIClientHeader returns the X-Goog-API-Client header value combining
+// GDAClientID with a validated gda-tool/<toolName> telemetry token.
+func GDAAPIClientHeader(toolName string) (string, ToolboxError) {
+	if !gdaClientToolNameRegex.MatchString(toolName) {
+		return "", NewClientServerError(fmt.Sprintf("invalid GDA client tool name %q", toolName), http.StatusInternalServerError, nil)
+	}
+	return GDAClientID + " " + gdaClientToolTokenPrefix + toolName, nil
+}
 
 // ValidateGDAPathSegment validates that a single resource path segment
 // (such as location or data_agent_id) is non-empty and contains only allowed
@@ -103,7 +116,12 @@ func AwaitGDAOperation(
 	actionDesc string,
 	pollInterval time.Duration,
 	pollTimeout time.Duration,
+	toolName string,
 ) (any, ToolboxError) {
+	apiClientHeader, tbErr := GDAAPIClientHeader(toolName)
+	if tbErr != nil {
+		return nil, tbErr
+	}
 	if pollInterval <= 0 {
 		pollInterval = defaultGDAPollInterval
 	}
@@ -175,7 +193,7 @@ func AwaitGDAOperation(
 			lastStatus = fmt.Sprintf("request creation error: %v", err)
 			continue
 		}
-		opReq.Header.Set("X-Goog-API-Client", GDAClientID)
+		opReq.Header.Set("X-Goog-API-Client", apiClientHeader)
 
 		opResp, err := client.Do(opReq)
 		if err != nil {

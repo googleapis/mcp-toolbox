@@ -12,11 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package bigqueryconversationalanalytics_test
+package bigqueryconversationalanalytics
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	bigqueryapi "cloud.google.com/go/bigquery"
@@ -25,13 +30,16 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
-	"github.com/googleapis/mcp-toolbox/internal/tools/bigquery/bigqueryconversationalanalytics"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"golang.org/x/oauth2"
 )
 
 type stubConversationalSource struct {
 	allowedDatasets []string
+	projectID       string
+	location        string
+	quotaProject    string
 }
 
 func (s stubConversationalSource) SourceType() string                  { return "bigquery" }
@@ -41,14 +49,27 @@ func (s stubConversationalSource) BigQueryClient() *bigqueryapi.Client { return 
 func (s stubConversationalSource) BigQueryTokenSourceWithScope(context.Context, []string) (oauth2.TokenSource, error) {
 	return oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}), nil
 }
-func (s stubConversationalSource) BigQueryProject() string           { return "proj" }
-func (s stubConversationalSource) BigQueryLocation() string          { return "us" }
-func (s stubConversationalSource) BigQueryQuotaProject() string      { return "" }
+func (s stubConversationalSource) BigQueryProject() string {
+	if s.projectID != "" {
+		return s.projectID
+	}
+	return "proj"
+}
+func (s stubConversationalSource) BigQueryLocation() string {
+	if s.location != "" {
+		return s.location
+	}
+	return "us"
+}
+func (s stubConversationalSource) BigQueryQuotaProject() string      { return s.quotaProject }
 func (s stubConversationalSource) GetMaxQueryResultRows() int        { return 50 }
 func (s stubConversationalSource) UseClientAuthorization() bool      { return false }
 func (s stubConversationalSource) GetAuthTokenHeaderName() string    { return "" }
 func (s stubConversationalSource) BigQueryAllowedDatasets() []string { return s.allowedDatasets }
 func (s stubConversationalSource) IsDatasetAllowed(projectID, datasetID string) bool {
+	if len(s.allowedDatasets) == 0 {
+		return true
+	}
 	target := projectID + "." + datasetID
 	for _, ds := range s.allowedDatasets {
 		if ds == target {
@@ -78,7 +99,7 @@ func TestParseFromYamlBigQueryConversationalAnalytics(t *testing.T) {
             description: some description
             `,
 			want: server.ToolConfigs{
-				"example_tool": bigqueryconversationalanalytics.Config{
+				"example_tool": Config{
 					ConfigBase: tools.ConfigBase{
 						Name:         "example_tool",
 						Description:  "some description",
@@ -109,7 +130,7 @@ func TestInvokeAllowedDatasetsRejectsEmptyTableReferences(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
-	cfg := bigqueryconversationalanalytics.Config{
+	cfg := Config{
 		ConfigBase: tools.ConfigBase{
 			Name:        "ca_restricted",
 			Description: "Restricted conversational analytics",
@@ -155,6 +176,102 @@ func TestInvokeAllowedDatasetsRejectsEmptyTableReferences(t *testing.T) {
 			}
 			if !strings.Contains(tbErr.Error(), tc.wantErr) {
 				t.Errorf("error = %q, want it to contain %q", tbErr.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestInvokeSendsToolAPIClientHeader(t *testing.T) {
+	t.Parallel()
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("failed to create logger context: %v", err)
+	}
+
+	cfg := Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "bq_ca",
+			Description: "BigQuery conversational analytics tool",
+		},
+		Type:   resourceType,
+		Source: "my-bq-source",
+	}
+	tl, err := cfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("failed to initialize tool: %v", err)
+	}
+	baseTool := tl.(Tool)
+
+	tests := []struct {
+		name         string
+		quotaProject string
+	}{
+		{name: "without quota project", quotaProject: ""},
+		{name: "with quota project", quotaProject: "my-quota-proj"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				mu              sync.Mutex
+				gotAPIClient    string
+				gotUserProject  string
+				hasUserProject  bool
+				gotClientIDEnum string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				var payload struct {
+					ClientIdEnum string `json:"clientIdEnum"`
+				}
+				_ = json.Unmarshal(raw, &payload)
+
+				mu.Lock()
+				gotAPIClient = r.Header.Get("X-Goog-API-Client")
+				gotUserProject = r.Header.Get("X-Goog-User-Project")
+				hasUserProject = len(r.Header.Values("X-Goog-User-Project")) > 0
+				gotClientIDEnum = payload.ClientIdEnum
+				mu.Unlock()
+
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[{"systemMessage":{"text":{"parts":["ok"]}}}]`))
+			}))
+			defer srv.Close()
+
+			tool := baseTool
+			tool.endpoint = srv.URL
+			tool.httpClient = srv.Client()
+
+			src := stubConversationalSource{
+				projectID:    "test-proj",
+				location:     "us",
+				quotaProject: tc.quotaProject,
+			}
+			params := parameters.ParamValues{
+				{Name: "user_query_with_context", Value: "How many rows?"},
+				{Name: "table_references", Value: `[{"projectId":"test-proj","datasetId":"ds","tableId":"tbl"}]`},
+			}
+			if _, tbErr := tool.Invoke(ctx, src, params, ""); tbErr != nil {
+				t.Fatalf("unexpected error: %v", tbErr)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			wantHeader := "GENAI_TOOLBOX gda-tool/bigquery-conversational-analytics"
+			if gotAPIClient != wantHeader {
+				t.Fatalf("got X-Goog-API-Client %q, want %q", gotAPIClient, wantHeader)
+			}
+			if gotClientIDEnum != util.GDAClientID {
+				t.Fatalf("got clientIdEnum %q, want %q", gotClientIDEnum, util.GDAClientID)
+			}
+			if tc.quotaProject == "" {
+				if hasUserProject {
+					t.Fatalf("expected X-Goog-User-Project to be omitted, got %q", gotUserProject)
+				}
+			} else if gotUserProject != tc.quotaProject {
+				t.Fatalf("got X-Goog-User-Project %q, want %q", gotUserProject, tc.quotaProject)
 			}
 		})
 	}

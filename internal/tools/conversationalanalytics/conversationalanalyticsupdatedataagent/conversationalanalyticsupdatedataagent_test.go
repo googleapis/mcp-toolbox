@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -201,14 +202,23 @@ func TestInvokeUpdateDataAgent(t *testing.T) {
 	baseTool := tl.(Tool)
 
 	t.Run("success with flat and nested update_mask", func(t *testing.T) {
+		var mu sync.Mutex
 		var gotUpdateMask string
 		var gotBody map[string]any
+		var gotAPIClients []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			gotAPIClients = append(gotAPIClients, r.Header.Get("X-Goog-API-Client"))
+			mu.Unlock()
 			if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/dataAgents/my-agent") {
-				gotUpdateMask = r.URL.Query().Get("updateMask")
 				raw, _ := io.ReadAll(r.Body)
-				_ = json.Unmarshal(raw, &gotBody)
+				var parsed map[string]any
+				_ = json.Unmarshal(raw, &parsed)
+				mu.Lock()
+				gotUpdateMask = r.URL.Query().Get("updateMask")
+				gotBody = parsed
+				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"name": "projects/test-proj/locations/global/operations/op-456",
 					"done": false,
@@ -252,11 +262,21 @@ func TestInvokeUpdateDataAgent(t *testing.T) {
 		if tbErr != nil {
 			t.Fatalf("unexpected error: %v", tbErr)
 		}
-		if gotUpdateMask != "displayName,dataAnalyticsAgent.publishedContext.systemInstruction" {
-			t.Fatalf("unexpected updateMask query param: %q", gotUpdateMask)
+		mu.Lock()
+		updateMask := gotUpdateMask
+		body := gotBody
+		apiClients := append([]string(nil), gotAPIClients...)
+		mu.Unlock()
+		if updateMask != "displayName,dataAnalyticsAgent.publishedContext.systemInstruction" {
+			t.Fatalf("unexpected updateMask query param: %q", updateMask)
 		}
-		if gotBody["displayName"] != "Updated Agent" {
-			t.Fatalf("unexpected request body: %v", gotBody)
+		if body["displayName"] != "Updated Agent" {
+			t.Fatalf("unexpected request body: %v", body)
+		}
+		wantHeader := "GENAI_TOOLBOX gda-tool/conversational-analytics-update-data-agent"
+		wantHeaders := []string{wantHeader, wantHeader}
+		if diff := cmp.Diff(wantHeaders, apiClients); diff != "" {
+			t.Fatalf("unexpected X-Goog-API-Client headers (-want +got):\n%s", diff)
 		}
 		gotMap, ok := got.(map[string]any)
 		if !ok || gotMap["displayName"] != "Updated Agent" {
