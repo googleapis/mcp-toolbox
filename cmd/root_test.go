@@ -654,6 +654,107 @@ func TestResolveWatcherInputs(t *testing.T) {
 	}
 }
 
+func TestCheckModTime(t *testing.T) {
+	base := time.Date(2026, 11, 27, 22, 50, 55, 0, time.UTC)
+	earlier := base.Add(-time.Hour)
+	later := base.Add(time.Hour)
+	path := "tools.yaml"
+
+	tcs := []struct {
+		desc     string
+		lastSeen map[string]time.Time
+		mTime    time.Time
+		want     bool
+		wantSeen time.Time
+	}{
+		{
+			desc:     "first observation records the timestamp",
+			lastSeen: map[string]time.Time{},
+			mTime:    base,
+			want:     true,
+			wantSeen: base,
+		},
+		{
+			desc:     "unchanged timestamp is quiet",
+			lastSeen: map[string]time.Time{path: base},
+			mTime:    base,
+			want:     false,
+			wantSeen: base,
+		},
+		{
+			desc:     "later timestamp is a change",
+			lastSeen: map[string]time.Time{path: base},
+			mTime:    later,
+			want:     true,
+			wantSeen: later,
+		},
+		{
+			desc:     "earlier timestamp is a change",
+			lastSeen: map[string]time.Time{path: base},
+			mTime:    earlier,
+			want:     true,
+			wantSeen: earlier,
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			got := checkModTime(path, tc.mTime, tc.lastSeen)
+			if got != tc.want {
+				t.Errorf("checkModTime() = %v, want %v", got, tc.want)
+			}
+			if !tc.lastSeen[path].Equal(tc.wantSeen) {
+				t.Errorf("lastSeen = %v, want %v", tc.lastSeen[path], tc.wantSeen)
+			}
+		})
+	}
+}
+
+func TestScanWatchedFilesEarlierModTime(t *testing.T) {
+	dir := t.TempDir()
+	if evalDir, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = evalDir
+	}
+	path := filepath.Join(dir, "tools.yaml")
+	if err := os.WriteFile(path, []byte("kind: source\n"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	base := time.Date(2026, 11, 27, 22, 50, 55, 0, time.UTC)
+	earlier := time.Date(2026, 11, 27, 21, 50, 55, 0, time.UTC)
+	if err := os.Chtimes(path, base, base); err != nil {
+		t.Fatalf("Chtimes base: %v", err)
+	}
+
+	watched := map[string]bool{path: true}
+	lastSeen := map[string]time.Time{}
+	if _, changed, err := scanWatchedFiles(false, "", watched, lastSeen); err != nil {
+		t.Fatalf("initial scan: %v", err)
+	} else if !changed {
+		t.Fatal("initial scan should record the file as new")
+	}
+
+	if err := os.WriteFile(path, []byte("kind: source\nname: restored\n"), 0644); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	if err := os.Chtimes(path, earlier, earlier); err != nil {
+		t.Fatalf("Chtimes earlier: %v", err)
+	}
+
+	if _, changed, err := scanWatchedFiles(false, "", watched, lastSeen); err != nil {
+		t.Fatalf("restore scan: %v", err)
+	} else if !changed {
+		t.Fatal("a replacement with an earlier mtime should be treated as changed")
+	}
+	if !lastSeen[path].Equal(earlier) {
+		t.Errorf("lastSeen = %v, want %v", lastSeen[path], earlier)
+	}
+
+	if _, changed, err := scanWatchedFiles(false, "", watched, lastSeen); err != nil {
+		t.Fatalf("unchanged scan: %v", err)
+	} else if changed {
+		t.Fatal("a second scan at the same mtime should stay quiet")
+	}
+}
+
 // helper function for testing file detection in dynamic reloading
 func tmpFileWithCleanup(t *testing.T, content []byte) (string, func(), error) {
 	dir := t.TempDir()
