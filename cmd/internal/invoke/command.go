@@ -24,6 +24,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
+	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/spf13/cobra"
@@ -79,6 +80,18 @@ func runInvoke(cmd *cobra.Command, args []string, opts *internal.ToolboxOptions)
 	tool, ok := primitiveMgr.GetTool(toolName)
 	if !ok {
 		errMsg := fmt.Errorf("tool %q not found", toolName)
+		opts.Logger.ErrorContext(ctx, errMsg.Error())
+		return errMsg
+	}
+
+	if tool.HasSecureParams() {
+		errMsg := fmt.Errorf("tool %q has secure parameters, which the invoke command does not support", toolName)
+		opts.Logger.ErrorContext(ctx, errMsg.Error())
+		return errMsg
+	}
+
+	if !tools.IsAuthorized(tool.GetAuthRequired(), nil) {
+		errMsg := fmt.Errorf("tool %q requires authentication (authRequired), which the invoke command does not support", toolName)
 		opts.Logger.ErrorContext(ctx, errMsg.Error())
 		return errMsg
 	}
