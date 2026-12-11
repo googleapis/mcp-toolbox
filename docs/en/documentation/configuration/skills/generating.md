@@ -125,6 +125,10 @@ toolbox --prebuilt alloydb-postgres-admin skills-generate \
   --description "skill for performing administrative operations on alloydb"
 ```
 
+### Environment Variables in Generated Scripts
+
+When generated scripts load environment variables from Claude Code plugin options (`CLAUDE_PLUGIN_OPTION_*`) or a Gemini CLI `.env` file, variables already set in the host shell environment are preserved and are not overwritten. Sensitive runtime, loader, shell, proxy, and credential variables (such as `PATH`, `COMSPEC`, `NODE_OPTIONS`, `LD_PRELOAD`, `HTTPS_PROXY`, and `GOOGLE_APPLICATION_CREDENTIALS`) are ignored.
+
 ## Installing the Generated Skill in Gemini CLI
 
 Once you have generated a skill, you can install it into the Gemini CLI using the `gemini skills install` command.

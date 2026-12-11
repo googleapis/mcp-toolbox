@@ -260,11 +260,12 @@ class ProductAssigneeTest(unittest.TestCase):
         current = [{"name": name} for name in existing]
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(label_issue, "routed_products", return_value=set(routed)),
+            mock.patch.object(label_issue, "routed_products", return_value=set(routed)) as routed_mock,
             mock.patch.object(label_issue, "github", return_value=current) as github,
             mock.patch.object(label_issue, "report") as report,
         ):
             label_issue.apply(mock.Mock(issue=7, labels=json.dumps(proposed)))
+        self.routed_mock = routed_mock
         return github.call_args_list, report.call_args.args[0]
 
     def test_asks_for_an_assignee_when_adding_a_routed_product(self):
@@ -284,12 +285,14 @@ class ProductAssigneeTest(unittest.TestCase):
     def test_does_not_ask_without_a_product(self):
         calls, _ = self.run_apply(["type: bug", "priority: p1"])
         self.assertEqual(calls[1:], [mock.call("POST", "issues/7/labels", {"labels": ["type: bug", "priority: p1"]})])
+        self.routed_mock.assert_not_called()
 
     def test_does_not_ask_when_the_issue_already_had_the_product(self):
         calls, _ = self.run_apply(
             ["type: bug", "priority: p1", "product: postgres"], existing=["product: postgres"]
         )
         self.assertEqual(calls[1:], [mock.call("POST", "issues/7/labels", {"labels": ["type: bug", "priority: p1"]})])
+        self.routed_mock.assert_not_called()
 
     def test_dry_run_only_reports(self):
         calls, lines = self.run_apply(["type: bug", "priority: p1", "product: postgres"], dry_run="true")
@@ -312,6 +315,31 @@ class RoutedProductsTest(unittest.TestCase):
             "assign_issues:\n  - someone\nassign_issues_by:\n  - labels:\n    - 'product: a'\n    to:\n"
             "    - 'org/team-a'\n  - labels:\n    - \"product: b\"\n    to:\n    - x\n"
             "assign_prs_by:\n  - labels:\n    - 'product: c'\n    to:\n    - y\n"
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
+            f.write(text)
+        self.addCleanup(os.unlink, f.name)
+        with mock.patch.object(label_issue, "BLUNDERBUSS_FILE", f.name):
+            self.assertEqual(label_issue.routed_products(), {"product: a", "product: b"})
+
+    def test_ignores_comments_inside_issue_section(self):
+        text = (
+            "assign_issues_by: # product routes\n"
+            "  - labels:\n"
+            "    - 'product: a' # team A\n"
+            "    to:\n"
+            "    - 'org/team-a'\n"
+            "# column-zero comment should not end assign_issues_by\n"
+            "  - labels:\n"
+            "    - product: b # team B\n"
+            "    # - 'product: commented'\n"
+            "    to:\n"
+            "    - 'org/team-b'\n"
+            "assign_prs_by:\n"
+            "  - labels:\n"
+            "    - 'product: c'\n"
+            "    to:\n"
+            "    - y\n"
         )
         with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
             f.write(text)

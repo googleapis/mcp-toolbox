@@ -149,10 +149,13 @@ def routed_products():
             text = f.read()
     except OSError:
         return set()
-    section = re.search(r"^assign_issues_by:\n(.*?)(?=^\S|\Z)", text, re.M | re.S)
+    section = re.search(r"^assign_issues_by:[ \t]*(?:#[^\n]*)?\n(.*?)(?=^[A-Za-z0-9_-]+:|\Z)", text, re.M | re.S)
     if not section:
         return set()
-    return set(re.findall(r"^\s*-\s*['\"]?(product: [^'\"\n]+?)['\"]?\s*$", section.group(1), re.M))
+    return {
+        label.strip()
+        for label in re.findall(r"^\s*-\s*['\"]?(product: [^'\"#\n]+?)['\"]?\s*(?:#.*)?$", section.group(1), re.M)
+    }
 
 
 class NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -517,8 +520,8 @@ def apply(args):
     first_run = os.environ.get("GITHUB_EVENT_NAME") == "issues" and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
     add, remove, skipped = plan(existing, proposed, replace_type=first_run)
     dry_run = os.environ.get("DRY_RUN", "true") != "false"
-    routed = routed_products()
-    product = next((label for label in add if label in routed), None)
+    added_product = next((label for label in add if label.startswith("product: ")), None)
+    product = added_product if added_product and added_product in routed_products() else None
     if not dry_run:
         # Remove before adding, so a partial failure never leaves conflicting types and a retry self-heals.
         for label in remove:
