@@ -53,6 +53,9 @@ updates:
     groups:
       go-samples-security:
         applies-to: security-updates
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
 
@@ -72,6 +75,9 @@ updates:
     groups:
       hugo-go-security:
         applies-to: security-updates
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
 
@@ -92,6 +98,9 @@ updates:
     groups:
       js-samples-security:
         applies-to: security-updates
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
 
@@ -111,6 +120,9 @@ updates:
     groups:
       hugo-npm-security:
         applies-to: security-updates
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
 
@@ -131,6 +143,9 @@ updates:
     groups:
       python-samples-security:
         applies-to: security-updates
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
 
@@ -150,6 +165,9 @@ updates:
     groups:
       pypi-security:
         applies-to: security-updates
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
 
