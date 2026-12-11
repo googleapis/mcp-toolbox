@@ -16,17 +16,55 @@ package cloudstorage
 
 import (
 	"context"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/storage"
+	"github.com/google/uuid"
+	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-// getCloudStorageMCPManifests returns the expected tools/list entries for the
-// tools in getCloudStorageToolsConfig. Configured variants omit the
-// parameters baked into their config.
-func getCloudStorageMCPManifests() []tests.MCPToolManifest {
-	// my_copy_object
+func TestCloudStorageMCPListTools(t *testing.T) {
+	sourceConfig := getCloudStorageVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancel)
+
+	client, err := storage.NewClient(ctx)
+	if err != nil {
+		t.Fatalf("unable to create Cloud Storage client: %s", err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Logf("failed to close Cloud Storage client: %v", err)
+		}
+	})
+
+	bucketName := "toolbox-it-" + strings.ReplaceAll(uuid.New().String(), "-", "")[:20]
+	t.Logf("Using test bucket %q", bucketName)
+
+	teardown := setupCloudStorageTestData(t, ctx, client, CloudStorageProject, bucketName)
+	t.Cleanup(func() { teardown(t) })
+
+	configuredDownloadDir := t.TempDir()
+	toolsFile := getCloudStorageToolsConfig(sourceConfig, bucketName, configuredDownloadDir)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
 	copyObjectSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -49,7 +87,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"source_bucket", "source_object", "destination_bucket", "destination_object"},
 	}
-	// my_copy_object_configured
 	copyObjectConfiguredSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -64,7 +101,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"source_object", "destination_object"},
 	}
-	// my_create_bucket
 	createBucketSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -89,7 +125,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket"},
 	}
-	// my_create_bucket_configured
 	createBucketConfiguredSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -100,7 +135,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket"},
 	}
-	// my_delete_bucket
 	deleteBucketSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -111,7 +145,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket"},
 	}
-	// my_delete_object
 	deleteObjectSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -126,7 +159,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket", "object"},
 	}
-	// my_delete_object_configured, my_get_object_metadata_configured
 	objectOnlySchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -137,7 +169,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"object"},
 	}
-	// my_download_object
 	downloadObjectSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -161,7 +192,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket", "object", "destination"},
 	}
-	// my_download_object_configured
 	downloadObjectConfiguredSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -176,7 +206,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"object", "destination"},
 	}
-	// my_get_bucket_iam_policy
 	getBucketIamPolicySchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -187,13 +216,11 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket"},
 	}
-	// my_get_bucket_iam_policy_configured, my_get_bucket_metadata_configured
 	noParamsSchema := map[string]any{
 		"type":       "object",
 		"properties": map[string]any{},
 		"required":   []any{},
 	}
-	// my_get_bucket_metadata
 	getBucketMetadataSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -204,7 +231,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket"},
 	}
-	// my_get_object_metadata
 	getObjectMetadataSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -219,7 +245,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket", "object"},
 	}
-	// my_list_buckets
 	listBucketsSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -246,7 +271,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{},
 	}
-	// my_list_buckets_configured
 	listBucketsConfiguredSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -263,7 +287,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{},
 	}
-	// my_list_objects
 	listObjectsSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -294,7 +317,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket"},
 	}
-	// my_list_objects_configured
 	listObjectsConfiguredSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -311,7 +333,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{},
 	}
-	// my_move_object
 	moveObjectSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -330,7 +351,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket", "source_object", "destination_object"},
 	}
-	// my_move_object_configured
 	moveObjectConfiguredSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -345,7 +365,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"source_object", "destination_object"},
 	}
-	// my_read_object
 	readObjectSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -365,7 +384,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket", "object"},
 	}
-	// my_read_object_configured
 	readObjectConfiguredSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -381,7 +399,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"object"},
 	}
-	// my_upload_object
 	uploadObjectSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -405,7 +422,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket", "object", "source"},
 	}
-	// my_upload_object_configured
 	uploadObjectConfiguredSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -425,7 +441,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"object", "source"},
 	}
-	// my_write_object
 	writeObjectSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -449,7 +464,6 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		},
 		"required": []any{"bucket", "object", "content"},
 	}
-	// my_write_object_configured
 	writeObjectConfiguredSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -470,7 +484,7 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		"required": []any{"object", "content"},
 	}
 
-	return []tests.MCPToolManifest{
+	expectedTools := []tests.MCPToolManifest{
 		{Name: "my_copy_object", Description: "Copy a Cloud Storage object.", InputSchema: copyObjectSchema},
 		{Name: "my_create_bucket", Description: "Create a Cloud Storage bucket.", InputSchema: createBucketSchema},
 		{Name: "my_delete_bucket", Description: "Delete an empty Cloud Storage bucket.", InputSchema: deleteBucketSchema},
@@ -499,28 +513,65 @@ func getCloudStorageMCPManifests() []tests.MCPToolManifest {
 		{Name: "my_upload_object_configured", Description: "Upload a local file to a configured Cloud Storage bucket.", InputSchema: uploadObjectConfiguredSchema},
 		{Name: "my_write_object_configured", Description: "Write text content to a configured Cloud Storage bucket.", InputSchema: writeObjectConfiguredSchema},
 	}
-}
-
-func TestCloudStorageMCPListTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-
-	// tools/list never touches the bucket, so no test bucket is created.
-	toolsFile := getCloudStorageToolsConfig(getCloudStorageVars(t), "toolbox-it-unused", t.TempDir())
-	startCloudStorageServer(t, ctx, toolsFile, withMCPExec())
 
 	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
-		tests.RunMCPToolsListMethod(t, getCloudStorageMCPManifests())
+		tests.RunMCPToolsListMethod(t, expectedTools)
 	})
 }
 
 func TestCloudStorageMCPCallTool(t *testing.T) {
+	sourceConfig := getCloudStorageVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 
-	env := setupCloudStorageTest(t, ctx)
+	client, err := storage.NewClient(ctx)
+	if err != nil {
+		t.Fatalf("unable to create Cloud Storage client: %s", err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Logf("failed to close Cloud Storage client: %v", err)
+		}
+	})
 
-	startCloudStorageServer(t, ctx, env.toolsFile, withMCPExec())
+	bucketName := "toolbox-it-" + strings.ReplaceAll(uuid.New().String(), "-", "")[:20]
+	t.Logf("Using test bucket %q", bucketName)
 
-	runCloudStorageTests(ctx, t, env, withMCPExec())
+	teardown := setupCloudStorageTestData(t, ctx, client, CloudStorageProject, bucketName)
+	t.Cleanup(func() { teardown(t) })
+
+	configuredDownloadDir := t.TempDir()
+	toolsFile := getCloudStorageToolsConfig(sourceConfig, bucketName, configuredDownloadDir)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	runCloudStorageListObjectsTest(t, bucketName, withMCPExec())
+	runCloudStorageReadObjectTest(t, bucketName, withMCPExec())
+	runCloudStorageListBucketsTest(t, bucketName, withMCPExec())
+	runCloudStorageGetObjectMetadataTest(t, bucketName, withMCPExec())
+	runCloudStorageConfiguredParamsTest(ctx, t, client, bucketName, configuredDownloadDir, withMCPExec())
+	bucketToolName := "toolbox-it-bucket-" + strings.ReplaceAll(uuid.New().String(), "-", "")[:17]
+	t.Cleanup(func() { cleanupGCSBucket(context.Background(), t, client, bucketToolName) })
+	runCloudStorageCreateBucketTest(ctx, t, client, bucketToolName, withMCPExec())
+	runCloudStorageGetBucketMetadataTest(t, bucketToolName, withMCPExec())
+	runCloudStorageGetBucketIAMPolicyTest(t, bucketToolName, withMCPExec())
+	runCloudStorageDeleteBucketTest(ctx, t, client, bucketToolName, withMCPExec())
+	runCloudStorageDownloadObjectTest(t, bucketName, withMCPExec())
+	runCloudStorageUploadObjectTest(ctx, t, client, bucketName, withMCPExec())
+	runCloudStorageWriteObjectTest(ctx, t, client, bucketName, withMCPExec())
+	runCloudStorageCopyObjectTest(ctx, t, client, bucketName, withMCPExec())
+	runCloudStorageMoveObjectTest(ctx, t, client, bucketName, withMCPExec())
+	runCloudStorageDeleteObjectTest(ctx, t, client, bucketName, withMCPExec())
 }
