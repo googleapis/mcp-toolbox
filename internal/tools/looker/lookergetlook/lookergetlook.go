@@ -118,7 +118,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if err != nil {
 		return nil, util.NewClientServerError("unable to get logger from ctx", http.StatusInternalServerError, err)
 	}
-	logger.DebugContext(ctx, "params = ", params)
+	logger.DebugContext(ctx, "invoking looker-get-look", "params", params)
 	paramsMap := params.AsMap()
 
 	lookId, ok := paramsMap["look_id"].(string)
