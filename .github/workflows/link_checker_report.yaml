@@ -13,6 +13,8 @@
 # limitations under the License.
 name: Link Checks
 
+permissions: {}
+
 on:
   schedule:
     - cron: '0 0 * * 1'
@@ -20,7 +22,8 @@ jobs:
   linkChecker:
     runs-on: ubuntu-latest
     permissions:
-      issues: write
+      contents: read # checkout repository markdown files for link checking
+      issues: write # open Link Checker Report issue when broken links are found
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

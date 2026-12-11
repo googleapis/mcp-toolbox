@@ -14,8 +14,7 @@
 
 name: "CF: Deploy Versioned Docs"
 
-permissions:
-  contents: write
+permissions: {}
 
 on:
   release:
@@ -24,6 +23,8 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-26.04
+    permissions:
+      contents: write # prune old versions and push built release docs to the cloudflare-pages branch
     # This shared concurrency group ensures only one docs deployment runs at a time.
     concurrency:
       group: cf-docs-update
