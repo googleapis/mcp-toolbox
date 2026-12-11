@@ -147,7 +147,7 @@ func TestMountOAuthProxyRoutes_NoOpWhenNoSourceNeedsIt(t *testing.T) {
 	r := chi.NewRouter()
 	err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
 		"db": fakeNonProxySource{},
-	}, "", testLogger(t))
+	}, "", "", testLogger(t))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestMountOAuthProxyRoutes_ErrorsOnEmptyEndpoint(t *testing.T) {
 	r := chi.NewRouter()
 	err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
 		"looker": fakeOAuthProxySource{clientOAuthEnabled: true, authEndpoint: "", tokenEndpoint: "https://looker.example.com/api/token"},
-	}, "", testLogger(t))
+	}, "", "", testLogger(t))
 	if err == nil {
 		t.Fatal("expected an error when the matched source returns an empty authorization endpoint")
 	}
@@ -180,7 +180,7 @@ func TestMountOAuthProxyRoutes_NamespacesMultipleSources(t *testing.T) {
 	err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
 		"looker-a": fakeOAuthProxySource{clientOAuthEnabled: true, authEndpoint: "https://a.example.com/auth", tokenEndpoint: "https://a.example.com/api/token"},
 		"looker-b": fakeOAuthProxySource{clientOAuthEnabled: true, authEndpoint: "https://b.example.com/auth", tokenEndpoint: "https://b.example.com/api/token"},
-	}, "", testLogger(t))
+	}, "", "", testLogger(t))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -215,7 +215,7 @@ func TestOAuthDiscoveryHandler_PointsTokenEndpointBackAtProxy(t *testing.T) {
 	r := chi.NewRouter()
 	err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
 		"looker": fakeOAuthProxySource{clientOAuthEnabled: true, authEndpoint: "https://looker.example.com/auth", tokenEndpoint: "https://looker.example.com/api/token"},
-	}, "", testLogger(t))
+	}, "", "", testLogger(t))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestOAuthDiscoveryHandler_CustomCapabilitiesOverrideDefaults(t *testing.T) 
 	}
 	err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
 		"looker": src,
-	}, "", testLogger(t))
+	}, "", "", testLogger(t))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -335,7 +335,7 @@ func mountTestProxy(t *testing.T, authURL, tokenEndpoint string) *httptest.Serve
 	r := chi.NewRouter()
 	if err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
 		"looker": fakeOAuthProxySource{clientOAuthEnabled: true, authEndpoint: authURL, tokenEndpoint: tokenEndpoint},
-	}, "", testLogger(t)); err != nil {
+	}, "", "", testLogger(t)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	ts := httptest.NewServer(r)
@@ -556,7 +556,7 @@ func TestOAuthTokenProxyHandler_UpstreamUnreachableReturnsBadGateway(t *testing.
 	r := chi.NewRouter()
 	if err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
 		"looker": fakeOAuthProxySource{clientOAuthEnabled: true, authEndpoint: authTS.URL + "/auth", tokenEndpoint: authTS.URL + "/api/token"},
-	}, "", testLogger(t)); err != nil {
+	}, "", "", testLogger(t)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	proxyTS := httptest.NewServer(r)
@@ -711,4 +711,443 @@ func TestNewOAuthProxyHTTPClient_InvalidCAFileReturnsError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error for a malformed CA cert file, got nil")
 	}
+}
+
+func TestResolveOAuthProxyBaseURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty", input: "", want: ""},
+		{name: "relative_path", input: "/mcp", want: ""},
+		{name: "valid_https", input: "https://toolbox.example.com", want: "https://toolbox.example.com"},
+		{name: "valid_http_trailing_slash", input: "http://toolbox.example.com/", want: "http://toolbox.example.com"},
+		{name: "valid_with_path_prefix", input: "https://toolbox.example.com/subpath/", want: "https://toolbox.example.com/subpath"},
+		{name: "invalid_ftp_scheme", input: "ftp://toolbox.example.com", wantErr: true},
+		{name: "invalid_javascript_scheme", input: "javascript://alert(1)", wantErr: true},
+		{name: "missing_host", input: "https://", wantErr: true},
+		{name: "malformed_url", input: "http://[::1", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveOAuthProxyBaseURL(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveOAuthProxyBaseURL(%q) = %q, nil; want error", tc.input, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveOAuthProxyBaseURL(%q) unexpected error: %v", tc.input, err)
+			}
+			if got != tc.want {
+				t.Errorf("resolveOAuthProxyBaseURL(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequestBaseURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		host    string
+		proto   string
+		useTLS  bool
+		want    string
+		wantErr bool
+	}{
+		{name: "plain_http", host: "toolbox.example.com", want: "http://toolbox.example.com"},
+		{name: "tls_listener", host: "toolbox.example.com", useTLS: true, want: "https://toolbox.example.com"},
+		{name: "forwarded_https", host: "toolbox.example.com", proto: "https", want: "https://toolbox.example.com"},
+		{name: "forwarded_multi_hop", host: "toolbox.example.com", proto: "https, http", want: "https://toolbox.example.com"},
+		{name: "tls_ignores_http_downgrade", host: "toolbox.example.com", proto: "http", useTLS: true, want: "https://toolbox.example.com"},
+		{name: "ignores_authority_injection_proto", host: "toolbox.example.com", proto: "https://attacker.example?", want: "http://toolbox.example.com"},
+		{name: "ignores_javascript_proto", host: "toolbox.example.com", proto: "javascript", want: "http://toolbox.example.com"},
+		{name: "host_with_port", host: "toolbox.example.com:8443", want: "http://toolbox.example.com:8443"},
+		{name: "ipv6_with_port", host: "[::1]:8080", want: "http://[::1]:8080"},
+		{name: "empty_host", host: "", wantErr: true},
+		{name: "host_with_path", host: "toolbox.example.com/evil", wantErr: true},
+		{name: "host_with_query", host: "toolbox.example.com?evil=1", wantErr: true},
+		{name: "host_with_fragment", host: "toolbox.example.com#evil", wantErr: true},
+		{name: "host_with_userinfo", host: "user@toolbox.example.com", wantErr: true},
+		{name: "host_with_backslash", host: `toolbox.example.com\evil`, wantErr: true},
+		{name: "host_with_space", host: "toolbox.example.com evil", wantErr: true},
+		{name: "host_with_invalid_port", host: "toolbox.example.com:notaport", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server/oauth-proxy/looker", nil)
+			req.Host = tc.host
+			if tc.proto != "" {
+				req.Header.Set("X-Forwarded-Proto", tc.proto)
+			}
+			if tc.useTLS {
+				req.TLS = &tls.ConnectionState{}
+			}
+
+			got, err := requestBaseURL(req)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("requestBaseURL() = %q, nil; want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("requestBaseURL() unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("requestBaseURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMountOAuthProxyRoutes_ErrorsOnInvalidToolboxURL(t *testing.T) {
+	t.Run("errors_when_proxy_source_configured", func(t *testing.T) {
+		r := chi.NewRouter()
+		err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
+			"looker": fakeOAuthProxySource{
+				clientOAuthEnabled: true,
+				authEndpoint:       "https://looker.example.com/auth",
+				tokenEndpoint:      "https://looker.example.com/api/token",
+			},
+		}, "", "ftp://toolbox.example.com", testLogger(t))
+		if err == nil {
+			t.Fatal("expected error for invalid toolboxURL when OAuth proxy source is configured")
+		}
+	})
+
+	t.Run("noop_when_no_proxy_source_configured", func(t *testing.T) {
+		r := chi.NewRouter()
+		err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
+			"db": fakeNonProxySource{},
+		}, "", "ftp://toolbox.example.com", testLogger(t))
+		if err != nil {
+			t.Fatalf("unexpected error when no OAuth proxy source is configured: %v", err)
+		}
+	})
+}
+
+func TestOAuthDiscoveryHandler_FixedToolboxURLIgnoresSpoofedHeaders(t *testing.T) {
+	r := chi.NewRouter()
+	err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
+		"looker": fakeOAuthProxySource{
+			clientOAuthEnabled: true,
+			authEndpoint:       "https://looker.example.com/auth",
+			tokenEndpoint:      "https://looker.example.com/api/token",
+		},
+	}, "", "https://toolbox.example.com", testLogger(t))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/.well-known/oauth-authorization-server/oauth-proxy/looker", nil)
+	if err != nil {
+		t.Fatalf("NewRequest failed: %v", err)
+	}
+	req.Host = "attacker.example"
+	req.Header.Set("X-Forwarded-Proto", "https://evil.example?")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("got status %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+	if got := resp.Header.Get("Pragma"); got != "no-cache" {
+		t.Errorf("Pragma = %q, want no-cache", got)
+	}
+
+	var metadata oauthAuthorizationServerMetadata
+	if err := json.NewDecoder(resp.Body).Decode(&metadata); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if metadata.Issuer != "https://toolbox.example.com/oauth-proxy/looker" {
+		t.Errorf("issuer = %q, want https://toolbox.example.com/oauth-proxy/looker", metadata.Issuer)
+	}
+	if metadata.TokenEndpoint != "https://toolbox.example.com/oauth-proxy/looker/token" {
+		t.Errorf("token_endpoint = %q, want https://toolbox.example.com/oauth-proxy/looker/token", metadata.TokenEndpoint)
+	}
+}
+
+func TestOAuthDiscoveryHandler_BlocksXForwardedProtoInjectionAndDowngrade(t *testing.T) {
+	t.Run("ignores_authority_injection_without_toolbox_url", func(t *testing.T) {
+		r := chi.NewRouter()
+		err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
+			"looker": fakeOAuthProxySource{
+				clientOAuthEnabled: true,
+				authEndpoint:       "https://looker.example.com/auth",
+				tokenEndpoint:      "https://looker.example.com/api/token",
+			},
+		}, "", "", testLogger(t))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		ts := httptest.NewServer(r)
+		defer ts.Close()
+
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/.well-known/oauth-authorization-server/oauth-proxy/looker", nil)
+		if err != nil {
+			t.Fatalf("NewRequest failed: %v", err)
+		}
+		req.Host = "toolbox.example.com"
+		req.Header.Set("X-Forwarded-Proto", "https://attacker.example?")
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		var metadata oauthAuthorizationServerMetadata
+		if err := json.NewDecoder(resp.Body).Decode(&metadata); err != nil {
+			t.Fatalf("failed to decode response: %v", err)
+		}
+		parsed, err := url.Parse(metadata.TokenEndpoint)
+		if err != nil {
+			t.Fatalf("url.Parse(%q) failed: %v", metadata.TokenEndpoint, err)
+		}
+		if parsed.Scheme != "http" {
+			t.Errorf("token_endpoint scheme = %q, want http", parsed.Scheme)
+		}
+		if parsed.Host != "toolbox.example.com" {
+			t.Errorf("token_endpoint host = %q, want toolbox.example.com", parsed.Host)
+		}
+	})
+
+	t.Run("tls_listener_ignores_http_downgrade", func(t *testing.T) {
+		r := chi.NewRouter()
+		err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
+			"looker": fakeOAuthProxySource{
+				clientOAuthEnabled: true,
+				authEndpoint:       "https://looker.example.com/auth",
+				tokenEndpoint:      "https://looker.example.com/api/token",
+			},
+		}, "", "", testLogger(t))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		tlsTS := httptest.NewUnstartedServer(r)
+		tlsTS.StartTLS()
+		defer tlsTS.Close()
+
+		req, err := http.NewRequest(http.MethodGet, tlsTS.URL+"/.well-known/oauth-authorization-server/oauth-proxy/looker", nil)
+		if err != nil {
+			t.Fatalf("NewRequest failed: %v", err)
+		}
+		req.Header.Set("X-Forwarded-Proto", "http")
+
+		resp, err := tlsTS.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		var metadata oauthAuthorizationServerMetadata
+		if err := json.NewDecoder(resp.Body).Decode(&metadata); err != nil {
+			t.Fatalf("failed to decode response: %v", err)
+		}
+		parsed, err := url.Parse(metadata.TokenEndpoint)
+		if err != nil {
+			t.Fatalf("url.Parse(%q) failed: %v", metadata.TokenEndpoint, err)
+		}
+		if parsed.Scheme != "https" {
+			t.Errorf("token_endpoint scheme = %q, want https", parsed.Scheme)
+		}
+	})
+
+	t.Run("rejects_invalid_host_header", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server/oauth-proxy/looker", nil)
+		req.Host = "evil.example/path"
+		rec := httptest.NewRecorder()
+
+		oauthDiscoveryHandler(rec, req, "/oauth-proxy/looker", "https://looker.example.com/auth", "", oauthCapabilitiesFor(fakeOAuthProxySource{}))
+
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("got status %d, want 400", rec.Code)
+		}
+		if got := rec.Header().Get("Content-Type"); got != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", got)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
+		}
+		var errBody map[string]string
+		if err := json.NewDecoder(rec.Body).Decode(&errBody); err != nil {
+			t.Fatalf("failed to decode error JSON: %v", err)
+		}
+		if errBody["error"] != "invalid_request" {
+			t.Errorf("error = %q, want invalid_request", errBody["error"])
+		}
+	})
+}
+
+func assertTokenSecurityHeaders(t *testing.T, h http.Header) {
+	t.Helper()
+	want := map[string]string{
+		"Content-Type":            "application/json",
+		"X-Content-Type-Options":  "nosniff",
+		"Content-Security-Policy": "default-src 'none'; sandbox",
+		"Cache-Control":           "no-store",
+		"Pragma":                  "no-cache",
+	}
+	for k, v := range want {
+		if got := h.Get(k); got != v {
+			t.Errorf("%s = %q, want %q", k, got, v)
+		}
+	}
+}
+
+func TestOAuthTokenProxyHandler_RejectsDisallowedRequestContentType(t *testing.T) {
+	var hitUpstream bool
+	authTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitUpstream = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer authTS.Close()
+	proxyTS := mountTestProxy(t, authTS.URL+"/auth", authTS.URL+"/api/token")
+
+	for _, ct := range []string{"text/plain", "multipart/form-data; boundary=abc"} {
+		t.Run(ct, func(t *testing.T) {
+			resp, err := http.Post(proxyTS.URL+"/oauth-proxy/looker/token", ct, strings.NewReader("grant_type=authorization_code&code=abc"))
+			if err != nil {
+				t.Fatalf("POST failed: %v", err)
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != http.StatusUnsupportedMediaType {
+				t.Errorf("got status %d, want 415", resp.StatusCode)
+			}
+			assertTokenSecurityHeaders(t, resp.Header)
+			if hitUpstream {
+				t.Errorf("disallowed Content-Type %q reached upstream authorization server", ct)
+			}
+		})
+	}
+}
+
+func TestOAuthTokenProxyHandler_RejectsNonJSONUpstreamResponses(t *testing.T) {
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		forbidden   string
+	}{
+		{
+			name:        "text_html",
+			contentType: "text/html; charset=utf-8",
+			body:        "<html><body><script>alert(1)</script></body></html>",
+			forbidden:   "<script>",
+		},
+		{
+			name:        "image_svg_xml",
+			contentType: "image/svg+xml",
+			body:        `<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>`,
+			forbidden:   "<svg",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			authTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer authTS.Close()
+			proxyTS := mountTestProxy(t, authTS.URL+"/auth", authTS.URL+"/api/token")
+
+			resp, err := http.Post(proxyTS.URL+"/oauth-proxy/looker/token", "application/x-www-form-urlencoded", strings.NewReader("grant_type=authorization_code&code=abc"))
+			if err != nil {
+				t.Fatalf("POST failed: %v", err)
+			}
+			defer resp.Body.Close()
+			b, _ := io.ReadAll(resp.Body)
+
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Errorf("got status %d, want 502", resp.StatusCode)
+			}
+			assertTokenSecurityHeaders(t, resp.Header)
+			if strings.Contains(string(b), tc.forbidden) {
+				t.Errorf("response body echoed upstream payload %q: %s", tc.forbidden, string(b))
+			}
+		})
+	}
+}
+
+func TestOAuthTokenProxyHandler_HardensValidAndRedirectResponses(t *testing.T) {
+	t.Run("valid_json_with_charset", func(t *testing.T) {
+		authTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"access_token":"tok-123","token_type":"Bearer"}`))
+		}))
+		defer authTS.Close()
+		proxyTS := mountTestProxy(t, authTS.URL+"/auth", authTS.URL+"/api/token")
+
+		resp, err := http.Post(proxyTS.URL+"/oauth-proxy/looker/token", "application/x-www-form-urlencoded", strings.NewReader("grant_type=authorization_code&code=abc"))
+		if err != nil {
+			t.Fatalf("POST failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got status %d, want 200", resp.StatusCode)
+		}
+		assertTokenSecurityHeaders(t, resp.Header)
+
+		var got map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatalf("Decode failed: %v", err)
+		}
+		if got["access_token"] != "tok-123" {
+			t.Errorf("access_token = %v, want tok-123", got["access_token"])
+		}
+	})
+
+	t.Run("redirect_strips_html_body", func(t *testing.T) {
+		authTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			_, _ = w.Write([]byte("<html><script>alert(1)</script></html>"))
+		}))
+		defer authTS.Close()
+		proxyTS := mountTestProxy(t, authTS.URL+"/auth", authTS.URL+"/api/token")
+
+		resp, err := http.Post(proxyTS.URL+"/oauth-proxy/looker/token", "application/x-www-form-urlencoded", strings.NewReader("grant_type=authorization_code&code=abc"))
+		if err != nil {
+			t.Fatalf("POST failed: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+
+		if resp.StatusCode != http.StatusTemporaryRedirect {
+			t.Errorf("got status %d, want 307", resp.StatusCode)
+		}
+		assertTokenSecurityHeaders(t, resp.Header)
+		if len(b) != 0 {
+			t.Errorf("expected empty body for non-JSON redirect response, got %q", string(b))
+		}
+	})
 }
