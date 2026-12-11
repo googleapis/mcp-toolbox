@@ -28,10 +28,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/neo4j/neo4j-go-driver/v6/neo4j"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/log"
+	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
+)
+
+const (
+	// neo4jImage is the image used for the ephemeral test container.
+	neo4jImage = "neo4j:5.26"
 )
 
 var (
@@ -63,6 +72,69 @@ func getNeo4jVars(t *testing.T) map[string]any {
 		"user":     Neo4jUser,
 		"password": Neo4jPass,
 	}
+}
+
+// setupNeo4jContainer starts an ephemeral Neo4j container with the APOC plugin
+// (required by the schema tool) and returns its connection parameters.
+func setupNeo4jContainer(ctx context.Context, t *testing.T) (uri, user, pass, database string) {
+	t.Helper()
+
+	user = "neo4j"
+	pass = strings.ReplaceAll(uuid.New().String(), "-", "")
+	database = "neo4j"
+
+	req := testcontainers.ContainerRequest{
+		Image:        neo4jImage,
+		ExposedPorts: []string{"7687/tcp"},
+		Env: map[string]string{
+			"NEO4J_AUTH":    user + "/" + pass,
+			"NEO4J_PLUGINS": `["apoc"]`,
+		},
+		WaitingFor: wait.ForAll(
+			wait.ForLog("Started."),
+			wait.ForListeningPort("7687/tcp"),
+		).WithDeadline(300 * time.Second),
+	}
+
+	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: req,
+		Started:          true,
+		Logger:           log.TestLogger(t),
+	})
+	testcontainers.CleanupContainer(t, container)
+	if err != nil {
+		t.Fatalf("failed to start Neo4j container: %s", err)
+	}
+
+	host, err := container.Host(ctx)
+	if err != nil {
+		t.Fatalf("failed to get Neo4j container host: %s", err)
+	}
+
+	port, err := container.MappedPort(ctx, "7687/tcp")
+	if err != nil {
+		t.Fatalf("failed to get Neo4j container mapped port 7687: %s", err)
+	}
+
+	return fmt.Sprintf("bolt://%s:%s", host, port.Port()), user, pass, database
+}
+
+// setupNeo4jInstance points the suite at a Neo4j instance. It defaults to an
+// ephemeral container; the NEO4J_* environment variables take precedence when
+// pointing the suite at an external instance. The package-level connection
+// variables are restored on cleanup so each test gets its own container.
+func setupNeo4jInstance(ctx context.Context, t *testing.T) {
+	t.Helper()
+	if Neo4jUri != "" {
+		return
+	}
+	t.Logf("NEO4J_URI not set; starting ephemeral %s container", neo4jImage)
+	uri, user, pass, database := setupNeo4jContainer(ctx, t)
+	origURI, origUser, origPass, origDatabase := Neo4jUri, Neo4jUser, Neo4jPass, Neo4jDatabase
+	t.Cleanup(func() {
+		Neo4jUri, Neo4jUser, Neo4jPass, Neo4jDatabase = origURI, origUser, origPass, origDatabase
+	})
+	Neo4jUri, Neo4jUser, Neo4jPass, Neo4jDatabase = uri, user, pass, database
 }
 
 // getNeo4jToolsConfig returns the tools file shared by the Neo4j integration
@@ -124,8 +196,10 @@ func getNeo4jToolsConfig(t *testing.T) map[string]any {
 // TestNeo4jToolEndpoints sets up an integration test server and tests the API endpoints
 // for various Neo4j tools, including cypher execution and schema retrieval.
 func TestNeo4jToolEndpoints(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+
+	setupNeo4jInstance(ctx, t)
 
 	args := []string{"--enable-api"}
 	toolsFile := getNeo4jToolsConfig(t)
@@ -529,6 +603,11 @@ func getNeo4jInvokeTestCases() []neo4jInvokeTestCase {
 				if err != nil {
 					t.Fatalf("failed to create neo4j driver: %v", err)
 				}
+				t.Cleanup(func() {
+					if err := driver.Close(ctx); err != nil {
+						t.Errorf("failed to close driver during cleanup: %v", err)
+					}
+				})
 
 				// Helper to execute queries for setup and teardown.
 				execute := func(query string) {
@@ -546,15 +625,12 @@ func getNeo4jInvokeTestCases() []neo4jInvokeTestCase {
 					}
 				}
 
-				// Teardown logic is deferred to ensure it runs even if the test fails.
-				// The driver will be closed at the end of this block.
+				// Teardown logic is registered in t.Cleanup (LIFO) so it runs before
+				// driver.Close even if the test or cleanup queries fail.
 				t.Cleanup(func() {
 					execute("DROP CONSTRAINT PersonNameUnique IF EXISTS")
 					execute("DROP INDEX MovieTitleIndex IF EXISTS")
 					execute("MATCH (n) DETACH DELETE n")
-					if err := driver.Close(ctx); err != nil {
-						t.Errorf("failed to close driver during cleanup: %v", err)
-					}
 				})
 
 				// Setup: Create constraints, indexes, and data.
