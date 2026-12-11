@@ -37,6 +37,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/server/mcp/jsonrpc"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -2733,10 +2734,13 @@ func RunPostgresListDatabaseStatsTest(t *testing.T, ctx context.Context, pool *p
 		opt(config)
 	}
 
-	dbName1 := "test_db_stats_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	dbOwner1 := "test_user_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	dbName2 := "test_db_stats_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	dbOwner2 := "test_user_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	cleanupStalePostgresDatabasesAndRoles(t, ctx, pool)
+
+	now := time.Now()
+	dbName1 := newTimestampedPostgresIdentifier(postgresTestDBStatsPrefix, now)
+	dbOwner1 := newTimestampedPostgresIdentifier(postgresTestDBOwnerPrefix, now)
+	dbName2 := newTimestampedPostgresIdentifier(postgresTestDBStatsPrefix, now)
+	dbOwner2 := newTimestampedPostgresIdentifier(postgresTestDBOwnerPrefix, now)
 
 	cleanup1 := setUpDatabase(t, ctx, pool, dbName1, dbOwner1)
 	defer cleanup1()
@@ -2909,28 +2913,206 @@ func RunPostgresListDatabaseStatsTest(t *testing.T, ctx context.Context, pool *p
 	})
 }
 
-func setUpDatabase(t *testing.T, ctx context.Context, pool *pgxpool.Pool, dbName, dbOwner string) func() {
-	_, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD 'password';", dbOwner))
+const (
+	postgresOrphanedResourceTTL = 2 * time.Hour
+	postgresCleanupTimeout      = 30 * time.Second
+	postgresSweepTimeout        = 10 * time.Second
+
+	postgresTestDBStatsPrefix        = "test_db_stats_"
+	postgresTestDBOwnerPrefix        = "test_user_"
+	postgresTestRoleAdminPrefix      = "test_role_admin_"
+	postgresTestRoleSuperPrefix      = "test_role_super_"
+	postgresTestRoleNormalPrefix     = "test_role_normal_"
+	postgresPGPrefixedTestRolePrefix = "pgxtest_"
+)
+
+// newTimestampedPostgresIdentifier returns a lowercase Postgres identifier of the
+// form "<prefix><unix_seconds>_<8-hex-uuid>" so stale test resources can be
+// age-checked and swept without exceeding Postgres's 63-byte NAMEDATALEN limit.
+func newTimestampedPostgresIdentifier(prefix string, now time.Time) string {
+	return fmt.Sprintf("%s%d_%s", prefix, now.Unix(), strings.ReplaceAll(uuid.NewString(), "-", "")[:8])
+}
+
+// shouldCleanupPostgresResource reports whether a Postgres test resource name
+// matching one of prefixes is older than postgresOrphanedResourceTTL (or uses
+// the legacy pre-timestamp "<prefix><uuid>" naming format).
+func shouldCleanupPostgresResource(name string, now time.Time, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+
+		suffix := strings.TrimPrefix(name, prefix)
+		if suffix == "" {
+			return false
+		}
+		separator := strings.IndexByte(suffix, '_')
+		if separator < 0 {
+			// Resources created before timestamps were added are already orphaned.
+			return true
+		}
+		createdAt, err := strconv.ParseInt(suffix[:separator], 10, 64)
+		if err != nil {
+			// Clean up legacy integration-test resources whose suffix cannot be age-checked.
+			return true
+		}
+		return now.Sub(time.Unix(createdAt, 0)) > postgresOrphanedResourceTTL
+	}
+	return false
+}
+
+// filterStalePostgresResources returns the subset of names eligible for cleanup,
+// grouped in the order of orderedPrefixes.
+func filterStalePostgresResources(names []string, now time.Time, orderedPrefixes ...string) []string {
+	var stale []string
+	for _, prefix := range orderedPrefixes {
+		for _, name := range names {
+			if shouldCleanupPostgresResource(name, now, prefix) {
+				stale = append(stale, name)
+			}
+		}
+	}
+	return stale
+}
+
+func queryPostgresNames(ctx context.Context, pool *pgxpool.Pool, query string) ([]string, error) {
+	rows, err := pool.Query(ctx, query)
 	if err != nil {
-		_, _ = pool.Exec(ctx, fmt.Sprintf("DROP ROLE %s;", dbOwner))
+		return nil, err
+	}
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return names, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
+}
+
+// cleanupStalePostgresDatabasesAndRoles performs a best-effort startup sweep of
+// orphaned test databases and owner roles older than postgresOrphanedResourceTTL.
+// Databases are dropped before owner roles so database ownership does not block
+// DROP ROLE.
+func cleanupStalePostgresDatabasesAndRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	sweepCtx, cancel := context.WithTimeout(ctx, postgresSweepTimeout)
+	defer cancel()
+
+	now := time.Now()
+
+	dbNames, err := queryPostgresNames(sweepCtx, pool, `SELECT datname FROM pg_database WHERE datname LIKE 'test\_db\_stats\_%' ESCAPE '\'`)
+	if err != nil {
+		t.Logf("INTEGRATION CLEANUP: Failed to list stale test databases: %v", err)
+	} else {
+		for _, dbName := range filterStalePostgresResources(dbNames, now, postgresTestDBStatsPrefix) {
+			if sweepCtx.Err() != nil {
+				t.Logf("INTEGRATION CLEANUP: Stopping stale database sweep after timeout (%v)", sweepCtx.Err())
+				return
+			}
+			t.Logf("INTEGRATION CLEANUP: Dropping stale test database %s", dbName)
+			if _, err := pool.Exec(sweepCtx, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", pgx.Identifier{dbName}.Sanitize())); err != nil {
+				t.Logf("INTEGRATION CLEANUP: Failed to drop stale test database %s: %v", dbName, err)
+			}
+		}
+	}
+
+	roleNames, err := queryPostgresNames(sweepCtx, pool, `SELECT rolname FROM pg_roles WHERE rolname LIKE 'test\_user\_%' ESCAPE '\'`)
+	if err != nil {
+		t.Logf("INTEGRATION CLEANUP: Failed to list stale test owner roles: %v", err)
+		return
+	}
+	for _, roleName := range filterStalePostgresResources(roleNames, now, postgresTestDBOwnerPrefix) {
+		if sweepCtx.Err() != nil {
+			t.Logf("INTEGRATION CLEANUP: Stopping stale owner role sweep after timeout (%v)", sweepCtx.Err())
+			return
+		}
+		t.Logf("INTEGRATION CLEANUP: Dropping stale test role %s", roleName)
+		if _, err := pool.Exec(sweepCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", pgx.Identifier{roleName}.Sanitize())); err != nil {
+			t.Logf("INTEGRATION CLEANUP: Failed to drop stale test role %s: %v", roleName, err)
+		}
+	}
+}
+
+// cleanupStalePostgresTestRoles performs a best-effort startup sweep of orphaned
+// roles created by RunPostgresListRolesTest that are older than
+// postgresOrphanedResourceTTL.
+func cleanupStalePostgresTestRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	sweepCtx, cancel := context.WithTimeout(ctx, postgresSweepTimeout)
+	defer cancel()
+
+	now := time.Now()
+	roleNames, err := queryPostgresNames(sweepCtx, pool, `SELECT rolname FROM pg_roles WHERE rolname LIKE 'test\_role\_%' ESCAPE '\' OR rolname LIKE 'pgxtest\_%' ESCAPE '\'`)
+	if err != nil {
+		t.Logf("INTEGRATION CLEANUP: Failed to list stale test roles: %v", err)
+		return
+	}
+	staleRoles := filterStalePostgresResources(
+		roleNames,
+		now,
+		postgresTestRoleNormalPrefix,
+		postgresTestRoleSuperPrefix,
+		postgresTestRoleAdminPrefix,
+		postgresPGPrefixedTestRolePrefix,
+	)
+	for _, roleName := range staleRoles {
+		if sweepCtx.Err() != nil {
+			t.Logf("INTEGRATION CLEANUP: Stopping stale test role sweep after timeout (%v)", sweepCtx.Err())
+			return
+		}
+		t.Logf("INTEGRATION CLEANUP: Dropping stale test role %s", roleName)
+		if _, err := pool.Exec(sweepCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", pgx.Identifier{roleName}.Sanitize())); err != nil {
+			t.Logf("INTEGRATION CLEANUP: Failed to drop stale test role %s: %v", roleName, err)
+		}
+	}
+}
+
+// isTransientDropDatabaseErr reports whether a DROP DATABASE error is a
+// transient backend-contention error on managed Postgres/AlloyDB instances:
+//   - 42501 (insufficient_privilege): WITH (FORCE) encountered a privileged
+//     system/monitoring backend (e.g. AlloyDB telemetry agent) that the test
+//     user does not have permission to terminate.
+//   - 55006 (object_in_use): another session briefly attached to the database.
+func isTransientDropDatabaseErr(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "42501" || pgErr.Code == "55006")
+}
+
+func setUpDatabase(t *testing.T, ctx context.Context, pool *pgxpool.Pool, dbName, dbOwner string) func() {
+	t.Helper()
+	quotedDB := pgx.Identifier{dbName}.Sanitize()
+	quotedOwner := pgx.Identifier{dbOwner}.Sanitize()
+
+	_, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD 'password';", quotedOwner))
+	if err != nil {
+		_, _ = pool.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedOwner))
 		t.Fatalf("failed to create %s: %v", dbOwner, err)
 	}
-	_, err = pool.Exec(ctx, fmt.Sprintf("GRANT %s TO current_user;", dbOwner))
+	_, err = pool.Exec(ctx, fmt.Sprintf("GRANT %s TO current_user;", quotedOwner))
 	if err != nil {
-		_, _ = pool.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", dbOwner))
+		_, _ = pool.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedOwner))
 		t.Fatalf("failed to grant %s to current_user: %v", dbOwner, err)
 	}
-	_, err = pool.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s OWNER %s;", dbName, dbOwner))
+	_, err = pool.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s OWNER %s;", quotedDB, quotedOwner))
 	if err != nil {
-		_, _ = pool.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", dbOwner))
+		_, _ = pool.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedOwner))
 		t.Fatalf("failed to create %s: %v", dbName, err)
 	}
 	return func() {
-		cleanupCtx := context.WithoutCancel(ctx)
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", dbName)); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postgresCleanupTimeout)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", quotedDB)); err != nil {
+			if isTransientDropDatabaseErr(err) {
+				t.Logf("skipping teardown of database %s and role %s after transient error (will be swept after %s): %v", dbName, dbOwner, postgresOrphanedResourceTTL, err)
+				return
+			}
 			t.Errorf("failed to drop database %s: %v", dbName, err)
 		}
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", dbOwner)); err != nil {
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedOwner)); err != nil {
 			t.Errorf("failed to drop role %s: %v", dbOwner, err)
 		}
 	}
@@ -2938,47 +3120,69 @@ func setUpDatabase(t *testing.T, ctx context.Context, pool *pgxpool.Pool, dbName
 
 func setupPostgresRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (string, string, string, func(t *testing.T)) {
 	t.Helper()
-	suffix := strings.ReplaceAll(uuid.New().String(), "-", "")
+	now := time.Now()
+	adminUser := newTimestampedPostgresIdentifier(postgresTestRoleAdminPrefix, now)
+	superUser := newTimestampedPostgresIdentifier(postgresTestRoleSuperPrefix, now)
+	normalUser := newTimestampedPostgresIdentifier(postgresTestRoleNormalPrefix, now)
 
-	adminUser := "test_role_admin_" + suffix
-	superUser := "test_role_super_" + suffix
-	normalUser := "test_role_normal_" + suffix
+	quotedAdmin := pgx.Identifier{adminUser}.Sanitize()
+	quotedSuper := pgx.Identifier{superUser}.Sanitize()
+	quotedNormal := pgx.Identifier{normalUser}.Sanitize()
 
-	createAdminStmt := fmt.Sprintf("CREATE ROLE %s NOLOGIN;", adminUser)
+	dropRoles := func(cleanupCtx context.Context, reportErr func(format string, args ...any)) {
+		for _, role := range []struct {
+			name   string
+			quoted string
+		}{
+			{normalUser, quotedNormal},
+			{superUser, quotedSuper},
+			{adminUser, quotedAdmin},
+		} {
+			if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", role.quoted)); err != nil && reportErr != nil {
+				reportErr("failed to drop role %s: %v", role.name, err)
+			}
+		}
+	}
+
+	cleanupOnSetupErr := func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postgresCleanupTimeout)
+		defer cancel()
+		dropRoles(cleanupCtx, nil)
+	}
+
+	createAdminStmt := fmt.Sprintf("CREATE ROLE %s NOLOGIN;", quotedAdmin)
 	if _, err := pool.Exec(ctx, createAdminStmt); err != nil {
+		cleanupOnSetupErr()
 		t.Fatalf("unable to create role %s: %v", adminUser, err)
 	}
 
-	createSuperUserStmt := fmt.Sprintf("CREATE ROLE %s LOGIN CREATEDB;", superUser)
+	createSuperUserStmt := fmt.Sprintf("CREATE ROLE %s LOGIN CREATEDB;", quotedSuper)
 	if _, err := pool.Exec(ctx, createSuperUserStmt); err != nil {
+		cleanupOnSetupErr()
 		t.Fatalf("unable to create role %s: %v", superUser, err)
 	}
 
-	createNormalUserStmt := fmt.Sprintf("CREATE ROLE %s LOGIN;", normalUser)
+	createNormalUserStmt := fmt.Sprintf("CREATE ROLE %s LOGIN;", quotedNormal)
 	if _, err := pool.Exec(ctx, createNormalUserStmt); err != nil {
+		cleanupOnSetupErr()
 		t.Fatalf("unable to create role %s: %v", normalUser, err)
 	}
 
 	// Establish Relationships (Admin -> Superuser -> Normal)
-	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s;", adminUser, superUser)); err != nil {
+	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s;", quotedAdmin, quotedSuper)); err != nil {
+		cleanupOnSetupErr()
 		t.Fatalf("unable to grant %s to %s: %v", adminUser, superUser, err)
 	}
-	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s;", superUser, normalUser)); err != nil {
+	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s;", quotedSuper, quotedNormal)); err != nil {
+		cleanupOnSetupErr()
 		t.Fatalf("unable to grant %s to %s: %v", superUser, normalUser, err)
 	}
 
 	return adminUser, superUser, normalUser, func(t *testing.T) {
 		t.Helper()
-		cleanupCtx := context.WithoutCancel(ctx)
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", normalUser)); err != nil {
-			t.Errorf("failed to drop role %s: %v", normalUser, err)
-		}
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", superUser)); err != nil {
-			t.Errorf("failed to drop role %s: %v", superUser, err)
-		}
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", adminUser)); err != nil {
-			t.Errorf("failed to drop role %s: %v", adminUser, err)
-		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postgresCleanupTimeout)
+		defer cancel()
+		dropRoles(cleanupCtx, t.Errorf)
 	}
 }
 
@@ -2987,6 +3191,8 @@ func RunPostgresListRolesTest(t *testing.T, ctx context.Context, pool *pgxpool.P
 	for _, opt := range opts {
 		opt(config)
 	}
+
+	cleanupStalePostgresTestRoles(t, ctx, pool)
 
 	adminUser, superUser, normalUser, cleanup := setupPostgresRoles(t, ctx, pool)
 	defer cleanup(t)
@@ -3113,12 +3319,15 @@ func RunPostgresListRolesTest(t *testing.T, ctx context.Context, pool *pgxpool.P
 
 	// "_" is a LIKE wildcard, so roles such as "pgbouncer" must not be
 	// hidden by the filter that excludes the built-in "pg_" roles.
-	pgPrefixedRole := "pgx" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s NOLOGIN;", pgPrefixedRole)); err != nil {
+	pgPrefixedRole := newTimestampedPostgresIdentifier(postgresPGPrefixedTestRolePrefix, time.Now())
+	quotedPGPrefixedRole := pgx.Identifier{pgPrefixedRole}.Sanitize()
+	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s NOLOGIN;", quotedPGPrefixedRole)); err != nil {
 		t.Fatalf("unable to create role %s: %v", pgPrefixedRole, err)
 	}
 	defer func() {
-		if _, err := pool.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", pgPrefixedRole)); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postgresCleanupTimeout)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedPGPrefixedRole)); err != nil {
 			t.Errorf("unable to drop role %s: %v", pgPrefixedRole, err)
 		}
 	}()
