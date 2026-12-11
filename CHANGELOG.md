@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.20.1](https://github.com/googleapis/mcp-toolbox/compare/v1.20.0...v1.20.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **cmd/skills:** Prevent flag injection, path traversal, env clobbering, and secret leaks ([#4702](https://github.com/googleapis/mcp-toolbox/issues/4702)) ([4c539ff](https://github.com/googleapis/mcp-toolbox/commit/4c539ff46aad7bb2b0d330d7f0ff66a5c83e750d))
+* **falkordb,scylladb,cockroachdb,tests:** Return empty slice for zero-row results and remove MCP null fallback ([#4759](https://github.com/googleapis/mcp-toolbox/issues/4759)) ([4a3c059](https://github.com/googleapis/mcp-toolbox/commit/4a3c0599c3879f95175dec5e24e9e23bb7704fa1))
+* **server/web,resources:** Harden MCP App CSP injection, origin validation, and /ui security headers ([#4703](https://github.com/googleapis/mcp-toolbox/issues/4703)) ([f9f6ace](https://github.com/googleapis/mcp-toolbox/commit/f9f6acee31011b1daa90858fe7ac3df42a7ee2f1))
+
 ## [1.20.0](https://github.com/googleapis/mcp-toolbox/compare/v1.19.0...v1.20.0) (2026-12-11)
 
 
