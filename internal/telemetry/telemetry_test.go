@@ -26,6 +26,7 @@ import (
 	mexporter "github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric"
 	texporter "github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/trace"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric"
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
 	"google.golang.org/api/option"
@@ -159,5 +160,23 @@ func TestGCPExportersDoNotSelfTrace(t *testing.T) {
 	names := traceSrv.spanNames()
 	if len(names) != 1 || names[0] != "app-span" {
 		t.Fatalf("expected only [app-span], got %v", names)
+	}
+}
+
+func TestNewResource(t *testing.T) {
+	res, err := newResource(context.Background(), "1.2.3", "toolbox-test")
+	if err != nil {
+		t.Fatalf("newResource returned unexpected error: %v", err)
+	}
+	if res.SchemaURL() == "" {
+		t.Errorf("expected non-empty SchemaURL from SDK resource detectors")
+	}
+
+	attrs := res.Set()
+	if got, ok := attrs.Value(attribute.Key("service.name")); !ok || got.AsString() != "toolbox-test" {
+		t.Errorf("expected service.name=toolbox-test, got %v (present=%v)", got, ok)
+	}
+	if got, ok := attrs.Value(attribute.Key("service.version")); !ok || got.AsString() != "1.2.3" {
+		t.Errorf("expected service.version=1.2.3, got %v (present=%v)", got, ok)
 	}
 }
