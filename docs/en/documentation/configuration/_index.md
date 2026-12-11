@@ -34,7 +34,7 @@ role: ${DB_ROLE:}
 
 ### Using Google Cloud Secret Manager
 
-You can reference global or regional secrets directly in any configuration field of `tools.yaml` instead of storing plaintext credentials or exporting environment variables. For global secrets, use `__REF__("//secretmanager.googleapis.com/projects/<project>/secrets/<secret>/versions/<version>")`. For regional secrets, use `__REF__("//secretmanager.googleapis.com/projects/<project>/locations/<location>/secrets/<secret>/versions/<version>")`. On Cloud Run and GKE, only regional secrets in the same region as Toolbox are allowed (see below).
+You can reference global or regional secrets (for example, a source password or an authService clientId) directly in any configuration field of `tools.yaml` instead of storing plaintext credentials or exporting environment variables. For global secrets, use `__REF__("//secretmanager.googleapis.com/projects/<project>/secrets/<secret>/versions/<version>")`. For regional secrets, use `__REF__("//secretmanager.googleapis.com/projects/<project>/locations/<location>/secrets/<secret>/versions/<version>")`. On Cloud Run and GKE, only regional secrets in the same region as Toolbox are allowed (see below).
 
 ```yaml
 kind: source
@@ -74,6 +74,8 @@ Toolbox fetches secrets only when it loads tools.yaml (at startup, and when a ch
 #### Secret region on Cloud Run and GKE
 
 When Toolbox runs on Cloud Run or GKE, each `__REF__(...)` must reference a **regional** secret in the **same region** as the Toolbox instance. Toolbox gets its region from the metadata server at startup. On GKE, this is the region of the node's zone. If a secret is global, or is in a different region, Toolbox does not start and shows an error. Toolbox does this check before it fetches any secret.
+
+Warning: Use __REF__(...) only in credential fields of source and authService configs. Do not use it in kind, type, description, default, prompt, or resource fields. Toolbox does not block these fields, and it sends their values to MCP clients and LLMs. A secret in one of these fields is exposed.
 
 If you deploy the same `tools.yaml` to more than one region, set the region in an environment variable for each deployment:
 
