@@ -21,10 +21,14 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/googleapis/mcp-toolbox/internal/group"
+	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
 func TestToolsetEndpoint(t *testing.T) {
@@ -359,4 +363,182 @@ func TestApiRequestBodyLimitOverride(t *testing.T) {
 	if got["error"] != wantError {
 		t.Fatalf("unexpected error message: got %v, want %s", got["error"], wantError)
 	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestToolInvokeSecureParamsRedactionAndErrors(t *testing.T) {
+	secureTool := testutils.NewMockTool(
+		"secure_api_tool",
+		"Tool with secure parameter",
+		"",
+		parameters.Parameters{
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:           "api_key",
+					Type:           parameters.TypeString,
+					Desc:           "Secure API key",
+					Secure:         true,
+					AllowedValues:  []any{"^allowed-.*"},
+					ExcludedValues: []any{"allowed-banned"},
+				},
+			},
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:           "api_key_copy",
+					Type:           parameters.TypeString,
+					Desc:           "Copied secure key",
+					ValueFromParam: "api_key",
+				},
+			},
+			parameters.NewStringParameter("query", "Standard query"),
+		},
+		false,
+		false,
+	)
+
+	var outBuf, errBuf syncBuffer
+	debugLogger, err := log.NewStdLogger(&outBuf, &errBuf, "debug")
+	if err != nil {
+		t.Fatalf("unable to initialize debug logger: %s", err)
+	}
+
+	toolsMap := map[string]tools.Tool{"secure_api_tool": secureTool}
+	g := group.NewGroup(group.GroupConfig{
+		Name:      "",
+		ToolNames: []string{"secure_api_tool"},
+	})
+	groups := map[string]group.Group{"": g}
+	r, shutdown := setUpServer(t, "api", toolsMap, nil, nil, nil, groups, func(s *Server) {
+		s.logger = debugLogger
+	})
+	defer shutdown()
+	ts := runServer(r, false)
+	defer ts.Close()
+
+	t.Run("successful invocation redacts secure parameter in debug logs", func(t *testing.T) {
+		const validSecret = "allowed-super-secret-123"
+		reqBody := fmt.Sprintf(`{"api_key": %q, "query": "visible-query"}`, validSecret)
+		resp, body, err := runRequest(ts, http.MethodPost, "/tool/secure_api_tool/invoke", strings.NewReader(reqBody), nil)
+		if err != nil {
+			t.Fatalf("unexpected error during request: %s", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status code = %d, want %d; body = %s", resp.StatusCode, http.StatusOK, string(body))
+		}
+		logs := outBuf.String() + errBuf.String()
+		if !strings.Contains(logs, "invocation params:") {
+			t.Fatalf("expected 'invocation params:' in debug logs, got: %q", logs)
+		}
+		if !strings.Contains(logs, "{api_key [REDACTED]}") || !strings.Contains(logs, "{api_key_copy [REDACTED]}") {
+			t.Errorf("expected redacted secure params in debug logs, got: %q", logs)
+		}
+		if !strings.Contains(logs, "{query visible-query}") {
+			t.Errorf("expected non-secure param in debug logs, got: %q", logs)
+		}
+		if strings.Contains(logs, validSecret) {
+			t.Errorf("debug logs leaked secret %q: %q", validSecret, logs)
+		}
+	})
+
+	t.Run("secure parameter validation failure returns HTTP 400 without leaking secret", func(t *testing.T) {
+		tcs := []struct {
+			name        string
+			reqBody     string
+			secret      string
+			errContains string
+		}{
+			{
+				name:        "allowedValues failure",
+				reqBody:     `{"api_key": "secret-bad-api-key", "query": "visible-query"}`,
+				secret:      "secret-bad-api-key",
+				errContains: `invalid secure parameter "api_key": is not an allowed value`,
+			},
+			{
+				name:        "excludedValues failure",
+				reqBody:     `{"api_key": "allowed-banned", "query": "visible-query"}`,
+				secret:      "allowed-banned",
+				errContains: `invalid secure parameter "api_key": is an excluded value`,
+			},
+			{
+				name:        "type mismatch",
+				reqBody:     `{"api_key": 999888777, "query": "visible-query"}`,
+				secret:      "999888777",
+				errContains: `invalid secure parameter "api_key": invalid type, expected "string"`,
+			},
+			{
+				name:        "missing required secure parameter",
+				reqBody:     `{"query": "visible-query"}`,
+				errContains: `invalid secure parameter "api_key": value is required`,
+			},
+		}
+
+		for _, tc := range tcs {
+			t.Run(tc.name, func(t *testing.T) {
+				resp, body, err := runRequest(ts, http.MethodPost, "/tool/secure_api_tool/invoke", strings.NewReader(tc.reqBody), nil)
+				if err != nil {
+					t.Fatalf("unexpected error during request: %s", err)
+				}
+				if resp.StatusCode != http.StatusBadRequest {
+					t.Fatalf("status code = %d, want %d; body = %s", resp.StatusCode, http.StatusBadRequest, string(body))
+				}
+				var got map[string]any
+				if err := json.Unmarshal(body, &got); err != nil {
+					t.Fatalf("failed to unmarshal response: %s", err)
+				}
+				if got["status"] != http.StatusText(http.StatusBadRequest) {
+					t.Errorf("status text = %v, want %q", got["status"], http.StatusText(http.StatusBadRequest))
+				}
+				errMsg, _ := got["error"].(string)
+				if !strings.Contains(errMsg, tc.errContains) {
+					t.Errorf("error = %q, want substring %q", errMsg, tc.errContains)
+				}
+				if tc.secret != "" {
+					if strings.Contains(string(body), tc.secret) {
+						t.Errorf("response body leaked secret %q: %s", tc.secret, string(body))
+					}
+					if strings.Contains(outBuf.String()+errBuf.String(), tc.secret) {
+						t.Errorf("debug logs leaked secret %q: %s", tc.secret, outBuf.String()+errBuf.String())
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("non-secure AgentError continues returning 200", func(t *testing.T) {
+		reqBody := `{"api_key": "allowed-ok"}`
+		resp, body, err := runRequest(ts, http.MethodPost, "/tool/secure_api_tool/invoke", strings.NewReader(reqBody), nil)
+		if err != nil {
+			t.Fatalf("unexpected error during request: %s", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status code = %d, want %d; body = %s", resp.StatusCode, http.StatusOK, string(body))
+		}
+		var rr resultResponse
+		if err := json.Unmarshal(body, &rr); err != nil {
+			t.Fatalf("failed to unmarshal resultResponse: %s", err)
+		}
+		var errPayload map[string]string
+		if err := json.Unmarshal([]byte(rr.Result), &errPayload); err != nil {
+			t.Fatalf("failed to unmarshal inner error JSON %q: %s", rr.Result, err)
+		}
+		if errPayload["error"] != `parameter "query" is required` {
+			t.Errorf("errPayload[error] = %q, want %q", errPayload["error"], `parameter "query" is required`)
+		}
+	})
 }

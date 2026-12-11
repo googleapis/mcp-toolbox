@@ -296,6 +296,12 @@ func toolsListHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *p
 
 // toolsCallHandler generate a response for tools call.
 func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, primitiveMgr *primitives.PrimitiveManager, body []byte, header http.Header) (any, error) {
+	if header != nil {
+		if clientIP := util.ExtractClientIP(header); clientIP != "" {
+			ctx = util.WithClientIP(ctx, clientIP)
+		}
+	}
+
 	authServices := primitiveMgr.AuthServices()
 
 	// retrieve logger from context
@@ -525,6 +531,10 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 
 	params, err := parameters.ParseParams(toolParams, data, claimsFromAuth)
 	if err != nil {
+		var secErr *parameters.SecureParamError
+		if errors.As(err, &secErr) {
+			return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, secErr.Error(), nil), secErr
+		}
 		text := TextContent{
 			Type: "text",
 			Text: fmt.Sprintf("provided parameters were invalid: %s", err),
@@ -1228,7 +1238,7 @@ func validateAndMergeSecureParams(ctx context.Context, req *CallToolRequest, par
 						if req.Params.SecureArguments == nil {
 							return nil, nil, fmt.Errorf("missing required secure parameter %q in secureArguments", name)
 						}
-						if _, ok := req.Params.SecureArguments[name]; !ok {
+						if val, ok := req.Params.SecureArguments[name]; !ok || val == nil {
 							return nil, nil, fmt.Errorf("missing required secure parameter %q in secureArguments", name)
 						}
 					}
