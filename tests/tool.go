@@ -474,7 +474,7 @@ func RunToolInvokeTest(t *testing.T, select1Want string, options ...InvokeTestOp
 				if mcpResp.Result.IsError {
 					t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
 				}
-				gotObj := getMCPResultText(t, mcpResp)
+				gotObj := GetMCPResultText(t, mcpResp)
 				gotBytes, err := json.Marshal(gotObj)
 				if err != nil {
 					t.Fatalf("error marshaling result object")
@@ -702,7 +702,7 @@ func RunToolInvokeWithTemplateParameters(t *testing.T, tableName string, options
 						t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
 					}
 
-					gotObj := getMCPResultText(t, mcpResp)
+					gotObj := GetMCPResultText(t, mcpResp)
 					gotBytes, _ := json.Marshal(gotObj)
 					gotStr := string(gotBytes)
 
@@ -897,7 +897,7 @@ func RunExecuteSqlToolInvokeTest(t *testing.T, createTableStatement, select1Want
 					t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
 				}
 
-				gotObj := getMCPResultText(t, mcpResp)
+				gotObj := GetMCPResultText(t, mcpResp)
 				gotBytes, _ := json.Marshal(gotObj)
 				gotStr := string(gotBytes)
 
@@ -3213,7 +3213,7 @@ func RunMySQLListTablesTest(t *testing.T, databaseName, tableNameParam, tableNam
 					return
 				}
 
-				gotObj := getMCPResultText(t, mcpResp)
+				gotObj := GetMCPResultText(t, mcpResp)
 				if len(gotObj) == 0 {
 					resultString = "null"
 				} else {
@@ -3463,7 +3463,7 @@ func RunMySQLListActiveQueriesTest(t *testing.T, ctx context.Context, pool *sql.
 					return
 				}
 
-				gotObj := getMCPResultText(t, mcpResp)
+				gotObj := GetMCPResultText(t, mcpResp)
 				if len(gotObj) == 0 {
 					resultString = "null"
 				} else {
@@ -3726,7 +3726,7 @@ func RunMySQLListTablesMissingUniqueIndexes(t *testing.T, ctx context.Context, p
 					return
 				}
 
-				gotObj := getMCPResultText(t, mcpResp)
+				gotObj := GetMCPResultText(t, mcpResp)
 				if len(gotObj) == 0 {
 					resultString = "null"
 				} else {
@@ -3930,7 +3930,7 @@ func RunMySQLListTableStatsTest(t *testing.T, ctx context.Context, pool *sql.DB,
 					t.Fatalf("list_table_stats returned error result: %v", mcpResp.Result)
 				}
 
-				gotObj := getMCPResultText(t, mcpResp)
+				gotObj := GetMCPResultText(t, mcpResp)
 				if len(gotObj) == 0 {
 					resultString = "null"
 				} else {
@@ -4115,7 +4115,7 @@ func RunMySQLListTableFragmentationTest(t *testing.T, databaseName, tableNamePar
 					return
 				}
 
-				gotObj := getMCPResultText(t, mcpResp)
+				gotObj := GetMCPResultText(t, mcpResp)
 				if len(gotObj) == 0 {
 					resultString = "null"
 				} else {
@@ -4249,7 +4249,7 @@ func RunMySQLGetQueryPlanTest(t *testing.T, ctx context.Context, pool *sql.DB, d
 					}
 				}
 
-				gotObj := getMCPResultText(t, mcpResp)
+				gotObj := GetMCPResultText(t, mcpResp)
 				if len(gotObj) == 0 {
 					resultString = "null"
 				} else {
@@ -4683,7 +4683,7 @@ func RunMSSQLListTablesTest(t *testing.T, tableNameParam, tableNameAuth string, 
 				if tc.isAgentErr {
 					return
 				}
-				gotObj := getMCPResultText(t, mcpResp)
+				gotObj := GetMCPResultText(t, mcpResp)
 				if len(gotObj) == 0 {
 					// No matching tables is an empty array on /api, so keep
 					// that shape here. "null" would unmarshal to a nil slice
@@ -4862,7 +4862,7 @@ func RunMSSQLGetDatabaseObjectSourceCodeTest(t *testing.T, tableNameParam, table
 				if tc.isAgentErr {
 					return
 				}
-				gotObj := getMCPResultText(t, mcpResp)
+				gotObj := GetMCPResultText(t, mcpResp)
 				gotBytes, _ := json.Marshal(gotObj)
 				resultString = string(gotBytes)
 			} else {

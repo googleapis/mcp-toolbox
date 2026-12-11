@@ -149,12 +149,14 @@ func initSnowflakeConnection(ctx context.Context, tracer trace.Tracer, name, acc
 	if warehouse == "" {
 		warehouse = "COMPUTE_WH"
 	}
-	if role == "" {
-		role = "ACCOUNTADMIN"
+
+	dsnParams := fmt.Sprintf("warehouse=%s", warehouse)
+	if role != "" {
+		dsnParams += fmt.Sprintf("&role=%s", role)
 	}
 
-	// Snowflake DSN format: user:password@account/database/schema?warehouse=warehouse&role=role
-	dsn := fmt.Sprintf("%s:%s@%s/%s/%s?warehouse=%s&role=%s", user, password, account, database, schema, warehouse, role)
+	// Snowflake DSN format: user:password@account/database/schema?warehouse=warehouse[&role=role]
+	dsn := fmt.Sprintf("%s:%s@%s/%s/%s?%s", user, password, account, database, schema, dsnParams)
 	db, err := sqlx.ConnectContext(ctx, "snowflake", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create connection: %w", err)
