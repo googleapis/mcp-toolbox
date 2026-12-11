@@ -77,10 +77,46 @@ func initSpannerClients(ctx context.Context, project, instance, dbname string) (
 	return dataClient, adminClient, nil
 }
 
+const spannerTeardownTimeout = 5 * time.Minute
+
+// applySpannerDdlBatch executes createStatements in a single UpdateDatabaseDdl
+// LRO and registers a single reverse-dependency-ordered teardown LRO via
+// t.Cleanup before starting setup so even a timed-out setup LRO is cleaned up
+// without leaking interleaved tables.
+func applySpannerDdlBatch(t *testing.T, ctx context.Context, adminClient *database.DatabaseAdminClient, dbString string, createStatements, dropStatements []string) {
+	t.Helper()
+	t.Cleanup(func() {
+		teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), spannerTeardownTimeout)
+		defer cancel()
+		op, err := adminClient.UpdateDatabaseDdl(teardownCtx, &databasepb.UpdateDatabaseDdlRequest{
+			Database:   dbString,
+			Statements: dropStatements,
+		})
+		if err != nil {
+			t.Errorf("unable to start Spanner teardown DDL operation: %s", err)
+			return
+		}
+		if err := op.Wait(teardownCtx); err != nil {
+			t.Errorf("Teardown failed: %s", err)
+		}
+	})
+
+	op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
+		Database:   dbString,
+		Statements: createStatements,
+	})
+	if err != nil {
+		t.Fatalf("unable to start Spanner setup DDL operation: %s", err)
+	}
+	if err := op.Wait(ctx); err != nil {
+		t.Fatalf("unable to create Spanner test schema: %s", err)
+	}
+}
+
 func TestSpannerToolEndpoints(t *testing.T) {
 	sourceConfig := getSpannerVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	args := []string{"--enable-api"}
 
@@ -89,40 +125,25 @@ func TestSpannerToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create Spanner client: %s", err)
 	}
+	t.Cleanup(func() {
+		_ = adminClient.Close()
+		dataClient.Close()
+	})
 
-	// create table name with UUID
+	// create table and graph names with UUID
 	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	tableNameAuth := "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	tableNameTemplateParam := "template_param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-
-	// set up data for param tool
-	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getSpannerParamToolInfo(tableNameParam)
-	dbString := fmt.Sprintf(
-		"projects/%s/instances/%s/databases/%s",
-		SpannerProject,
-		SpannerInstance,
-		SpannerDatabase,
-	)
-	teardownTable1 := setupSpannerTable(t, ctx, adminClient, dataClient, createParamTableStmt, insertParamTableStmt, tableNameParam, dbString, paramTestParams)
-	defer teardownTable1(t)
-
-	// set up data for auth tool
-	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := getSpannerAuthToolInfo(tableNameAuth)
-	teardownTable2 := setupSpannerTable(t, ctx, adminClient, dataClient, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, dbString, authTestParams)
-	defer teardownTable2(t)
-
-	// set up data for template param tool
-	createStatementTmpl := fmt.Sprintf("CREATE TABLE %s (id INT64, name STRING(MAX), age INT64) PRIMARY KEY (id)", tableNameTemplateParam)
-	teardownTableTmpl := setupSpannerTable(t, ctx, adminClient, dataClient, createStatementTmpl, "", tableNameTemplateParam, dbString, nil)
-	defer teardownTableTmpl(t)
-
-	// set up for graph tool
 	nodeTableName := "node_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	createNodeStatementTmpl := fmt.Sprintf("CREATE TABLE %s (id INT64 NOT NULL) PRIMARY KEY (id)", nodeTableName)
-	teardownNodeTableTmpl := setupSpannerTable(t, ctx, adminClient, dataClient, createNodeStatementTmpl, "", nodeTableName, dbString, nil)
-	defer teardownNodeTableTmpl(t)
-
 	edgeTableName := "edge_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	graphName := "graph_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	vectorTableName := "vector_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+
+	// Build DDL statements for all test tables and property graph
+	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getSpannerParamToolInfo(tableNameParam)
+	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := getSpannerAuthToolInfo(tableNameAuth)
+	createStatementTmpl := fmt.Sprintf("CREATE TABLE %s (id INT64, name STRING(MAX), age INT64) PRIMARY KEY (id)", tableNameTemplateParam)
+	createNodeStatementTmpl := fmt.Sprintf("CREATE TABLE %s (id INT64 NOT NULL) PRIMARY KEY (id)", nodeTableName)
 	createEdgeStatementTmpl := fmt.Sprintf(`
 	CREATE TABLE %[1]s (
 		id INT64 NOT NULL,
@@ -131,10 +152,6 @@ func TestSpannerToolEndpoints(t *testing.T) {
 	) PRIMARY KEY (id, target_id),
 	 INTERLEAVE IN PARENT %[2]s ON DELETE CASCADE
 	`, edgeTableName, nodeTableName)
-	teardownEdgeTableTmpl := setupSpannerTable(t, ctx, adminClient, dataClient, createEdgeStatementTmpl, "", edgeTableName, dbString, nil)
-	defer teardownEdgeTableTmpl(t)
-
-	graphName := "graph_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	createGraphStmt := fmt.Sprintf(`
 	CREATE PROPERTY GRAPH %[3]s
 		NODE TABLES (
@@ -147,8 +164,51 @@ func TestSpannerToolEndpoints(t *testing.T) {
 				LABEL EDGE
 		)
 	`, nodeTableName, edgeTableName, graphName)
-	teardownGraph := setupSpannerGraph(t, ctx, adminClient, createGraphStmt, graphName, dbString)
-	defer teardownGraph(t)
+	createVectorTableStmt := fmt.Sprintf(`CREATE TABLE %s (
+		id INT64,
+		content STRING(MAX),
+		embedding ARRAY<FLOAT32>
+	) PRIMARY KEY (id)`, vectorTableName)
+
+	dbString := fmt.Sprintf(
+		"projects/%s/instances/%s/databases/%s",
+		SpannerProject,
+		SpannerInstance,
+		SpannerDatabase,
+	)
+
+	createStmts := []string{
+		createParamTableStmt,
+		createAuthTableStmt,
+		createStatementTmpl,
+		createNodeStatementTmpl,
+		createEdgeStatementTmpl,
+		createGraphStmt,
+		createVectorTableStmt,
+	}
+	// Drop in reverse dependency order: property graph, interleaved child edge table, then parent/standalone tables.
+	dropStmts := []string{
+		fmt.Sprintf("DROP PROPERTY GRAPH IF EXISTS %s", graphName),
+		fmt.Sprintf("DROP TABLE IF EXISTS %s", edgeTableName),
+		fmt.Sprintf("DROP TABLE IF EXISTS %s", nodeTableName),
+		fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameParam),
+		fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameAuth),
+		fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameTemplateParam),
+		fmt.Sprintf("DROP TABLE IF EXISTS %s", vectorTableName),
+	}
+	applySpannerDdlBatch(t, ctx, adminClient, dbString, createStmts, dropStmts)
+
+	// Seed test rows in a single read-write transaction
+	_, err = dataClient.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		if _, err := txn.Update(ctx, spanner.Statement{SQL: insertParamTableStmt, Params: paramTestParams}); err != nil {
+			return err
+		}
+		_, err := txn.Update(ctx, spanner.Statement{SQL: insertAuthTableStmt, Params: authTestParams})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("unable to insert test data: %s", err)
+	}
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, SpannerToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
@@ -158,10 +218,6 @@ func TestSpannerToolEndpoints(t *testing.T) {
 	toolsFile = addSpannerListTablesConfig(t, toolsFile)
 	toolsFile = addSpannerListGraphsConfig(t, toolsFile)
 	toolsFile = addSpannerSearchCatalogConfig(t, toolsFile)
-
-	// Set up table for semantic search
-	vectorTableName, tearDownVectorTable := setupSpannerVectorTable(t, ctx, adminClient, dbString)
-	defer tearDownVectorTable(t)
 
 	// Add semantic search tool config
 	insertStmt, searchStmt := getSpannerVectorSearchStmts(vectorTableName)
