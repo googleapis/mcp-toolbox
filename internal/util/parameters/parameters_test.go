@@ -17,6 +17,9 @@ package parameters_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
 	"math"
 	"reflect"
 	"slices"
@@ -2706,4 +2709,510 @@ func TestProcessParametersValidation(t *testing.T) {
 
 func ptr[T any](v T) *T {
 	return &v
+}
+
+func TestParamValueRedaction(t *testing.T) {
+	const secret = "super-secret-api-key-98765"
+	pub := parameters.ParamValue{Name: "public_arg", Value: "visible-val"}
+	sec := parameters.ParamValue{Name: "api_key", Value: secret, Secure: true}
+
+	t.Run("non-secure formatting", func(t *testing.T) {
+		if got := pub.String(); got != "{public_arg visible-val}" {
+			t.Errorf("String() = %q, want %q", got, "{public_arg visible-val}")
+		}
+		for _, verb := range []string{"%s", "%v", "%+v"} {
+			if got := fmt.Sprintf(verb, pub); got != "{public_arg visible-val}" {
+				t.Errorf("%s = %q, want %q", verb, got, "{public_arg visible-val}")
+			}
+		}
+		if got := fmt.Sprintf("%#v", pub); got != `parameters.ParamValue{Name:"public_arg", Value:"visible-val", Secure:false}` {
+			t.Errorf("%%#v = %q", got)
+		}
+	})
+
+	t.Run("secure formatting redacts secret across verbs", func(t *testing.T) {
+		for _, verb := range []string{"%s", "%v", "%+v"} {
+			got := fmt.Sprintf(verb, sec)
+			if got != "{api_key [REDACTED]}" {
+				t.Errorf("%s = %q, want %q", verb, got, "{api_key [REDACTED]}")
+			}
+			if strings.Contains(got, secret) {
+				t.Errorf("%s leaked secret: %q", verb, got)
+			}
+		}
+		gotGo := fmt.Sprintf("%#v", sec)
+		wantGo := `parameters.ParamValue{Name:"api_key", Value:"[REDACTED]", Secure:true}`
+		if gotGo != wantGo {
+			t.Errorf("%%#v = %q, want %q", gotGo, wantGo)
+		}
+		if strings.Contains(gotGo, secret) {
+			t.Errorf("%%#v leaked secret: %q", gotGo)
+		}
+	})
+
+	t.Run("ParamValues slice formatting and LogValue", func(t *testing.T) {
+		params := parameters.ParamValues{pub, sec}
+		for _, verb := range []string{"invocation params: %s", "invocation params: %v", "invocation params: %+v"} {
+			got := fmt.Sprintf(verb, params)
+			if !strings.Contains(got, "{public_arg visible-val}") || !strings.Contains(got, "{api_key [REDACTED]}") {
+				t.Errorf("%s = %q, expected both public and redacted values", verb, got)
+			}
+			if strings.Contains(got, secret) {
+				t.Errorf("%s leaked secret: %q", verb, got)
+			}
+		}
+		gotGo := fmt.Sprintf("%#v", params)
+		if !strings.Contains(gotGo, "[REDACTED]") || strings.Contains(gotGo, secret) {
+			t.Errorf("%%#v = %q, expected [REDACTED] and no secret", gotGo)
+		}
+
+		// Verify slog LogValue redaction for both ParamValue and ParamValues.
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+		logger.Info("single param", "param", sec)
+		logger.Info("param slice", "params", params)
+		logged := logBuf.String()
+		if !strings.Contains(logged, "[REDACTED]") {
+			t.Errorf("slog output missing [REDACTED]: %s", logged)
+		}
+		if strings.Contains(logged, secret) {
+			t.Errorf("slog output leaked secret: %s", logged)
+		}
+	})
+
+	t.Run("ParseParams sets Secure and propagates via valueFromParam", func(t *testing.T) {
+		ps := parameters.Parameters{
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:           "copied_before",
+					Type:           parameters.TypeString,
+					Desc:           "copied before source",
+					ValueFromParam: "api_key",
+				},
+			},
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:   "api_key",
+					Type:   parameters.TypeString,
+					Desc:   "secure key",
+					Secure: true,
+				},
+			},
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:           "copied_after",
+					Type:           parameters.TypeString,
+					Desc:           "copied after source",
+					ValueFromParam: "api_key",
+				},
+			},
+			parameters.NewStringParameter("public_arg", "public param"),
+		}
+		got, err := parameters.ParseParams(ps, map[string]any{
+			"api_key":    secret,
+			"public_arg": "visible-val",
+		}, nil)
+		if err != nil {
+			t.Fatalf("ParseParams() unexpected error: %v", err)
+		}
+		for _, pv := range got {
+			if pv.Name == "public_arg" {
+				if pv.Secure {
+					t.Errorf("public_arg should not be Secure")
+				}
+				continue
+			}
+			if !pv.Secure {
+				t.Errorf("%s should be Secure=true", pv.Name)
+			}
+			if pv.Value != secret {
+				t.Errorf("%s should retain actual Value for tool execution", pv.Name)
+			}
+		}
+		formatted := fmt.Sprintf("invocation params: %s", got)
+		if strings.Contains(formatted, secret) {
+			t.Fatalf("formatted params leaked secret: %s", formatted)
+		}
+		if !strings.Contains(formatted, "{copied_before [REDACTED]}") ||
+			!strings.Contains(formatted, "{api_key [REDACTED]}") ||
+			!strings.Contains(formatted, "{copied_after [REDACTED]}") ||
+			!strings.Contains(formatted, "{public_arg visible-val}") {
+			t.Fatalf("unexpected formatted params: %s", formatted)
+		}
+	})
+
+	t.Run("GetParams preserves Secure", func(t *testing.T) {
+		ps := parameters.Parameters{
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:   "api_key",
+					Type:   parameters.TypeString,
+					Desc:   "secure key",
+					Secure: true,
+				},
+			},
+			parameters.NewStringParameter("public_arg", "public param"),
+		}
+		got, err := parameters.GetParams(ps, map[string]any{
+			"api_key":    secret,
+			"public_arg": "visible-val",
+		})
+		if err != nil {
+			t.Fatalf("GetParams() unexpected error: %v", err)
+		}
+		if !got[0].Secure || got[1].Secure {
+			t.Fatalf("GetParams() Secure flags = [%v, %v], want [true, false]", got[0].Secure, got[1].Secure)
+		}
+		formatted := fmt.Sprintf("%s", got)
+		if strings.Contains(formatted, secret) || !strings.Contains(formatted, "{api_key [REDACTED]}") {
+			t.Fatalf("GetParams() formatted = %q, expected redacted secret", formatted)
+		}
+	})
+}
+
+func TestSecureParametersNeverLeakSecretsInErrors(t *testing.T) {
+	intMin := 10
+	intMax := 20
+	floatMin := 10.5
+	floatMax := 20.5
+
+	tcs := []struct {
+		name   string
+		param  parameters.Parameter
+		val    any
+		secret string
+	}{
+		{
+			name: "string type mismatch",
+			param: &parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{Name: "s", Type: parameters.TypeString, Desc: "d", Secure: true},
+			},
+			val:    987654321,
+			secret: "987654321",
+		},
+		{
+			name: "string not allowed",
+			param: &parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{Name: "s", Type: parameters.TypeString, Desc: "d", Secure: true, AllowedValues: []any{"good"}},
+			},
+			val:    "secret-not-allowed",
+			secret: "secret-not-allowed",
+		},
+		{
+			name: "string excluded",
+			param: &parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{Name: "s", Type: parameters.TypeString, Desc: "d", Secure: true, ExcludedValues: []any{"secret-excluded"}},
+			},
+			val:    "secret-excluded",
+			secret: "secret-excluded",
+		},
+		{
+			name: "string escape error",
+			param: &parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{Name: "s", Type: parameters.TypeString, Desc: "d", Secure: true},
+				Escape:          ptr("backticks"),
+			},
+			val:    "sec`ret-escape",
+			secret: "sec`ret-escape",
+		},
+		{
+			name: "int type mismatch string",
+			param: &parameters.IntParameter{
+				CommonParameter: parameters.CommonParameter{Name: "i", Type: parameters.TypeInt, Desc: "d", Secure: true},
+			},
+			val:    "secret-not-an-int",
+			secret: "secret-not-an-int",
+		},
+		{
+			name: "int json.Number hex",
+			param: &parameters.IntParameter{
+				CommonParameter: parameters.CommonParameter{Name: "i", Type: parameters.TypeInt, Desc: "d", Secure: true},
+			},
+			val:    json.Number("0xdeadbeef"),
+			secret: "0xdeadbeef",
+		},
+		{
+			name: "int json.Number exponent",
+			param: &parameters.IntParameter{
+				CommonParameter: parameters.CommonParameter{Name: "i", Type: parameters.TypeInt, Desc: "d", Secure: true},
+			},
+			val:    json.Number("1.5e99"),
+			secret: "1.5e99",
+		},
+		{
+			name: "int not allowed",
+			param: &parameters.IntParameter{
+				CommonParameter: parameters.CommonParameter{Name: "i", Type: parameters.TypeInt, Desc: "d", Secure: true, AllowedValues: []any{1}},
+			},
+			val:    987654,
+			secret: "987654",
+		},
+		{
+			name: "int excluded",
+			param: &parameters.IntParameter{
+				CommonParameter: parameters.CommonParameter{Name: "i", Type: parameters.TypeInt, Desc: "d", Secure: true, ExcludedValues: []any{987654}},
+			},
+			val:    987654,
+			secret: "987654",
+		},
+		{
+			name: "int under minValue",
+			param: &parameters.IntParameter{
+				CommonParameter: parameters.CommonParameter{Name: "i", Type: parameters.TypeInt, Desc: "d", Secure: true},
+				MinValue:        &intMin,
+			},
+			val:    -987654,
+			secret: "-987654",
+		},
+		{
+			name: "int above maxValue",
+			param: &parameters.IntParameter{
+				CommonParameter: parameters.CommonParameter{Name: "i", Type: parameters.TypeInt, Desc: "d", Secure: true},
+				MaxValue:        &intMax,
+			},
+			val:    987654,
+			secret: "987654",
+		},
+		{
+			name: "float type mismatch",
+			param: &parameters.FloatParameter{
+				CommonParameter: parameters.CommonParameter{Name: "f", Type: parameters.TypeFloat, Desc: "d", Secure: true},
+			},
+			val:    "secret-not-a-float",
+			secret: "secret-not-a-float",
+		},
+		{
+			name: "float json.Number invalid",
+			param: &parameters.FloatParameter{
+				CommonParameter: parameters.CommonParameter{Name: "f", Type: parameters.TypeFloat, Desc: "d", Secure: true},
+			},
+			val:    json.Number("0x123secret"),
+			secret: "0x123secret",
+		},
+		{
+			name: "float not allowed",
+			param: &parameters.FloatParameter{
+				CommonParameter: parameters.CommonParameter{Name: "f", Type: parameters.TypeFloat, Desc: "d", Secure: true, AllowedValues: []any{1.5}},
+			},
+			val:    98.765,
+			secret: "98.765",
+		},
+		{
+			name: "float excluded",
+			param: &parameters.FloatParameter{
+				CommonParameter: parameters.CommonParameter{Name: "f", Type: parameters.TypeFloat, Desc: "d", Secure: true, ExcludedValues: []any{98.765}},
+			},
+			val:    98.765,
+			secret: "98.765",
+		},
+		{
+			name: "float under minValue",
+			param: &parameters.FloatParameter{
+				CommonParameter: parameters.CommonParameter{Name: "f", Type: parameters.TypeFloat, Desc: "d", Secure: true},
+				MinValue:        &floatMin,
+			},
+			val:    -98.765,
+			secret: "-98.765",
+		},
+		{
+			name: "float above maxValue",
+			param: &parameters.FloatParameter{
+				CommonParameter: parameters.CommonParameter{Name: "f", Type: parameters.TypeFloat, Desc: "d", Secure: true},
+				MaxValue:        &floatMax,
+			},
+			val:    98.765,
+			secret: "98.765",
+		},
+		{
+			name: "bool type mismatch",
+			param: &parameters.BooleanParameter{
+				CommonParameter: parameters.CommonParameter{Name: "b", Type: parameters.TypeBool, Desc: "d", Secure: true},
+			},
+			val:    "secret-not-a-bool",
+			secret: "secret-not-a-bool",
+		},
+		{
+			name: "bool not allowed",
+			param: &parameters.BooleanParameter{
+				CommonParameter: parameters.CommonParameter{Name: "b", Type: parameters.TypeBool, Desc: "d", Secure: true, AllowedValues: []any{false}},
+			},
+			val:    true,
+			secret: "true",
+		},
+		{
+			name: "bool excluded",
+			param: &parameters.BooleanParameter{
+				CommonParameter: parameters.CommonParameter{Name: "b", Type: parameters.TypeBool, Desc: "d", Secure: true, ExcludedValues: []any{false}},
+			},
+			val:    false,
+			secret: "false",
+		},
+		{
+			name: "array type mismatch",
+			param: &parameters.ArrayParameter{
+				CommonParameter: parameters.CommonParameter{Name: "a", Type: parameters.TypeArray, Desc: "d", Secure: true},
+				Items:           parameters.NewStringParameter("item", "d"),
+			},
+			val:    "secret-not-an-array",
+			secret: "secret-not-an-array",
+		},
+		{
+			name: "array not allowed",
+			param: &parameters.ArrayParameter{
+				CommonParameter: parameters.CommonParameter{Name: "a", Type: parameters.TypeArray, Desc: "d", Secure: true, AllowedValues: []any{[]any{"ok"}}},
+				Items:           parameters.NewStringParameter("item", "d"),
+			},
+			val:    []any{"secret-elem"},
+			secret: "secret-elem",
+		},
+		{
+			name: "array excluded",
+			param: &parameters.ArrayParameter{
+				CommonParameter: parameters.CommonParameter{Name: "a", Type: parameters.TypeArray, Desc: "d", Secure: true, ExcludedValues: []any{[]any{"secret-elem"}}},
+				Items:           parameters.NewStringParameter("item", "d"),
+			},
+			val:    []any{"secret-elem"},
+			secret: "secret-elem",
+		},
+		{
+			name: "array item type mismatch",
+			param: &parameters.ArrayParameter{
+				CommonParameter: parameters.CommonParameter{Name: "a", Type: parameters.TypeArray, Desc: "d", Secure: true},
+				Items:           parameters.NewIntParameter("item", "d"),
+			},
+			val:    []any{"secret-bad-elem"},
+			secret: "secret-bad-elem",
+		},
+		{
+			name: "array item allowedValues failure",
+			param: &parameters.ArrayParameter{
+				CommonParameter: parameters.CommonParameter{Name: "a", Type: parameters.TypeArray, Desc: "d", Secure: true},
+				Items:           parameters.NewStringParameter("item", "d", parameters.WithStringAllowedValues([]any{"only-this"})),
+			},
+			val:    []any{"secret-bad-elem"},
+			secret: "secret-bad-elem",
+		},
+		{
+			name: "map type mismatch",
+			param: &parameters.MapParameter{
+				CommonParameter: parameters.CommonParameter{Name: "m", Type: parameters.TypeMap, Desc: "d", Secure: true},
+				ValueType:       parameters.TypeString,
+			},
+			val:    "secret-not-a-map",
+			secret: "secret-not-a-map",
+		},
+		{
+			name: "map not allowed",
+			param: &parameters.MapParameter{
+				CommonParameter: parameters.CommonParameter{Name: "m", Type: parameters.TypeMap, Desc: "d", Secure: true, AllowedValues: []any{map[string]any{"k": "ok"}}},
+				ValueType:       parameters.TypeString,
+			},
+			val:    map[string]any{"secret-key": "secret-val"},
+			secret: "secret-val",
+		},
+		{
+			name: "map excluded",
+			param: &parameters.MapParameter{
+				CommonParameter: parameters.CommonParameter{Name: "m", Type: parameters.TypeMap, Desc: "d", Secure: true, ExcludedValues: []any{map[string]any{"secret-key": "secret-val"}}},
+				ValueType:       parameters.TypeString,
+			},
+			val:    map[string]any{"secret-key": "secret-val"},
+			secret: "secret-val",
+		},
+		{
+			name: "map generic ConvertNumbers failure",
+			param: &parameters.MapParameter{
+				CommonParameter: parameters.CommonParameter{Name: "m", Type: parameters.TypeMap, Desc: "d", Secure: true},
+			},
+			val:    map[string]any{"secret-key": json.Number("secret-bad-number")},
+			secret: "secret-bad-number",
+		},
+		{
+			name: "map typed value mismatch does not leak key or value",
+			param: &parameters.MapParameter{
+				CommonParameter: parameters.CommonParameter{Name: "m", Type: parameters.TypeMap, Desc: "d", Secure: true},
+				ValueType:       parameters.TypeInt,
+			},
+			val:    map[string]any{"secret-map-key": "secret-map-val"},
+			secret: "secret-map-val",
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			// Direct Parse()
+			_, err := tc.param.Parse(tc.val)
+			if err == nil {
+				t.Fatalf("Parse() expected error, got nil")
+			}
+			var secErr *parameters.SecureParamError
+			if !errors.As(err, &secErr) {
+				t.Fatalf("Parse() error type = %T (%v), want *parameters.SecureParamError", err, err)
+			}
+			if strings.Contains(err.Error(), tc.secret) {
+				t.Fatalf("Parse() error leaked secret %q: %q", tc.secret, err.Error())
+			}
+			if tc.name == "map typed value mismatch does not leak key or value" && strings.Contains(err.Error(), "secret-map-key") {
+				t.Fatalf("Parse() error leaked map key: %q", err.Error())
+			}
+			if tc.name == "map not allowed" && strings.Contains(err.Error(), "secret-key") {
+				t.Fatalf("Parse() error leaked map key: %q", err.Error())
+			}
+
+			// ParseParams()
+			_, err = parameters.ParseParams(parameters.Parameters{tc.param}, map[string]any{tc.param.GetName(): tc.val}, nil)
+			if err == nil {
+				t.Fatalf("ParseParams() expected error, got nil")
+			}
+			var secErr2 *parameters.SecureParamError
+			if !errors.As(err, &secErr2) {
+				t.Fatalf("ParseParams() error type = %T (%v), want *parameters.SecureParamError", err, err)
+			}
+			if strings.Contains(err.Error(), tc.secret) {
+				t.Fatalf("ParseParams() error leaked secret %q: %q", tc.secret, err.Error())
+			}
+		})
+	}
+
+	t.Run("ParseParams missing/nil required secure param returns SecureParamError", func(t *testing.T) {
+		p := &parameters.StringParameter{
+			CommonParameter: parameters.CommonParameter{Name: "api_key", Type: parameters.TypeString, Desc: "d", Secure: true},
+		}
+		for _, data := range []map[string]any{{}, {"api_key": nil}} {
+			_, err := parameters.ParseParams(parameters.Parameters{p}, data, nil)
+			var secErr *parameters.SecureParamError
+			if !errors.As(err, &secErr) {
+				t.Fatalf("ParseParams(%v) error = %T (%v), want *SecureParamError", data, err, err)
+			}
+			if !strings.Contains(err.Error(), "value is required") {
+				t.Fatalf("ParseParams(%v) error = %q, want 'value is required'", data, err.Error())
+			}
+		}
+	})
+
+	t.Run("ParseParams valueFromParam failure from secure source returns SecureParamError without leak", func(t *testing.T) {
+		const secret = "secret-copied-value"
+		ps := parameters.Parameters{
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{Name: "src_secret", Type: parameters.TypeString, Desc: "d", Secure: true},
+			},
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:           "dst_copy",
+					Type:           parameters.TypeString,
+					Desc:           "d",
+					ValueFromParam: "src_secret",
+					AllowedValues:  []any{"only-allowed"},
+				},
+			},
+		}
+		_, err := parameters.ParseParams(ps, map[string]any{"src_secret": secret}, nil)
+		var secErr *parameters.SecureParamError
+		if !errors.As(err, &secErr) {
+			t.Fatalf("ParseParams() error = %T (%v), want *SecureParamError", err, err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("ParseParams() leaked secret in valueFromParam failure: %q", err.Error())
+		}
+	})
 }
