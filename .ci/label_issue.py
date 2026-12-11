@@ -44,6 +44,8 @@ ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:gen
 REPO = os.environ.get("GITHUB_REPOSITORY", "googleapis/mcp-toolbox")
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LABELS_FILE = os.path.join(REPO_ROOT, ".github", "labels.yaml")
+BLUNDERBUSS_FILE = os.path.join(REPO_ROOT, ".github", "blunderbuss.yml")
+ASSIGN_LABEL = "blunderbuss: assign"
 GROUPS = ("type", "priority", "product")
 NO_PRODUCT = "none"  # Not a label. The model picks it when no product applies.
 MAX_BODY_CHARS = 20000
@@ -139,6 +141,21 @@ def allowed_labels():
     if not all(allowed.values()):
         sys.exit(f"{LABELS_FILE} is missing one of the groups {GROUPS}")
     return allowed
+
+
+def routed_products():
+    try:
+        with open(BLUNDERBUSS_FILE, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return set()
+    section = re.search(r"^assign_issues_by:[ \t]*(?:#[^\n]*)?\n(.*?)(?=^[A-Za-z0-9_-]+:|\Z)", text, re.M | re.S)
+    if not section:
+        return set()
+    return {
+        label.strip()
+        for label in re.findall(r"^\s*-\s*['\"]?(product: [^'\"#\n]+?)['\"]?\s*(?:#.*)?$", section.group(1), re.M)
+    }
 
 
 class NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -503,18 +520,23 @@ def apply(args):
     first_run = os.environ.get("GITHUB_EVENT_NAME") == "issues" and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
     add, remove, skipped = plan(existing, proposed, replace_type=first_run)
     dry_run = os.environ.get("DRY_RUN", "true") != "false"
+    added_product = next((label for label in add if label.startswith("product: ")), None)
+    product = added_product if added_product and added_product in routed_products() else None
     if not dry_run:
         # Remove before adding, so a partial failure never leaves conflicting types and a retry self-heals.
         for label in remove:
             github("DELETE", f"issues/{args.issue}/labels/{urllib.parse.quote(label, safe='')}")
         if add:
-            github("POST", f"issues/{args.issue}/labels", {"labels": add})
+            github("POST", f"issues/{args.issue}/labels", {"labels": add + [ASSIGN_LABEL] if product else add})
     lines = [f"- `{label}` not added: {reason}" for label, reason in skipped]
     shown = ", ".join(f"`{label}`" for label in add) or "(none)"
     lines.append(f"- {'[dry-run] would add' if dry_run else 'added'}: {shown}")
     if remove:
         shown = ", ".join(f"`{label}`" for label in remove)
         lines.append(f"- {'[dry-run] would remove' if dry_run else 'removed'}: {shown}")
+    if product:
+        asked = "[dry-run] would ask" if dry_run else "asked"
+        lines.append(f"- {asked} Blunderbuss for an assignee for `{product}` with `{ASSIGN_LABEL}`")
     report(lines)
 
 
