@@ -256,6 +256,30 @@ func AuthTokenClaimsFromContext(ctx context.Context) map[string]any {
 	return nil
 }
 
+// MCPAuthTokenType identifies the kind of bearer token validated by MCP auth middleware.
+type MCPAuthTokenType string
+
+const (
+	MCPAuthTokenTypeUnknown     MCPAuthTokenType = ""
+	MCPAuthTokenTypeIDToken     MCPAuthTokenType = "id_token"
+	MCPAuthTokenTypeAccessToken MCPAuthTokenType = "access_token"
+)
+
+const mcpAuthTokenTypeKey contextKey = "mcpAuthTokenType"
+
+// WithMCPAuthTokenType stores the validated MCP auth token type in context.
+func WithMCPAuthTokenType(ctx context.Context, tokenType MCPAuthTokenType) context.Context {
+	return context.WithValue(ctx, mcpAuthTokenTypeKey, tokenType)
+}
+
+// MCPAuthTokenTypeFromContext retrieves the validated MCP auth token type from context.
+func MCPAuthTokenTypeFromContext(ctx context.Context) MCPAuthTokenType {
+	if tokenType, ok := ctx.Value(mcpAuthTokenTypeKey).(MCPAuthTokenType); ok {
+		return tokenType
+	}
+	return MCPAuthTokenTypeUnknown
+}
+
 const clientIPKey contextKey = "clientIP"
 
 // WithClientIP adds a client IP address into the context as a value.

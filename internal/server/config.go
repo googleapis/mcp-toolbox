@@ -536,10 +536,6 @@ func UnmarshalYAMLToolConfig(ctx context.Context, name string, r map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("missing 'type' field or it is not a string")
 	}
-	// `authRequired` and `useClientOAuth` cannot be specified together
-	if r["authRequired"] != nil && r["useClientOAuth"] == true {
-		return nil, fmt.Errorf("`authRequired` and `useClientOAuth` are mutually exclusive. Choose only one authentication method")
-	}
 	// Make `authRequired` an empty list instead of nil for Tool manifest
 	if r["authRequired"] == nil {
 		r["authRequired"] = []string{}

@@ -16,11 +16,15 @@ package google
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/googleapis/mcp-toolbox/internal/util"
+	"google.golang.org/api/idtoken"
 )
 
 func TestInitialize_Validation(t *testing.T) {
@@ -230,4 +234,106 @@ func TestValidateMCPAuth_Opaque_Fallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateMCPAuthWithTokenType(t *testing.T) {
+	t.Run("JWT token returns ID token type", func(t *testing.T) {
+		origValidate := validateIDToken
+		t.Cleanup(func() { validateIDToken = origValidate })
+
+		validateIDToken = func(ctx context.Context, idToken, audience string) (*idtoken.Payload, error) {
+			if audience != "my-aud" {
+				return nil, fmt.Errorf("unexpected audience: %s", audience)
+			}
+			return &idtoken.Payload{
+				Claims: map[string]any{
+					"sub": "user-123",
+					"aud": audience,
+				},
+			}, nil
+		}
+
+		a := AuthService{
+			Config: Config{
+				Name:       "google-auth",
+				Type:       AuthServiceType,
+				Audience:   "my-aud",
+				McpEnabled: true,
+			},
+		}
+
+		header := http.Header{}
+		fakeIDToken := strings.Join([]string{
+			base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`)),
+			base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"user-123"}`)),
+			"fake-sig",
+		}, ".")
+		header.Set("Authorization", "Bearer "+fakeIDToken)
+
+		claims, tokenType, err := a.ValidateMCPAuthWithTokenType(context.Background(), header)
+		if err != nil {
+			t.Fatalf("ValidateMCPAuthWithTokenType() unexpected error: %v", err)
+		}
+		if tokenType != util.MCPAuthTokenTypeIDToken {
+			t.Errorf("tokenType = %q, want %q", tokenType, util.MCPAuthTokenTypeIDToken)
+		}
+		if claims["sub"] != "user-123" {
+			t.Errorf("claims[sub] = %v, want %q", claims["sub"], "user-123")
+		}
+	})
+
+	t.Run("opaque token returns access token type", func(t *testing.T) {
+		mockClient := &http.Client{
+			Transport: mockRoundTripper(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"aud": "my-aud", "scope": "https://www.googleapis.com/auth/cloud-platform"}`)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+
+		a := AuthService{
+			Config: Config{
+				Name:       "google-auth",
+				Type:       AuthServiceType,
+				Audience:   "my-aud",
+				McpEnabled: true,
+			},
+			client: mockClient,
+		}
+
+		header := http.Header{}
+		header.Set("Authorization", "Bearer some-opaque-access-token")
+
+		claims, tokenType, err := a.ValidateMCPAuthWithTokenType(context.Background(), header)
+		if err != nil {
+			t.Fatalf("ValidateMCPAuthWithTokenType() unexpected error: %v", err)
+		}
+		if tokenType != util.MCPAuthTokenTypeAccessToken {
+			t.Errorf("tokenType = %q, want %q", tokenType, util.MCPAuthTokenTypeAccessToken)
+		}
+		if claims["aud"] != "my-aud" {
+			t.Errorf("claims[aud] = %v, want %q", claims["aud"], "my-aud")
+		}
+	})
+
+	t.Run("missing header returns unknown token type and error", func(t *testing.T) {
+		a := AuthService{
+			Config: Config{
+				Name:       "google-auth",
+				Type:       AuthServiceType,
+				Audience:   "my-aud",
+				McpEnabled: true,
+			},
+		}
+
+		_, tokenType, err := a.ValidateMCPAuthWithTokenType(context.Background(), http.Header{})
+		if err == nil {
+			t.Fatal("expected error for missing Authorization header, got nil")
+		}
+		if tokenType != util.MCPAuthTokenTypeUnknown {
+			t.Errorf("tokenType = %q, want %q", tokenType, util.MCPAuthTokenTypeUnknown)
+		}
+	})
 }
