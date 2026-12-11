@@ -281,16 +281,9 @@ func tileQueryWorker(ctx context.Context, sdk *v4.LookerSDK, options *rtl.ApiSet
 }
 
 func runQuery(ctx context.Context, sdk *v4.LookerSDK, q v4.Query, options *rtl.ApiSettings, data map[string]any) {
-	wq := v4.WriteQuery{
-		Model:         q.Model,
-		View:          q.View,
-		Fields:        q.Fields,
-		Pivots:        q.Pivots,
-		Filters:       q.Filters,
-		Sorts:         q.Sorts,
-		QueryTimezone: q.QueryTimezone,
-		Limit:         q.Limit,
-	}
+	// Re-run the tile's saved query as it was saved, so custom fields, table
+	// calculations and filter expressions survive.
+	wq := lookercommon.WriteQueryFromSavedQuery(q)
 	query_result, err := lookercommon.RunInlineQuery(ctx, sdk, &wq, "json", options)
 	if err != nil {
 		data["query_status"] = fmt.Sprintf("error running query: %s", err)
