@@ -45,6 +45,13 @@ toolbox <tool-source> skills-generate \
 - `--invocation-mode`: (Optional) Invocation mode for the generated scripts: 'binary' or 'npx' (default: "npx").
 - `--toolbox-version`: (Optional) Version of @toolbox-sdk/server to use for npx approach (defaults to current toolbox version).
 
+Generated scripts load their tool configuration from the skill package, not from the directory they are run from:
+
+- `--config` and `--configs`: the given files are copied into the skill's `assets/` directory and loaded from there.
+- `--config-folder`: only the `.yaml` and `.yml` configuration files that Toolbox loads from the folder are copied into `assets/`. Other files in the folder are not included.
+- No `<tool-source>`: the `tools.yaml` file in the current directory is used, and it is copied into `assets/` the same way as `--config`.
+- `--prebuilt`: nothing is copied. The scripts reference the prebuilt configuration by name.
+
 {{< notice note >}}
 **Note:** The `<skill-name>` must follow the Agent Skill [naming convention](https://agentskills.io/specification): it must contain only lowercase alphanumeric characters and hyphens, cannot start or end with a hyphen, and cannot contain consecutive hyphens (e.g., `my-skill`, `data-processing`).
 {{< /notice >}}

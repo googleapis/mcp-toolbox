@@ -829,7 +829,7 @@ tools:
 			t.Fatalf("failed to write extra.txt: %v", err)
 		}
 
-		// 1. Explicit named folder path (exercises copyDir including nested subdirectory).
+		// 1. Explicit named folder path (copies config files and ignores nested non-config files).
 		outNamed := filepath.Join(tmpDir, "out-named-folder")
 		if got, err := invokeCommand([]string{
 			"skills-generate",
@@ -842,8 +842,8 @@ tools:
 		if _, err := os.Stat(filepath.Join(outNamed, "named-skill", "assets", "folder-work", "tools.yaml")); err != nil {
 			t.Errorf("expected copied tools.yaml under assets/folder-work: %v", err)
 		}
-		if _, err := os.Stat(filepath.Join(outNamed, "named-skill", "assets", "folder-work", "nested", "extra.txt")); err != nil {
-			t.Errorf("expected copied nested/extra.txt under assets/folder-work: %v", err)
+		if _, err := os.Stat(filepath.Join(outNamed, "named-skill", "assets", "folder-work", "nested", "extra.txt")); !os.IsNotExist(err) {
+			t.Errorf("expected nested/extra.txt not to be copied under assets/folder-work, got stat err=%v", err)
 		}
 
 		origWD, err := os.Getwd()
@@ -1109,8 +1109,8 @@ groups:
 		if _, err := os.Stat(filepath.Join(copiedRoot, "tools.yaml")); err != nil {
 			t.Errorf("expected copied tools.yaml: %v", err)
 		}
-		if _, err := os.Stat(filepath.Join(copiedRoot, "nested", "extra.txt")); err != nil {
-			t.Errorf("expected copied nested/extra.txt: %v", err)
+		if _, err := os.Stat(filepath.Join(copiedRoot, "nested", "extra.txt")); !os.IsNotExist(err) {
+			t.Errorf("expected nested/extra.txt to be skipped, got stat err=%v", err)
 		}
 		if _, err := os.Stat(filepath.Join(copiedRoot, "skills")); !os.IsNotExist(err) {
 			t.Errorf("expected nested output dir 'skills' to be skipped, got stat err=%v", err)
@@ -1146,8 +1146,8 @@ groups:
 			if _, err := os.Stat(filepath.Join(copiedRoot, "tools.yaml")); err != nil {
 				t.Errorf("%s: expected copied tools.yaml: %v", skillDir, err)
 			}
-			if _, err := os.Stat(filepath.Join(copiedRoot, "nested", "extra.txt")); err != nil {
-				t.Errorf("%s: expected copied nested/extra.txt: %v", skillDir, err)
+			if _, err := os.Stat(filepath.Join(copiedRoot, "nested", "extra.txt")); !os.IsNotExist(err) {
+				t.Errorf("%s: expected nested/extra.txt to be skipped, got stat err=%v", skillDir, err)
 			}
 			for _, otherSkill := range skillDirs {
 				if _, err := os.Stat(filepath.Join(copiedRoot, otherSkill)); !os.IsNotExist(err) {
@@ -1157,7 +1157,7 @@ groups:
 		}
 	})
 
-	t.Run("deeply nested output-dir skips only output-dir and keeps sibling files", func(t *testing.T) {
+	t.Run("deeply nested output-dir skips output-dir and non-config nested files", func(t *testing.T) {
 		configDir := filepath.Join(t.TempDir(), "deep-configs")
 		parentOut := filepath.Join(configDir, "out")
 		if err := os.MkdirAll(parentOut, 0755); err != nil {
@@ -1185,8 +1185,8 @@ groups:
 		if _, err := os.Stat(filepath.Join(copiedRoot, "tools.yaml")); err != nil {
 			t.Errorf("expected copied tools.yaml: %v", err)
 		}
-		if _, err := os.Stat(filepath.Join(copiedRoot, "out", "keep.txt")); err != nil {
-			t.Errorf("expected sibling file out/keep.txt to be copied: %v", err)
+		if _, err := os.Stat(filepath.Join(copiedRoot, "out", "keep.txt")); !os.IsNotExist(err) {
+			t.Errorf("expected non-config nested file out/keep.txt to be skipped, got stat err=%v", err)
 		}
 		if _, err := os.Stat(filepath.Join(copiedRoot, "out", "skills")); !os.IsNotExist(err) {
 			t.Errorf("expected nested output dir out/skills to be skipped, got stat err=%v", err)
@@ -1277,5 +1277,142 @@ tools:
 				t.Errorf("outputDir %q should not be created on duplicate basename error", outputDir)
 			}
 		})
+	}
+}
+
+func TestGenerateSkill_DefaultConfigIsBundled(t *testing.T) {
+	tmpDir := t.TempDir()
+	outputDir := filepath.Join(tmpDir, "skills")
+
+	toolsFileContent := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  hello-sqlite:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "hello tool"
+    statement: "SELECT 'hello' as greeting"
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "tools.yaml"), []byte(toolsFileContent), 0644); err != nil {
+		t.Fatalf("failed to write default tools.yaml: %v", err)
+	}
+
+	t.Chdir(tmpDir)
+
+	args := []string{
+		"skills-generate",
+		"--output-dir", outputDir,
+		"--name", "default-skill",
+		"--description", "default skill",
+	}
+
+	got, err := invokeCommand(args)
+	if err != nil {
+		t.Fatalf("command failed: %v\nOutput: %s", err, got)
+	}
+
+	assetPath := filepath.Join(outputDir, "default-skill", "assets", "tools.yaml")
+	if _, err := os.Stat(assetPath); err != nil {
+		t.Fatalf("expected bundled default tools.yaml at %s: %v", assetPath, err)
+	}
+
+	scriptPath := filepath.Join(outputDir, "default-skill", "scripts", "hello-sqlite.js")
+	scriptContent, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("failed to read generated script: %v", err)
+	}
+	wantConfigArg := `"--config", path.join(__dirname, "..", "assets", "tools.yaml")`
+	if !strings.Contains(string(scriptContent), wantConfigArg) {
+		t.Errorf("generated script missing %s\nGot:\n%s", wantConfigArg, string(scriptContent))
+	}
+}
+
+func TestGenerateSkill_ConfigFolderCopiesOnlyConfigFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgDir := filepath.Join(tmpDir, "cfgs")
+	nestedDir := filepath.Join(cfgDir, "nested")
+	outputDir := filepath.Join(tmpDir, "skills")
+
+	if err := os.MkdirAll(nestedDir, 0755); err != nil {
+		t.Fatalf("failed to create config folders: %v", err)
+	}
+
+	fileA := `
+sources:
+  sqlite-a:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  tool-a:
+    kind: sqlite-sql
+    source: sqlite-a
+    description: "tool a"
+    statement: "SELECT 1"
+`
+	fileB := `
+sources:
+  sqlite-b:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  tool-b:
+    kind: sqlite-sql
+    source: sqlite-b
+    description: "tool b"
+    statement: "SELECT 2"
+`
+	fileC := `
+sources:
+  sqlite-c:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  tool-c:
+    kind: sqlite-sql
+    source: sqlite-c
+    description: "tool c"
+    statement: "SELECT 3"
+`
+	writes := map[string]string{
+		filepath.Join(cfgDir, "a.yaml"):    fileA,
+		filepath.Join(cfgDir, "b.yml"):     fileB,
+		filepath.Join(cfgDir, ".env"):      "SECRET=do-not-copy\n",
+		filepath.Join(cfgDir, "notes.txt"): "ignore me\n",
+		filepath.Join(nestedDir, "c.yaml"): fileC,
+	}
+	for p, body := range writes {
+		if err := os.WriteFile(p, []byte(body), 0644); err != nil {
+			t.Fatalf("failed to write %s: %v", p, err)
+		}
+	}
+
+	args := []string{
+		"skills-generate",
+		"--config-folder", cfgDir,
+		"--output-dir", outputDir,
+		"--name", "folder-skill",
+		"--description", "folder skill",
+	}
+
+	got, err := invokeCommand(args)
+	if err != nil {
+		t.Fatalf("command failed: %v\nOutput: %s", err, got)
+	}
+
+	assetsSubdir := filepath.Join(outputDir, "folder-skill", "assets", "cfgs")
+	entries, err := os.ReadDir(assetsSubdir)
+	if err != nil {
+		t.Fatalf("failed to read copied assets dir: %v", err)
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	want := []string{"a.yaml", "b.yml"}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("unexpected files copied into assets dir: got %v, want %v", names, want)
 	}
 }
