@@ -15,14 +15,21 @@
 package lookercreateviewfromtable_test
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
+	"github.com/googleapis/mcp-toolbox/internal/sources/looker"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	lkr "github.com/googleapis/mcp-toolbox/internal/tools/looker/lookercreateviewfromtable"
+	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
 func TestParseFromYamlLookerCreateViewFromTable(t *testing.T) {
@@ -109,4 +116,129 @@ func TestFailParseFromYamlLookerCreateViewFromTable(t *testing.T) {
 		})
 	}
 
+}
+
+func TestInvokeLookerCreateViewFromTable(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	ctx = util.WithUserAgent(ctx, "test-agent")
+
+	var capturedBody []byte
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var readErr error
+		capturedBody, readErr = io.ReadAll(r.Body)
+		if readErr != nil {
+			t.Errorf("failed to read request body: %v", readErr)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer ts.Close()
+
+	srcCfg := looker.Config{
+		Name:            "test-looker",
+		Type:            "looker",
+		BaseURL:         ts.URL,
+		UseClientOAuth:  "true",
+		Timeout:         "5s",
+		SslVerification: false,
+	}
+	src, err := srcCfg.Initialize(ctx, nil)
+	if err != nil {
+		t.Fatalf("failed to initialize source: %v", err)
+	}
+
+	toolCfg := lkr.Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "create_view_from_table",
+			Description: "test description",
+		},
+		Type:   "looker-create-view-from-table",
+		Source: "test-looker",
+	}
+	tool, err := toolCfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("failed to initialize tool: %v", err)
+	}
+
+	tcs := []struct {
+		desc       string
+		tables     []any
+		wantTables []map[string]any
+	}{
+		{
+			desc: "empty schema and primary_key are omitted from JSON",
+			tables: []any{
+				map[string]any{
+					"schema":      "",
+					"table_name":  "orders",
+					"primary_key": "",
+				},
+			},
+			wantTables: []map[string]any{
+				{
+					"table_name": "orders",
+				},
+			},
+		},
+		{
+			desc: "omitted schema is omitted from JSON",
+			tables: []any{
+				map[string]any{
+					"table_name": "orders",
+				},
+			},
+			wantTables: []map[string]any{
+				{
+					"table_name": "orders",
+				},
+			},
+		},
+		{
+			desc: "non-empty schema and primary_key are included in JSON",
+			tables: []any{
+				map[string]any{
+					"schema":      "public",
+					"table_name":  "orders",
+					"primary_key": "id",
+				},
+			},
+			wantTables: []map[string]any{
+				{
+					"schema":      "public",
+					"table_name":  "orders",
+					"primary_key": "id",
+				},
+			},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			capturedBody = nil
+			params := parameters.ParamValues{
+				{Name: "project_id", Value: "my_project"},
+				{Name: "connection", Value: "my_conn"},
+				{Name: "database", Value: ""},
+				{Name: "folder_name", Value: "views"},
+				{Name: "tables", Value: tc.tables},
+			}
+			_, toolboxErr := tool.Invoke(ctx, src, params, "mock-token")
+			if toolboxErr != nil {
+				t.Fatalf("unexpected invoke error: %v", toolboxErr)
+			}
+
+			var got map[string][]map[string]any
+			if err := json.Unmarshal(capturedBody, &got); err != nil {
+				t.Fatalf("failed to unmarshal captured body %q: %v", string(capturedBody), err)
+			}
+			want := map[string][]map[string]any{"tables": tc.wantTables}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("request body mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
