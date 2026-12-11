@@ -33,6 +33,7 @@ description: "Details of the Looker prebuilt configuration."
     *   `query_sql`: Generates the SQL for a query.
     *   `query_url`: Generates a URL for a query in Looker.
     *   `get_looks`: Searches for saved looks.
+    *   `get_look`: Retrieves the metadata and query definition of a saved look by ID.
     *   `run_look`: Runs the query associated with a look.
     *   `make_look`: Creates a new look.
     *   `get_dashboards`: Searches for saved dashboards.
