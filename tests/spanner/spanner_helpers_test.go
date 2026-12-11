@@ -65,6 +65,8 @@ func getSpannerAuthToolInfo(tableName string) (string, string, string, map[strin
 
 // setupSpannerTable creates and inserts data into a table of tool
 // compatible with spanner-sql tool
+//
+//nolint:unused // used by omni_only integration tests
 func setupSpannerTable(t *testing.T, ctx context.Context, adminClient *database.DatabaseAdminClient, dataClient *spanner.Client, createStatement, insertStatement, tableName, dbString string, params map[string]any) func(*testing.T) {
 
 	// Create table
@@ -114,6 +116,8 @@ func setupSpannerTable(t *testing.T, ctx context.Context, adminClient *database.
 }
 
 // setupSpannerGraph creates a graph and inserts data into it.
+//
+//nolint:unused // used by omni_only integration tests
 func setupSpannerGraph(t *testing.T, ctx context.Context, adminClient *database.DatabaseAdminClient, createStatement, graphName, dbString string) func(*testing.T) {
 	// Create graph
 	op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
@@ -680,6 +684,8 @@ func runSpannerListGraphsTest(t *testing.T, graphName string) {
 }
 
 // setupSpannerVectorTable creates a vector table in Spanner for semantic search testing
+//
+//nolint:unused // used by omni_only integration tests
 func setupSpannerVectorTable(t *testing.T, ctx context.Context, adminClient *database.DatabaseAdminClient, dbString string) (string, func(*testing.T)) {
 	tableName := "vector_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	createStatement := fmt.Sprintf(`CREATE TABLE %s (
