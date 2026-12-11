@@ -27,6 +27,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 const resourceType string = "cloud-gemini-data-analytics-query"
@@ -115,6 +116,7 @@ type Config struct {
 	Location          string             `yaml:"location" validate:"required"`
 	Context           *QueryDataContext  `yaml:"context" validate:"required"`
 	GenerationOptions *GenerationOptions `yaml:"generationOptions,omitempty"`
+	MaxResults        int                `yaml:"maxResults,omitempty" validate:"gte=0"`
 }
 
 // validate interface
@@ -131,6 +133,9 @@ func (cfg Config) GetSourceName() string {
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if cfg.Description == "" {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
+	}
+	if cfg.MaxResults < 0 {
+		return nil, fmt.Errorf("maxResults must be >= 0 for tool %q, got %d", cfg.Name, cfg.MaxResults)
 	}
 
 	// Define the parameters for the Gemini Data Analytics Query API
@@ -212,7 +217,20 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if err != nil {
 		return nil, util.ProcessGcpError(err)
 	}
-	return resp, nil
+	return truncateQueryDataResponse(resp, t.Cfg.MaxResults), nil
+}
+
+func truncateQueryDataResponse(resp *geminidataanalyticspb.QueryDataResponse, maxResults int) *geminidataanalyticspb.QueryDataResponse {
+	if resp == nil || maxResults <= 0 || resp.QueryResult == nil || len(resp.QueryResult.Rows) <= maxResults {
+		return resp
+	}
+	out := proto.CloneOf(resp)
+	if out.QueryResult.TotalRowCount == 0 && !resp.QueryResult.PartialResult {
+		out.QueryResult.TotalRowCount = int64(len(resp.QueryResult.Rows))
+	}
+	out.QueryResult.Rows = out.QueryResult.Rows[:maxResults]
+	out.QueryResult.PartialResult = true
+	return out
 }
 
 func (t Tool) RequiresClientAuthorization(source sources.Source) (bool, error) {
