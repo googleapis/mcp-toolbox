@@ -620,13 +620,8 @@ func TestHTTPCallTool(t *testing.T) {
 	// Run URL Parameter Binding Tests
 	runURLParamMCPBindingTest(t)
 
-	// Use shared helper for standard database tools
-	t.Run("use shared RunMCPToolInvokeTest", func(t *testing.T) {
-		tests.RunMCPToolInvokeTest(t, `"hello world"`,
-			tests.WithMyToolId3NameAliceWant(`{"id":1,"name":"Alice"}`),
-			tests.WithMyToolById4Want(`{"id":4,"name":null}`),
-		)
-	})
+	// Use shared helper for standard tools
+	tests.RunToolInvokeTest(t, `["hello world"]`, tests.DisableArrayTest(), tests.WithMCP())
 }
 
 func runURLParamMCPBindingTest(t *testing.T) {
