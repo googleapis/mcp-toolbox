@@ -17,6 +17,7 @@ package skills
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -144,6 +145,24 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 		return errMsg
 	}
 
+	var copySkipDirs []string
+	if opts.ConfigFolder != "" {
+		copySkipDirs = make([]string, 0, len(skillNames)+1)
+		copySkipDirs = append(copySkipDirs, cmd.outputDir)
+		for _, skillName := range skillNames {
+			if len(skillsToContents[skillName].tools) == 0 {
+				continue
+			}
+			skillPath, err := safeJoinWithin(cmd.outputDir, skillName)
+			if err != nil {
+				errMsg := fmt.Errorf("invalid skill path: %w", err)
+				opts.Logger.ErrorContext(ctx, errMsg.Error())
+				return errMsg
+			}
+			copySkipDirs = append(copySkipDirs, skillPath)
+		}
+	}
+
 	for _, skillName := range skillNames {
 		content := skillsToContents[skillName]
 		allTools := content.tools
@@ -207,7 +226,7 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 			if err != nil {
 				return err
 			}
-			if err := copyDir(opts.ConfigFolder, destFolder); err != nil {
+			if err := copyDir(opts.ConfigFolder, destFolder, copySkipDirs...); err != nil {
 				return err
 			}
 			jsConfigArgs = append(jsConfigArgs, `"--config-folder"`, fmt.Sprintf(`path.join(__dirname, "..", "assets", %q)`, folderName))
@@ -396,7 +415,22 @@ func copyFile(src, dst string) error {
 	return os.WriteFile(dst, data, 0644)
 }
 
-func copyDir(src, dst string) error {
+func copyDir(src, dst string, skipDirs ...string) error {
+	skipInfos := make([]os.FileInfo, 0, len(skipDirs)+1)
+	for _, dir := range skipDirs {
+		if dir == "" {
+			continue
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		skipInfos = append(skipInfos, info)
+	}
+
 	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -404,6 +438,13 @@ func copyDir(src, dst string) error {
 		relPath, err := filepath.Rel(src, path)
 		if err != nil {
 			return err
+		}
+		if info.IsDir() && relPath != "." {
+			for _, skipInfo := range skipInfos {
+				if os.SameFile(info, skipInfo) {
+					return filepath.SkipDir
+				}
+			}
 		}
 		destPath := dst
 		if relPath != "." {
@@ -413,7 +454,17 @@ func copyDir(src, dst string) error {
 			}
 		}
 		if info.IsDir() {
-			return os.MkdirAll(destPath, 0755)
+			if err := os.MkdirAll(destPath, 0755); err != nil {
+				return err
+			}
+			if relPath == "." {
+				dstInfo, err := os.Stat(dst)
+				if err != nil {
+					return err
+				}
+				skipInfos = append(skipInfos, dstInfo)
+			}
+			return nil
 		}
 		return copyFile(path, destPath)
 	})
@@ -442,10 +493,11 @@ func validateSkillOutputs(skillNames []string, skillsToContents map[string]skill
 		if err := validatePathSegment("config file", baseName); err != nil {
 			return err
 		}
-		if prev, exists := seenConfigBases[baseName]; exists {
+		key := strings.ToLower(baseName)
+		if prev, exists := seenConfigBases[key]; exists {
 			return fmt.Errorf("duplicate config file base name %q from %q and %q", baseName, prev, f)
 		}
-		seenConfigBases[baseName] = f
+		seenConfigBases[key] = f
 	}
 	if opts.Config != "" {
 		return validatePathSegment("config file", filepath.Base(opts.Config))

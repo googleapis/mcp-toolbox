@@ -1044,20 +1044,158 @@ func TestGenerateSkill_Prebuilt(t *testing.T) {
 	}
 }
 
-func TestGenerateSkill_DuplicateConfigsBasenameRejected(t *testing.T) {
-	tmpDir := t.TempDir()
-	dir1 := filepath.Join(tmpDir, "dir1")
-	dir2 := filepath.Join(tmpDir, "dir2")
-	if err := os.MkdirAll(dir1, 0755); err != nil {
-		t.Fatalf("mkdir dir1: %v", err)
-	}
-	if err := os.MkdirAll(dir2, 0755); err != nil {
-		t.Fatalf("mkdir dir2: %v", err)
-	}
+func TestGenerateSkill_ConfigFolderSkipsNestedOutputDir(t *testing.T) {
+	singleSkillConfig := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  hello-sqlite:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "hello tool"
+    statement: "SELECT 'hello' as greeting"
+`
+	multiGroupConfig := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  tool-a:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "tool a"
+    statement: "SELECT 'a'"
+  tool-b:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "tool b"
+    statement: "SELECT 'b'"
+groups:
+  alpha:
+    tools:
+      - tool-a
+  beta:
+    tools:
+      - tool-b
+`
 
-	cfg1 := filepath.Join(dir1, "tools.yaml")
-	cfg2 := filepath.Join(dir2, "tools.yaml")
-	if err := os.WriteFile(cfg1, []byte(`
+	t.Run("default output-dir inside --config-folder .", func(t *testing.T) {
+		configDir := filepath.Join(t.TempDir(), "my-configs")
+		if err := os.MkdirAll(filepath.Join(configDir, "nested"), 0755); err != nil {
+			t.Fatalf("mkdir configDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(configDir, "tools.yaml"), []byte(singleSkillConfig), 0644); err != nil {
+			t.Fatalf("write tools.yaml: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(configDir, "nested", "extra.txt"), []byte("ok"), 0644); err != nil {
+			t.Fatalf("write extra.txt: %v", err)
+		}
+		t.Chdir(configDir)
+
+		// Omit --output-dir so it defaults to "skills" inside ".".
+		got, err := invokeCommand([]string{
+			"skills-generate",
+			"--config-folder", ".",
+			"--name", "default-out-skill",
+		})
+		if err != nil {
+			t.Fatalf("skills-generate with --config-folder '.' and default --output-dir failed: %v\nOutput: %s", err, got)
+		}
+
+		copiedRoot := filepath.Join(configDir, "skills", "default-out-skill", "assets", "my-configs")
+		if _, err := os.Stat(filepath.Join(copiedRoot, "tools.yaml")); err != nil {
+			t.Errorf("expected copied tools.yaml: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(copiedRoot, "nested", "extra.txt")); err != nil {
+			t.Errorf("expected copied nested/extra.txt: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(copiedRoot, "skills")); !os.IsNotExist(err) {
+			t.Errorf("expected nested output dir 'skills' to be skipped, got stat err=%v", err)
+		}
+	})
+
+	t.Run("output-dir equals config-folder with multiple skills", func(t *testing.T) {
+		configDir := filepath.Join(t.TempDir(), "multi-configs")
+		if err := os.MkdirAll(filepath.Join(configDir, "nested"), 0755); err != nil {
+			t.Fatalf("mkdir configDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(configDir, "tools.yaml"), []byte(multiGroupConfig), 0644); err != nil {
+			t.Fatalf("write tools.yaml: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(configDir, "nested", "extra.txt"), []byte("ok"), 0644); err != nil {
+			t.Fatalf("write extra.txt: %v", err)
+		}
+		t.Chdir(configDir)
+
+		got, err := invokeCommand([]string{
+			"skills-generate",
+			"--config-folder", ".",
+			"--output-dir", ".",
+			"--name", "multi",
+		})
+		if err != nil {
+			t.Fatalf("skills-generate with --config-folder '.' --output-dir '.' failed: %v\nOutput: %s", err, got)
+		}
+
+		skillDirs := []string{"multi-alpha", "multi-beta"}
+		for _, skillDir := range skillDirs {
+			copiedRoot := filepath.Join(configDir, skillDir, "assets", "multi-configs")
+			if _, err := os.Stat(filepath.Join(copiedRoot, "tools.yaml")); err != nil {
+				t.Errorf("%s: expected copied tools.yaml: %v", skillDir, err)
+			}
+			if _, err := os.Stat(filepath.Join(copiedRoot, "nested", "extra.txt")); err != nil {
+				t.Errorf("%s: expected copied nested/extra.txt: %v", skillDir, err)
+			}
+			for _, otherSkill := range skillDirs {
+				if _, err := os.Stat(filepath.Join(copiedRoot, otherSkill)); !os.IsNotExist(err) {
+					t.Errorf("%s: expected generated skill dir %q to be skipped, got stat err=%v", skillDir, otherSkill, err)
+				}
+			}
+		}
+	})
+
+	t.Run("deeply nested output-dir skips only output-dir and keeps sibling files", func(t *testing.T) {
+		configDir := filepath.Join(t.TempDir(), "deep-configs")
+		parentOut := filepath.Join(configDir, "out")
+		if err := os.MkdirAll(parentOut, 0755); err != nil {
+			t.Fatalf("mkdir parentOut: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(configDir, "tools.yaml"), []byte(singleSkillConfig), 0644); err != nil {
+			t.Fatalf("write tools.yaml: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(parentOut, "keep.txt"), []byte("keep"), 0644); err != nil {
+			t.Fatalf("write keep.txt: %v", err)
+		}
+
+		outputDir := filepath.Join(parentOut, "skills")
+		got, err := invokeCommand([]string{
+			"skills-generate",
+			"--config-folder", configDir,
+			"--output-dir", outputDir,
+			"--name", "deep-skill",
+		})
+		if err != nil {
+			t.Fatalf("skills-generate with nested --output-dir failed: %v\nOutput: %s", err, got)
+		}
+
+		copiedRoot := filepath.Join(outputDir, "deep-skill", "assets", "deep-configs")
+		if _, err := os.Stat(filepath.Join(copiedRoot, "tools.yaml")); err != nil {
+			t.Errorf("expected copied tools.yaml: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(copiedRoot, "out", "keep.txt")); err != nil {
+			t.Errorf("expected sibling file out/keep.txt to be copied: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(copiedRoot, "out", "skills")); !os.IsNotExist(err) {
+			t.Errorf("expected nested output dir out/skills to be skipped, got stat err=%v", err)
+		}
+	})
+}
+
+func TestGenerateSkill_DuplicateConfigsBasenameRejected(t *testing.T) {
+	cfg1Content := `
 sources:
   sq1:
     kind: sqlite
@@ -1068,10 +1206,8 @@ tools:
     source: sq1
     description: "t1"
     statement: "SELECT 1"
-`), 0644); err != nil {
-		t.Fatalf("write cfg1: %v", err)
-	}
-	if err := os.WriteFile(cfg2, []byte(`
+`
+	cfg2Content := `
 sources:
   sq2:
     kind: sqlite
@@ -1082,22 +1218,64 @@ tools:
     source: sq2
     description: "t2"
     statement: "SELECT 2"
-`), 0644); err != nil {
-		t.Fatalf("write cfg2: %v", err)
+`
+
+	tests := []struct {
+		name  string
+		file1 string
+		file2 string
+	}{
+		{
+			name:  "exact duplicate basename",
+			file1: "tools.yaml",
+			file2: "tools.yaml",
+		},
+		{
+			name:  "case-insensitive duplicate basename",
+			file1: "Tools.yaml",
+			file2: "tools.yaml",
+		},
 	}
 
-	outputDir := filepath.Join(tmpDir, "skills")
-	args := []string{
-		"skills-generate",
-		"--configs", cfg1,
-		"--configs", cfg2,
-		"--output-dir", outputDir,
-		"--name", "dup-skill",
-	}
-	if _, err := invokeCommand(args); err == nil {
-		t.Fatal("expected error for duplicate --configs basename, got nil")
-	}
-	if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
-		t.Errorf("outputDir %q should not be created on duplicate basename error", outputDir)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			dir1 := filepath.Join(tmpDir, "dir1")
+			dir2 := filepath.Join(tmpDir, "dir2")
+			if err := os.MkdirAll(dir1, 0755); err != nil {
+				t.Fatalf("mkdir dir1: %v", err)
+			}
+			if err := os.MkdirAll(dir2, 0755); err != nil {
+				t.Fatalf("mkdir dir2: %v", err)
+			}
+
+			cfg1 := filepath.Join(dir1, tt.file1)
+			cfg2 := filepath.Join(dir2, tt.file2)
+			if err := os.WriteFile(cfg1, []byte(cfg1Content), 0644); err != nil {
+				t.Fatalf("write cfg1: %v", err)
+			}
+			if err := os.WriteFile(cfg2, []byte(cfg2Content), 0644); err != nil {
+				t.Fatalf("write cfg2: %v", err)
+			}
+
+			outputDir := filepath.Join(tmpDir, "skills")
+			args := []string{
+				"skills-generate",
+				"--configs", cfg1,
+				"--configs", cfg2,
+				"--output-dir", outputDir,
+				"--name", "dup-skill",
+			}
+			_, err := invokeCommand(args)
+			if err == nil {
+				t.Fatalf("expected error for duplicate --configs basenames (%q, %q), got nil", tt.file1, tt.file2)
+			}
+			if !strings.Contains(err.Error(), "duplicate config file base name") {
+				t.Errorf("expected duplicate basename error, got: %v", err)
+			}
+			if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+				t.Errorf("outputDir %q should not be created on duplicate basename error", outputDir)
+			}
+		})
 	}
 }
