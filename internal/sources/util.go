@@ -33,12 +33,46 @@ import (
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
 
+// timeToString returns the PostgreSQL text form of a time (without time zone)
+// value as encoded by pgx (e.g. "12:34:56.789000"), or nil for an invalid
+// (NULL) time.
+func timeToString(t pgtype.Time) any {
+	v, err := t.Value()
+	if err != nil {
+		return t
+	}
+	return v
+}
+
 // NormalizeValue converts specific database types to friendly representations (e.g. UUID to string).
 func NormalizeValue(val any, oid uint32) any {
+	// 1083 is the standard OID for time (time without time zone) in PostgreSQL.
+	// pgx decodes it into pgtype.Time, which has no JSON encoding of its own,
+	// so without this it would be returned as {"Microseconds":...,"Valid":true}.
+	if oid == 1083 {
+		if t, ok := val.(pgtype.Time); ok {
+			return timeToString(t)
+		}
+	}
+	// 1183 is the standard OID for _time (time array) in PostgreSQL
+	if oid == 1183 {
+		if arr, ok := val.([]any); ok {
+			strs := make([]any, len(arr))
+			for i, item := range arr {
+				if t, ok := item.(pgtype.Time); ok {
+					strs[i] = timeToString(t)
+				} else {
+					strs[i] = item
+				}
+			}
+			return strs
+		}
+	}
 	// 2950 is the standard OID for UUID in PostgreSQL
 	if oid == 2950 {
 		if b, ok := val.([16]byte); ok {
