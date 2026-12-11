@@ -269,6 +269,14 @@ func TestParseArgumentsDefaultsAndOptionalValues(t *testing.T) {
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("ParseArguments() mismatch (-want +got):\n%s", diff)
 	}
+	for _, value := range []string{"", "null"} {
+		t.Run("invalid supplied count "+fmt.Sprintf("%q", value), func(t *testing.T) {
+			argsIn := map[string]any{"count": value}
+			if _, err := prompts.ParseArguments(arguments, argsIn, nil); err == nil {
+				t.Errorf("ParseArguments() accepted invalid supplied count %q instead of returning an error", value)
+			}
+		})
+	}
 }
 
 func TestParseArgumentsValueFromParam(t *testing.T) {

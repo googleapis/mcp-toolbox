@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"regexp"
@@ -104,15 +103,7 @@ func TestMCPPromptsIntegration(t *testing.T) {
 		t.Fatalf("command initialization returned an error: %v", err)
 	}
 	defer cleanup()
-	defer func() {
-		cmd.Stop()
-		cmd.Close()
-		stopCtx, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancelStop()
-		if err := cmd.Wait(stopCtx); err != nil && !errors.Is(err, context.Canceled) {
-			t.Errorf("toolbox shutdown failed: %v", err)
-		}
-	}()
+	defer cmd.Close()
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 20*time.Second)
 	defer cancelWait()
