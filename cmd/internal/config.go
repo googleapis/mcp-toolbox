@@ -58,6 +58,14 @@ type ConfigParser struct {
 	// "") so required string fields still pass validation. The served path leaves
 	// this false so missing config still fails fast.
 	AllowMissingEnvVars bool
+
+	// secretClientFactory overrides the Secret Manager client factory in tests.
+	// When nil, the real client is used.
+	secretClientFactory secretManagerClientFactory
+
+	// runtimeRegion overrides the Cloud Run / GKE region detection in tests.
+	// When nil, the region is read from the metadata server.
+	runtimeRegion runtimeRegionFunc
 }
 
 // parseEnv replaces environment variables ${ENV_NAME} with their values.
@@ -191,10 +199,25 @@ func (p *ConfigParser) ParseConfig(ctx context.Context, raw []byte) (Config, err
 		return config, fmt.Errorf("error converting config file: %s", err)
 	}
 
-	// Parse contents
+	// Parse and validate the config before fetching any secrets, so that
+	// config errors (which can quote YAML lines) never contain secret values.
 	config.Sources, config.AuthServices, config.EmbeddingModels, config.Tools, config.Prompts, config.Resources, config.ResourceTemplates, config.Groups, err = server.UnmarshalPrimitiveConfig(ctx, raw)
 	if err != nil {
 		return config, err
+	}
+
+	resolved, err := p.resolveSecretRefsInYAML(ctx, raw)
+	if err != nil {
+		return config, fmt.Errorf("error resolving secret references: %w", err)
+	}
+	if resolved == nil {
+		return config, nil
+	}
+
+	config.Sources, config.AuthServices, config.EmbeddingModels, config.Tools, config.Prompts, config.Resources, config.ResourceTemplates, config.Groups, err = server.UnmarshalPrimitiveConfig(ctx, resolved)
+	if err != nil {
+		// Do not include err: it can quote YAML lines that contain secret values.
+		return Config{}, fmt.Errorf("error parsing config after resolving secret references")
 	}
 	return config, nil
 }
