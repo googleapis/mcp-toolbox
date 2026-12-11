@@ -1,6 +1,5 @@
 import { InMemoryRunner, LlmAgent, LogLevel } from '@google/adk';
 import { ToolboxClient } from '@toolbox-sdk/adk';
-import { fileURLToPath } from 'url';
 
 const prompt = `
 You're a helpful hotel assistant. You handle hotel searching, booking, and
@@ -57,6 +56,4 @@ async function runPrompt(runner, userId, sessionId, prompt) {
   console.log(`\nMODEL RESPONSE: ${accumulatedResponse}\n`);
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  main();
-}
+main();

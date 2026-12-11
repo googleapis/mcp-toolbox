@@ -1,6 +1,5 @@
 import { InMemoryRunner, LlmAgent, LogLevel } from '@google/adk';
 import { ToolboxClient } from '@toolbox-sdk/adk';
-import { fileURLToPath } from 'url';
 
 process.env.GOOGLE_GENAI_API_KEY = process.env.GOOGLE_API_KEY || 'your-api-key'; // Replace it with your API key
 
@@ -101,6 +100,4 @@ export async function main() {
   await runTurn(runner, userId, session.id, "Update my hotel with id 3 with checkin date 2025-01-18 and checkout date 2025-02-10");
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  main();
-}
+main();

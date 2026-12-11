@@ -2,8 +2,6 @@ import { ToolboxClient } from "@toolbox-sdk/core";
 import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
 import { createAgent, createMiddleware, ToolMessage } from "langchain";
 import { tool } from "@langchain/core/tools";
-import { fileURLToPath } from "url";
-import process from "process";
 
 const systemPrompt = `
 You're a helpful hotel assistant. You handle hotel searching, booking and
@@ -102,8 +100,4 @@ async function main() {
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  main();
-}
-
-export { main };
+main();
