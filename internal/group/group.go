@@ -189,6 +189,9 @@ func (g Group) ToolsetManifest(serverVersion string, mgr GroupManager) (tools.To
 		if !ok {
 			return tools.ToolsetManifest{}, fmt.Errorf("tool does not exist: %s", name)
 		}
+		if tool.HasSecureParams() {
+			continue
+		}
 		srcName := tool.GetSourceName()
 		var src sources.Source
 		if srcName != "" {
