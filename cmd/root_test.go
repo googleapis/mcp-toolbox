@@ -70,6 +70,9 @@ func withDefaults(c server.ServerConfig) server.ServerConfig {
 	if c.HttpMaxRequestBytes == 0 {
 		c.HttpMaxRequestBytes = server.DefaultHTTPMaxRequestBytes
 	}
+	if c.ShutdownTimeout == 0 {
+		c.ShutdownTimeout = 10 * time.Second
+	}
 	return c
 }
 
@@ -260,6 +263,13 @@ func TestServerConfigFlags(t *testing.T) {
 			args: []string{"--http-max-request-bytes", "2097152"},
 			want: withDefaults(server.ServerConfig{
 				HttpMaxRequestBytes: 2097152,
+			}),
+		},
+		{
+			desc: "shutdown timeout",
+			args: []string{"--shutdown-timeout", "30s"},
+			want: withDefaults(server.ServerConfig{
+				ShutdownTimeout: 30 * time.Second,
 			}),
 		},
 		{
