@@ -154,6 +154,11 @@ func TestLooker(t *testing.T) {
 				"source":      "my-instance",
 				"description": "Simple tool to test end to end functionality.",
 			},
+			"get_look": map[string]any{
+				"type":        "looker-get-look",
+				"source":      "my-instance",
+				"description": "Simple tool to test end to end functionality.",
+			},
 			"make_look": map[string]any{
 				"type":        "looker-make-look",
 				"source":      "my-instance",
@@ -1156,6 +1161,23 @@ func TestLooker(t *testing.T) {
 						"required":     false,
 						"type":         "integer",
 						"default":      float64(0),
+					},
+				},
+			},
+		},
+	)
+	tests.RunToolGetTestByName(t, "get_look",
+		map[string]any{
+			"get_look": map[string]any{
+				"description":  "Simple tool to test end to end functionality.",
+				"authRequired": []any{},
+				"parameters": []any{
+					map[string]any{
+						"authServices": []any{},
+						"description":  "The id of the look to retrieve.",
+						"name":         "look_id",
+						"required":     true,
+						"type":         "string",
 					},
 				},
 			},
@@ -3013,8 +3035,9 @@ func TestLooker(t *testing.T) {
 
 	runConversationalAnalytics(t, "system__activity", "content_usage")
 
-	deleteLook := testMakeLook(t, randstr)
+	lookId, deleteLook := testMakeLook(t, randstr)
 	defer deleteLook()
+	testGetLook(t, lookId, fmt.Sprintf("TestLook%s", randstr))
 
 	dashboardId, deleteDashboard := testMakeDashboard(t, randstr)
 	defer deleteDashboard()
@@ -3248,7 +3271,7 @@ func testQueryById(t *testing.T, wantResult string) {
 	tests.RunToolInvokeParametersTest(t, "query", []byte(fmt.Sprintf(`{"query_id": "%s"}`, *savedQuery.Id)), wantResult)
 }
 
-func testMakeLook(t *testing.T, randstr string) func() {
+func testMakeLook(t *testing.T, randstr string) (string, func()) {
 	var id string
 	t.Run("TestMakeLook", func(t *testing.T) {
 		reqBody := []byte(fmt.Sprintf(`{"model": "system__activity", "explore": "look", "fields": ["look.count"], "title": "TestLook%s"}`, randstr))
@@ -3260,7 +3283,7 @@ func testMakeLook(t *testing.T, randstr string) func() {
 			t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, 200, string(bodyBytes))
 		}
 
-		var respBody map[string]interface{}
+		var respBody map[string]any
 		if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
 			t.Fatalf("error parsing response body: %v", err)
 		}
@@ -3276,7 +3299,7 @@ func testMakeLook(t *testing.T, randstr string) func() {
 		}
 	})
 
-	return func() {
+	return id, func() {
 		sdk := newLookerTestSDK(t)
 
 		if _, err := sdk.DeleteLook(id, nil); err != nil {
@@ -3284,6 +3307,50 @@ func testMakeLook(t *testing.T, randstr string) func() {
 		}
 		t.Logf("deleted Look %s", id)
 	}
+}
+
+func testGetLook(t *testing.T, lookId, expectedTitle string) {
+	t.Run("TestGetLook", func(t *testing.T) {
+		getLookUrl := "http://127.0.0.1:5000/api/tool/get_look/invoke"
+		reqBody := []byte(fmt.Sprintf(`{"look_id": "%s"}`, lookId))
+		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, getLookUrl, bytes.NewBuffer(reqBody), nil)
+		if resp.StatusCode != 200 {
+			t.Fatalf("get_look failed: %d, body: %s", resp.StatusCode, string(bodyBytes))
+		}
+
+		var respMap map[string]any
+		if err := json.Unmarshal(bodyBytes, &respMap); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
+		resultStr, ok := respMap["result"].(string)
+		if !ok {
+			t.Fatalf("result field missing or not string")
+		}
+
+		var look v4.LookWithQuery
+		if err := json.Unmarshal([]byte(resultStr), &look); err != nil {
+			t.Fatalf("failed to unmarshal look: %v. Result string: %s", err, resultStr)
+		}
+
+		if look.Id == nil || *look.Id != lookId {
+			t.Fatalf("expected look ID %s, got %v", lookId, look.Id)
+		}
+		if look.Title == nil || *look.Title != expectedTitle {
+			t.Fatalf("expected look title %q, got %v", expectedTitle, look.Title)
+		}
+		if look.QueryId == nil || *look.QueryId == "" {
+			t.Fatalf("expected non-empty query_id, got %v", look.QueryId)
+		}
+		if look.Query == nil {
+			t.Fatalf("expected embedded query to be populated")
+		}
+		if look.Query.Model != "system__activity" || look.Query.View != "look" {
+			t.Fatalf("expected query model/view system__activity/look, got %q/%q", look.Query.Model, look.Query.View)
+		}
+		if look.Query.Fields == nil || len(*look.Query.Fields) == 0 || (*look.Query.Fields)[0] != "look.count" {
+			t.Fatalf("expected query fields to include look.count, got %v", look.Query.Fields)
+		}
+	})
 }
 
 func testAddDashboardFilter(t *testing.T, dashboardId string) {
