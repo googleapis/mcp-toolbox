@@ -94,8 +94,9 @@ How many accounts who have region in Prague are eligible for loans? A3 contains 
 | source            |  string  |     true     | The name of the `cloud-gemini-data-analytics` source to use.                                                                                                                                                                                                 |
 | description       |  string  |     true     | A description of the tool's purpose.                                                                                                                                                                                                                         |
 | location          |  string  |     true     | The Google Cloud location of the target database resource (e.g., "us-central1"). This is used to construct the parent resource name in the API call.                                                                                                         |
-| context           |  object  |     true     | The database to query, and optional query context. See [Context](#context) below.                                                                                                                                                                            |
-| generationOptions |  object  |    false     | Options for generating the response. See [GenerationOptions](https://github.com/googleapis/googleapis/blob/b32495a713a68dd0dff90cf0b24021debfca048a/google/cloud/geminidataanalytics/v1beta/data_chat_service.proto#L135) for details.                       |
+| context           |  object        |     true     | The database to query, and optional query context. See [Context](#context) below.                                                                                                                                                                            |
+| generationOptions |  object        |    false     | Options for generating the response. See [GenerationOptions](https://github.com/googleapis/googleapis/blob/b32495a713a68dd0dff90cf0b24021debfca048a/google/cloud/geminidataanalytics/v1beta/data_chat_service.proto#L135) for details.                       |
+| psvParameters     | list of object |    false     | Dynamic Parameterized Secure View (PSV) parameters bound out-of-band at invocation time. Each parameter must use a scalar type (`string`, `integer`, `float`, or `boolean`), be required with no `default`, and specify either `authServices` or `secure: true` (LLM-supplied values are rejected). See [Parameterized Secure Views](#parameterized-secure-views-psv). |
 
 ### Context
 
@@ -104,10 +105,10 @@ How many accounts who have region in Prague are eligible for loans? A3 contains 
 Field names are lowerCamelCase, and unrecognized fields are rejected when
 Toolbox loads the configuration.
 
-| **field**                                    | **type**            | **required** | **description**                                                                                                                       |
-| -------------------------------------------- | :-----------------: | :----------: | ------------------------------------------------------------------------------------------------------------------------------------- |
-| datasourceReferences                         |       object        |     true     | The database to query. Set exactly one datasource kind. See [Datasource references](#datasource-references) below.                    |
-| parameterizedSecureViewParameters.parameters |  map[string]string  |    false     | Parameter names and values to inject into a parameterized secure view. See [Parameterized Secure Views](#parameterized-secure-views-psv). |
+| **field**                                    |    **type**    | **required** | **description**                                                                                                                                      |
+| -------------------------------------------- | :------------: | :----------: | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| datasourceReferences                         |     object     |     true     | The database to query. Set exactly one datasource kind. See [Datasource references](#datasource-references) below.                                   |
+| parameterizedSecureViewParameters.parameters | list of object |    false     | Static parameter entries (`key` and `value` strings) to inject into a parameterized secure view. See [Parameterized Secure Views](#parameterized-secure-views-psv). |
 
 #### Datasource references
 
@@ -177,11 +178,84 @@ context:
         contextSetId: "${your_context_set_id}" # E.g. projects/${project_id}/locations/${context_set_location}/contextSets/${context_set_id}
   parameterizedSecureViewParameters:
     parameters:
-      # Key is the parameter name defined in your secure view; value is what to
-      # filter rows by (e.g., the end-user's ID).
-      app_end_userid: "303"
+      # Each entry specifies the parameter key defined in your secure view and
+      # its string value (e.g., the end-user's ID).
+      - key: app_end_userid
+        value: "303"
 generationOptions:
   generateQueryResult: true
   generateNaturalLanguageAnswer: true
   generateExplanation: true
+```
+
+#### Dynamic PSV parameters (`psvParameters`)
+
+Use `psvParameters` to bind per-user or per-tenant PSV values dynamically at
+invocation time instead of hardcoding them in `context`. Dynamic values are
+merged with any static `context.parameterizedSecureViewParameters.parameters`
+entries on each request.
+
+Toolbox validates `psvParameters` fail-closed at startup:
+
+- **Out-of-band binding required:** Each entry must specify either
+  `authServices` (verified identity claims extracted from an auth service) or
+  `secure: true` (application-supplied secure parameter). Plain LLM-supplied
+  parameters, `default` values, `required: false`, `embeddedBy`,
+  `valueFromParam`, and key collisions with static
+  `parameterizedSecureViewParameters` are rejected.
+- **Scalar types only:** Only `string`, `integer`, `float`, and `boolean` are
+  supported (`array` and `map` are rejected). Non-string scalar values are
+  formatted as strings when sent to the API.
+- **Client requirement for `secure: true`:** Using `secure: true` requires MCP
+  protocol version `2026-07-28` or newer with the
+  `com.google.cloud/toolbox.v1` extension (supported by the Toolbox SDKs).
+  Generic MCP clients that do not negotiate this extension will not see tools
+  with `secure: true` parameters in `tools/list` and cannot call them. Use
+  `authServices` when targeting standard MCP clients. See
+  [Secure Parameters](../../../documentation/configuration/tools/_index.md#secure-parameters)
+  for details.
+
+**Dynamic PSV example (`authServices`):**
+
+```yaml
+kind: tool
+name: query-user-invoices
+type: cloud-gemini-data-analytics-query
+source: my-gda-source
+description: "Query user-specific invoices via a parameterized secure view."
+location: ${your_database_location}
+context:
+  datasourceReferences:
+    alloydb:
+      databaseReference:
+        projectId: "${your_project_id}"
+        region: "${your_database_instance_region}"
+        clusterId: "${your_cluster_id}"
+        instanceId: "${your_database_instance_id}"
+        databaseId: "${your_database_name}"
+        tableIds:
+          - billing.v_user_invoices
+  parameterizedSecureViewParameters:
+    parameters:
+      - key: app_env
+        value: "prod"
+psvParameters:
+  - name: app_user_id
+    type: string
+    description: "Verified user ID bound from OIDC claims."
+    authServices:
+      - name: my-oidc-auth
+        field: sub
+```
+
+To bind a dynamic PSV parameter from your host application instead of an auth
+service (when using a Toolbox SDK or MCP `2026-07-28` client that negotiates
+`com.google.cloud/toolbox.v1`), replace `authServices` with `secure: true`:
+
+```yaml
+psvParameters:
+  - name: app_tenant_id
+    type: integer
+    description: "Tenant ID supplied out-of-band by the host application."
+    secure: true
 ```

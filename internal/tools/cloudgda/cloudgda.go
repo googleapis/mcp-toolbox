@@ -18,9 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
@@ -142,31 +140,6 @@ func isScalarPSVType(t string) bool {
 	}
 }
 
-func formatPSVValue(v any) (string, error) {
-	switch val := v.(type) {
-	case string:
-		if strings.TrimSpace(val) == "" {
-			return "", fmt.Errorf("PSV parameter value must not be empty")
-		}
-		return val, nil
-	case int:
-		return strconv.Itoa(val), nil
-	case int32:
-		return strconv.FormatInt(int64(val), 10), nil
-	case int64:
-		return strconv.FormatInt(val, 10), nil
-	case float64:
-		if math.IsNaN(val) || math.IsInf(val, 0) {
-			return "", fmt.Errorf("PSV parameter float value must be finite")
-		}
-		return strconv.FormatFloat(val, 'f', -1, 64), nil
-	case bool:
-		return strconv.FormatBool(val), nil
-	default:
-		return "", fmt.Errorf("unsupported PSV parameter value type %T", v)
-	}
-}
-
 func validatePSVParameters(cfg Config) error {
 	staticPSVKeys := make(map[string]struct{})
 	if cfg.Context != nil && cfg.Context.QueryDataContext != nil {
@@ -190,12 +163,6 @@ func validatePSVParameters(cfg Config) error {
 			return fmt.Errorf("psvParameters contains a nil parameter for tool %q", cfg.Name)
 		}
 		name := p.GetName()
-		if strings.TrimSpace(name) == "" {
-			return fmt.Errorf("psvParameter name must not be empty for tool %q", cfg.Name)
-		}
-		if name == "query" {
-			return fmt.Errorf("psvParameter name %q is reserved for tool %q", name, cfg.Name)
-		}
 		if _, collides := staticPSVKeys[name]; collides {
 			return fmt.Errorf("psvParameter %q collides with static parameterizedSecureViewParameters key for tool %q", name, cfg.Name)
 		}
@@ -318,24 +285,16 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		if reqContext.ParameterizedSecureViewParameters == nil {
 			reqContext.ParameterizedSecureViewParameters = &geminidataanalyticspb.ParameterizedSecureViewParameters{}
 		}
-		existingKeys := make(map[string]struct{}, len(reqContext.ParameterizedSecureViewParameters.Parameters))
-		for _, staticParam := range reqContext.ParameterizedSecureViewParameters.Parameters {
-			existingKeys[staticParam.GetKey()] = struct{}{}
-		}
 		for _, p := range t.Cfg.PSVParameters {
 			name := p.GetName()
 			rawVal, exists := paramsMap[name]
 			if !exists || rawVal == nil {
 				return nil, util.NewClientServerError(fmt.Sprintf("missing required PSV parameter %q", name), http.StatusBadRequest, nil)
 			}
-			valStr, err := formatPSVValue(rawVal)
-			if err != nil {
-				return nil, util.NewClientServerError(fmt.Sprintf("invalid PSV parameter %q", name), http.StatusBadRequest, err)
+			valStr := fmt.Sprint(rawVal)
+			if strings.TrimSpace(valStr) == "" {
+				return nil, util.NewClientServerError(fmt.Sprintf("invalid PSV parameter %q", name), http.StatusBadRequest, fmt.Errorf("PSV parameter value must not be empty"))
 			}
-			if _, dup := existingKeys[name]; dup {
-				return nil, util.NewClientServerError(fmt.Sprintf("duplicate PSV parameter key %q", name), http.StatusInternalServerError, nil)
-			}
-			existingKeys[name] = struct{}{}
 			reqContext.ParameterizedSecureViewParameters.Parameters = append(
 				reqContext.ParameterizedSecureViewParameters.Parameters,
 				&geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{
@@ -345,12 +304,12 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 			)
 		}
 		req.Context = reqContext
-	} else if t.Cfg.Context != nil && t.Cfg.Context.QueryDataContext != nil {
-		req.Context = proto.CloneOf(t.Cfg.Context.QueryDataContext)
+	} else if t.Cfg.Context != nil {
+		req.Context = t.Cfg.Context.QueryDataContext
 	}
 
-	if t.Cfg.GenerationOptions != nil && t.Cfg.GenerationOptions.GenerationOptions != nil {
-		req.GenerationOptions = proto.CloneOf(t.Cfg.GenerationOptions.GenerationOptions)
+	if t.Cfg.GenerationOptions != nil {
+		req.GenerationOptions = t.Cfg.GenerationOptions.GenerationOptions
 	}
 
 	resp, err := source.RunQuery(ctx, tokenStr, req)

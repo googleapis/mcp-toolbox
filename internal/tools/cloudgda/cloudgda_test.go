@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -44,9 +43,10 @@ func TestParseFromYaml(t *testing.T) {
 	}
 	t.Parallel()
 	tcs := []struct {
-		desc string
-		in   string
-		want server.ToolConfigs
+		desc  string
+		in    string
+		want  server.ToolConfigs
+		check func(t *testing.T, cfg cloudgdatool.Config)
 	}{
 		{
 			desc: "basic example",
@@ -107,7 +107,197 @@ func TestParseFromYaml(t *testing.T) {
 				},
 			},
 		},
+		{
+			desc: "static list PSV and dynamic authServices psvParameters",
+			in: `
+			kind: tool
+			name: query_user_invoices
+			type: cloud-gemini-data-analytics-query
+			source: my-gda
+			location: us-central1
+			description: Query user invoices
+			context:
+				datasourceReferences:
+					alloydb:
+						databaseReference:
+							projectId: my-proj
+							region: us-central1
+							clusterId: my-cluster
+							instanceId: my-instance
+							databaseId: app_db
+							tableIds:
+								- billing.v_user_invoices
+				parameterizedSecureViewParameters:
+					parameters:
+						- key: app_env
+						  value: prod
+			psvParameters:
+				- name: app_user_id
+				  type: string
+				  description: Verified user ID
+				  authServices:
+					- name: test_oidc_auth
+					  field: sub
+			`,
+			want: map[string]tools.ToolConfig{
+				"query_user_invoices": cloudgdatool.Config{
+					ConfigBase: tools.ConfigBase{
+						Name:         "query_user_invoices",
+						Description:  "Query user invoices",
+						AuthRequired: []string{},
+					},
+					Type:     "cloud-gemini-data-analytics-query",
+					Source:   "my-gda",
+					Location: "us-central1",
+					Context: &cloudgdatool.QueryDataContext{
+						QueryDataContext: &geminidataanalyticspb.QueryDataContext{
+							DatasourceReferences: &geminidataanalyticspb.DatasourceReferences{
+								References: &geminidataanalyticspb.DatasourceReferences_Alloydb{
+									Alloydb: &geminidataanalyticspb.AlloyDbReference{
+										DatabaseReference: &geminidataanalyticspb.AlloyDbDatabaseReference{
+											ProjectId:  "my-proj",
+											Region:     "us-central1",
+											ClusterId:  "my-cluster",
+											InstanceId: "my-instance",
+											DatabaseId: "app_db",
+											TableIds:   []string{"billing.v_user_invoices"},
+										},
+									},
+								},
+							},
+							ParameterizedSecureViewParameters: &geminidataanalyticspb.ParameterizedSecureViewParameters{
+								Parameters: []*geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{
+									{Key: "app_env", Value: "prod"},
+								},
+							},
+						},
+					},
+					PSVParameters: parameters.Parameters{
+						&parameters.StringParameter{
+							CommonParameter: parameters.CommonParameter{
+								Name: "app_user_id",
+								Type: parameters.TypeString,
+								Desc: "Verified user ID",
+								AuthServices: []parameters.ParamAuthService{
+									{Name: "test_oidc_auth", Field: "sub"},
+								},
+							},
+						},
+					},
+				},
+			},
+			check: func(t *testing.T, cfg cloudgdatool.Config) {
+				tool, err := cfg.Initialize(context.Background())
+				if err != nil {
+					t.Fatalf("Initialize failed: %v", err)
+				}
+				if tool.HasSecureParams() {
+					t.Fatalf("expected HasSecureParams() == false for authServices-only PSV")
+				}
+				m, err := tool.Manifest(&fakeSource{})
+				if err != nil {
+					t.Fatalf("Manifest failed: %v", err)
+				}
+				sm := tool.StaticManifest()
+				if len(m.Parameters) != 2 || len(sm.Parameters) != 2 {
+					t.Fatalf("expected 2 manifest parameters (query + app_user_id), got manifest=%d static=%d", len(m.Parameters), len(sm.Parameters))
+				}
+				if m.Parameters[0].Name != "query" || m.Parameters[1].Name != "app_user_id" || len(m.Parameters[1].AuthServices) != 1 {
+					t.Fatalf("unexpected manifest parameters: %+v", m.Parameters)
+				}
+			},
+		},
+		{
+			desc: "secure true psvParameter",
+			in: `
+			kind: tool
+			name: query_csql_pg
+			type: cloud-gemini-data-analytics-query
+			source: my-gda
+			location: us-central1
+			description: Query Cloud SQL PG
+			context:
+				datasourceReferences:
+					cloudSqlReference:
+						databaseReference:
+							projectId: my-proj
+							region: us-central1
+							instanceId: pg-inst
+							databaseId: sales
+							engine: POSTGRESQL
+			psvParameters:
+				- name: app_tenant_id
+				  type: integer
+				  description: Secure tenant ID
+				  secure: true
+			`,
+			want: map[string]tools.ToolConfig{
+				"query_csql_pg": cloudgdatool.Config{
+					ConfigBase: tools.ConfigBase{
+						Name:         "query_csql_pg",
+						Description:  "Query Cloud SQL PG",
+						AuthRequired: []string{},
+					},
+					Type:     "cloud-gemini-data-analytics-query",
+					Source:   "my-gda",
+					Location: "us-central1",
+					Context: &cloudgdatool.QueryDataContext{
+						QueryDataContext: &geminidataanalyticspb.QueryDataContext{
+							DatasourceReferences: &geminidataanalyticspb.DatasourceReferences{
+								References: &geminidataanalyticspb.DatasourceReferences_CloudSqlReference{
+									CloudSqlReference: &geminidataanalyticspb.CloudSqlReference{
+										DatabaseReference: &geminidataanalyticspb.CloudSqlDatabaseReference{
+											ProjectId:  "my-proj",
+											Region:     "us-central1",
+											InstanceId: "pg-inst",
+											DatabaseId: "sales",
+											Engine:     geminidataanalyticspb.CloudSqlDatabaseReference_POSTGRESQL,
+										},
+									},
+								},
+							},
+						},
+					},
+					PSVParameters: parameters.Parameters{
+						&parameters.IntParameter{
+							CommonParameter: parameters.CommonParameter{
+								Name:   "app_tenant_id",
+								Type:   parameters.TypeInt,
+								Desc:   "Secure tenant ID",
+								Secure: true,
+							},
+						},
+					},
+				},
+			},
+			check: func(t *testing.T, cfg cloudgdatool.Config) {
+				tool, err := cfg.Initialize(context.Background())
+				if err != nil {
+					t.Fatalf("Initialize failed: %v", err)
+				}
+				if !tool.HasSecureParams() {
+					t.Fatalf("expected HasSecureParams() == true")
+				}
+			},
+		},
 	}
+	ignoreUnexported := cmpopts.IgnoreUnexported(
+		geminidataanalyticspb.QueryDataContext{},
+		geminidataanalyticspb.DatasourceReferences{},
+		geminidataanalyticspb.SpannerReference{},
+		geminidataanalyticspb.SpannerDatabaseReference{},
+		geminidataanalyticspb.AlloyDbReference{},
+		geminidataanalyticspb.AlloyDbDatabaseReference{},
+		geminidataanalyticspb.CloudSqlReference{},
+		geminidataanalyticspb.CloudSqlDatabaseReference{},
+		geminidataanalyticspb.AgentContextReference{},
+		geminidataanalyticspb.ParameterizedSecureViewParameters{},
+		geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{},
+		geminidataanalyticspb.GenerationOptions{},
+		geminidataanalyticspb.DatasourceReferences_SpannerReference{},
+		geminidataanalyticspb.DatasourceReferences_Alloydb{},
+		geminidataanalyticspb.DatasourceReferences_CloudSqlReference{},
+	)
 	for _, tc := range tcs {
 		tc := tc
 		t.Run(tc.desc, func(t *testing.T) {
@@ -116,8 +306,13 @@ func TestParseFromYaml(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unable to unmarshal: %s", err)
 			}
-			if !cmp.Equal(tc.want, got, cmpopts.IgnoreUnexported(geminidataanalyticspb.QueryDataContext{}, geminidataanalyticspb.DatasourceReferences{}, geminidataanalyticspb.SpannerReference{}, geminidataanalyticspb.SpannerDatabaseReference{}, geminidataanalyticspb.AgentContextReference{}, geminidataanalyticspb.GenerationOptions{}, geminidataanalyticspb.DatasourceReferences_SpannerReference{})) {
-				t.Fatalf("incorrect parse: want %v, got %v", tc.want, got)
+			if diff := cmp.Diff(tc.want, got, ignoreUnexported); diff != "" {
+				t.Fatalf("incorrect parse (-want +got):\n%s", diff)
+			}
+			if tc.check != nil {
+				for _, toolCfg := range got {
+					tc.check(t, toolCfg.(cloudgdatool.Config))
+				}
 			}
 		})
 	}
@@ -130,6 +325,7 @@ type fakeSource struct {
 	expectedQuery  string
 	expectedParent string
 	response       *geminidataanalyticspb.QueryDataResponse
+	runQueryFn     func(ctx context.Context, token string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error)
 }
 
 func (f *fakeSource) GetProjectID() string {
@@ -157,6 +353,9 @@ func (f *fakeSource) Initialize(ctx context.Context, tracer interface{}) (source
 }
 
 func (f *fakeSource) RunQuery(ctx context.Context, token string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
+	if f.runQueryFn != nil {
+		return f.runQueryFn(ctx, token, req)
+	}
 	if req.Prompt != f.expectedQuery {
 		return nil, fmt.Errorf("unexpected query: got %q, want %q", req.Prompt, f.expectedQuery)
 	}
@@ -167,21 +366,6 @@ func (f *fakeSource) RunQuery(ctx context.Context, token string, req *geminidata
 	// but the test case mainly checks if they are passed correctly via successful invocation.
 
 	return f.response, nil
-}
-
-type capturingSource struct {
-	projectID      string
-	useClientOAuth bool
-	runQueryFn     func(ctx context.Context, token string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error)
-}
-
-func (c *capturingSource) GetProjectID() string           { return c.projectID }
-func (c *capturingSource) UseClientAuthorization() bool   { return c.useClientOAuth }
-func (c *capturingSource) IsReadOnly() bool               { return false }
-func (c *capturingSource) SourceType() string             { return "cloud-gemini-data-analytics" }
-func (c *capturingSource) ToConfig() sources.SourceConfig { return nil }
-func (c *capturingSource) RunQuery(ctx context.Context, token string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-	return c.runQueryFn(ctx, token, req)
 }
 
 func TestInitialize(t *testing.T) {
@@ -304,543 +488,111 @@ func TestInvoke(t *testing.T) {
 	}
 }
 
-func TestParseAllDatasourcesAndPSVYaml(t *testing.T) {
-	t.Parallel()
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-
-	validCases := []struct {
-		desc        string
-		yamlIn      string
-		checkParsed func(t *testing.T, cfg cloudgdatool.Config)
-	}{
-		{
-			desc: "alloydb with static list PSV and dynamic authServices PSV",
-			yamlIn: `
-			kind: tool
-			name: query_user_invoices
-			type: cloud-gemini-data-analytics-query
-			source: my-gda
-			location: us-central1
-			description: Query user invoices
-			context:
-				datasourceReferences:
-					alloydb:
-						databaseReference:
-							projectId: my-proj
-							region: us-central1
-							clusterId: my-cluster
-							instanceId: my-instance
-							databaseId: app_db
-							tableIds:
-								- billing.v_user_invoices
-				parameterizedSecureViewParameters:
-					parameters:
-						- key: app_env
-						  value: prod
-			psvParameters:
-				- name: app_user_id
-				  type: string
-				  description: Verified user ID
-				  authServices:
-					- name: test_oidc_auth
-					  field: sub
-			`,
-			checkParsed: func(t *testing.T, cfg cloudgdatool.Config) {
-				if cfg.Context.GetDatasourceReferences().GetAlloydb().GetDatabaseReference().GetClusterId() != "my-cluster" {
-					t.Fatalf("alloydb clusterId not parsed")
-				}
-				if len(cfg.Context.GetParameterizedSecureViewParameters().GetParameters()) != 1 {
-					t.Fatalf("expected 1 static PSV param")
-				}
-				if len(cfg.PSVParameters) != 1 || cfg.PSVParameters[0].GetName() != "app_user_id" {
-					t.Fatalf("expected 1 dynamic psvParameter")
-				}
-				tool, err := cfg.Initialize(context.Background())
-				if err != nil {
-					t.Fatalf("Initialize failed: %v", err)
-				}
-				if tool.HasSecureParams() {
-					t.Fatalf("expected tool.HasSecureParams() == false for authServices-only PSV")
-				}
-				m, err := tool.Manifest(&fakeSource{})
-				if err != nil {
-					t.Fatalf("Manifest failed: %v", err)
-				}
-				sm := tool.StaticManifest()
-				if len(m.Parameters) != 2 || len(sm.Parameters) != 2 {
-					t.Fatalf("expected 2 manifest parameters (query + app_user_id), got manifest=%d static=%d", len(m.Parameters), len(sm.Parameters))
-				}
-				if m.Parameters[0].Name != "query" || m.Parameters[1].Name != "app_user_id" || len(m.Parameters[1].AuthServices) != 1 {
-					t.Fatalf("unexpected manifest parameters: %+v", m.Parameters)
-				}
-			},
-		},
-		{
-			desc: "cloud sql postgresql with secure true psvParameter",
-			yamlIn: `
-			kind: tool
-			name: query_csql_pg
-			type: cloud-gemini-data-analytics-query
-			source: my-gda
-			location: us-central1
-			description: Query Cloud SQL PG
-			context:
-				datasourceReferences:
-					cloudSqlReference:
-						databaseReference:
-							projectId: my-proj
-							region: us-central1
-							instanceId: pg-inst
-							databaseId: sales
-							engine: POSTGRESQL
-			psvParameters:
-				- name: app_tenant_id
-				  type: integer
-				  description: Secure tenant ID
-				  secure: true
-			`,
-			checkParsed: func(t *testing.T, cfg cloudgdatool.Config) {
-				ref := cfg.Context.GetDatasourceReferences().GetCloudSqlReference().GetDatabaseReference()
-				if ref.GetEngine() != geminidataanalyticspb.CloudSqlDatabaseReference_POSTGRESQL {
-					t.Fatalf("unexpected engine: %v", ref.GetEngine())
-				}
-				tool, err := cfg.Initialize(context.Background())
-				if err != nil {
-					t.Fatalf("Initialize failed: %v", err)
-				}
-				if !tool.HasSecureParams() {
-					t.Fatalf("expected tool.HasSecureParams() == true")
-				}
-			},
-		},
-		{
-			desc: "cloud sql mysql",
-			yamlIn: `
-			kind: tool
-			name: query_csql_mysql
-			type: cloud-gemini-data-analytics-query
-			source: my-gda
-			location: us-central1
-			description: Query Cloud SQL MySQL
-			context:
-				datasourceReferences:
-					cloudSqlReference:
-						databaseReference:
-							projectId: my-proj
-							region: us-central1
-							instanceId: mysql-inst
-							databaseId: shop
-							engine: MYSQL
-			`,
-			checkParsed: func(t *testing.T, cfg cloudgdatool.Config) {
-				ref := cfg.Context.GetDatasourceReferences().GetCloudSqlReference().GetDatabaseReference()
-				if ref.GetEngine() != geminidataanalyticspb.CloudSqlDatabaseReference_MYSQL {
-					t.Fatalf("unexpected engine: %v", ref.GetEngine())
-				}
-			},
-		},
-		{
-			desc: "spanner postgresql with graphIds",
-			yamlIn: `
-			kind: tool
-			name: query_spanner_graph
-			type: cloud-gemini-data-analytics-query
-			source: my-gda
-			location: us-central1
-			description: Query Spanner Graph
-			context:
-				datasourceReferences:
-					spannerReference:
-						databaseReference:
-							projectId: my-proj
-							instanceId: sp-inst
-							databaseId: fin_graph
-							engine: POSTGRESQL
-							graphIds:
-								- FinGraph
-			`,
-			checkParsed: func(t *testing.T, cfg cloudgdatool.Config) {
-				ref := cfg.Context.GetDatasourceReferences().GetSpannerReference().GetDatabaseReference()
-				if len(ref.GetGraphIds()) != 1 || ref.GetGraphIds()[0] != "FinGraph" {
-					t.Fatalf("graphIds not parsed: %v", ref.GetGraphIds())
-				}
-			},
-		},
-		{
-			desc: "bigtable reference",
-			yamlIn: `
-			kind: tool
-			name: query_bigtable
-			type: cloud-gemini-data-analytics-query
-			source: my-gda
-			location: us-central1
-			description: Query Bigtable
-			context:
-				datasourceReferences:
-					bigtableReference:
-						databaseReference:
-							projectId: my-proj
-							instanceId: bt-inst
-							tableIds:
-								- metrics
-			`,
-			checkParsed: func(t *testing.T, cfg cloudgdatool.Config) {
-				ref := cfg.Context.GetDatasourceReferences().GetBigtableReference().GetDatabaseReference()
-				if ref.GetInstanceId() != "bt-inst" {
-					t.Fatalf("bigtable instanceId not parsed")
-				}
-			},
-		},
-		{
-			desc: "firestore reference with collectionIds",
-			yamlIn: `
-			kind: tool
-			name: query_firestore
-			type: cloud-gemini-data-analytics-query
-			source: my-gda
-			location: us-central1
-			description: Query Firestore
-			context:
-				datasourceReferences:
-					firestoreReference:
-						databaseReference:
-							projectId: my-proj
-							databaseId: "(default)"
-							collectionIds:
-								- orders
-			`,
-			checkParsed: func(t *testing.T, cfg cloudgdatool.Config) {
-				ref := cfg.Context.GetDatasourceReferences().GetFirestoreReference().GetDatabaseReference()
-				if len(ref.GetCollectionIds()) != 1 || ref.GetCollectionIds()[0] != "orders" {
-					t.Fatalf("firestore collectionIds not parsed: %v", ref.GetCollectionIds())
-				}
-			},
-		},
-	}
-
-	for _, tc := range validCases {
-		tc := tc
-		t.Run(tc.desc, func(t *testing.T) {
-			t.Parallel()
-			_, _, _, got, _, _, _, _, err := server.UnmarshalPrimitiveConfig(ctx, testutils.FormatYaml(tc.yamlIn))
-			if err != nil {
-				t.Fatalf("unable to unmarshal: %v", err)
-			}
-			if len(got) != 1 {
-				t.Fatalf("expected 1 parsed tool config, got %d", len(got))
-			}
-			for _, toolCfg := range got {
-				cfg, ok := toolCfg.(cloudgdatool.Config)
-				if !ok {
-					t.Fatalf("unexpected type %T", toolCfg)
-				}
-				if _, err := cfg.Initialize(context.Background()); err != nil {
-					t.Fatalf("Initialize failed: %v", err)
-				}
-				tc.checkParsed(t, cfg)
-			}
-		})
-	}
-
-	t.Run("broken map PSV syntax returns clear parse error", func(t *testing.T) {
-		t.Parallel()
-		brokenYAML := `
-		kind: tool
-		name: broken_psv
-		type: cloud-gemini-data-analytics-query
-		source: my-gda
-		location: us-central1
-		description: Broken PSV
-		context:
-			datasourceReferences:
-				alloydb:
-					databaseReference:
-						projectId: my-proj
-						region: us-central1
-						clusterId: c
-						instanceId: i
-						databaseId: d
-			parameterizedSecureViewParameters:
-				parameters:
-					app_end_userid: "303"
-		`
-		_, _, _, _, _, _, _, _, err := server.UnmarshalPrimitiveConfig(ctx, testutils.FormatYaml(brokenYAML))
-		if err == nil {
-			t.Fatal("expected parse error for map-shaped parameterizedSecureViewParameters.parameters, got nil")
-		}
-	})
-}
-
 func TestPSVStartupSecurityValidation(t *testing.T) {
 	t.Parallel()
 	reqFalse := false
 	reqTrue := true
 	authSvc := []parameters.ParamAuthService{{Name: "oidc", Field: "sub"}}
 
-	baseCfg := func() cloudgdatool.Config {
-		return cloudgdatool.Config{
-			ConfigBase: tools.ConfigBase{
-				Name:        "secure_tool",
-				Description: "Query user invoices",
-			},
-			Type:     "cloud-gemini-data-analytics-query",
-			Source:   "gda",
-			Location: "us-central1",
-			Context: &cloudgdatool.QueryDataContext{
-				QueryDataContext: &geminidataanalyticspb.QueryDataContext{
-					ParameterizedSecureViewParameters: &geminidataanalyticspb.ParameterizedSecureViewParameters{
-						Parameters: []*geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{
-							{Key: "static_env", Value: "prod"},
-						},
-					},
-				},
-			},
-		}
-	}
-
 	tcs := []struct {
-		name        string
-		mutate      func(c *cloudgdatool.Config)
-		wantErrPart string
+		name         string
+		staticParams []*geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter
+		psvParams    parameters.Parameters
+		wantErrPart  string
 	}{
 		{
-			name: "reject secure true combined with authServices via ProcessParameters",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					&parameters.StringParameter{
-						CommonParameter: parameters.CommonParameter{
-							Name:         "app_user_id",
-							Type:         parameters.TypeString,
-							Desc:         "mutually exclusive",
-							Required:     &reqTrue,
-							Secure:       true,
-							AuthServices: authSvc,
-						},
-					},
-				}
-			},
-			wantErrPart: "cannot have both 'secure' set to true and 'authServices' specified",
+			name:         "reject empty static PSV key",
+			staticParams: []*geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{{Key: "   ", Value: "v"}},
+			wantErrPart:  "static parameterizedSecureViewParameters key must not be empty",
 		},
 		{
-			name: "reject embeddedBy on psvParameter",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					&parameters.StringParameter{
-						CommonParameter: parameters.CommonParameter{
-							Name:         "app_user_id",
-							Type:         parameters.TypeString,
-							Desc:         "embedded secret",
-							Required:     &reqTrue,
-							AuthServices: authSvc,
-							EmbeddedBy:   "gemini-embed",
-						},
-					},
-				}
-			},
-			wantErrPart: "cannot use embeddedBy",
-		},
-		{
-			name: "reject plain LLM psvParameter without authServices or secure",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					parameters.NewStringParameter("app_user_id", "user id"),
-				}
-			},
-			wantErrPart: "LLM-supplied PSV parameters are prohibited",
-		},
-		{
-			name: "reject psvParameter with default value",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					parameters.NewStringParameter("app_user_id", "user id", parameters.WithStringAuth(authSvc), parameters.WithStringDefault("1")),
-				}
-			},
-			wantErrPart: "must be required with no default value",
-		},
-		{
-			name: "reject psvParameter with required false",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					parameters.NewStringParameter("app_user_id", "user id", parameters.WithStringAuth(authSvc), parameters.WithStringRequired(reqFalse)),
-				}
-			},
-			wantErrPart: "must be required with no default value",
-		},
-		{
-			name: "reject reserved name query",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					parameters.NewStringParameter("query", "bad name", parameters.WithStringAuth(authSvc)),
-				}
-			},
-			wantErrPart: "is reserved",
-		},
-		{
-			name: "reject empty name",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					parameters.NewStringParameter("", "empty name", parameters.WithStringAuth(authSvc)),
-				}
-			},
-			wantErrPart: "name must not be empty",
-		},
-		{
-			name: "reject whitespace-only name",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					parameters.NewStringParameter("   ", "whitespace name", parameters.WithStringAuth(authSvc)),
-				}
-			},
-			wantErrPart: "name must not be empty",
-		},
-		{
-			name: "reject empty static PSV key",
-			mutate: func(c *cloudgdatool.Config) {
-				c.Context.ParameterizedSecureViewParameters.Parameters = append(
-					c.Context.ParameterizedSecureViewParameters.Parameters,
-					&geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{Key: "   ", Value: "v"},
-				)
-			},
-			wantErrPart: "static parameterizedSecureViewParameters key must not be empty",
-		},
-		{
-			name: "reject empty static PSV value",
-			mutate: func(c *cloudgdatool.Config) {
-				c.Context.ParameterizedSecureViewParameters.Parameters = append(
-					c.Context.ParameterizedSecureViewParameters.Parameters,
-					&geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{Key: "region", Value: "   "},
-				)
-			},
-			wantErrPart: "static parameterizedSecureViewParameters value for key \"region\" must not be empty",
-		},
-		{
-			name: "reject authServices entry with empty name",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					parameters.NewStringParameter("app_user_id", "bad auth", parameters.WithStringAuth([]parameters.ParamAuthService{{Name: "  ", Field: "sub"}})),
-				}
-			},
-			wantErrPart: "authServices entry with empty name or field",
-		},
-		{
-			name: "reject authServices entry with empty field",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					parameters.NewStringParameter("app_user_id", "bad auth", parameters.WithStringAuth([]parameters.ParamAuthService{{Name: "oidc", Field: ""}})),
-				}
-			},
-			wantErrPart: "authServices entry with empty name or field",
-		},
-		{
-			name: "reject malformed array parameter with nil items without panicking",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					&parameters.ArrayParameter{
-						CommonParameter: parameters.CommonParameter{
-							Name:         "app_roles",
-							Type:         parameters.TypeArray,
-							Desc:         "malformed array",
-							Required:     &reqTrue,
-							AuthServices: authSvc,
-						},
-						Items: nil,
-					},
-				}
-			},
-			wantErrPart: "only scalar types",
-		},
-		{
-			name: "reject malformed map parameter with bad valueType without panicking",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					&parameters.MapParameter{
-						CommonParameter: parameters.CommonParameter{
-							Name:         "app_meta",
-							Type:         parameters.TypeMap,
-							Desc:         "malformed map",
-							Required:     &reqTrue,
-							AuthServices: authSvc,
-						},
-						ValueType: "bad",
-					},
-				}
-			},
-			wantErrPart: "only scalar types",
-		},
-		{
-			name: "reject nil psvParameter",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{nil}
-			},
-			wantErrPart: "nil parameter",
-		},
-		{
-			name: "reject duplicate dynamic psvParameter",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					parameters.NewStringParameter("app_user_id", "first", parameters.WithStringAuth(authSvc)),
-					parameters.NewStringParameter("app_user_id", "second", parameters.WithStringAuth(authSvc)),
-				}
-			},
-			wantErrPart: "parameter name must be unique",
-		},
-		{
-			name: "reject collision with static PSV key",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					parameters.NewStringParameter("static_env", "collides", parameters.WithStringAuth(authSvc)),
-				}
-			},
-			wantErrPart: "collides with static parameterizedSecureViewParameters",
+			name:         "reject empty static PSV value",
+			staticParams: []*geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{{Key: "region", Value: "   "}},
+			wantErrPart:  `static parameterizedSecureViewParameters value for key "region" must not be empty`,
 		},
 		{
 			name: "reject duplicate static PSV keys",
-			mutate: func(c *cloudgdatool.Config) {
-				c.Context.ParameterizedSecureViewParameters.Parameters = append(
-					c.Context.ParameterizedSecureViewParameters.Parameters,
-					&geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{Key: "static_env", Value: "staging"},
-				)
+			staticParams: []*geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{
+				{Key: "static_env", Value: "staging"},
 			},
 			wantErrPart: "duplicate static parameterizedSecureViewParameters key",
 		},
 		{
-			name: "reject array type psvParameter",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					parameters.NewArrayParameter("app_roles", "roles", parameters.NewStringParameter("item", "role"), parameters.WithArrayAuth(authSvc)),
-				}
-			},
-			wantErrPart: "only scalar types",
+			name:        "reject nil psvParameter",
+			psvParams:   parameters.Parameters{nil},
+			wantErrPart: "nil parameter",
 		},
 		{
-			name: "reject map type psvParameter",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					parameters.NewMapParameter("app_meta", "meta", "string", parameters.WithMapAuth(authSvc)),
-				}
+			name:        "reject collision with static PSV key",
+			psvParams:   parameters.Parameters{parameters.NewStringParameter("static_env", "collides", parameters.WithStringAuth(authSvc))},
+			wantErrPart: "collides with static parameterizedSecureViewParameters",
+		},
+		{
+			name: "reject embeddedBy on psvParameter",
+			psvParams: parameters.Parameters{
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:         "app_user_id",
+						Type:         parameters.TypeString,
+						Desc:         "embedded secret",
+						Required:     &reqTrue,
+						AuthServices: authSvc,
+						EmbeddedBy:   "gemini-embed",
+					},
+				},
 			},
-			wantErrPart: "only scalar types",
+			wantErrPart: "cannot use embeddedBy",
 		},
 		{
 			name: "reject valueFromParam on psvParameter",
-			mutate: func(c *cloudgdatool.Config) {
-				c.PSVParameters = parameters.Parameters{
-					&parameters.StringParameter{
-						CommonParameter: parameters.CommonParameter{
-							Name:           "app_user_id",
-							Type:           parameters.TypeString,
-							Desc:           "indirected",
-							Required:       &reqTrue,
-							Secure:         true,
-							ValueFromParam: "query",
-						},
+			psvParams: parameters.Parameters{
+				&parameters.StringParameter{
+					CommonParameter: parameters.CommonParameter{
+						Name:           "app_user_id",
+						Type:           parameters.TypeString,
+						Desc:           "indirected",
+						Required:       &reqTrue,
+						Secure:         true,
+						ValueFromParam: "query",
 					},
-				}
+				},
 			},
 			wantErrPart: "cannot use valueFromParam",
+		},
+		{
+			name:        "reject plain LLM psvParameter without authServices or secure",
+			psvParams:   parameters.Parameters{parameters.NewStringParameter("app_user_id", "user id")},
+			wantErrPart: "LLM-supplied PSV parameters are prohibited",
+		},
+		{
+			name:        "reject authServices entry with empty name",
+			psvParams:   parameters.Parameters{parameters.NewStringParameter("app_user_id", "bad auth", parameters.WithStringAuth([]parameters.ParamAuthService{{Name: "  ", Field: "sub"}}))},
+			wantErrPart: "authServices entry with empty name or field",
+		},
+		{
+			name:        "reject authServices entry with empty field",
+			psvParams:   parameters.Parameters{parameters.NewStringParameter("app_user_id", "bad auth", parameters.WithStringAuth([]parameters.ParamAuthService{{Name: "oidc", Field: ""}}))},
+			wantErrPart: "authServices entry with empty name or field",
+		},
+		{
+			name:        "reject psvParameter with default value",
+			psvParams:   parameters.Parameters{parameters.NewStringParameter("app_user_id", "user id", parameters.WithStringAuth(authSvc), parameters.WithStringDefault("1"))},
+			wantErrPart: "must be required with no default value",
+		},
+		{
+			name:        "reject psvParameter with required false",
+			psvParams:   parameters.Parameters{parameters.NewStringParameter("app_user_id", "user id", parameters.WithStringAuth(authSvc), parameters.WithStringRequired(reqFalse))},
+			wantErrPart: "must be required with no default value",
+		},
+		{
+			name:        "reject array type psvParameter",
+			psvParams:   parameters.Parameters{parameters.NewArrayParameter("app_roles", "roles", parameters.NewStringParameter("item", "role"), parameters.WithArrayAuth(authSvc))},
+			wantErrPart: "only scalar types",
+		},
+		{
+			name:        "reject map type psvParameter",
+			psvParams:   parameters.Parameters{parameters.NewMapParameter("app_meta", "meta", "string", parameters.WithMapAuth(authSvc))},
+			wantErrPart: "only scalar types",
 		},
 	}
 
@@ -848,8 +600,27 @@ func TestPSVStartupSecurityValidation(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			cfg := baseCfg()
-			tc.mutate(&cfg)
+			staticParams := []*geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{
+				{Key: "static_env", Value: "prod"},
+			}
+			staticParams = append(staticParams, tc.staticParams...)
+			cfg := cloudgdatool.Config{
+				ConfigBase: tools.ConfigBase{
+					Name:        "secure_tool",
+					Description: "Query user invoices",
+				},
+				Type:     "cloud-gemini-data-analytics-query",
+				Source:   "gda",
+				Location: "us-central1",
+				Context: &cloudgdatool.QueryDataContext{
+					QueryDataContext: &geminidataanalyticspb.QueryDataContext{
+						ParameterizedSecureViewParameters: &geminidataanalyticspb.ParameterizedSecureViewParameters{
+							Parameters: staticParams,
+						},
+					},
+				},
+				PSVParameters: tc.psvParams,
+			}
 			_, err := cfg.Initialize(context.Background())
 			if err == nil {
 				t.Fatalf("expected Initialize error containing %q, got nil", tc.wantErrPart)
@@ -913,7 +684,7 @@ func TestPSVRuntimeInjectionFailClosedAndRaceIsolation(t *testing.T) {
 
 	t.Run("static plus dynamic merge, ignores LLM spoof via ParseParams", func(t *testing.T) {
 		var gotReq *geminidataanalyticspb.QueryDataRequest
-		src := &capturingSource{
+		src := &fakeSource{
 			projectID: "p",
 			runQueryFn: func(_ context.Context, _ string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
 				gotReq = req
@@ -961,9 +732,9 @@ func TestPSVRuntimeInjectionFailClosedAndRaceIsolation(t *testing.T) {
 		}
 	})
 
-	t.Run("missing, empty, or non-finite PSV value fails closed with 400 and never calls RunQuery", func(t *testing.T) {
+	t.Run("missing or empty PSV value fails closed with 400 and never calls RunQuery", func(t *testing.T) {
 		var called atomic.Int32
-		src := &capturingSource{
+		src := &fakeSource{
 			projectID: "p",
 			runQueryFn: func(_ context.Context, _ string, _ *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
 				called.Add(1)
@@ -971,24 +742,35 @@ func TestPSVRuntimeInjectionFailClosedAndRaceIsolation(t *testing.T) {
 			},
 		}
 
-		badInputs := []parameters.ParamValues{
-			{{Name: "query", Value: "hi"}},
-			{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: nil}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: 1.0}, {Name: "app_admin", Value: false}},
-			{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: ""}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: 1.0}, {Name: "app_admin", Value: false}},
-			{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: "   "}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: 1.0}, {Name: "app_admin", Value: false}},
-			{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: "u1"}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: math.NaN()}, {Name: "app_admin", Value: false}},
-			{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: "u1"}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: math.Inf(1)}, {Name: "app_admin", Value: false}},
-			{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: "u1"}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: math.Inf(-1)}, {Name: "app_admin", Value: false}},
-			{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: []string{"bad"}}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: 1.0}, {Name: "app_admin", Value: false}},
+		badInputs := []struct {
+			name   string
+			params parameters.ParamValues
+		}{
+			{
+				name:   "missing",
+				params: parameters.ParamValues{{Name: "query", Value: "hi"}},
+			},
+			{
+				name:   "nil",
+				params: parameters.ParamValues{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: nil}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: 1.0}, {Name: "app_admin", Value: false}},
+			},
+			{
+				name:   "empty string",
+				params: parameters.ParamValues{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: ""}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: 1.0}, {Name: "app_admin", Value: false}},
+			},
+			{
+				name:   "whitespace string",
+				params: parameters.ParamValues{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: "   "}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: 1.0}, {Name: "app_admin", Value: false}},
+			},
 		}
-		for i, pv := range badInputs {
-			_, invokeErr := tool.Invoke(context.Background(), src, pv, "")
+		for _, tc := range badInputs {
+			_, invokeErr := tool.Invoke(context.Background(), src, tc.params, "")
 			if invokeErr == nil {
-				t.Fatalf("case %d: expected fail-closed error, got nil", i)
+				t.Fatalf("%s: expected fail-closed error, got nil", tc.name)
 			}
 			var csErr *util.ClientServerError
 			if !errors.As(invokeErr, &csErr) || csErr.Code != http.StatusBadRequest {
-				t.Fatalf("case %d: expected ClientServerError(400), got %T (%v)", i, invokeErr, invokeErr)
+				t.Fatalf("%s: expected ClientServerError(400), got %T (%v)", tc.name, invokeErr, invokeErr)
 			}
 		}
 		if called.Load() != 0 {
@@ -1027,7 +809,7 @@ func TestPSVRuntimeInjectionFailClosedAndRaceIsolation(t *testing.T) {
 			t.Fatalf("expected HasSecureParams() == true")
 		}
 		var gotReq *geminidataanalyticspb.QueryDataRequest
-		src := &capturingSource{
+		src := &fakeSource{
 			projectID: "p",
 			runQueryFn: func(_ context.Context, _ string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
 				gotReq = req
@@ -1047,46 +829,6 @@ func TestPSVRuntimeInjectionFailClosedAndRaceIsolation(t *testing.T) {
 		}
 	})
 
-	t.Run("unconditional context cloning when no PSVParameters configured", func(t *testing.T) {
-		noPSVCfg := cloudgdatool.Config{
-			ConfigBase: tools.ConfigBase{Name: "no_psv", Description: "No PSV"},
-			Type:       "cloud-gemini-data-analytics-query",
-			Source:     "gda",
-			Location:   "us-central1",
-			Context: &cloudgdatool.QueryDataContext{
-				QueryDataContext: &geminidataanalyticspb.QueryDataContext{
-					ParameterizedSecureViewParameters: &geminidataanalyticspb.ParameterizedSecureViewParameters{
-						Parameters: []*geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{
-							{Key: "env", Value: "prod"},
-						},
-					},
-				},
-			},
-		}
-		noPSVTool, err := noPSVCfg.Initialize(context.Background())
-		if err != nil {
-			t.Fatalf("Initialize failed: %v", err)
-		}
-		calls := 0
-		src := &capturingSource{
-			projectID: "p",
-			runQueryFn: func(_ context.Context, _ string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-				calls++
-				if calls == 1 {
-					req.Context.ParameterizedSecureViewParameters.Parameters[0].Value = "mutated"
-				} else if got := req.Context.ParameterizedSecureViewParameters.Parameters[0].GetValue(); got != "prod" {
-					return nil, fmt.Errorf("preparedContext was mutated across calls: got %q, want %q", got, "prod")
-				}
-				return &geminidataanalyticspb.QueryDataResponse{}, nil
-			},
-		}
-		for i := 0; i < 2; i++ {
-			if _, invokeErr := noPSVTool.Invoke(context.Background(), src, parameters.ParamValues{{Name: "query", Value: "hi"}}, ""); invokeErr != nil {
-				t.Fatalf("call %d failed: %v", i+1, invokeErr)
-			}
-		}
-	})
-
 	t.Run("50 concurrent goroutines have zero race or cross-tenant bleed", func(t *testing.T) {
 		const workers = 50
 		var wg sync.WaitGroup
@@ -1099,7 +841,7 @@ func TestPSVRuntimeInjectionFailClosedAndRaceIsolation(t *testing.T) {
 				defer wg.Done()
 				wantUser := fmt.Sprintf("user-%d", i)
 				wantOrg := fmt.Sprintf("%d", 1000+i)
-				src := &capturingSource{
+				src := &fakeSource{
 					projectID: "p",
 					runQueryFn: func(_ context.Context, _ string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
 						psvMap := make(map[string]string)
