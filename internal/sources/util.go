@@ -66,7 +66,44 @@ func NormalizeValue(val any, oid uint32) any {
 			return strs
 		}
 	}
+	// 18 is the standard OID for "char" in PostgreSQL, the single-byte type used
+	// by catalog columns such as pg_class.relkind and pg_constraint.contype. pgx
+	// decodes it into a rune (int32), which encoding/json would otherwise return
+	// as a number (e.g. 114 instead of "r").
+	if oid == 18 {
+		if r, ok := val.(rune); ok {
+			return qcharToString(r)
+		}
+	}
+	// 1002 is the standard OID for _char ("char" array) in PostgreSQL
+	if oid == 1002 {
+		if arr, ok := val.([]any); ok {
+			strs := make([]any, len(arr))
+			for i, item := range arr {
+				if r, ok := item.(rune); ok {
+					strs[i] = qcharToString(r)
+				} else {
+					strs[i] = item
+				}
+			}
+			return strs
+		}
+	}
 	return val
+}
+
+// qcharToString formats a PostgreSQL "char" value the way the server's own
+// text output does: the zero byte as an empty string, a byte with the high bit
+// set as a backslash and three octal digits, and any other byte as itself.
+func qcharToString(r rune) string {
+	switch {
+	case r == 0:
+		return ""
+	case r >= 0x80:
+		return fmt.Sprintf("\\%03o", r)
+	default:
+		return string(r)
+	}
 }
 
 // GetCloudSQLDialOpts retrieve dial options with the right ip type and user agent for cloud sql
