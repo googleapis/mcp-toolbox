@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
 	"github.com/goccy/go-yaml"
@@ -27,6 +28,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 const resourceType string = "cloud-gemini-data-analytics-query"
@@ -110,11 +112,12 @@ func (g *GenerationOptions) UnmarshalYAML(b []byte) error {
 
 type Config struct {
 	tools.ConfigBase  `yaml:",inline"`
-	Type              string             `yaml:"type" validate:"required"`
-	Source            string             `yaml:"source" validate:"required"`
-	Location          string             `yaml:"location" validate:"required"`
-	Context           *QueryDataContext  `yaml:"context" validate:"required"`
-	GenerationOptions *GenerationOptions `yaml:"generationOptions,omitempty"`
+	Type              string                `yaml:"type" validate:"required"`
+	Source            string                `yaml:"source" validate:"required"`
+	Location          string                `yaml:"location" validate:"required"`
+	Context           *QueryDataContext     `yaml:"context" validate:"required"`
+	GenerationOptions *GenerationOptions    `yaml:"generationOptions,omitempty"`
+	PSVParameters     parameters.Parameters `yaml:"psvParameters,omitempty"`
 }
 
 // validate interface
@@ -128,16 +131,88 @@ func (cfg Config) GetSourceName() string {
 	return cfg.Source
 }
 
+func isScalarPSVType(t string) bool {
+	switch t {
+	case parameters.TypeString, parameters.TypeInt, parameters.TypeFloat, parameters.TypeBool:
+		return true
+	default:
+		return false
+	}
+}
+
+func validatePSVParameters(cfg Config) error {
+	staticPSVKeys := make(map[string]struct{})
+	if cfg.Context != nil && cfg.Context.QueryDataContext != nil {
+		for _, p := range cfg.Context.QueryDataContext.GetParameterizedSecureViewParameters().GetParameters() {
+			k := p.GetKey()
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("static parameterizedSecureViewParameters key must not be empty for tool %q", cfg.Name)
+			}
+			if strings.TrimSpace(p.GetValue()) == "" {
+				return fmt.Errorf("static parameterizedSecureViewParameters value for key %q must not be empty for tool %q", k, cfg.Name)
+			}
+			if _, dup := staticPSVKeys[k]; dup {
+				return fmt.Errorf("duplicate static parameterizedSecureViewParameters key %q for tool %q", k, cfg.Name)
+			}
+			staticPSVKeys[k] = struct{}{}
+		}
+	}
+
+	for _, p := range cfg.PSVParameters {
+		if p == nil {
+			return fmt.Errorf("psvParameters contains a nil parameter for tool %q", cfg.Name)
+		}
+		name := p.GetName()
+		if _, collides := staticPSVKeys[name]; collides {
+			return fmt.Errorf("psvParameter %q collides with static parameterizedSecureViewParameters key for tool %q", name, cfg.Name)
+		}
+		if p.GetEmbeddedBy() != "" {
+			return fmt.Errorf("psvParameter %q cannot use embeddedBy for tool %q", name, cfg.Name)
+		}
+		if p.GetValueFromParam() != "" {
+			return fmt.Errorf("psvParameter %q cannot use valueFromParam for tool %q", name, cfg.Name)
+		}
+		authServices := p.GetAuthServices()
+		if len(authServices) == 0 && !p.GetSecure() {
+			return fmt.Errorf("psvParameter %q must bind to authServices or set secure: true (LLM-supplied PSV parameters are prohibited) for tool %q", name, cfg.Name)
+		}
+		for _, a := range authServices {
+			if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Field) == "" {
+				return fmt.Errorf("psvParameter %q has authServices entry with empty name or field for tool %q", name, cfg.Name)
+			}
+		}
+		if p.GetDefault() != nil || !p.GetRequired() {
+			return fmt.Errorf("psvParameter %q must be required with no default value for tool %q", name, cfg.Name)
+		}
+		if !isScalarPSVType(p.GetType()) {
+			return fmt.Errorf("psvParameter %q has unsupported type %q; only scalar types (string, integer, float, boolean) are supported for tool %q", name, p.GetType(), cfg.Name)
+		}
+	}
+	return nil
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if cfg.Description == "" {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
 	}
 
-	// Define the parameters for the Gemini Data Analytics Query API
-	// The query is the only input parameter.
-	allParameters := parameters.Parameters{
-		parameters.NewStringParameter("query", "A natural language formulation of a database query.", parameters.WithStringRequired(true)),
+	if err := validatePSVParameters(cfg); err != nil {
+		return nil, err
 	}
+
+	// Define the parameters for the Gemini Data Analytics Query API.
+	// query is the natural language prompt; psvParameters are bound out-of-band.
+	rawParameters := make(parameters.Parameters, 0, 1+len(cfg.PSVParameters))
+	rawParameters = append(rawParameters,
+		parameters.NewStringParameter("query", "A natural language formulation of a database query.", parameters.WithStringRequired(true)),
+	)
+	rawParameters = append(rawParameters, cfg.PSVParameters...)
+
+	allParameters, paramManifest, err := parameters.ProcessParameters(nil, rawParameters)
+	if err != nil {
+		return nil, fmt.Errorf("invalid parameters for tool %q: %w", cfg.Name, err)
+	}
+
 	// The input and outputs are for tool guidance, usage guidance is for multi-turn interaction.
 	guidance := Guidance
 	cfg.Description += "\n\n" + guidance
@@ -146,7 +221,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 		BaseTool: tools.NewBaseTool(
 			cfg,
 			tools.GetAnnotationsOrDefault(cfg.Annotations, tools.NewReadOnlyAnnotations),
-			tools.Manifest{Description: cfg.Description, Parameters: allParameters.Manifest(), AuthRequired: cfg.AuthRequired},
+			tools.Manifest{Description: cfg.Description, Parameters: paramManifest, AuthRequired: cfg.AuthRequired},
 			allParameters,
 		),
 	}, nil
@@ -200,7 +275,36 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		Prompt: query,
 	}
 
-	if t.Cfg.Context != nil {
+	if len(t.Cfg.PSVParameters) > 0 {
+		var reqContext *geminidataanalyticspb.QueryDataContext
+		if t.Cfg.Context != nil && t.Cfg.Context.QueryDataContext != nil {
+			reqContext = proto.CloneOf(t.Cfg.Context.QueryDataContext)
+		} else {
+			reqContext = &geminidataanalyticspb.QueryDataContext{}
+		}
+		if reqContext.ParameterizedSecureViewParameters == nil {
+			reqContext.ParameterizedSecureViewParameters = &geminidataanalyticspb.ParameterizedSecureViewParameters{}
+		}
+		for _, p := range t.Cfg.PSVParameters {
+			name := p.GetName()
+			rawVal, exists := paramsMap[name]
+			if !exists || rawVal == nil {
+				return nil, util.NewClientServerError(fmt.Sprintf("missing required PSV parameter %q", name), http.StatusBadRequest, nil)
+			}
+			valStr := fmt.Sprint(rawVal)
+			if strings.TrimSpace(valStr) == "" {
+				return nil, util.NewClientServerError(fmt.Sprintf("invalid PSV parameter %q", name), http.StatusBadRequest, fmt.Errorf("PSV parameter value must not be empty"))
+			}
+			reqContext.ParameterizedSecureViewParameters.Parameters = append(
+				reqContext.ParameterizedSecureViewParameters.Parameters,
+				&geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{
+					Key:   name,
+					Value: valStr,
+				},
+			)
+		}
+		req.Context = reqContext
+	} else if t.Cfg.Context != nil {
 		req.Context = t.Cfg.Context.QueryDataContext
 	}
 
