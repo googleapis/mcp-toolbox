@@ -26,7 +26,7 @@ VERSION=$(cat ./cmd/version.txt)
 # Process IDs & Logs
 PROXY_PID=""
 TOOLBOX_PID=""
-TOOLBOX_YAML="/tools.yaml"
+TOOLBOX_YAML=""
 PROXY_LOG="cloud_sql_proxy.log"
 TOOLBOX_LOG="toolbox_server.log"
 
@@ -65,7 +65,8 @@ start_cloud_sql_proxy() {
 
 setup_toolbox() {
   echo "Setting up Toolbox server..."
-  (umask 077 && printf '%s\n' "${TOOLS_YAML_CONTENT}" > "$TOOLBOX_YAML")
+  TOOLBOX_YAML=$(mktemp)
+  printf '%s\n' "${TOOLS_YAML_CONTENT}" > "$TOOLBOX_YAML"
   unset TOOLS_YAML_CONTENT
   wget -q "https://storage.googleapis.com/mcp-toolbox-for-databases/v${VERSION}/linux/amd64/toolbox" -O "/toolbox"
   chmod +x "/toolbox"
@@ -93,10 +94,54 @@ setup_db_table() {
   envsubst < "$SQL_FILE" | psql -h 127.0.0.1 -p 5432 -U "$DB_USER" -d "$DATABASE_NAME"
 }
 
-# Strip DB and Toolbox config secrets inside sample subshells while keeping them
-# available in the parent shell for setup_db_table retries in run_with_retry.
-unset_db_secrets() {
-  unset DB_PASSWORD PGPASSWORD TOOLS_YAML_CONTENT DB_USER DATABASE_NAME CLOUD_SQL_INSTANCE PGHOST PGPORT
+# Execute a command with an explicit, fail-closed environment allowlist so
+# database credentials, Toolbox config, and any future Cloud Build secretEnv
+# variables are never inherited by package installers or sample tests.
+# Usage: run_clean_env <install|test> [KEY=VAL ...] -- <command> [args...]
+run_clean_env() {
+  local mode=$1
+  shift
+
+  local -a env_args=(
+    "PATH=${PATH}"
+    "HOME=${HOME}"
+    "TMPDIR=${TMPDIR:-/tmp}"
+    "LANG=${LANG:-C.UTF-8}"
+  )
+
+  # Non-secret toolchain and TLS variables forwarded only when already set.
+  local var
+  for var in USER GOPATH GOROOT GOCACHE GOMODCACHE GOPROXY GOTOOLCHAIN CGO_ENABLED \
+    SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS; do
+    if [ -n "${!var:-}" ]; then
+      env_args+=("${var}=${!var}")
+    fi
+  done
+
+  if [ "$mode" = "test" ]; then
+    # Runtime-only LLM and GCP variables (never exposed to package installers).
+    for var in GOOGLE_API_KEY GEMINI_API_KEY OPENAI_API_KEY GCP_PROJECT \
+      GOOGLE_CLOUD_PROJECT GOOGLE_APPLICATION_CREDENTIALS GCE_METADATA_HOST; do
+      if [ -n "${!var:-}" ]; then
+        env_args+=("${var}=${!var}")
+      fi
+    done
+  elif [ "$mode" != "install" ]; then
+    echo "ERROR: Unknown run_clean_env mode: $mode" >&2
+    return 1
+  fi
+
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+    env_args+=("$1")
+    shift
+  done
+  if [ "$#" -eq 0 ] || [ "$1" != "--" ]; then
+    echo "ERROR: run_clean_env requires '--' before command" >&2
+    return 1
+  fi
+  shift
+
+  env -i "${env_args[@]}" "$@"
 }
 
 run_python_test() {
@@ -104,27 +149,35 @@ run_python_test() {
   local name=$(basename "$dir")
   echo "--- Running Python Test: $name ---"
   (
-    unset_db_secrets
     cd "$dir" || exit 1
-    rm -rf .venv
-    python3 -m venv .venv || exit 1
-    source .venv/bin/activate || exit 1
-    env -u GOOGLE_API_KEY -u GEMINI_API_KEY pip install -q -r requirements.txt pytest || exit 1
+    local venv_dir="${PWD}/.venv"
+    rm -rf "$venv_dir"
+    run_clean_env install -- python3 -m venv "$venv_dir" || exit 1
+    run_clean_env install \
+      "VIRTUAL_ENV=${venv_dir}" \
+      "PATH=${venv_dir}/bin:${PATH}" \
+      -- "${venv_dir}/bin/pip" install -q -r requirements.txt pytest || exit 1
     
     cd .. || exit 1
     local test_file=$(find . -maxdepth 1 -name "*test.py" | head -n 1)
     local rc=0
     if [ -n "$test_file" ]; then
         echo "Found native test: $test_file. Running pytest..."
-        export ORCH_NAME="$name"
-        export PYTHONPATH="../"
-        pytest "$test_file" || rc=$?
+        run_clean_env test \
+          "VIRTUAL_ENV=${venv_dir}" \
+          "PATH=${venv_dir}/bin:${PATH}" \
+          "ORCH_NAME=${name}" \
+          "PYTHONPATH=../" \
+          -- "${venv_dir}/bin/pytest" "$test_file" || rc=$?
     else
         echo "No native test found. running agent directly..."
-        export PYTHONPATH="../"
-        python3 "${name}/${AGENT_FILE_PATTERN}" || rc=$?
+        run_clean_env test \
+          "VIRTUAL_ENV=${venv_dir}" \
+          "PATH=${venv_dir}/bin:${PATH}" \
+          "PYTHONPATH=../" \
+          -- "${venv_dir}/bin/python3" "${name}/${AGENT_FILE_PATTERN}" || rc=$?
     fi
-    rm -rf "${name}/.venv"
+    rm -rf "$venv_dir"
     exit "$rc"
   )
 }
@@ -134,13 +187,15 @@ run_js_test() {
   local name=$(basename "$dir")
   echo "--- Running JS Test: $name ---"
   (
-    unset_db_secrets
-    export npm_config_ignore_scripts=true
     cd "$dir" || exit 1
     if [ -f "package-lock.json" ]; then
-      env -u GOOGLE_API_KEY -u GEMINI_API_KEY npm ci -q --ignore-scripts || exit 1
+      run_clean_env install \
+        "npm_config_ignore_scripts=true" \
+        -- npm ci -q --ignore-scripts || exit 1
     else
-      env -u GOOGLE_API_KEY -u GEMINI_API_KEY npm install -q --ignore-scripts || exit 1
+      run_clean_env install \
+        "npm_config_ignore_scripts=true" \
+        -- npm install -q --ignore-scripts || exit 1
     fi
     
     cd .. || exit 1
@@ -149,11 +204,15 @@ run_js_test() {
     local rc=0
     if [ -n "$test_file" ]; then
         echo "Found native test: $test_file. Running node --test..."
-        export ORCH_NAME="$name"
-        node --test "$test_file" || rc=$?
+        run_clean_env test \
+          "npm_config_ignore_scripts=true" \
+          "ORCH_NAME=${name}" \
+          -- node --test "$test_file" || rc=$?
     else
         echo "No native test found. running agent directly..."
-        node "${name}/${AGENT_FILE_PATTERN}" || rc=$?
+        run_clean_env test \
+          "npm_config_ignore_scripts=true" \
+          -- node "${name}/${AGENT_FILE_PATTERN}" || rc=$?
     fi
     rm -rf "${name}/node_modules"
     exit "$rc"
@@ -172,10 +231,9 @@ run_go_test() {
 
   echo "--- Running Go Test: $name ---"
   (
-    unset_db_secrets
     cd "$dir" || exit 1
     if [ -f "go.mod" ]; then
-      env -u GOOGLE_API_KEY -u GEMINI_API_KEY go mod tidy || exit 1
+      run_clean_env install -- go mod tidy || exit 1
     fi
     
     cd .. || exit 1
@@ -183,13 +241,14 @@ run_go_test() {
     local rc=0
     if [ -n "$test_file" ]; then
         echo "Found native test: $test_file. Running go test..."
-        export ORCH_NAME="$name"
-        export SAMPLE_TEST_MAX_ATTEMPTS=1
-        go test -v ./... || rc=$?
+        run_clean_env test \
+          "ORCH_NAME=${name}" \
+          "SAMPLE_TEST_MAX_ATTEMPTS=1" \
+          -- go test -v ./... || rc=$?
     else
         echo "No native test found. running agent directly..."
         cd "$name" || exit 1
-        go run "." || rc=$?
+        run_clean_env test -- go run "." || rc=$?
     fi
     exit "$rc"
   )
@@ -238,7 +297,7 @@ cleanup() {
   echo "Cleaning up background processes..."
   [ -n "$TOOLBOX_PID" ] && kill "$TOOLBOX_PID" || true
   [ -n "$PROXY_PID" ] && kill "$PROXY_PID" || true
-  rm -f "$TOOLBOX_YAML" || true
+  [ -n "$TOOLBOX_YAML" ] && rm -f "$TOOLBOX_YAML" || true
 }
 trap cleanup EXIT
 
