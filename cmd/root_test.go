@@ -441,6 +441,16 @@ func TestConfigFolderFlag(t *testing.T) {
 	}
 }
 
+func TestRecursiveConfigFolderFlag(t *testing.T) {
+	_, opts, _, err := invokeCommand([]string{"--recursive-config-folder", "test-folder"})
+	if err != nil {
+		t.Fatalf("unexpected error invoking command: %s", err)
+	}
+	if opts.RecursiveConfigFolder != "test-folder" {
+		t.Fatalf("got %v, want %v", opts.RecursiveConfigFolder, "test-folder")
+	}
+}
+
 func TestPrebuiltFlag(t *testing.T) {
 	tcs := []struct {
 		desc string
@@ -748,12 +758,17 @@ func TestMutuallyExclusiveFlags(t *testing.T) {
 		{
 			desc:      "--config and --configs",
 			args:      []string{"--config", "my.yaml", "--configs", "a.yaml,b.yaml"},
-			errString: "if any flags in the group [config configs config-folder tools-file tools-files tools-folder] are set none of the others can be; [config configs] were all set",
+			errString: "if any flags in the group [config configs config-folder recursive-config-folder tools-file tools-files tools-folder] are set none of the others can be; [config configs] were all set",
 		},
 		{
 			desc:      "--config-folder and --configs",
 			args:      []string{"--config-folder", "./", "--configs", "a.yaml,b.yaml"},
-			errString: "if any flags in the group [config configs config-folder tools-file tools-files tools-folder] are set none of the others can be; [config-folder configs] were all set",
+			errString: "if any flags in the group [config configs config-folder recursive-config-folder tools-file tools-files tools-folder] are set none of the others can be; [config-folder configs] were all set",
+		},
+		{
+			desc:      "--config-folder and --recursive-config-folder",
+			args:      []string{"--config-folder", "./", "--recursive-config-folder", "./"},
+			errString: "if any flags in the group [config configs config-folder recursive-config-folder tools-file tools-files tools-folder] are set none of the others can be; [config-folder recursive-config-folder] were all set",
 		},
 	}
 
@@ -1278,5 +1293,178 @@ func TestBigtablePrebuiltCLI(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestScanWatchedFilesFlatIgnoresSubdirectories(t *testing.T) {
+	folder := t.TempDir()
+	rootFile := filepath.Join(folder, "root.yaml")
+	nestedFile := filepath.Join(folder, "nested", "nested.yaml")
+	if err := os.MkdirAll(filepath.Dir(nestedFile), 0755); err != nil {
+		t.Fatalf("failed to create nested directory: %v", err)
+	}
+	for _, file := range []string{rootFile, nestedFile} {
+		if err := os.WriteFile(file, []byte("config"), 0644); err != nil {
+			t.Fatalf("failed to create config file %q: %v", file, err)
+		}
+	}
+	got, _, err := scanWatchedFiles(true, false, folder, nil, make(map[string]time.Time))
+	if err != nil {
+		t.Fatalf("scanWatchedFiles() returned error: %v", err)
+	}
+	want := map[string]bool{rootFile: true}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("scanWatchedFiles() mismatch (-want +got): %s", diff)
+	}
+}
+
+func TestScanWatchedFilesRecursively(t *testing.T) {
+	folder := t.TempDir()
+	relativeFiles := []string{
+		"root.yaml",
+		"tools-a/tool-a.yml",
+		"tools-b/nested/tool-b.yaml",
+		"tools-c/UPPER.YAML",
+		"tools-d/upper.YML",
+		"ignored.txt",
+	}
+	for _, relativePath := range relativeFiles {
+		filePath := filepath.Join(folder, relativePath)
+		if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
+			t.Fatalf("failed to create config directory: %v", err)
+		}
+		if err := os.WriteFile(filePath, []byte("config"), 0644); err != nil {
+			t.Fatalf("failed to create config file %q: %v", filePath, err)
+		}
+	}
+
+	lastSeen := make(map[string]time.Time)
+	got, changed, err := scanWatchedFiles(true, true, folder, nil, lastSeen)
+	if err != nil {
+		t.Fatalf("scanWatchedFiles() returned error: %v", err)
+	}
+	if !changed {
+		t.Fatal("scanWatchedFiles() reported no changes for newly discovered files")
+	}
+
+	want := make(map[string]bool)
+	for _, relativePath := range []string{"root.yaml", "tools-a/tool-a.yml", "tools-b/nested/tool-b.yaml", "tools-c/UPPER.YAML", "tools-d/upper.YML"} {
+		want[filepath.Join(folder, relativePath)] = true
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("scanWatchedFiles() mismatch (-want +got): %s", diff)
+	}
+
+	_, changed, err = scanWatchedFiles(true, true, folder, nil, lastSeen)
+	if err != nil {
+		t.Fatalf("second scanWatchedFiles() returned error: %v", err)
+	}
+	if changed {
+		t.Error("scanWatchedFiles() reported changes when no files changed")
+	}
+}
+
+func TestNestedDirectoryEdit(t *testing.T) {
+	ctx, cancelCtx := context.WithTimeout(context.Background(), time.Minute)
+	defer cancelCtx()
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+
+	root := t.TempDir()
+	existingDir := filepath.Join(root, "existing")
+	if err := os.Mkdir(existingDir, 0755); err != nil {
+		t.Fatalf("failed to create existing nested directory: %v", err)
+	}
+
+	logger, err := log.NewStdLogger(pw, pw, "DEBUG")
+	if err != nil {
+		t.Fatalf("failed to setup logger: %s", err)
+	}
+	ctx = util.WithLogger(ctx, logger)
+
+	instrumentation, err := telemetry.CreateTelemetryInstrumentation(versionString)
+	if err != nil {
+		t.Fatalf("failed to setup instrumentation: %s", err)
+	}
+	ctx = util.WithInstrumentation(ctx, instrumentation)
+
+	mockServer := &server.Server{}
+	watchOpts := &internal.ToolboxOptions{RecursiveConfigFolder: root}
+	go watchChanges(ctx, map[string]bool{root: true}, map[string]bool{}, mockServer, watchOpts)
+
+	escapedPath := func(filePath string) string {
+		escaped := strings.ReplaceAll(filepath.Clean(filePath), `\`, `\\\\*\\`)
+		return path.Clean(escaped)
+	}
+
+	rootPattern := regexp.MustCompile(fmt.Sprintf(`DEBUG "Added directory %s to watcher."`, escapedPath(root)))
+	if out, err := testutils.WaitForString(ctx, rootPattern, pr); err != nil {
+		t.Fatalf("timeout waiting for root watcher: %s\noutput:\n%s", err, out)
+	}
+
+	existingPattern := regexp.MustCompile(fmt.Sprintf(`DEBUG "Added directory %s to watcher."`, escapedPath(existingDir)))
+	if out, err := testutils.WaitForString(ctx, existingPattern, pr); err != nil {
+		t.Fatalf("timeout waiting for existing nested watcher: %s\noutput:\n%s", err, out)
+	}
+
+	existingFile := filepath.Join(existingDir, "tools.yaml")
+	if err := os.WriteFile(existingFile, []byte("config"), 0644); err != nil {
+		t.Fatalf("failed to write nested config file: %v", err)
+	}
+	existingEvent := regexp.MustCompile(fmt.Sprintf(`event detected in %s"`, escapedPath(existingFile)))
+	if out, err := testutils.WaitForString(ctx, existingEvent, pr); err != nil {
+		t.Fatalf("nested file event was not detected: %s\noutput:\n%s", err, out)
+	}
+
+	reloadPattern := regexp.MustCompile(`File change detected, attempting to reload server`)
+	if out, err := testutils.WaitForString(ctx, reloadPattern, pr); err != nil {
+		t.Fatalf("nested file change did not trigger a reload: %s\noutput:\n%s", err, out)
+	}
+
+	newDir := filepath.Join(root, "created-after-start")
+	if err := os.Mkdir(newDir, 0755); err != nil {
+		t.Fatalf("failed to create new nested directory: %v", err)
+	}
+	newDirPattern := regexp.MustCompile(fmt.Sprintf(`DEBUG "Added directory %s to watcher."`, escapedPath(newDir)))
+	if out, err := testutils.WaitForString(ctx, newDirPattern, pr); err != nil {
+		t.Fatalf("new nested directory was not added to watcher: %s\noutput:\n%s", err, out)
+	}
+
+	newFile := filepath.Join(newDir, "additional.YML")
+	if err := os.WriteFile(newFile, []byte("config"), 0644); err != nil {
+		t.Fatalf("failed to write config file in new nested directory: %v", err)
+	}
+	newFileEvent := regexp.MustCompile(fmt.Sprintf(`event detected in %s"`, escapedPath(newFile)))
+	if out, err := testutils.WaitForString(ctx, newFileEvent, pr); err != nil {
+		t.Fatalf("config file in newly created directory was not detected: %s\noutput:\n%s", err, out)
+	}
+	if out, err := testutils.WaitForString(ctx, reloadPattern, pr); err != nil {
+		t.Fatalf("config file in newly created directory did not trigger a reload: %s\noutput:\n%s", err, out)
+	}
+
+	// Moving a directory that already contains YAML files into the watched
+	// folder must trigger a reload even though the files predate the watcher.
+	stagedRoot := t.TempDir()
+	stagedDir := filepath.Join(stagedRoot, "prepopulated")
+	if err := os.Mkdir(stagedDir, 0755); err != nil {
+		t.Fatalf("failed to create staged directory: %v", err)
+	}
+	preexistingConfig := filepath.Join(stagedDir, "already-there.yaml")
+	if err := os.WriteFile(preexistingConfig, []byte("config"), 0644); err != nil {
+		t.Fatalf("failed to write staged config file: %v", err)
+	}
+	populatedDir := filepath.Join(root, "moved-with-existing-config")
+	if err := os.Rename(stagedDir, populatedDir); err != nil {
+		t.Fatalf("failed to move populated directory into watched folder: %v", err)
+	}
+	populatedDirPattern := regexp.MustCompile(fmt.Sprintf(`DEBUG "Added directory %s to watcher."`, escapedPath(populatedDir)))
+	if out, err := testutils.WaitForString(ctx, populatedDirPattern, pr); err != nil {
+		t.Fatalf("populated directory was not added to watcher: %s\noutput:\n%s", err, out)
+	}
+	configLoadPattern := regexp.MustCompile(regexp.QuoteMeta(filepath.Base(preexistingConfig)))
+	if out, err := testutils.WaitForString(ctx, configLoadPattern, pr); err != nil {
+		t.Fatalf("pre-existing YAML file in moved directory was not loaded: %s\noutput:\n%s", err, out)
 	}
 }
