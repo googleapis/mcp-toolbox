@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
 	"github.com/goccy/go-yaml"
@@ -84,6 +85,7 @@ func (q *QueryDataContext) UnmarshalYAML(b []byte) error {
 	if err := protojson.Unmarshal(jsonBytes, q.QueryDataContext); err != nil {
 		return fmt.Errorf("failed to unmarshal context to proto: %w", err)
 	}
+	stripEmptyAgentContextReference(q.QueryDataContext)
 	return nil
 }
 
@@ -126,6 +128,44 @@ func (cfg Config) ToolConfigType() string {
 
 func (cfg Config) GetSourceName() string {
 	return cfg.Source
+}
+
+func clearEmptyAgentContextRef(ref **geminidataanalyticspb.AgentContextReference) {
+	if ref != nil && *ref != nil && strings.TrimSpace((*ref).ContextSetId) == "" {
+		*ref = nil
+	}
+}
+
+func stripEmptyAgentContextReference(qdc *geminidataanalyticspb.QueryDataContext) {
+	if qdc == nil || qdc.DatasourceReferences == nil {
+		return
+	}
+	switch ref := qdc.DatasourceReferences.References.(type) {
+	case *geminidataanalyticspb.DatasourceReferences_Alloydb:
+		if ref.Alloydb != nil {
+			clearEmptyAgentContextRef(&ref.Alloydb.AgentContextReference)
+		}
+	case *geminidataanalyticspb.DatasourceReferences_CloudSqlReference:
+		if ref.CloudSqlReference != nil {
+			clearEmptyAgentContextRef(&ref.CloudSqlReference.AgentContextReference)
+		}
+	case *geminidataanalyticspb.DatasourceReferences_SpannerReference:
+		if ref.SpannerReference != nil {
+			clearEmptyAgentContextRef(&ref.SpannerReference.AgentContextReference)
+		}
+	case *geminidataanalyticspb.DatasourceReferences_BigtableReference:
+		if ref.BigtableReference != nil {
+			clearEmptyAgentContextRef(&ref.BigtableReference.AgentContextReference)
+		}
+	case *geminidataanalyticspb.DatasourceReferences_FirestoreReference:
+		if ref.FirestoreReference != nil {
+			clearEmptyAgentContextRef(&ref.FirestoreReference.AgentContextReference)
+		}
+	case *geminidataanalyticspb.DatasourceReferences_Bq:
+		if ref.Bq != nil {
+			clearEmptyAgentContextRef(&ref.Bq.AgentContextReference)
+		}
+	}
 }
 
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {

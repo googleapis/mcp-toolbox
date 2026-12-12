@@ -281,3 +281,112 @@ func TestInvoke(t *testing.T) {
 		t.Errorf("unexpected result mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func TestStripEmptyAgentContextReference(t *testing.T) {
+	t.Parallel()
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	const wantID = "projects/p/locations/us-east1/contextSets/cs1"
+
+	tcs := []struct {
+		name         string
+		refFieldYAML string
+		getCtxRef    func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference
+	}{
+		{
+			name:         "alloydb",
+			refFieldYAML: "alloydb",
+			getCtxRef: func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference {
+				return qdc.GetDatasourceReferences().GetAlloydb().GetAgentContextReference()
+			},
+		},
+		{
+			name:         "cloudSql",
+			refFieldYAML: "cloudSqlReference",
+			getCtxRef: func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference {
+				return qdc.GetDatasourceReferences().GetCloudSqlReference().GetAgentContextReference()
+			},
+		},
+		{
+			name:         "spanner",
+			refFieldYAML: "spannerReference",
+			getCtxRef: func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference {
+				return qdc.GetDatasourceReferences().GetSpannerReference().GetAgentContextReference()
+			},
+		},
+		{
+			name:         "bigtable",
+			refFieldYAML: "bigtableReference",
+			getCtxRef: func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference {
+				return qdc.GetDatasourceReferences().GetBigtableReference().GetAgentContextReference()
+			},
+		},
+		{
+			name:         "firestore",
+			refFieldYAML: "firestoreReference",
+			getCtxRef: func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference {
+				return qdc.GetDatasourceReferences().GetFirestoreReference().GetAgentContextReference()
+			},
+		},
+		{
+			name:         "bigquery",
+			refFieldYAML: "bq",
+			getCtxRef: func(qdc *geminidataanalyticspb.QueryDataContext) *geminidataanalyticspb.AgentContextReference {
+				return qdc.GetDatasourceReferences().GetBq().GetAgentContextReference()
+			},
+		},
+	}
+
+	variants := []struct {
+		suffix       string
+		contextSetID string
+		wantStripped bool
+	}{
+		{suffix: "empty_stripped", contextSetID: "", wantStripped: true},
+		{suffix: "whitespace_stripped", contextSetID: "   ", wantStripped: true},
+		{suffix: "non_empty_preserved", contextSetID: wantID, wantStripped: false},
+	}
+
+	for _, tc := range tcs {
+		tc := tc
+		for _, v := range variants {
+			v := v
+			t.Run(tc.name+"_"+v.suffix, func(t *testing.T) {
+				t.Parallel()
+				yamlIn := fmt.Sprintf(`
+				kind: tool
+				name: test-gda-tool
+				type: cloud-gemini-data-analytics-query
+				source: gda-api-source
+				description: Test Description
+				location: us-central1
+				context:
+					datasourceReferences:
+						%s:
+							agentContextReference:
+								contextSetId: %q
+				`, tc.refFieldYAML, v.contextSetID)
+
+				_, _, _, got, _, _, _, _, err := server.UnmarshalPrimitiveConfig(ctx, testutils.FormatYaml(yamlIn))
+				if err != nil {
+					t.Fatalf("unable to unmarshal: %v", err)
+				}
+				cfg, ok := got["test-gda-tool"].(cloudgdatool.Config)
+				if !ok {
+					t.Fatalf("unexpected tool config type %T", got["test-gda-tool"])
+				}
+				gotRef := tc.getCtxRef(cfg.Context.QueryDataContext)
+				if v.wantStripped {
+					if gotRef != nil {
+						t.Fatalf("expected empty AgentContextReference to be stripped for %s, got %+v", tc.name, gotRef)
+					}
+				} else if gotRef.GetContextSetId() != wantID {
+					t.Fatalf("got contextSetId %q, want %q", gotRef.GetContextSetId(), wantID)
+				}
+			})
+		}
+	}
+}
