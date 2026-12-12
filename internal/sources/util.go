@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"reflect"
@@ -43,6 +44,49 @@ func NormalizeValue(val any, oid uint32) any {
 	if oid == 2950 {
 		if b, ok := val.([16]byte); ok {
 			return uuid.UUID(b).String()
+		}
+	}
+	// 829 is the standard OID for macaddr and 774 for macaddr8 in PostgreSQL.
+	// pgx decodes both into net.HardwareAddr, a []byte that encoding/json would
+	// otherwise return as a base64 string (e.g. "CAArAQID").
+	if oid == 829 || oid == 774 {
+		if mac, ok := val.(net.HardwareAddr); ok {
+			return mac.String()
+		}
+	}
+	// 1040 is the standard OID for _macaddr (macaddr array) in PostgreSQL
+	if oid == 1040 {
+		if arr, ok := val.([]any); ok {
+			strs := make([]any, len(arr))
+			for i, item := range arr {
+				if mac, ok := item.(net.HardwareAddr); ok {
+					strs[i] = mac.String()
+				} else {
+					strs[i] = item
+				}
+			}
+			return strs
+		}
+	}
+	// 142 is the standard OID for xml in PostgreSQL. pgx decodes it into a
+	// []byte, which encoding/json would otherwise return as a base64 string.
+	if oid == 142 {
+		if b, ok := val.([]byte); ok {
+			return string(b)
+		}
+	}
+	// 143 is the standard OID for _xml (xml array) in PostgreSQL
+	if oid == 143 {
+		if arr, ok := val.([]any); ok {
+			strs := make([]any, len(arr))
+			for i, item := range arr {
+				if b, ok := item.([]byte); ok {
+					strs[i] = string(b)
+				} else {
+					strs[i] = item
+				}
+			}
+			return strs
 		}
 	}
 	// 2951 is the standard OID for _uuid (UUID array) in PostgreSQL
