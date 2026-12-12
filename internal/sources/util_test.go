@@ -69,6 +69,36 @@ func TestNormalizeValue(t *testing.T) {
 	}
 }
 
+func TestNormalizeValueQChar(t *testing.T) {
+	tcs := []struct {
+		name string
+		val  any
+		oid  uint32
+		want any
+	}{
+		// "char" OID (18): pgx decodes it into a rune
+		{name: "char letter", val: rune('r'), oid: 18, want: "r"},
+		{name: "char space", val: rune(' '), oid: 18, want: " "},
+		{name: "char zero byte", val: rune(0), oid: 18, want: ""},
+		{name: "char high bit", val: rune(200), oid: 18, want: `\310`},
+		// int4 OID (23) also decodes into an int32 and must stay a number
+		{name: "int4 unchanged", val: int32(114), oid: 23, want: int32(114)},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeValue(tc.val, tc.oid); got != tc.want {
+				t.Errorf("NormalizeValue(%v, %d) = %#v, want %#v", tc.val, tc.oid, got, tc.want)
+			}
+		})
+	}
+
+	// _char OID (1002) with []any
+	result := NormalizeValue([]any{rune('a'), nil, rune('b')}, 1002)
+	if arr, ok := result.([]any); !ok || len(arr) != 3 || arr[0] != "a" || arr[1] != nil || arr[2] != "b" {
+		t.Errorf("Expected []any with normalized \"char\" values, got %v", result)
+	}
+}
+
 type stubTokenSource struct {
 	tok   *oauth2.Token
 	err   error
