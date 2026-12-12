@@ -28,7 +28,6 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 )
 
 const resourceType string = "cloud-gemini-data-analytics-query"
@@ -86,6 +85,7 @@ func (q *QueryDataContext) UnmarshalYAML(b []byte) error {
 	if err := protojson.Unmarshal(jsonBytes, q.QueryDataContext); err != nil {
 		return fmt.Errorf("failed to unmarshal context to proto: %w", err)
 	}
+	stripEmptyAgentContextReference(q.QueryDataContext)
 	return nil
 }
 
@@ -182,12 +182,6 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	guidance := Guidance
 	cfg.Description += "\n\n" + guidance
 
-	var preparedContext *geminidataanalyticspb.QueryDataContext
-	if cfg.Context != nil && cfg.Context.QueryDataContext != nil {
-		preparedContext = proto.CloneOf(cfg.Context.QueryDataContext)
-		stripEmptyAgentContextReference(preparedContext)
-	}
-
 	return Tool{
 		BaseTool: tools.NewBaseTool(
 			cfg,
@@ -195,7 +189,6 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 			tools.Manifest{Description: cfg.Description, Parameters: allParameters.Manifest(), AuthRequired: cfg.AuthRequired},
 			allParameters,
 		),
-		preparedContext: preparedContext,
 	}, nil
 }
 
@@ -204,7 +197,6 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-	preparedContext *geminidataanalyticspb.QueryDataContext
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -248,8 +240,8 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		Prompt: query,
 	}
 
-	if t.preparedContext != nil {
-		req.Context = proto.CloneOf(t.preparedContext)
+	if t.Cfg.Context != nil {
+		req.Context = t.Cfg.Context.QueryDataContext
 	}
 
 	if t.Cfg.GenerationOptions != nil {
