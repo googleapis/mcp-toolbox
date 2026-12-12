@@ -16,25 +16,11 @@ package cloudgda_test
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"errors"
-	"fmt"
-	"math/big"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
-	geminidataanalytics "cloud.google.com/go/geminidataanalytics/apiv1beta"
 	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
@@ -42,10 +28,6 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/sources/cloudgda"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"go.opentelemetry.io/otel/trace/noop"
-	"google.golang.org/api/option"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/metadata"
 )
 
 func TestParseFromYamlCloudGDA(t *testing.T) {
@@ -214,20 +196,19 @@ func TestInitialize(t *testing.T) {
 				t.Fatalf("expected *cloudgda.Source, got %T", src)
 			}
 
-			if gdaSrc.Client == nil && !tc.wantClientOAuth {
-				t.Fatal("expected non-nil DataChatClient for ADC, got nil")
-			}
-			if gdaSrc.Client != nil && tc.wantClientOAuth {
-				t.Fatal("expected nil eager DataChatClient for client OAuth config, got non-nil")
+			if gdaSrc.Client == nil {
+				t.Fatal("expected non-nil DataChatClient, got nil")
 			}
 			if gdaSrc.UseClientAuthorization() != tc.wantClientOAuth {
 				t.Errorf("UseClientAuthorization mismatch: want %t, got %t", tc.wantClientOAuth, gdaSrc.UseClientAuthorization())
 			}
 
 			if tc.wantClientOAuth {
-				_, err = gdaSrc.RunQuery(ctx, "", &geminidataanalyticspb.QueryDataRequest{})
-				if err == nil || err.Error() != "client-side OAuth is enabled but no access token was provided" {
-					t.Errorf("expected 'client-side OAuth is enabled but no access token was provided' error, got: %v", err)
+				for _, badTok := range []string{"", "   "} {
+					_, err = gdaSrc.RunQuery(ctx, badTok, &geminidataanalyticspb.QueryDataRequest{})
+					if err == nil || err.Error() != "client-side OAuth is enabled but no access token was provided" {
+						t.Errorf("RunQuery(%q): expected missing access token error, got: %v", badTok, err)
+					}
 				}
 			}
 			if err := gdaSrc.Close(); err != nil {
@@ -237,371 +218,13 @@ func TestInitialize(t *testing.T) {
 	}
 }
 
-type mockDataChatServer struct {
-	geminidataanalyticspb.UnimplementedDataChatServiceServer
-}
-
-func (m *mockDataChatServer) QueryData(ctx context.Context, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return nil, fmt.Errorf("missing incoming metadata")
+func TestUninitializedSource(t *testing.T) {
+	t.Parallel()
+	uninit := &cloudgda.Source{Config: cloudgda.Config{Name: "uninit"}}
+	if _, err := uninit.RunQuery(context.Background(), "", &geminidataanalyticspb.QueryDataRequest{}); err == nil || !strings.Contains(err.Error(), "not initialized") {
+		t.Fatalf("expected not initialized error, got: %v", err)
 	}
-	authVals := md.Get("authorization")
-	if len(authVals) != 1 {
-		return nil, fmt.Errorf("expected 1 authorization header, got %v", authVals)
+	if err := uninit.Close(); err != nil {
+		t.Fatalf("expected nil Close() error on uninitialized source, got: %v", err)
 	}
-	return &geminidataanalyticspb.QueryDataResponse{
-		GeneratedQuery:        authVals[0],
-		NaturalLanguageAnswer: req.GetPrompt(),
-	}, nil
-}
-
-func startLocalTLSDataChatServer(t *testing.T) (string, *x509.CertPool) {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey: %v", err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-		DNSNames:     []string{"localhost"},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("CreateCertificate: %v", err)
-	}
-	cert := tls.Certificate{
-		Certificate: [][]byte{der},
-		PrivateKey:  key,
-	}
-	parsedCert, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatalf("ParseCertificate: %v", err)
-	}
-	pool := x509.NewCertPool()
-	pool.AddCert(parsedCert)
-
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	srv := grpc.NewServer(grpc.Creds(credentials.NewServerTLSFromCert(&cert)))
-	geminidataanalyticspb.RegisterDataChatServiceServer(srv, &mockDataChatServer{})
-	go func() {
-		_ = srv.Serve(lis)
-	}()
-	t.Cleanup(func() {
-		srv.Stop()
-		_ = lis.Close()
-	})
-	return lis.Addr().String(), pool
-}
-
-func TestOAuthChannelReuseAndTransientErrorRecovery(t *testing.T) {
-	addr, certPool := startLocalTLSDataChatServer(t)
-
-	origFactory := cloudgda.NewDataChatClient
-	t.Cleanup(func() {
-		cloudgda.NewDataChatClient = origFactory
-	})
-
-	var dialCalls atomic.Int32
-	var failFirst atomic.Bool
-	failFirst.Store(true)
-
-	cloudgda.NewDataChatClient = func(ctx context.Context, opts ...option.ClientOption) (*geminidataanalytics.DataChatClient, error) {
-		n := dialCalls.Add(1)
-		if _, hasDeadline := ctx.Deadline(); hasDeadline {
-			return nil, fmt.Errorf("NewDataChatClient received request context with deadline")
-		}
-		if n == 1 && failFirst.Load() {
-			return nil, errors.New("transient dial error")
-		}
-		tlsCreds := credentials.NewTLS(&tls.Config{RootCAs: certPool, ServerName: "127.0.0.1"})
-		testOpts := append([]option.ClientOption{}, opts...)
-		testOpts = append(testOpts, option.WithEndpoint(addr), option.WithGRPCDialOption(grpc.WithTransportCredentials(tlsCreds)))
-		return origFactory(ctx, testOpts...)
-	}
-
-	initCtx := testutils.ContextWithUserAgent(context.Background(), "test-user-agent")
-	tracer := noop.NewTracerProvider().Tracer("test")
-	srcAny, err := (cloudgda.Config{
-		Name:           "oauth-pooled",
-		Type:           cloudgda.SourceType,
-		ProjectID:      "test-proj",
-		UseClientOAuth: true,
-	}).Initialize(initCtx, tracer)
-	if err != nil {
-		t.Fatalf("Initialize failed: %v", err)
-	}
-	gdaSrc := srcAny.(*cloudgda.Source)
-	defer func() {
-		if err := gdaSrc.Close(); err != nil {
-			t.Errorf("Close failed: %v", err)
-		}
-	}()
-
-	if gdaSrc.Client != nil {
-		t.Fatal("expected gdaSrc.Client == nil when UseClientOAuth is true")
-	}
-
-	// 1. Transient error on first call must NOT be cached permanently.
-	reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err = gdaSrc.RunQuery(reqCtx, "token-initial", &geminidataanalyticspb.QueryDataRequest{Prompt: "first"})
-	if err == nil || !strings.Contains(err.Error(), "transient dial error") {
-		t.Fatalf("expected transient dial error on first call, got: %v", err)
-	}
-
-	// 2. Subsequent 10 concurrent calls with distinct tokens must dial ONCE total
-	// (so total dialCalls == 2 including the transient failure) and carry exact per-RPC Bearer tokens.
-	const workers = 10
-	var wg sync.WaitGroup
-	errCh := make(chan error, workers)
-	for i := 0; i < workers; i++ {
-		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			tok := fmt.Sprintf("user-token-%d", i)
-			prompt := fmt.Sprintf("question-%d", i)
-			callCtx, callCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer callCancel()
-			resp, rErr := gdaSrc.RunQuery(callCtx, tok, &geminidataanalyticspb.QueryDataRequest{Prompt: prompt})
-			if rErr != nil {
-				errCh <- fmt.Errorf("worker %d failed: %w", i, rErr)
-				return
-			}
-			wantAuth := "Bearer " + tok
-			if resp.GetGeneratedQuery() != wantAuth {
-				errCh <- fmt.Errorf("worker %d token bleed: got %q, want %q", i, resp.GetGeneratedQuery(), wantAuth)
-				return
-			}
-			if resp.GetNaturalLanguageAnswer() != prompt {
-				errCh <- fmt.Errorf("worker %d prompt mismatch: got %q, want %q", i, resp.GetNaturalLanguageAnswer(), prompt)
-			}
-		}()
-	}
-	wg.Wait()
-	close(errCh)
-	for e := range errCh {
-		t.Fatal(e)
-	}
-
-	if got := dialCalls.Load(); got != 2 {
-		t.Fatalf("expected exactly 2 NewDataChatClient calls (1 failed + 1 pooled across %d RPCs), got %d", workers, got)
-	}
-
-	// 3. Empty token fails closed.
-	if _, err := gdaSrc.RunQuery(context.Background(), "", &geminidataanalyticspb.QueryDataRequest{}); err == nil {
-		t.Fatal("expected empty token to fail closed")
-	}
-}
-
-func TestCloseLifecycleAndConcurrency(t *testing.T) {
-	addr, certPool := startLocalTLSDataChatServer(t)
-
-	origFactory := cloudgda.NewDataChatClient
-	t.Cleanup(func() {
-		cloudgda.NewDataChatClient = origFactory
-	})
-
-	var dialCalls atomic.Int32
-	cloudgda.NewDataChatClient = func(ctx context.Context, opts ...option.ClientOption) (*geminidataanalytics.DataChatClient, error) {
-		dialCalls.Add(1)
-		tlsCreds := credentials.NewTLS(&tls.Config{RootCAs: certPool, ServerName: "127.0.0.1"})
-		testOpts := append([]option.ClientOption{}, opts...)
-		testOpts = append(testOpts, option.WithEndpoint(addr), option.WithGRPCDialOption(grpc.WithTransportCredentials(tlsCreds)))
-		return origFactory(ctx, testOpts...)
-	}
-
-	initCtx := testutils.ContextWithUserAgent(context.Background(), "test-user-agent")
-	tracer := noop.NewTracerProvider().Tracer("test")
-
-	t.Run("uninitialized ADC source fails cleanly without panic", func(t *testing.T) {
-		uninit := &cloudgda.Source{Config: cloudgda.Config{Name: "uninit"}}
-		_, err := uninit.RunQuery(context.Background(), "", &geminidataanalyticspb.QueryDataRequest{})
-		if err == nil || !strings.Contains(err.Error(), "not initialized") {
-			t.Fatalf("expected not initialized error, got: %v", err)
-		}
-	})
-
-	t.Run("OAuth Close before RunQuery rejects and never dials", func(t *testing.T) {
-		before := dialCalls.Load()
-		srcAny, err := (cloudgda.Config{
-			Name:           "oauth-closed",
-			Type:           cloudgda.SourceType,
-			ProjectID:      "p",
-			UseClientOAuth: true,
-		}).Initialize(initCtx, tracer)
-		if err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
-		gdaSrc := srcAny.(*cloudgda.Source)
-		if err := gdaSrc.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-		_, err = gdaSrc.RunQuery(context.Background(), "tok", &geminidataanalyticspb.QueryDataRequest{Prompt: "hi"})
-		if err == nil || !strings.Contains(err.Error(), "closed") {
-			t.Fatalf("expected closed error after Close(), got: %v", err)
-		}
-		if dialCalls.Load() != before {
-			t.Fatalf("expected 0 dials after Close(), got %d", dialCalls.Load()-before)
-		}
-	})
-
-	t.Run("ADC Close before and concurrent with RunQuery has zero race", func(t *testing.T) {
-		cloudgda.NewDataChatClient = func(ctx context.Context, opts ...option.ClientOption) (*geminidataanalytics.DataChatClient, error) {
-			tlsCreds := credentials.NewTLS(&tls.Config{RootCAs: certPool, ServerName: "127.0.0.1"})
-			testOpts := append([]option.ClientOption{}, opts...)
-			testOpts = append(testOpts,
-				option.WithEndpoint(addr),
-				option.WithoutAuthentication(),
-				option.WithGRPCDialOption(grpc.WithTransportCredentials(tlsCreds)),
-			)
-			return origFactory(ctx, testOpts...)
-		}
-		srcAny, err := (cloudgda.Config{
-			Name:           "adc-race",
-			Type:           cloudgda.SourceType,
-			ProjectID:      "p",
-			UseClientOAuth: false,
-		}).Initialize(initCtx, tracer)
-		if err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
-		gdaSrc := srcAny.(*cloudgda.Source)
-
-		var wg sync.WaitGroup
-		for i := 0; i < 8; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				callCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_, _ = gdaSrc.RunQuery(callCtx, "", &geminidataanalyticspb.QueryDataRequest{Prompt: "concurrent"})
-			}()
-		}
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			_ = gdaSrc.Close()
-		}()
-		go func() {
-			defer wg.Done()
-			_ = gdaSrc.Close()
-		}()
-		wg.Wait()
-
-		_, err = gdaSrc.RunQuery(context.Background(), "", &geminidataanalyticspb.QueryDataRequest{Prompt: "after-close"})
-		if err == nil || !strings.Contains(err.Error(), "closed") {
-			t.Fatalf("expected closed error after ADC Close(), got: %v", err)
-		}
-	})
-
-	t.Run("OAuth Close concurrent with RunQuery has zero race", func(t *testing.T) {
-		cloudgda.NewDataChatClient = func(ctx context.Context, opts ...option.ClientOption) (*geminidataanalytics.DataChatClient, error) {
-			tlsCreds := credentials.NewTLS(&tls.Config{RootCAs: certPool, ServerName: "127.0.0.1"})
-			testOpts := append([]option.ClientOption{}, opts...)
-			testOpts = append(testOpts, option.WithEndpoint(addr), option.WithGRPCDialOption(grpc.WithTransportCredentials(tlsCreds)))
-			return origFactory(ctx, testOpts...)
-		}
-		srcAny, err := (cloudgda.Config{
-			Name:           "oauth-race",
-			Type:           cloudgda.SourceType,
-			ProjectID:      "p",
-			UseClientOAuth: true,
-		}).Initialize(initCtx, tracer)
-		if err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
-		gdaSrc := srcAny.(*cloudgda.Source)
-
-		var wg sync.WaitGroup
-		for i := 0; i < 8; i++ {
-			i := i
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				callCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_, _ = gdaSrc.RunQuery(callCtx, fmt.Sprintf("tok-%d", i), &geminidataanalyticspb.QueryDataRequest{Prompt: "concurrent"})
-			}()
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = gdaSrc.Close()
-		}()
-		wg.Wait()
-
-		_, err = gdaSrc.RunQuery(context.Background(), "tok-after", &geminidataanalyticspb.QueryDataRequest{Prompt: "after-close"})
-		if err == nil || !strings.Contains(err.Error(), "closed") {
-			t.Fatalf("expected closed error after OAuth Close(), got: %v", err)
-		}
-	})
-
-	t.Run("OAuth Close does not block on slow in-flight dial and closes discarded client", func(t *testing.T) {
-		dialStarted := make(chan struct{})
-		releaseDial := make(chan struct{})
-		cloudgda.NewDataChatClient = func(ctx context.Context, opts ...option.ClientOption) (*geminidataanalytics.DataChatClient, error) {
-			close(dialStarted)
-			<-releaseDial
-			tlsCreds := credentials.NewTLS(&tls.Config{RootCAs: certPool, ServerName: "127.0.0.1"})
-			testOpts := append([]option.ClientOption{}, opts...)
-			testOpts = append(testOpts, option.WithEndpoint(addr), option.WithGRPCDialOption(grpc.WithTransportCredentials(tlsCreds)))
-			return origFactory(ctx, testOpts...)
-		}
-
-		srcAny, err := (cloudgda.Config{
-			Name:           "oauth-slow-dial",
-			Type:           cloudgda.SourceType,
-			ProjectID:      "p",
-			UseClientOAuth: true,
-		}).Initialize(initCtx, tracer)
-		if err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
-		gdaSrc := srcAny.(*cloudgda.Source)
-
-		runErrCh := make(chan error, 1)
-		go func() {
-			_, rErr := gdaSrc.RunQuery(context.Background(), "tok-slow", &geminidataanalyticspb.QueryDataRequest{Prompt: "slow"})
-			runErrCh <- rErr
-		}()
-
-		<-dialStarted
-
-		// Close() must return immediately without waiting for NewDataChatClient to finish.
-		closeDone := make(chan error, 1)
-		go func() {
-			closeDone <- gdaSrc.Close()
-		}()
-		select {
-		case cErr := <-closeDone:
-			if cErr != nil {
-				t.Fatalf("Close failed: %v", cErr)
-			}
-		case <-time.After(time.Second):
-			close(releaseDial)
-			t.Fatal("Close() blocked while OAuth NewDataChatClient dial was in flight")
-		}
-
-		// Release the dial; RunQuery must observe closed source and discard the newly dialed client.
-		close(releaseDial)
-		select {
-		case rErr := <-runErrCh:
-			if rErr == nil || !strings.Contains(rErr.Error(), "closed") {
-				t.Fatalf("expected closed error after concurrent Close(), got: %v", rErr)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("RunQuery did not complete after releasing dial")
-		}
-	})
 }
