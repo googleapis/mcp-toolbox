@@ -18,8 +18,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
@@ -148,7 +150,6 @@ func TestIsReadOnly(t *testing.T) {
 }
 
 func TestInitialize(t *testing.T) {
-	// Create a dummy credentials file for testing ADC
 	credFile := filepath.Join(t.TempDir(), "application_default_credentials.json")
 	dummyCreds := `{
 		"client_id": "foo",
@@ -161,7 +162,6 @@ func TestInitialize(t *testing.T) {
 	}
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credFile)
 
-	// Use ContextWithUserAgent to avoid "unable to retrieve user agent" error
 	ctx := testutils.ContextWithUserAgent(context.Background(), "test-user-agent")
 	tracer := noop.NewTracerProvider().Tracer("test")
 
@@ -196,36 +196,35 @@ func TestInitialize(t *testing.T) {
 				t.Fatalf("expected *cloudgda.Source, got %T", src)
 			}
 
-			// Check that the client is non-nil
-			if gdaSrc.Client == nil && !tc.wantClientOAuth {
-				t.Fatal("expected non-nil HTTP client for ADC, got nil")
+			if gdaSrc.Client == nil {
+				t.Fatal("expected non-nil DataChatClient, got nil")
 			}
-			// When client OAuth is true, the source's client should be nil.
-			if gdaSrc.Client != nil && tc.wantClientOAuth {
-				t.Fatal("expected nil HTTP client for client OAuth config, got non-nil")
-			}
-
-			// Test UseClientAuthorization method
 			if gdaSrc.UseClientAuthorization() != tc.wantClientOAuth {
 				t.Errorf("UseClientAuthorization mismatch: want %t, got %t", tc.wantClientOAuth, gdaSrc.UseClientAuthorization())
 			}
 
-			// Test GetClient with accessToken for client OAuth scenarios
 			if tc.wantClientOAuth {
-				client, cleanup, err := gdaSrc.GetClient(ctx, "dummy-token")
-				if err != nil {
-					t.Fatalf("GetClient with token failed: %v", err)
-				}
-				defer cleanup()
-				if client == nil {
-					t.Fatal("expected non-nil HTTP client from GetClient with token, got nil")
-				}
-				// Ensure passing empty token with UseClientOAuth enabled returns error
-				_, _, err = gdaSrc.GetClient(ctx, "")
-				if err == nil || err.Error() != "client-side OAuth is enabled but no access token was provided" {
-					t.Errorf("expected 'client-side OAuth is enabled but no access token was provided' error, got: %v", err)
+				for _, badTok := range []string{"", "   "} {
+					_, err = gdaSrc.RunQuery(ctx, badTok, &geminidataanalyticspb.QueryDataRequest{})
+					if err == nil || err.Error() != "client-side OAuth is enabled but no access token was provided" {
+						t.Errorf("RunQuery(%q): expected missing access token error, got: %v", badTok, err)
+					}
 				}
 			}
+			if err := gdaSrc.Close(); err != nil {
+				t.Errorf("Close failed: %v", err)
+			}
 		})
+	}
+}
+
+func TestUninitializedSource(t *testing.T) {
+	t.Parallel()
+	uninit := &cloudgda.Source{Config: cloudgda.Config{Name: "uninit"}}
+	if _, err := uninit.RunQuery(context.Background(), "", &geminidataanalyticspb.QueryDataRequest{}); err == nil || !strings.Contains(err.Error(), "not initialized") {
+		t.Fatalf("expected not initialized error, got: %v", err)
+	}
+	if err := uninit.Close(); err != nil {
+		t.Fatalf("expected nil Close() error on uninitialized source, got: %v", err)
 	}
 }
