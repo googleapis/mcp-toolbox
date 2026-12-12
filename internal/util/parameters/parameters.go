@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -993,6 +994,16 @@ func (p *IntParameter) Parse(v any) (any, error) {
 	case int32:
 		out = int(newV)
 	case int64:
+		out = int(newV)
+	case float64:
+		// JWT claims and standard JSON decoding produce float64 for numbers.
+		// float64(math.MinInt) is exact (-2^(N-1)), while float64(math.MaxInt)
+		// rounds up to +2^(N-1) (-minInt) on 64-bit, so valid ints satisfy
+		// [minInt, -minInt).
+		minInt := float64(math.MinInt)
+		if math.Trunc(newV) != newV || newV < minInt || newV >= -minInt {
+			return nil, p.typeError(TypeInt, v)
+		}
 		out = int(newV)
 	case json.Number:
 		newI, err := newV.Int64()
