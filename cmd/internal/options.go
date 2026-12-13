@@ -49,6 +49,7 @@ type ToolboxOptions struct {
 	Configs         []string
 	ConfigFolder    string
 	PrebuiltConfigs []string
+	AllowlistFile   string
 	VersionNum      string
 }
 
@@ -314,6 +315,18 @@ func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser
 	if err != nil {
 		logger.ErrorContext(ctx, err.Error())
 		return isCustomConfigured, err
+	}
+
+	// Apply the allowlist after merging, so it filters prebuilt and custom
+	// configs alike.
+	if opts.AllowlistFile != "" {
+		allowlist, err := LoadAllowlist(opts.AllowlistFile)
+		if err != nil {
+			logger.ErrorContext(ctx, err.Error())
+			return isCustomConfigured, err
+		}
+		logger.InfoContext(ctx, fmt.Sprintf("Applying allowlist from %q", opts.AllowlistFile))
+		finalConfig = applyAllowlist(ctx, logger, finalConfig, allowlist)
 	}
 
 	opts.Cfg.SourceConfigs = finalConfig.Sources

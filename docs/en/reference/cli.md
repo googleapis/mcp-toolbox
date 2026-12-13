@@ -11,6 +11,7 @@ description: >
 | Flag (Short) | Flag (Long)                | Description                                                                                                                                                               | Default     |
 |--------------|----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `-a`         | `--address`                | Address of the interface the server will listen on.                                                                                                                       | `127.0.0.1` |
+|              | `--allowlist-file`         | File path listing the tools to load. Tools that are not listed are not loaded, and groups are narrowed to the listed tools. The file is reloaded on change. See [Filtering Tools with an Allowlist](#filtering-tools-with-an-allowlist). |             |
 |              | `--disable-ext`            | Specifies MCP extension URIs disabled on this server.                                                                                                                     |             |
 |              | `--disable-extension-check` | Disable client extension capability checks in older MCP protocol versions.                                                                                                | `false`     |
 |              | `--disable-reload`         | Disables dynamic reloading config.                                                                                                                                        |             |
@@ -254,6 +255,28 @@ preventing simultaneous use of the file-based options ensuring only one of
 `--config`, `--configs`, or `--config-folder` is
 used at a time.
 {{< /notice >}}
+
+### Filtering Tools with an Allowlist
+
+Use `--allowlist-file` to load only some of the tools from your prebuilt and
+custom configurations. The file lists tool names under a single `tools` field.
+The default endpoint (`/mcp`) and named groups serve only the listed tools.
+Prompts, resources, and sources are loaded as usual.
+
+* A listed name that matches no loaded tool is skipped with a warning.
+* Toolbox fails to start if the file is missing or invalid. When the file
+  changes, it is reloaded. If the new file is invalid, the current tools stay
+  loaded.
+* Example: to serve only the `list_tables` tool from the SQLite prebuilt
+  config, create `allowlist.yaml`:
+  ```yaml
+  tools:
+    - list_tables
+  ```
+  Then start Toolbox with it:
+  ```bash
+  ./toolbox --prebuilt sqlite --allowlist-file allowlist.yaml
+  ```
 
 ### Hot Reload
 

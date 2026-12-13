@@ -1,0 +1,86 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package internal
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/goccy/go-yaml"
+	"github.com/googleapis/mcp-toolbox/internal/log"
+	"github.com/googleapis/mcp-toolbox/internal/server"
+)
+
+// Allowlist names the tools to load, in the `tools` field of a group, so that
+// other primitives can be added later without a format change.
+type Allowlist struct {
+	Tools []string `yaml:"tools"`
+}
+
+// LoadAllowlist reads the allowlist file at path. Unknown fields are rejected,
+// so that a typo such as `tool:` fails instead of silently hiding every tool.
+func LoadAllowlist(path string) (Allowlist, error) {
+	var allowlist Allowlist
+	buf, err := os.ReadFile(path)
+	if err != nil {
+		return allowlist, fmt.Errorf("unable to read allowlist file at %q: %w", path, err)
+	}
+	if err := yaml.UnmarshalWithOptions(buf, &allowlist, yaml.Strict()); err != nil {
+		return allowlist, fmt.Errorf("unable to parse allowlist file at %q: %w", path, err)
+	}
+	return allowlist, nil
+}
+
+// applyAllowlist keeps only the allowlisted tools in cfg, and removes the rest
+// from every group. Groups are kept even when empty, so their endpoints stay up
+// while the allowlist changes.
+func applyAllowlist(ctx context.Context, logger log.Logger, cfg Config, allowlist Allowlist) Config {
+	allowed := make(map[string]bool, len(allowlist.Tools))
+	var unknown []string
+	for _, name := range allowlist.Tools {
+		allowed[name] = true
+		if _, ok := cfg.Tools[name]; !ok {
+			unknown = append(unknown, name)
+		}
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		logger.WarnContext(ctx, fmt.Sprintf("Skipping allowlisted tools that are not loaded: %s", strings.Join(slices.Compact(unknown), ", ")))
+	}
+
+	tools := make(server.ToolConfigs, len(allowed))
+	removed := make(map[string]bool)
+	for name, tc := range cfg.Tools {
+		if allowed[name] {
+			tools[name] = tc
+		} else {
+			removed[name] = true
+		}
+	}
+	cfg.Tools = tools
+
+	groups := make(server.GroupConfigs, len(cfg.Groups))
+	for name, g := range cfg.Groups {
+		// Tool names that were never loaded stay, so that group validation
+		// still reports them.
+		g.ToolNames = slices.DeleteFunc(slices.Clone(g.ToolNames), func(n string) bool { return removed[n] })
+		groups[name] = g
+	}
+	cfg.Groups = groups
+	return cfg
+}

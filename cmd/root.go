@@ -121,6 +121,7 @@ func NewCommand(opts *internal.ToolboxOptions) *cobra.Command {
 	flags.BoolVar(&opts.Cfg.DisableReload, "disable-reload", false, "Disables dynamic reloading of tools file.")
 	flags.BoolVar(&opts.Cfg.IgnoreUnknownTools, "ignore-unknown-tools", false, "Log warnings and skip unknown/unsupported tool types instead of failing to start.")
 	flags.IntVar(&opts.Cfg.PollInterval, "poll-interval", 0, "Specifies the polling frequency (seconds) for configuration file updates.")
+	flags.StringVar(&opts.AllowlistFile, "allowlist-file", "", "File path listing the tools to load. Tools that are not listed are not loaded, and groups are narrowed to the listed tools. The file is reloaded on change.")
 	// wrap RunE command so that we have access to original Command object
 	cmd.RunE = func(*cobra.Command, []string) error { return run(cmd, opts) }
 
@@ -209,13 +210,12 @@ func scanWatchedFiles(watchingFolder bool, folderToWatch string, watchedFiles ma
 				}
 			}
 		}
-	} else {
-		for f := range watchedFiles {
-			if info, err := os.Stat(f); err == nil {
-				currentDiskFiles[f] = true
-				if checkModTime(f, info.ModTime(), lastSeen) {
-					changed = true
-				}
+	}
+	for f := range watchedFiles {
+		if info, err := os.Stat(f); err == nil {
+			currentDiskFiles[f] = true
+			if checkModTime(f, info.ModTime(), lastSeen) {
+				changed = true
 			}
 		}
 	}
@@ -223,7 +223,7 @@ func scanWatchedFiles(watchingFolder bool, folderToWatch string, watchedFiles ma
 }
 
 // watchChanges checks for changes in the provided yaml config(s) or folder.
-func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles map[string]bool, s *server.Server, opts *internal.ToolboxOptions) {
+func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles map[string]bool, folderToWatch string, s *server.Server, opts *internal.ToolboxOptions) {
 	logger, err := util.LoggerFromContext(ctx)
 	if err != nil {
 		panic(err)
@@ -237,24 +237,7 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 
 	defer w.Close()
 
-	watchingFolder := false
-	var folderToWatch string
-
-	// if watchedFiles is empty, indicates that user passed entire folder instead
-	if len(watchedFiles) == 0 {
-		watchingFolder = true
-
-		// validate that watchDirs only has single element
-		if len(watchDirs) > 1 {
-			logger.WarnContext(ctx, "error setting watcher, expected single config folder if no file(s) are defined.")
-			return
-		}
-
-		for onlyKey := range watchDirs {
-			folderToWatch = onlyKey
-			break
-		}
-	}
+	watchingFolder := folderToWatch != ""
 
 	for dir := range watchDirs {
 		err := w.Add(dir)
@@ -342,6 +325,7 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 			logger.DebugContext(ctx, fmt.Sprintf("%s event detected in %s", e.Op, cleanedFilename))
 
 			folderChanged := watchingFolder &&
+				filepath.Dir(cleanedFilename) == folderToWatch &&
 				(strings.HasSuffix(cleanedFilename, ".yaml") || strings.HasSuffix(cleanedFilename, ".yml"))
 
 			if folderChanged || watchedFiles[cleanedFilename] {
@@ -372,8 +356,11 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 	}
 }
 
-func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder string) (map[string]bool, map[string]bool) {
+// resolveWatcherInputs returns the directories, files, and config folder to
+// watch. Config inputs are included only when watchConfigs is set.
+func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder string, allowlistFile string, watchConfigs bool) (map[string]bool, map[string]bool, string) {
 	var relevantFiles []string
+	var watchedFolder string
 
 	// map for efficiently checking if a file is relevant
 	watchedFiles := make(map[string]bool)
@@ -381,14 +368,21 @@ func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder str
 	// dirs that will be added to watcher (fsnotify prefers watching directory then filtering for file)
 	watchDirs := make(map[string]bool)
 
-	if len(toolsFiles) > 0 {
-		relevantFiles = toolsFiles
-	} else if toolsFolder != "" {
-		watchDirs[filepath.Clean(toolsFolder)] = true
-	} else if toolsFile != "" {
-		relevantFiles = []string{toolsFile}
-	} else {
-		relevantFiles = []string{"tools.yaml"}
+	if watchConfigs {
+		if len(toolsFiles) > 0 {
+			relevantFiles = toolsFiles
+		} else if toolsFolder != "" {
+			watchedFolder = filepath.Clean(toolsFolder)
+			watchDirs[watchedFolder] = true
+		} else if toolsFile != "" {
+			relevantFiles = []string{toolsFile}
+		} else {
+			relevantFiles = []string{"tools.yaml"}
+		}
+	}
+	if allowlistFile != "" {
+		// Copy first, so that toolsFiles is not modified.
+		relevantFiles = append(slices.Clone(relevantFiles), allowlistFile)
 	}
 
 	// extract parent dir for relevant files and dedup
@@ -398,7 +392,7 @@ func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder str
 		watchDirs[filepath.Dir(cleanFile)] = true
 	}
 
-	return watchDirs, watchedFiles
+	return watchDirs, watchedFiles, watchedFolder
 }
 
 func run(cmd *cobra.Command, opts *internal.ToolboxOptions) error {
@@ -513,11 +507,10 @@ func run(cmd *cobra.Command, opts *internal.ToolboxOptions) error {
 		}()
 	}
 
-	if isCustomConfigured && !opts.Cfg.DisableReload {
-		watchDirs, watchedFiles := resolveWatcherInputs(opts.Config, opts.Configs, opts.ConfigFolder)
-
+	watchDirs, watchedFiles, watchedFolder := resolveWatcherInputs(opts.Config, opts.Configs, opts.ConfigFolder, opts.AllowlistFile, isCustomConfigured)
+	if len(watchDirs) > 0 && !opts.Cfg.DisableReload {
 		// start watching the file(s) or folder for changes to trigger dynamic reloading
-		go watchChanges(ctx, watchDirs, watchedFiles, s, opts)
+		go watchChanges(ctx, watchDirs, watchedFiles, watchedFolder, s, opts)
 	}
 
 	// wait for either the server to error out or the command's context to be canceled
