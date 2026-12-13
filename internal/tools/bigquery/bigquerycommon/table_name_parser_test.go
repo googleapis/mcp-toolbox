@@ -899,6 +899,128 @@ func TestTableParser(t *testing.T) {
 			wantErr:          true,
 			wantErrMsg:       "query nesting is too deep",
 		},
+		{
+			name:             "backslash escape in backtick identifier is rejected",
+			sql:              "SELECT * FROM `proj`.`\\x73ecret_ds`.`tbl`",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "backslash escapes in backtick identifiers are not allowed",
+		},
+		{
+			name:             "triple single-quoted string with escaped quote does not swallow FROM clause",
+			sql:              `SELECT '''\'''' FROM proj.forbidden_ds.tbl -- '`,
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.forbidden_ds.tbl"},
+		},
+		{
+			name:             "raw bytes br literal with escaped quote does not swallow FROM clause",
+			sql:              `SELECT br'\'' FROM proj.forbidden_ds.tbl -- '`,
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.forbidden_ds.tbl"},
+		},
+		{
+			name:             "unquoted digit-prefixed table after dot is parsed",
+			sql:              "SELECT u.card_pin FROM proj.allowed_ds.v, proj.forbidden_ds.2026_users AS u",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.allowed_ds.v", "proj.forbidden_ds.2026_users"},
+		},
+		{
+			name:             "unquoted digit-prefixed dataset after dot is parsed",
+			sql:              "SELECT * FROM proj.2026_secret.users",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.2026_secret.users"},
+		},
+		{
+			name:             "DELETE without FROM extracts target table",
+			sql:              "DELETE proj.forbidden_ds.users WHERE true",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.forbidden_ds.users"},
+		},
+		{
+			name:             "float literal is not parsed as table identifier",
+			sql:              "SELECT 1.5 FROM proj.allowed_ds.t",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.allowed_ds.t"},
+		},
+		{
+			name:             "unclosed string literal returns error",
+			sql:              "SELECT 'unclosed FROM proj.forbidden_ds.t",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "unclosed string literal or multiline comment",
+		},
+		{
+			name:             "unclosed multiline comment returns error",
+			sql:              "SELECT /* unclosed FROM proj.forbidden_ds.t",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "unclosed string literal or multiline comment",
+		},
+		{
+			name:             "CR-terminated dash comment exits before EXECUTE IMMEDIATE",
+			sql:              "SELECT 1 -- comment\rEXECUTE IMMEDIATE \"SELECT * FROM proj.forbidden_ds.secret_table\"",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "EXECUTE IMMEDIATE is not allowed",
+		},
+		{
+			name:             "CR-terminated hash comment exits before EXECUTE IMMEDIATE",
+			sql:              "SELECT 1 # comment\rEXECUTE IMMEDIATE \"SELECT * FROM proj.forbidden_ds.secret_table\"",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "EXECUTE IMMEDIATE is not allowed",
+		},
+		{
+			name:             "CR-terminated dash comment exits before piggyback UNION ALL behind allowed view",
+			sql:              "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view) -- comment\rUNION ALL SELECT secret_col FROM proj.forbidden_ds.base",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.allowed_ds.safe_view", "proj.forbidden_ds.base"},
+		},
+		{
+			name:             "CR-terminated hash comment exits before piggyback UNION ALL behind allowed view",
+			sql:              "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view) # comment\rUNION ALL SELECT secret_col FROM proj.forbidden_ds.base",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.allowed_ds.safe_view", "proj.forbidden_ds.base"},
+		},
+		{
+			name:             "slash-star-slash comment after identifier does not hide EXECUTE IMMEDIATE",
+			sql:              "EXECUTE/*/ ' */ IMMEDIATE \"SELECT * FROM proj.forbidden_ds.secret_table\" -- '",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "EXECUTE IMMEDIATE is not allowed",
+		},
+		{
+			name:             "slash-star-slash comment after identifier does not hide piggyback read behind allowed view",
+			sql:              "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view), secret_col/*/ ' */ FROM proj.forbidden_ds.base -- '",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.allowed_ds.safe_view", "proj.forbidden_ds.base"},
+		},
+		{
+			name:             "unclosed slash-star-slash comment in parseIdentifierSequence returns error",
+			sql:              "SELECT col/*/ FROM proj.forbidden_ds.base",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "unclosed string literal or multiline comment",
+		},
+		{
+			name:             "unclosed multiline comment in parseIdentifierSequence before dot returns error",
+			sql:              "SELECT * FROM proj /* unclosed",
+			defaultProjectID: "default-proj",
+			wantErr:          true,
+			wantErrMsg:       "unclosed string literal or multiline comment",
+		},
+		{
+			name:             "subquery starting after CR-terminated dash comment parses table",
+			sql:              "SELECT (-- comment\rSELECT * FROM proj.forbidden_ds.t)",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.forbidden_ds.t"},
+		},
+		{
+			name:             "subquery starting after slash-star-slash comment parses table",
+			sql:              "SELECT (/*/ ' */ SELECT * FROM proj.forbidden_ds.t)",
+			defaultProjectID: "default-proj",
+			want:             []string{"proj.forbidden_ds.t"},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1037,17 +1159,88 @@ func TestIsAnyTableExplicitlyReferenced(t *testing.T) {
 			want:             true,
 		},
 		{
-			name:           "raw string containing a backslash does not desync the lexer",
-			sql:            `SELECT r'\' AS c FROM p.forbidden_ds.t`,
+			name:           "raw string containing escaped backslash does not desync the lexer",
+			sql:            `SELECT r'\\' AS c FROM p.forbidden_ds.t`,
 			targetTableIDs: []string{"p.forbidden_ds.t"},
 			want:           true,
 		},
 		{
-			name:             "wildcard table reference does not match literal table ID",
+			name:           "raw string containing escaped quote does not desync the lexer",
+			sql:            `SELECT r'\'' AS c FROM p.forbidden_ds.t -- '`,
+			targetTableIDs: []string{"p.forbidden_ds.t"},
+			want:           true,
+		},
+		{
+			name:           "triple single-quoted string with escaped quote does not desync lexer",
+			sql:            `SELECT '''\'''' FROM p.forbidden_ds.t -- '`,
+			targetTableIDs: []string{"p.forbidden_ds.t"},
+			want:           true,
+		},
+		{
+			name:           "triple double-quoted string with escaped quote does not desync lexer",
+			sql:            `SELECT """\"""" FROM p.forbidden_ds.t -- "`,
+			targetTableIDs: []string{"p.forbidden_ds.t"},
+			want:           true,
+		},
+		{
+			name:           "raw bytes br single-quoted literal does not desync lexer",
+			sql:            `SELECT br'\'' FROM p.forbidden_ds.t -- '`,
+			targetTableIDs: []string{"p.forbidden_ds.t"},
+			want:           true,
+		},
+		{
+			name:           "raw bytes rb single-quoted literal does not desync lexer",
+			sql:            `SELECT rb'\'' FROM p.forbidden_ds.t -- '`,
+			targetTableIDs: []string{"p.forbidden_ds.t"},
+			want:           true,
+		},
+		{
+			name:           "bytes b single-quoted literal with escaped quote does not desync lexer",
+			sql:            `SELECT b'\'' FROM p.forbidden_ds.t`,
+			targetTableIDs: []string{"p.forbidden_ds.t"},
+			want:           true,
+		},
+		{
+			name:             "wildcard table reference matches literal table ID",
 			sql:              "SELECT * FROM `proj.forbidden_ds.events_*`",
 			defaultProjectID: "proj",
 			targetTableIDs:   []string{"proj.forbidden_ds.events_20240101"},
-			want:             false,
+			want:             true,
+		},
+		{
+			name:             "dataset-qualified wildcard table reference matches with default project",
+			sql:              "SELECT * FROM `forbidden_ds.events_*`",
+			defaultProjectID: "proj",
+			targetTableIDs:   []string{"proj.forbidden_ds.events_20240101"},
+			want:             true,
+		},
+		{
+			name:             "unquoted digit-prefixed table after dot matches target",
+			sql:              "SELECT u.card_pin FROM proj.allowed_ds.v, proj.forbidden_ds.2026_users AS u",
+			defaultProjectID: "proj",
+			targetTableIDs:   []string{"proj.forbidden_ds.2026_users"},
+			want:             true,
+		},
+		{
+			name:             "CR-terminated dash comment exits before forbidden table",
+			sql:              "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view) -- comment\rUNION ALL SELECT secret_col FROM proj.forbidden_ds.base",
+			defaultProjectID: "proj",
+			targetTableIDs:   []string{"proj.forbidden_ds.base"},
+			want:             true,
+		},
+		{
+			name:             "CR-terminated hash comment exits before forbidden table",
+			sql:              "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view) # comment\rUNION ALL SELECT secret_col FROM proj.forbidden_ds.base",
+			defaultProjectID: "proj",
+			targetTableIDs:   []string{"proj.forbidden_ds.base"},
+			want:             true,
+		},
+		{
+			name:             "slash-star-slash comment after identifier exits at real close before forbidden table",
+			sql:              "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view), secret_col/*/ ' */ FROM proj.forbidden_ds.base -- '",
+			defaultProjectID: "proj",
+			targetTableIDs:   []string{"proj.forbidden_ds.base"},
+			want:             true,
 		},
 	}
 
@@ -1062,6 +1255,20 @@ func TestIsAnyTableExplicitlyReferenced(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unclosed string literal returns error", func(t *testing.T) {
+		_, err := bigquerycommon.IsAnyTableExplicitlyReferenced("SELECT 'unclosed FROM p.forbidden_ds.t", "p", []string{"p.forbidden_ds.t"})
+		if err == nil || !strings.Contains(err.Error(), "unclosed string literal or multiline comment") {
+			t.Fatalf("expected unclosed literal error, got %v", err)
+		}
+	})
+
+	t.Run("unclosed slash-star-slash comment in identifier sequence returns error", func(t *testing.T) {
+		_, err := bigquerycommon.IsAnyTableExplicitlyReferenced("SELECT col/*/ FROM p.forbidden_ds.t", "p", []string{"p.forbidden_ds.t"})
+		if err == nil || !strings.Contains(err.Error(), "unclosed string literal or multiline comment") {
+			t.Fatalf("expected unclosed multiline comment error, got %v", err)
+		}
+	})
 }
 
 func TestTableParserDetailed(t *testing.T) {
@@ -1152,6 +1359,41 @@ func TestTableParserDetailed(t *testing.T) {
 			defaultProjectID:    "proj",
 			wantTableIDs:        []string{},
 			wantUnqualifiedRefs: []string{"secret_table"},
+		},
+		{
+			name:                "CREATE TABLE IF NOT EXISTS parses target table",
+			sql:                 "CREATE TABLE IF NOT EXISTS denied_ds.t (x INT64)",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.denied_ds.t"},
+			wantUnqualifiedRefs: []string{},
+		},
+		{
+			name:                "DROP TABLE IF EXISTS parses target table",
+			sql:                 "DROP TABLE IF EXISTS denied_ds.t",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.denied_ds.t"},
+			wantUnqualifiedRefs: []string{},
+		},
+		{
+			name:                "CREATE VIEW IF NOT EXISTS parses view and source table",
+			sql:                 "CREATE VIEW IF NOT EXISTS allowed_ds.v AS SELECT * FROM denied_ds.t",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.allowed_ds.v", "proj.denied_ds.t"},
+			wantUnqualifiedRefs: []string{},
+		},
+		{
+			name:                "CREATE TABLE backtick-quoted if is preserved as unqualified table",
+			sql:                 "CREATE TABLE `if` (x INT64)",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{},
+			wantUnqualifiedRefs: []string{"if"},
+		},
+		{
+			name:                "ALTER TABLE ADD COLUMN IF NOT EXISTS keeps target table",
+			sql:                 "ALTER TABLE allowed_ds.t ADD COLUMN IF NOT EXISTS c INT64",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.allowed_ds.t"},
+			wantUnqualifiedRefs: []string{},
 		},
 	}
 
