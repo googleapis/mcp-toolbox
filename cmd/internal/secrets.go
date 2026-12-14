@@ -402,9 +402,17 @@ func checkSecretRegions(ctx context.Context, refs []SecretRef, detectRegion runt
 // resolveSecretRefsInYAML replaces __REF__(...) references in YAML string
 // values with secrets from Secret Manager. It returns nil when raw has no
 // references, or when p.AllowMissingEnvVars is true (offline commands such as
-// skills-generate). In both cases, it still checks the reference syntax.
+// skills-generate). Offline, it does not parse the references, because a
+// missing environment variable in a reference (for example,
+// locations/${SECRET_REGION}) is replaced with the variable name, which is
+// not a valid reference.
 // On Cloud Run and GKE, each secret must be in the same region as Toolbox.
 func (p *ConfigParser) resolveSecretRefsInYAML(ctx context.Context, raw []byte) ([]byte, error) {
+
+	if p.AllowMissingEnvVars || !bytes.Contains(raw, []byte(refKey)) {
+		return nil, nil
+	}
+
 	if !bytes.Contains(raw, []byte(refKey)) {
 		return nil, nil
 	}
@@ -430,7 +438,7 @@ func (p *ConfigParser) resolveSecretRefsInYAML(ctx context.Context, raw []byte) 
 			return nil, err
 		}
 	}
-	if len(refs) == 0 || p.AllowMissingEnvVars {
+	if len(refs) == 0 {
 		return nil, nil
 	}
 

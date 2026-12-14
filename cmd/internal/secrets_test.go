@@ -1017,3 +1017,42 @@ func TestDetectRuntimeRegion_NotOnCloudRunOrGKE(t *testing.T) {
 		t.Errorf("region = %q, want empty", region)
 	}
 }
+
+func TestOfflineSkipsSecretRefParsingWithUnsetRegionEnvVar(t *testing.T) {
+	// parseEnv treats a set-but-empty variable the same as an unset one. In
+	// offline mode, it replaces ${SECRET_REGION} with "SECRET_REGION", which
+	// is not a valid location.
+	t.Setenv("SECRET_REGION", "")
+
+	yamlInput := `
+kind: source
+name: pg1
+type: postgres
+host: 127.0.0.1
+port: 5432
+database: db
+user: u
+password: __REF__("//secretmanager.googleapis.com/projects/p1/locations/${SECRET_REGION}/secrets/pass/versions/1")
+`
+	parser := &ConfigParser{
+		AllowMissingEnvVars: true,
+		runtimeRegion: func(context.Context) (string, error) {
+			t.Errorf("region detection must not run in offline mode")
+			return "", nil
+		},
+		secretClientFactory: failingFactory(t),
+	}
+	cfg, err := parser.ParseConfig(context.Background(), []byte(yamlInput))
+	if err != nil {
+		t.Fatalf("ParseConfig in offline mode failed: %v", err)
+	}
+
+	pg, ok := cfg.Sources["pg1"].(pgsrc.Config)
+	if !ok {
+		t.Fatalf("expected pgsrc.Config for pg1, got %T", cfg.Sources["pg1"])
+	}
+	want := `__REF__("//secretmanager.googleapis.com/projects/p1/locations/SECRET_REGION/secrets/pass/versions/1")`
+	if pg.Password != want {
+		t.Errorf("password = %q, want %q", pg.Password, want)
+	}
+}
