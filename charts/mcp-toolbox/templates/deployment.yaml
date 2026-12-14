@@ -51,40 +51,20 @@ spec:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: toolbox
+          {{- if .Values.image.digest }}
+          image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
+          {{- else }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          {{- end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
-            - --address=0.0.0.0
-            - --port={{ .Values.server.port }}
             {{- if $configSecret }}
             - --config=/etc/toolbox/{{ .Values.config.secretKey }}
             {{- end }}
-            {{- range .Values.config.prebuilt }}
-            - --prebuilt={{ . }}
-            {{- end }}
-            {{- if .Values.config.disableReload }}
-            - --disable-reload
-            {{- else if and $configSecret .Values.config.pollInterval }}
-            - --poll-interval={{ .Values.config.pollInterval }}
-            {{- end }}
-            {{- with .Values.server.allowedHosts }}
-            - --allowed-hosts={{ join "," . }}
-            {{- end }}
-            {{- with .Values.server.allowedOrigins }}
-            - --allowed-origins={{ join "," . }}
-            {{- end }}
-            {{- with .Values.server.logLevel }}
-            - --log-level={{ . }}
-            {{- end }}
-            {{- with .Values.server.loggingFormat }}
-            - --logging-format={{ . }}
-            {{- end }}
-            {{- range .Values.server.extraArgs }}
-            - {{ . | quote }}
-            {{- end }}
+            {{- include "mcp-toolbox.flagArgs" . | trim | nindent 12 }}
           ports:
             - name: http
-              containerPort: {{ .Values.server.port }}
+              containerPort: {{ include "mcp-toolbox.flagValue" (index .Values.flags "port" | default 5000) }}
               protocol: TCP
           {{- with .Values.env }}
           env:
@@ -110,7 +90,7 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           volumeMounts:
             # Mount the directory, not a subPath: subPath mounts never receive
-            # Secret updates, so --poll-interval would have nothing to see.
+            # Secret updates, so flags.poll-interval would have nothing to see.
             {{- if $configSecret }}
             - name: config
               mountPath: /etc/toolbox

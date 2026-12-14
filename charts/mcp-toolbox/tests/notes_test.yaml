@@ -21,26 +21,26 @@ tests:
   - it: does not warn for an internal ClusterIP Service
     asserts:
       - notMatchRegexRaw:
-          pattern: "WARNING: server.allowedHosts is empty"
+          pattern: "WARNING: flags.allowed-hosts is not set"
 
-  - it: warns when exposed through an Ingress without allowedHosts
+  - it: warns when exposed through an Ingress without allowed-hosts
     set:
       ingress.enabled: true
     asserts:
       - matchRegexRaw:
-          pattern: "WARNING: server.allowedHosts is empty"
+          pattern: "WARNING: flags.allowed-hosts is not set"
 
-  - it: warns when the Service is not ClusterIP without allowedHosts
+  - it: warns when the Service is not ClusterIP without allowed-hosts
     set:
       service.type: LoadBalancer
     asserts:
       - matchRegexRaw:
-          pattern: "WARNING: server.allowedHosts is empty"
+          pattern: "WARNING: flags.allowed-hosts is not set"
 
-  - it: does not warn when allowedHosts is set
+  - it: does not warn when allowed-hosts is set
     set:
       ingress.enabled: true
-      server.allowedHosts: [toolbox.example.com]
+      flags.allowed-hosts: [toolbox.example.com]
     asserts:
       - notMatchRegexRaw:
-          pattern: "WARNING: server.allowedHosts is empty"
+          pattern: "WARNING: flags.allowed-hosts is not set"

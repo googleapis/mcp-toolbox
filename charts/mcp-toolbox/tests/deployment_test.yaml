@@ -21,7 +21,7 @@ tests:
   - it: fails without any tool configuration
     asserts:
       - failedTemplate:
-          errorMessage: "mcp-toolbox: set config.toolsYaml, config.existingSecret, or config.prebuilt"
+          errorMessage: "mcp-toolbox: set config.toolsYaml, config.existingSecret, or flags.prebuilt"
 
   - it: fails when toolsYaml and existingSecret are both set
     set:
@@ -31,21 +31,95 @@ tests:
       - failedTemplate:
           errorMessage: "mcp-toolbox: config.toolsYaml and config.existingSecret are mutually exclusive"
 
-  - it: listens on all interfaces and loads the mounted config
+  - it: fails when a config flag would pass --config twice
     set:
-      config.toolsYaml: "kind: source"
+      config.existingSecret: my-secret
+      flags.config: /other/tools.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "mcp-toolbox: flags.config cannot be combined with config.toolsYaml or config.existingSecret, which already pass --config"
+
+  - it: accepts a config flag when no Secret is mounted
+    set:
+      flags.config-folder: /etc/extra
     asserts:
       - contains:
           path: spec.template.spec.containers[0].args
-          content: --address=0.0.0.0
-      - contains:
+          content: --config-folder=/etc/extra
+      - notContains:
           path: spec.template.spec.containers[0].args
           content: --config=/etc/toolbox/tools.yaml
+
+  - it: renders the default flags in sorted order after --config
+    set:
+      config.toolsYaml: "kind: source"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --config=/etc/toolbox/tools.yaml
+            - --address=0.0.0.0
+            - --poll-interval=10
+            - --port=5000
       - equal:
           path: spec.template.spec.volumes[0].secret.secretName
           value: test-mcp-toolbox-config
       - exists:
           path: spec.template.metadata.annotations["checksum/config"]
+
+  - it: passes any flag through, repeating lists and keeping false and 0
+    set:
+      config.toolsYaml: "kind: source"
+      flags:
+        allowed-hosts: [toolbox.example.com, localhost]
+        disable-reload: true
+        enable-api: false
+        log-level: DEBUG
+        poll-interval: 0
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --config=/etc/toolbox/tools.yaml
+            - --address=0.0.0.0
+            - --allowed-hosts=toolbox.example.com
+            - --allowed-hosts=localhost
+            - --disable-reload=true
+            - --enable-api=false
+            - --log-level=DEBUG
+            - --poll-interval=0
+            - --port=5000
+
+  - it: omits a default flag set to null
+    set:
+      config.toolsYaml: "kind: source"
+      flags.poll-interval: null
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --poll-interval=10
+
+  - it: prints large whole numbers as integers
+    set:
+      config.toolsYaml: "kind: source"
+    values:
+      - values/large-number.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --poll-interval=1000000
+
+  - it: keeps the container port in sync with flags.port
+    set:
+      config.toolsYaml: "kind: source"
+      flags.port: 8080
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --port=8080
+      - equal:
+          path: spec.template.spec.containers[0].ports[0].containerPort
+          value: 8080
 
   - it: mounts the config directory without subPath so reloads work
     set:
@@ -57,22 +131,6 @@ tests:
             name: config
             mountPath: /etc/toolbox
             readOnly: true
-
-  - it: polls the mounted config so Secret updates are reloaded
-    set:
-      config.existingSecret: my-secret
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --poll-interval=10
-
-  - it: does not poll when reload is disabled or there is no config file
-    set:
-      config.prebuilt: [postgres]
-    asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --poll-interval=10
 
   - it: uses an existing Secret and custom key
     set:
@@ -90,8 +148,7 @@ tests:
 
   - it: runs prebuilt tools without mounting a config
     set:
-      config.prebuilt:
-        - postgres
+      flags.prebuilt: [postgres]
     asserts:
       - contains:
           path: spec.template.spec.containers[0].args
@@ -102,38 +159,6 @@ tests:
       - lengthEqual:
           path: spec.template.spec.volumes
           count: 1
-
-  - it: passes server flags
-    set:
-      config.toolsYaml: "kind: source"
-      config.disableReload: true
-      server.allowedHosts: [toolbox.example.com, localhost]
-      server.allowedOrigins: [https://app.example.com]
-      server.logLevel: DEBUG
-      server.loggingFormat: JSON
-      server.extraArgs: [--enable-api]
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --disable-reload
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --poll-interval=10
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --allowed-hosts=toolbox.example.com,localhost
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --allowed-origins=https://app.example.com
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --log-level=DEBUG
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --logging-format=JSON
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --enable-api
 
   - it: adds extra volumes and mounts
     set:
@@ -169,6 +194,26 @@ tests:
       - equal:
           path: spec.template.spec.containers[0].image
           value: us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:9.9.9
+
+  - it: pins the image by digest when set
+    set:
+      config.toolsYaml: "kind: source"
+      image.digest: sha256:0123456789abcdef
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox@sha256:0123456789abcdef
+
+  - it: labels the version from appVersion, not the image tag
+    set:
+      config.toolsYaml: "kind: source"
+      image.tag: 1.20.0@sha256:0123456789abcdef
+    chart:
+      appVersion: 9.9.9
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/version"]
+          value: 9.9.9
 
   - it: meets the restricted Pod Security Standard by default
     set:

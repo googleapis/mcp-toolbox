@@ -25,6 +25,7 @@ spec:
     name: {{ include "mcp-toolbox.fullname" . }}
   minReplicas: {{ .Values.autoscaling.minReplicas }}
   maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  {{- if or .Values.autoscaling.targetCPUUtilizationPercentage .Values.autoscaling.targetMemoryUtilizationPercentage }}
   metrics:
     {{- with .Values.autoscaling.targetCPUUtilizationPercentage }}
     - type: Resource
@@ -42,4 +43,5 @@ spec:
           type: Utilization
           averageUtilization: {{ . }}
     {{- end }}
+  {{- end }}
 {{- end }}

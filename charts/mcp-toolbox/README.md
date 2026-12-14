@@ -3,6 +3,11 @@
 Deploys [MCP Toolbox for Databases](https://github.com/googleapis/mcp-toolbox)
 to Kubernetes.
 
+> [!NOTE]
+> This chart is in **Preview**, so its values may change in any release, as
+> described in the [versioning policy](https://mcp-toolbox.dev/reference/versioning/).
+> Chart versions match Toolbox releases.
+
 ## Install
 
 Write your tool configuration to `tools.yaml`, then install the chart from a
@@ -31,9 +36,11 @@ Set one of the following:
 | --- | --- |
 | `config.toolsYaml` | You want the chart to store `tools.yaml` in a Secret it manages. Changing it rolls the pods. |
 | `config.existingSecret` | You manage the Secret yourself (for example with External Secrets or Sealed Secrets). Updates are reloaded without a restart. |
-| `config.prebuilt` | You only need [prebuilt tools](https://mcp-toolbox.dev/documentation/configuration/prebuilt-configs/). Can be combined with either option above. |
+| `flags.prebuilt` | You only need [prebuilt tools](https://mcp-toolbox.dev/documentation/configuration/prebuilt-configs/). Can be combined with either option above. |
 
-`config.toolsYaml` and `config.existingSecret` are mutually exclusive.
+`config.toolsYaml` and `config.existingSecret` are mutually exclusive. The
+chart passes the mounted file as `--config`, so don't also set `flags.config`,
+`flags.configs` or `flags.config-folder`.
 
 Values in `tools.yaml` can reference environment variables (`${DB_PASSWORD}`).
 Supply them from a Secret with `envFrom`:
@@ -44,14 +51,39 @@ envFrom:
       name: toolbox-db-credentials
 ```
 
+## Toolbox flags
+
+`flags` passes [Toolbox CLI flags](https://mcp-toolbox.dev/reference/cli/)
+through by their exact names. The chart sets three defaults:
+
+```yaml
+flags:
+  address: "0.0.0.0"   # listen on all interfaces so the Service can reach the pod
+  port: 5000           # also used as the container port
+  poll-interval: 10    # see "Reloading configuration"
+```
+
+Add any other flag the same way. A list repeats the flag, and `null` removes a
+default:
+
+```yaml
+flags:
+  prebuilt: [postgres]
+  log-level: DEBUG
+  poll-interval: null
+```
+
+Flags are passed as written, so a misspelled flag is reported by Toolbox when
+the container starts, not by `helm install`.
+
 ### Reloading configuration
 
 The tools file is mounted as a directory rather than with `subPath`, so
 Kubernetes propagates Secret updates into the pod. The kubelet applies these
 updates by swapping a symlink, which Toolbox's file watcher does not detect, so
-the chart passes `--poll-interval` (`config.pollInterval`, default 10 seconds).
-Expect a change to take effect within about a minute and a half; most of that
-is the kubelet's own sync period.
+the chart sets `flags.poll-interval` to 10 seconds. Expect a change to take
+effect within about a minute and a half; most of that is the kubelet's own sync
+period.
 
 ## Security
 
@@ -65,12 +97,15 @@ Toolbox accepts any `Host` header and CORS origin by default. Before exposing
 it outside the cluster, set the names clients will use:
 
 ```yaml
-server:
-  allowedHosts: [toolbox.example.com]
-  allowedOrigins: [https://app.example.com]
+flags:
+  allowed-hosts: [toolbox.example.com]
+  allowed-origins: [https://app.example.com]
 ```
 
 `/healthz` is exempt from the host check, so probes keep working.
+
+For production, pin the image by digest with `image.digest`, as the
+[versioning policy](https://mcp-toolbox.dev/reference/versioning/) recommends.
 
 ## Google Cloud (Workload Identity)
 
@@ -99,18 +134,11 @@ transport with more than one replica, set `service.sessionAffinity: ClientIP`.
 | --- | --- | --- |
 | `image.repository` | `us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox` | Image repository. |
 | `image.tag` | `""` | Image tag. Defaults to the chart `appVersion`. |
+| `image.digest` | `""` | Image digest (`sha256:...`). Used instead of the tag when set. |
 | `config.toolsYaml` | `""` | Inline `tools.yaml` content. |
 | `config.existingSecret` | `""` | Existing Secret holding `tools.yaml`. |
 | `config.secretKey` | `tools.yaml` | Key of the tools file in the Secret. |
-| `config.prebuilt` | `[]` | Prebuilt tool sets (`--prebuilt`). |
-| `config.disableReload` | `false` | Disable dynamic reloading of the tools file. |
-| `config.pollInterval` | `10` | Seconds between checks for tools file changes. `0` disables polling. |
-| `server.port` | `5000` | Container port. |
-| `server.allowedHosts` | `[]` | Allowed `Host` headers. Empty keeps the Toolbox default (`*`). |
-| `server.allowedOrigins` | `[]` | Allowed CORS origins. Empty keeps the Toolbox default (`*`). |
-| `server.logLevel` | `""` | `DEBUG`, `INFO`, `WARN` or `ERROR`. |
-| `server.loggingFormat` | `""` | `standard` or `JSON`. |
-| `server.extraArgs` | `[]` | Additional Toolbox flags. |
+| `flags` | `address`, `port`, `poll-interval` | Toolbox CLI flags by exact name. See [Toolbox flags](#toolbox-flags). |
 | `env` / `envFrom` | `[]` | Container environment. |
 | `extraVolumes` / `extraVolumeMounts` | `[]` | Additional volumes, such as database TLS certificates. |
 | `serviceAccount.create` | `true` | Create a ServiceAccount. |
@@ -123,6 +151,7 @@ transport with more than one replica, set `service.sessionAffinity: ClientIP`.
 | `ingress.enabled` | `false` | Create an Ingress. |
 | `autoscaling.enabled` | `false` | Create a HorizontalPodAutoscaler. |
 | `podDisruptionBudget.enabled` | `false` | Create a PodDisruptionBudget. |
+| `podDisruptionBudget.maxUnavailable` | `null` | Used instead of `minAvailable` when set, including `0`. |
 | `resources` | `{}` | Container resource requests and limits. |
 
 See [`values.yaml`](values.yaml) for every option.
@@ -130,9 +159,9 @@ See [`values.yaml`](values.yaml) for every option.
 ## Development
 
 ```bash
-helm lint charts/mcp-toolbox --set config.prebuilt={postgres}
+helm lint --strict charts/mcp-toolbox --set config.toolsYaml=placeholder
 helm unittest charts/mcp-toolbox
 ```
 
 Tests use the [helm-unittest](https://github.com/helm-unittest/helm-unittest)
-plugin.
+plugin, and run in CI on changes to `charts/**`.

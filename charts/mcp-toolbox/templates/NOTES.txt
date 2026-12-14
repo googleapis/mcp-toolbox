@@ -12,8 +12,8 @@ To reach it from your machine:
   kubectl port-forward --namespace {{ .Release.Namespace }} svc/{{ include "mcp-toolbox.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
   curl http://127.0.0.1:{{ .Values.service.port }}/healthz
 {{- end }}
-{{- if and (not .Values.server.allowedHosts) (or .Values.ingress.enabled (ne .Values.service.type "ClusterIP")) }}
+{{- if and (not (index .Values.flags "allowed-hosts")) (or .Values.ingress.enabled (ne .Values.service.type "ClusterIP")) }}
 
-WARNING: server.allowedHosts is empty, so any Host header is accepted. Set it
+WARNING: flags.allowed-hosts is not set, so any Host header is accepted. Set it
 to the hostnames clients use before exposing Toolbox outside the cluster.
 {{- end }}

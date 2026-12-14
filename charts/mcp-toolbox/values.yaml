@@ -16,14 +16,16 @@ image:
   repository: us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox
   # Defaults to the chart appVersion.
   tag: ""
+  # Image digest (sha256:...). When set, it is used instead of the tag.
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
-# Tool configuration. Set `toolsYaml` or `existingSecret` (not both), and/or
-# `prebuilt`. Toolbox merges prebuilt tools with the tools file.
+# The tools file, mounted from a Secret and passed as --config. Set `toolsYaml`
+# or `existingSecret` (not both), or use `flags.prebuilt` on its own.
 config:
   # Inline tools.yaml content. The chart stores it in a Secret.
   toolsYaml: ""
@@ -31,32 +33,20 @@ config:
   existingSecret: ""
   # Key inside the Secret that holds the tools.yaml file.
   secretKey: tools.yaml
-  # Prebuilt tool sets to load (passed as --prebuilt), e.g. ["postgres"].
-  # Connection settings for prebuilt tools are read from environment
-  # variables; set them with `env` or `envFrom`. Prebuilt tools are meant for
-  # trusted, build-time use; see the Toolbox docs before exposing them.
-  prebuilt: []
-  # Disable dynamic reloading of the tools file.
-  disableReload: false
-  # Seconds between checks of the mounted tools file (passed as
-  # --poll-interval). The kubelet updates Secret volumes by swapping a symlink,
-  # which Toolbox's file watcher does not see, so polling is what picks up
-  # Secret changes without a restart. Set to 0 to disable.
-  pollInterval: 10
 
-server:
+# CLI flags passed directly to Toolbox. See https://mcp-toolbox.dev/reference/cli/
+# Any Toolbox CLI flag can be added here by its exact name; set a key to null to
+# unset a default. A list repeats the flag, e.g. `prebuilt: [postgres]` or
+# `allowed-hosts: [toolbox.example.com]`.
+flags:
+  # Listen on all interfaces so the Service can reach the pod.
+  address: "0.0.0.0"
+  # Also used as the container port.
   port: 5000
-  # Hosts allowed in the Host header. Empty uses the Toolbox default ("*").
-  # /healthz is exempt, so probes keep working with a strict list.
-  allowedHosts: []
-  # Origins allowed for CORS. Empty uses the Toolbox default ("*").
-  allowedOrigins: []
-  # One of DEBUG, INFO, WARN, ERROR. Empty uses the Toolbox default.
-  logLevel: ""
-  # One of standard, JSON. Empty uses the Toolbox default.
-  loggingFormat: ""
-  # Additional command-line arguments.
-  extraArgs: []
+  # Seconds between checks of the mounted tools file. The kubelet updates
+  # Secret volumes by swapping a symlink, which Toolbox's file watcher does not
+  # see, so polling is what picks up Secret changes without a restart.
+  poll-interval: 10
 
 env: []
 envFrom: []
@@ -143,7 +133,8 @@ autoscaling:
 podDisruptionBudget:
   enabled: false
   minAvailable: 1
-  maxUnavailable: ""
+  # When set (including 0), used instead of minAvailable.
+  maxUnavailable: null
 
 nodeSelector: {}
 tolerations: []
