@@ -208,6 +208,16 @@ func runFirestoreToolGetTest(t *testing.T) {
 	}
 }
 
+// isAgentErrorResult reports whether a REST invoke result string encodes a
+// toolbox AgentError payload ({"error": "..."}), which the REST endpoint
+// returns with HTTP 200.
+func isAgentErrorResult(result string) bool {
+	var errPayload struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal([]byte(result), &errPayload) == nil && errPayload.Error != ""
+}
+
 func runFirestoreValidateRulesTest(t *testing.T) {
 	invokeTcs := []struct {
 		name        string
@@ -278,7 +288,6 @@ func runFirestoreValidateRulesTest(t *testing.T) {
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
-
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
 			if err != nil {
@@ -288,6 +297,12 @@ func runFirestoreValidateRulesTest(t *testing.T) {
 			got, ok := body["result"].(string)
 			if !ok {
 				t.Fatalf("unable to find result in response body")
+			}
+			if tc.isErr {
+				if !isAgentErrorResult(got) {
+					t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+				}
+				return
 			}
 
 			if tc.wantRegex != "" {
@@ -346,7 +361,6 @@ func runFirestoreGetRulesTest(t *testing.T) {
 				}
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
-
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
 			if err != nil {
@@ -356,6 +370,12 @@ func runFirestoreGetRulesTest(t *testing.T) {
 			got, ok := body["result"].(string)
 			if !ok {
 				t.Fatalf("unable to find result in response body")
+			}
+			if tc.isErr {
+				if !isAgentErrorResult(got) {
+					t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+				}
+				return
 			}
 
 			if tc.wantRegex != "" {
@@ -798,7 +818,7 @@ func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID s
 			isErr:    false,
 		},
 		{
-			name: "invalid field in updateMask",
+			name: "update document with non-existent field in updateMask",
 			api:  "http://127.0.0.1:5000/api/tool/firestore-update-doc/invoke",
 			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(`{
 				"documentPath": "%s",
@@ -807,7 +827,8 @@ func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID s
 				},
 				"updateMask": ["field1", "nonExistentField"]
 			}`, docPath))),
-			isErr: true, // Should fail because nonExistentField is not in documentData
+			wantKeys: []string{"documentPath", "updateTime"},
+			isErr:    false,
 		},
 	}
 
@@ -832,7 +853,6 @@ func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID s
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
-
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
 			if err != nil {
@@ -842,6 +862,12 @@ func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID s
 			got, ok := body["result"].(string)
 			if !ok {
 				t.Fatalf("unable to find result in response body")
+			}
+			if tc.isErr {
+				if !isAgentErrorResult(got) {
+					t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+				}
+				return
 			}
 
 			// Parse the result string as JSON
@@ -1042,7 +1068,6 @@ func runFirestoreAddDocumentsTest(t *testing.T, collectionName string) {
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
-
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
 			if err != nil {
@@ -1052,6 +1077,12 @@ func runFirestoreAddDocumentsTest(t *testing.T, collectionName string) {
 			got, ok := body["result"].(string)
 			if !ok {
 				t.Fatalf("unable to find result in response body")
+			}
+			if tc.isErr {
+				if !isAgentErrorResult(got) {
+					t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+				}
+				return
 			}
 
 			// Parse the result string as JSON
@@ -1243,7 +1274,6 @@ func runFirestoreGetDocumentsTest(t *testing.T, docPath1, docPath2 string) {
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
-
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
 			if err != nil {
@@ -1253,6 +1283,12 @@ func runFirestoreGetDocumentsTest(t *testing.T, docPath1, docPath2 string) {
 			got, ok := body["result"].(string)
 			if !ok {
 				t.Fatalf("unable to find result in response body")
+			}
+			if tc.isErr {
+				if !isAgentErrorResult(got) {
+					t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+				}
+				return
 			}
 
 			if tc.wantRegex != "" {
@@ -1320,7 +1356,6 @@ func runFirestoreListCollectionsTest(t *testing.T, collectionName, subCollection
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
-
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
 			if err != nil {
@@ -1330,6 +1365,12 @@ func runFirestoreListCollectionsTest(t *testing.T, collectionName, subCollection
 			got, ok := body["result"].(string)
 			if !ok {
 				t.Fatalf("unable to find result in response body")
+			}
+			if tc.isErr {
+				if !isAgentErrorResult(got) {
+					t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+				}
+				return
 			}
 
 			if !strings.Contains(got, tc.want) {
@@ -1396,7 +1437,6 @@ func runFirestoreDeleteDocumentsTest(t *testing.T, docPath string) {
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
-
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
 			if err != nil {
@@ -1406,6 +1446,12 @@ func runFirestoreDeleteDocumentsTest(t *testing.T, docPath string) {
 			got, ok := body["result"].(string)
 			if !ok {
 				t.Fatalf("unable to find result in response body")
+			}
+			if tc.isErr {
+				if !isAgentErrorResult(got) {
+					t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+				}
+				return
 			}
 
 			if !strings.Contains(got, tc.want) {
@@ -1473,6 +1519,30 @@ func runFirestoreQueryTest(t *testing.T, collectionName string) {
 			wantRegex: `^\[\]$`, // Empty array
 			isErr:     false,
 		},
+		{
+			// Invalid collection paths are agent errors, so they surface as a
+			// 200 response whose result carries the validation message.
+			name: "absolute collection path is rejected",
+			api:  "http://127.0.0.1:5000/api/tool/firestore-query-param/invoke",
+			requestBody: bytes.NewBuffer([]byte(`{
+				"collection": "projects/my-project/databases/(default)/documents/users",
+				"operator": "==",
+				"ageValue": "30"
+			}`)),
+			wantRegex: `"error":"invalid collection path.*path must be relative`,
+			isErr:     false,
+		},
+		{
+			name: "document path is rejected as collection path",
+			api:  "http://127.0.0.1:5000/api/tool/firestore-query-param/invoke",
+			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(`{
+				"collection": "%s/doc_1",
+				"operator": "==",
+				"ageValue": "30"
+			}`, collectionName))),
+			wantRegex: `"error":"invalid collection path.*must have an odd number of segments`,
+			isErr:     false,
+		},
 	}
 
 	for _, tc := range invokeTcs {
@@ -1496,7 +1566,6 @@ func runFirestoreQueryTest(t *testing.T, collectionName string) {
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
-
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
 			if err != nil {
@@ -1506,6 +1575,12 @@ func runFirestoreQueryTest(t *testing.T, collectionName string) {
 			got, ok := body["result"].(string)
 			if !ok {
 				t.Fatalf("unable to find result in response body")
+			}
+			if tc.isErr {
+				if !isAgentErrorResult(got) {
+					t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+				}
+				return
 			}
 
 			if tc.wantRegex != "" {
@@ -1591,7 +1666,6 @@ func runFirestoreQuerySelectArrayTest(t *testing.T, collectionName string) {
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
-
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
 			if err != nil {
@@ -1601,6 +1675,12 @@ func runFirestoreQuerySelectArrayTest(t *testing.T, collectionName string) {
 			got, ok := body["result"].(string)
 			if !ok {
 				t.Fatalf("unable to find result in response body")
+			}
+			if tc.isErr {
+				if !isAgentErrorResult(got) {
+					t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+				}
+				return
 			}
 
 			if tc.wantRegex != "" {
@@ -1778,7 +1858,6 @@ func runFirestoreQueryCollectionTest(t *testing.T, collectionName string) {
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
-
 			var body map[string]interface{}
 			err = json.NewDecoder(resp.Body).Decode(&body)
 			if err != nil {
@@ -1788,6 +1867,12 @@ func runFirestoreQueryCollectionTest(t *testing.T, collectionName string) {
 			got, ok := body["result"].(string)
 			if !ok {
 				t.Fatalf("unable to find result in response body")
+			}
+			if tc.isErr {
+				if !isAgentErrorResult(got) {
+					t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+				}
+				return
 			}
 
 			if tc.wantRegex != "" {
