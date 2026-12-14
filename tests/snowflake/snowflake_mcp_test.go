@@ -24,9 +24,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	snowflakesource "github.com/googleapis/mcp-toolbox/internal/sources/snowflake"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
-	snowflakesource "github.com/googleapis/mcp-toolbox/internal/sources/snowflake"
 	"github.com/jmoiron/sqlx"
 	_ "github.com/snowflakedb/gosnowflake/v2"
 )
