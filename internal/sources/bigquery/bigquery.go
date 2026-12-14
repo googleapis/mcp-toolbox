@@ -776,11 +776,12 @@ func formatInterval(iv *bigqueryapi.IntervalValue) string {
 	if i < 0 {
 		return s
 	}
+	frac := len(s) - i - 1
 	width := 6
-	if frac := len(s) - i - 1; frac <= 3 {
+	if frac <= 3 {
 		width = 3
 	}
-	if pad := width - (len(s) - i - 1); pad > 0 {
+	if pad := width - frac; pad > 0 {
 		s += strings.Repeat("0", pad)
 	}
 	return s
