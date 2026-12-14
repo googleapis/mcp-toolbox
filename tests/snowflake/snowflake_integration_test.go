@@ -50,15 +50,15 @@ var (
 func getSnowflakeVars(t *testing.T) map[string]any {
 	switch "" {
 	case SnowflakeAccount:
-		t.Fatal("'SNOWFLAKE_ACCOUNT' not set")
+		t.Skip("'SNOWFLAKE_ACCOUNT' not set")
 	case SnowflakeUser:
-		t.Fatal("'SNOWFLAKE_USER' not set")
+		t.Skip("'SNOWFLAKE_USER' not set")
 	case SnowflakePassword:
-		t.Fatal("'SNOWFLAKE_PASSWORD' not set")
+		t.Skip("'SNOWFLAKE_PASSWORD' not set")
 	case SnowflakeDatabase:
-		t.Fatal("'SNOWFLAKE_DATABASE' not set")
+		t.Skip("'SNOWFLAKE_DATABASE' not set")
 	case SnowflakeSchema:
-		t.Fatal("'SNOWFLAKE_SCHEMA' not set")
+		t.Skip("'SNOWFLAKE_SCHEMA' not set")
 	}
 
 	// Set defaults for optional parameters
