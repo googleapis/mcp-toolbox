@@ -17,6 +17,7 @@ package snowflake
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
@@ -156,7 +157,8 @@ func InitSnowflakeConnection(ctx context.Context, tracer trace.Tracer, name, acc
 	}
 
 	// Snowflake DSN format: user:password@account/database/schema?warehouse=warehouse[&role=role]
-	dsn := fmt.Sprintf("%s:%s@%s/%s/%s?%s", user, password, account, database, schema, dsnParams)
+	userInfo := url.UserPassword(user, password).String()
+	dsn := fmt.Sprintf("%s@%s/%s/%s?%s", userInfo, account, database, schema, dsnParams)
 	db, err := sqlx.ConnectContext(ctx, "snowflake", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create connection: %w", err)
