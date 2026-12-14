@@ -26,8 +26,8 @@ syntax.
 - **Comprehensive Schema Information**: Returns columns, data types, constraints,
   indexes, and table relationships
 - **Flexible Filtering**: Can list all tables or filter by specific table names
-- **Output Format Options**: Choose between simple (table names only) or detailed
-  (full schema information) output
+- **Output Format Options**: Choose between simple (table names only), compact
+  (concise `CREATE TABLE` DDL), or detailed (full schema information) output
 
 ### Use Cases
 
@@ -51,7 +51,7 @@ The tool accepts two optional parameters:
 | **parameter** | **type** | **default** | **description**                                                                                      |
 |---------------|:--------:|:-----------:|------------------------------------------------------------------------------------------------------|
 | table_names   |  string  |     ""      | Comma-separated list of table names to filter. If empty, lists all tables in user-accessible schemas |
-| output_format |  string  | "detailed"  | Output format: "simple" returns only table names, "detailed" returns full schema information         |
+| output_format |  string  | "detailed"  | Output format: "simple" returns only table names, "compact" returns concise DDL strings, "detailed" returns full schema information |
 
 
 ## Example
@@ -112,6 +112,20 @@ When `output_format` is set to "simple", the tool returns a minimal JSON structu
       "name": "orders"
     }
   }
+]
+```
+
+### Compact Format
+
+When `output_format` is set to "compact", the tool returns an array of concise
+`CREATE TABLE` DDL strings (columns, types, `NOT NULL`, primary keys, foreign
+keys, and interleaved parent clauses, omitting verbose index and `CHECK` JSON):
+
+```json
+[
+  "CREATE TABLE Singers (SingerId INT64 NOT NULL, Name STRING(255) NOT NULL) PRIMARY KEY (SingerId);",
+  "CREATE TABLE Albums (SingerId INT64 NOT NULL, AlbumId INT64 NOT NULL, Title STRING(255)) PRIMARY KEY (SingerId, AlbumId), INTERLEAVE IN PARENT Singers ON DELETE CASCADE;",
+  "CREATE TABLE Orders (OrderId INT64 NOT NULL, SingerId INT64 NOT NULL, FOREIGN KEY (SingerId) REFERENCES Singers (SingerId)) PRIMARY KEY (OrderId);"
 ]
 ```
 
@@ -209,12 +223,13 @@ description: |
   You can:
   - List all tables by leaving table_names empty
   - Get specific table schemas by providing comma-separated table names
-  - Choose between simple (names only) or detailed (full schema) output
+  - Choose between simple (names only), compact (CREATE TABLE DDL), or detailed (full schema) output
 
   Examples:
   1. List all tables with details: {"output_format": "detailed"}
   2. Get specific tables: {"table_names": "users,orders", "output_format": "detailed"}
-  3. Just get table names: {"output_format": "simple"}
+  3. Get compact DDL strings: {"output_format": "compact"}
+  4. Just get table names: {"output_format": "simple"}
 ```
 
 
