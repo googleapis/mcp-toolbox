@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -273,17 +274,23 @@ func TestInvokeDeleteAgentConfirmation(t *testing.T) {
 	}
 	ctx = util.WithUserAgent(ctx, "test-agent")
 
+	var mu sync.Mutex
 	var receivedMethod string
 	var receivedPath string
 	var statusToReturn int
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		receivedMethod = r.Method
 		receivedPath = r.URL.Path
-		w.WriteHeader(statusToReturn)
-		if statusToReturn == http.StatusNotFound {
+		status := statusToReturn
+		mu.Unlock()
+
+		w.WriteHeader(status)
+		switch status {
+		case http.StatusNotFound:
 			_, _ = w.Write([]byte(`{"message":"Not found"}`))
-		} else if statusToReturn == http.StatusUnauthorized {
+		case http.StatusUnauthorized:
 			_, _ = w.Write([]byte(`{"message":"Requires authentication."}`))
 		}
 	}))
@@ -316,18 +323,24 @@ func TestInvokeDeleteAgentConfirmation(t *testing.T) {
 	}
 
 	t.Run("returns structured confirmation on success", func(t *testing.T) {
+		mu.Lock()
 		statusToReturn = http.StatusNoContent
+		mu.Unlock()
 		got, tbErr := tool.Invoke(ctx, src, parameters.ParamValues{
 			{Name: "agent_id", Value: "agent-123"},
 		}, "mock-token")
 		if tbErr != nil {
 			t.Fatalf("unexpected invoke error: %v", tbErr)
 		}
-		if receivedMethod != http.MethodDelete {
-			t.Errorf("expected DELETE, got %s", receivedMethod)
+		mu.Lock()
+		method := receivedMethod
+		path := receivedPath
+		mu.Unlock()
+		if method != http.MethodDelete {
+			t.Errorf("expected DELETE, got %s", method)
 		}
-		if !strings.HasSuffix(receivedPath, "/api/4.0/agents") {
-			t.Errorf("unexpected request path: %s", receivedPath)
+		if !strings.HasSuffix(path, "/api/4.0/agents") {
+			t.Errorf("unexpected request path: %s", path)
 		}
 
 		want := map[string]any{
@@ -341,7 +354,9 @@ func TestInvokeDeleteAgentConfirmation(t *testing.T) {
 	})
 
 	t.Run("propagates 404 as AgentError", func(t *testing.T) {
+		mu.Lock()
 		statusToReturn = http.StatusNotFound
+		mu.Unlock()
 		_, tbErr := tool.Invoke(ctx, src, parameters.ParamValues{
 			{Name: "agent_id", Value: "missing-agent"},
 		}, "mock-token")
@@ -354,7 +369,9 @@ func TestInvokeDeleteAgentConfirmation(t *testing.T) {
 	})
 
 	t.Run("propagates 401 as ClientServerError", func(t *testing.T) {
+		mu.Lock()
 		statusToReturn = http.StatusUnauthorized
+		mu.Unlock()
 		_, tbErr := tool.Invoke(ctx, src, parameters.ParamValues{
 			{Name: "agent_id", Value: "agent-123"},
 		}, "mock-token")
