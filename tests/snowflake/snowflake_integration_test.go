@@ -151,7 +151,7 @@ func TestSnowflake(t *testing.T) {
 
 func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, ctx context.Context, db *sqlx.DB, tableNameExecute, tableNameExecuteUpper, select1Want string, isMCP bool) {
 	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 
 		dropSQL := fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameExecute)
