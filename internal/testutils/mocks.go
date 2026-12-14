@@ -223,11 +223,7 @@ func (p MockPrompt) SubstituteParams(vals parameters.ParamValues) (any, error) {
 }
 
 func (p MockPrompt) ParseArgs(data map[string]any, claimsMap map[string]map[string]any) (parameters.ParamValues, error) {
-	var params parameters.Parameters
-	for _, arg := range p.Args {
-		params = append(params, arg.Parameter)
-	}
-	return parameters.ParseParams(params, data, claimsMap)
+	return prompts.ParseArguments(p.Args, data, claimsMap)
 }
 
 func (p MockPrompt) Manifest() prompts.Manifest {
