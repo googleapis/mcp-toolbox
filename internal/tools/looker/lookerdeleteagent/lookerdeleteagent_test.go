@@ -16,15 +16,19 @@ package lookerdeleteagent_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
+	"github.com/googleapis/mcp-toolbox/internal/sources/looker"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	lkr "github.com/googleapis/mcp-toolbox/internal/tools/looker/lookerdeleteagent"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/looker-open-source/sdk-codegen/go/rtl"
 	v4 "github.com/looker-open-source/sdk-codegen/go/sdk/v4"
@@ -260,4 +264,105 @@ func TestAnnotations(t *testing.T) {
 	if *annotations.OpenWorldHint != false {
 		t.Errorf("OpenWorldHint should be false, got %v", *annotations.OpenWorldHint)
 	}
+}
+
+func TestInvokeDeleteAgentConfirmation(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	ctx = util.WithUserAgent(ctx, "test-agent")
+
+	var receivedMethod string
+	var receivedPath string
+	var statusToReturn int
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedMethod = r.Method
+		receivedPath = r.URL.Path
+		w.WriteHeader(statusToReturn)
+		if statusToReturn == http.StatusNotFound {
+			_, _ = w.Write([]byte(`{"message":"Not found"}`))
+		} else if statusToReturn == http.StatusUnauthorized {
+			_, _ = w.Write([]byte(`{"message":"Requires authentication."}`))
+		}
+	}))
+	defer ts.Close()
+
+	srcCfg := looker.Config{
+		Name:            "test-looker",
+		Type:            "looker",
+		BaseURL:         ts.URL,
+		UseClientOAuth:  "true",
+		Timeout:         "5s",
+		SslVerification: false,
+	}
+	src, err := srcCfg.Initialize(ctx, nil)
+	if err != nil {
+		t.Fatalf("failed to initialize source: %v", err)
+	}
+
+	cfg := lkr.Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "delete_agent",
+			Description: "test description",
+		},
+		Type:   "looker-delete-agent",
+		Source: "test-looker",
+	}
+	tool, err := cfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("failed to initialize tool: %v", err)
+	}
+
+	t.Run("returns structured confirmation on success", func(t *testing.T) {
+		statusToReturn = http.StatusNoContent
+		got, tbErr := tool.Invoke(ctx, src, parameters.ParamValues{
+			{Name: "agent_id", Value: "agent-123"},
+		}, "mock-token")
+		if tbErr != nil {
+			t.Fatalf("unexpected invoke error: %v", tbErr)
+		}
+		if receivedMethod != http.MethodDelete {
+			t.Errorf("expected DELETE, got %s", receivedMethod)
+		}
+		if !strings.HasSuffix(receivedPath, "/api/4.0/agents") {
+			t.Errorf("unexpected request path: %s", receivedPath)
+		}
+
+		want := map[string]any{
+			"status":   "deleted",
+			"agent_id": "agent-123",
+			"message":  "Deleted agent agent-123",
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("unexpected response (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("propagates 404 as AgentError", func(t *testing.T) {
+		statusToReturn = http.StatusNotFound
+		_, tbErr := tool.Invoke(ctx, src, parameters.ParamValues{
+			{Name: "agent_id", Value: "missing-agent"},
+		}, "mock-token")
+		if tbErr == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		if tbErr.Category() != util.CategoryAgent {
+			t.Errorf("expected AgentError, got %q", tbErr.Category())
+		}
+	})
+
+	t.Run("propagates 401 as ClientServerError", func(t *testing.T) {
+		statusToReturn = http.StatusUnauthorized
+		_, tbErr := tool.Invoke(ctx, src, parameters.ParamValues{
+			{Name: "agent_id", Value: "agent-123"},
+		}, "mock-token")
+		if tbErr == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		if tbErr.Category() != util.CategoryServer {
+			t.Errorf("expected ClientServerError, got %q", tbErr.Category())
+		}
+	})
 }

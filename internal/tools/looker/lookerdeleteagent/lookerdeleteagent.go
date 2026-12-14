@@ -133,14 +133,18 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if agentId == "" {
 		return nil, util.NewClientServerError(fmt.Sprintf("%s operation: agent_id must be specified", t.Cfg.Type), http.StatusBadRequest, nil)
 	}
-	resp, err := sdk.DeleteAgent(agentId, "", source.LookerApiSettings())
+	_, err = sdk.DeleteAgent(agentId, "", source.LookerApiSettings())
 	if err != nil {
 		if strings.Contains(err.Error(), "status=401") {
 			return nil, util.NewClientServerError("unauthorized error", http.StatusUnauthorized, err)
 		}
 		return nil, util.ProcessGeneralError(err)
 	}
-	return resp, nil
+	return map[string]any{
+		"status":   "deleted",
+		"agent_id": agentId,
+		"message":  fmt.Sprintf("Deleted agent %s", agentId),
+	}, nil
 
 }
 
