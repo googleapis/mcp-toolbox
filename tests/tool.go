@@ -1454,6 +1454,13 @@ func RunPostgresListTablesTest(t *testing.T, tableNameParam, tableNameAuth, user
 			want:           fmt.Sprintf("[%s]", getSimpleWant(tableNameAuth)),
 		},
 		{
+			name:           "invoke list_tables compact output",
+			toolName:       "list_tables",
+			args:           map[string]any{"table_names": tableNameAuth, "output_format": "compact"},
+			wantStatusCode: http.StatusOK,
+			want:           fmt.Sprintf(`["CREATE TABLE public.%s (id integer NOT NULL, name text, email text, PRIMARY KEY (id));"]`, tableNameAuth),
+		},
+		{
 			name:           "invoke list_tables with invalid output format",
 			toolName:       "list_tables",
 			args:           map[string]any{"table_names": "", "output_format": "abcd"},

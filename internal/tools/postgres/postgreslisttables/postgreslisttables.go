@@ -18,11 +18,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 
 	yaml "github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/googleapis/mcp-toolbox/internal/util/orderedmap"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -107,6 +109,64 @@ const listTablesStatement = `
     FROM table_info ti ORDER BY ti.schema_name, ti.table_name;
 `
 
+const compactListTablesStatement = `
+    WITH desired_relkinds AS (
+        SELECT ARRAY['r', 'p']::char[] AS kinds
+    ),
+    table_info AS (
+        SELECT
+            t.oid AS table_oid,
+            ns.nspname AS schema_name,
+            t.relname AS table_name
+        FROM pg_class t
+        JOIN pg_namespace ns ON ns.oid = t.relnamespace
+        CROSS JOIN desired_relkinds dk
+        WHERE
+            t.relkind = ANY(dk.kinds)
+            AND (NULLIF(TRIM($1), '') IS NULL OR t.relname = ANY(SELECT btrim(x) FROM unnest(string_to_array($1, ',')) x WHERE btrim(x) <> ''))
+            AND ns.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast', 'google_ml')
+            AND ns.nspname NOT LIKE 'pg_temp_%' AND ns.nspname NOT LIKE 'pg_toast_temp_%'
+    ),
+    columns_ddl AS (
+        SELECT
+            att.attrelid AS table_oid,
+            string_agg(
+                quote_ident(att.attname) || ' ' || format_type(att.atttypid, att.atttypmod) ||
+                CASE WHEN att.attnotnull THEN ' NOT NULL' ELSE '' END,
+                ', ' ORDER BY att.attnum
+            ) AS cols
+        FROM pg_attribute att
+        JOIN table_info ti ON att.attrelid = ti.table_oid
+        WHERE att.attnum > 0 AND NOT att.attisdropped
+        GROUP BY att.attrelid
+    ),
+    constraints_ddl AS (
+        SELECT
+            con.conrelid AS table_oid,
+            string_agg(
+                pg_get_constraintdef(con.oid),
+                ', ' ORDER BY CASE con.contype WHEN 'p' THEN 0 ELSE 1 END, con.conname
+            ) AS cons
+        FROM pg_constraint con
+        JOIN table_info ti ON con.conrelid = ti.table_oid
+        WHERE con.contype IN ('p', 'f')
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_constraint pc
+              WHERE pc.oid = con.conparentid AND pc.conrelid = con.conrelid
+          )
+        GROUP BY con.conrelid
+    )
+    SELECT
+        'CREATE TABLE ' || quote_ident(ti.schema_name) || '.' || quote_ident(ti.table_name) || ' (' ||
+        COALESCE(cd.cols, '') ||
+        CASE WHEN cnd.cons IS NOT NULL THEN ', ' || cnd.cons ELSE '' END ||
+        ');' AS ddl
+    FROM table_info ti
+    LEFT JOIN columns_ddl cd ON cd.table_oid = ti.table_oid
+    LEFT JOIN constraints_ddl cnd ON cnd.table_oid = ti.table_oid
+    ORDER BY ti.schema_name, ti.table_name;
+`
+
 func init() {
 	if !tools.Register(resourceType, newConfig) {
 		panic(fmt.Sprintf("tool type %q already registered", resourceType))
@@ -148,7 +208,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	}
 	allParameters := parameters.Parameters{
 		parameters.NewStringParameter("table_names", "Optional: A comma-separated list of table names. If empty, details for all tables will be listed.", parameters.WithStringDefault("")),
-		parameters.NewStringParameter("output_format", "Optional: Use 'simple' for names only or 'detailed' for full info.", parameters.WithStringDefault("detailed")),
+		parameters.NewStringParameter("output_format", "Optional: Use 'simple' for names only, 'compact' for compact DDL (columns, NOT NULL, PK/FK), or 'detailed' for full info.", parameters.WithStringDefault("detailed")),
 	}
 
 	return Tool{
@@ -179,8 +239,15 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewAgentError("invalid 'table_names' parameter; expected a string", nil)
 	}
 	outputFormat, _ := paramsMap["output_format"].(string)
-	if outputFormat != "simple" && outputFormat != "detailed" {
-		return nil, util.NewAgentError(fmt.Sprintf("invalid value for output_format: must be 'simple' or 'detailed', but got %q", outputFormat), nil)
+	if outputFormat != "simple" && outputFormat != "compact" && outputFormat != "detailed" {
+		return nil, util.NewAgentError(fmt.Sprintf("invalid value for output_format: must be 'simple', 'compact', or 'detailed', but got %q", outputFormat), nil)
+	}
+	if outputFormat == "compact" {
+		resp, err := source.RunSQL(ctx, compactListTablesStatement, []any{tableNames})
+		if err != nil {
+			return nil, util.ProcessGeneralError(err)
+		}
+		return extractCompactDDLRows(resp), nil
 	}
 	resp, err := source.RunSQL(ctx, listTablesStatement, []any{tableNames, outputFormat})
 	if err != nil {
@@ -191,6 +258,43 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return []any{}, nil
 	}
 	return resp, nil
+}
+
+func extractCompactDDLRows(resp any) []any {
+	rows, ok := resp.([]any)
+	if !ok || len(rows) == 0 {
+		return []any{}
+	}
+	out := make([]any, 0, len(rows))
+	for _, r := range rows {
+		switch row := r.(type) {
+		case orderedmap.Row:
+			for _, col := range row.Columns {
+				if strings.EqualFold(col.Name, "ddl") {
+					if ddl, ok := col.Value.(string); ok && ddl != "" {
+						out = append(out, ddl)
+					}
+					break
+				}
+			}
+		case *orderedmap.Row:
+			if row != nil {
+				for _, col := range row.Columns {
+					if strings.EqualFold(col.Name, "ddl") {
+						if ddl, ok := col.Value.(string); ok && ddl != "" {
+							out = append(out, ddl)
+						}
+						break
+					}
+				}
+			}
+		case map[string]any:
+			if ddl, ok := row["ddl"].(string); ok && ddl != "" {
+				out = append(out, ddl)
+			}
+		}
+	}
+	return out
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
