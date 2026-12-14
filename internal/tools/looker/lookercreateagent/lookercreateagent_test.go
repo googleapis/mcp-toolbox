@@ -208,6 +208,15 @@ func TestInvokeValidation(t *testing.T) {
 			},
 			wantErr: "invalid sources: expected a list of source objects",
 		},
+		{
+			desc: "invalid sources type",
+			params: parameters.ParamValues{
+				{Name: "name", Value: "test"},
+				{Name: "description", Value: "description test"},
+				{Name: "sources", Value: "not-a-list"},
+			},
+			wantErr: "invalid sources: expected a list of source objects",
+		},
 	}
 
 	for _, tc := range tcs {
