@@ -150,8 +150,8 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	limit := int64(defaultListAgentLimit)
 	if v, ok := mapParams["limit"].(int); ok {
-		if v < 0 {
-			return nil, util.NewAgentError("limit must be non-negative", nil)
+		if v <= 0 {
+			return nil, util.NewAgentError("limit must be greater than 0", nil)
 		}
 		limit = int64(v)
 	}
@@ -170,10 +170,8 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		Description: descPtr,
 		Fields:      &fields,
 		Sorts:       &sorts,
+		Limit:       &limit,
 		Offset:      &offset,
-	}
-	if limit > 0 {
-		req.Limit = &limit
 	}
 
 	resp, err := sdk.SearchAgents(req, source.LookerApiSettings())

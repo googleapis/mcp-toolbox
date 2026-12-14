@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -233,13 +234,16 @@ func TestInvokeListAgentsProjectionAndFilters(t *testing.T) {
 	}
 	ctx = util.WithUserAgent(ctx, "test-agent")
 
+	var mu sync.Mutex
 	var lastQuery url.Values
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/api/4.0/agents/search") {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		mu.Lock()
 		lastQuery = r.URL.Query()
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`[
@@ -297,21 +301,25 @@ func TestInvokeListAgentsProjectionAndFilters(t *testing.T) {
 			t.Fatalf("unexpected invoke error: %v", tbErr)
 		}
 
+		mu.Lock()
+		q := lastQuery
+		mu.Unlock()
+
 		wantFields := "id,name,description,sources,code_interpreter,is_lookml,created_by_name,updated_at"
-		if lastQuery.Get("fields") != wantFields {
-			t.Errorf("fields mismatch: got %q, want %q", lastQuery.Get("fields"), wantFields)
+		if q.Get("fields") != wantFields {
+			t.Errorf("fields mismatch: got %q, want %q", q.Get("fields"), wantFields)
 		}
-		if lastQuery.Get("limit") != "100" {
-			t.Errorf("limit mismatch: got %q, want %q", lastQuery.Get("limit"), "100")
+		if q.Get("limit") != "100" {
+			t.Errorf("limit mismatch: got %q, want %q", q.Get("limit"), "100")
 		}
-		if lastQuery.Get("offset") != "0" {
-			t.Errorf("offset mismatch: got %q, want %q", lastQuery.Get("offset"), "0")
+		if q.Get("offset") != "0" {
+			t.Errorf("offset mismatch: got %q, want %q", q.Get("offset"), "0")
 		}
-		if lastQuery.Get("sorts") != "created_at desc" {
-			t.Errorf("sorts mismatch: got %q, want %q", lastQuery.Get("sorts"), "created_at desc")
+		if q.Get("sorts") != "created_at desc" {
+			t.Errorf("sorts mismatch: got %q, want %q", q.Get("sorts"), "created_at desc")
 		}
-		if lastQuery.Has("name") || lastQuery.Has("description") {
-			t.Errorf("expected empty name/description filters to be omitted, got query %v", lastQuery)
+		if q.Has("name") || q.Has("description") {
+			t.Errorf("expected empty name/description filters to be omitted, got query %v", q)
 		}
 
 		agents, ok := got.([]v4.Agent)
@@ -338,30 +346,39 @@ func TestInvokeListAgentsProjectionAndFilters(t *testing.T) {
 			t.Fatalf("unexpected invoke error: %v", tbErr)
 		}
 
-		if lastQuery.Get("name") != "%Sales%" {
-			t.Errorf("name mismatch: got %q, want %q", lastQuery.Get("name"), "%Sales%")
+		mu.Lock()
+		q := lastQuery
+		mu.Unlock()
+
+		if q.Get("name") != "%Sales%" {
+			t.Errorf("name mismatch: got %q, want %q", q.Get("name"), "%Sales%")
 		}
-		if lastQuery.Get("description") != "%metrics%" {
-			t.Errorf("description mismatch: got %q, want %q", lastQuery.Get("description"), "%metrics%")
+		if q.Get("description") != "%metrics%" {
+			t.Errorf("description mismatch: got %q, want %q", q.Get("description"), "%metrics%")
 		}
-		if lastQuery.Get("limit") != "10" {
-			t.Errorf("limit mismatch: got %q, want %q", lastQuery.Get("limit"), "10")
+		if q.Get("limit") != "10" {
+			t.Errorf("limit mismatch: got %q, want %q", q.Get("limit"), "10")
 		}
-		if lastQuery.Get("offset") != "5" {
-			t.Errorf("offset mismatch: got %q, want %q", lastQuery.Get("offset"), "5")
+		if q.Get("offset") != "5" {
+			t.Errorf("offset mismatch: got %q, want %q", q.Get("offset"), "5")
 		}
 	})
 
-	t.Run("rejects negative limit and offset with AgentError", func(t *testing.T) {
+	t.Run("rejects non-positive limit and negative offset with AgentError", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			params parameters.ParamValues
 			want   string
 		}{
 			{
+				name:   "zero limit",
+				params: parameters.ParamValues{{Name: "limit", Value: 0}},
+				want:   "limit must be greater than 0",
+			},
+			{
 				name:   "negative limit",
 				params: parameters.ParamValues{{Name: "limit", Value: -1}},
-				want:   "limit must be non-negative",
+				want:   "limit must be greater than 0",
 			},
 			{
 				name:   "negative offset",
