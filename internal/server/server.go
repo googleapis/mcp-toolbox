@@ -57,6 +57,7 @@ import (
 // Server contains info for running an instance of Toolbox. Should be instantiated with NewServer().
 type Server struct {
 	version                 string
+	userAgentMetadata       []string
 	sqlCommenterEnabled     bool
 	toolboxUrl              string
 	prmURL                  string
@@ -72,6 +73,17 @@ type Server struct {
 	httpMaxRequestBytes     int64
 	enableDraftSpecs        bool
 	disableExtensionCheck   bool
+}
+
+func formatUserAgentVersion(version string, metadata []string) string {
+	if len(metadata) == 0 {
+		return version
+	}
+	return version + "+" + strings.Join(metadata, "+")
+}
+
+func (s *Server) userAgentVersion() string {
+	return formatUserAgentVersion(s.version, s.userAgentMetadata)
 }
 
 func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
@@ -93,11 +105,7 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 		}
 	}
 
-	metadataStr := cfg.Version
-	if len(cfg.UserAgentMetadata) > 0 {
-		metadataStr += "+" + strings.Join(cfg.UserAgentMetadata, "+")
-	}
-	ctx = util.WithUserAgent(ctx, metadataStr)
+	ctx = util.WithUserAgent(ctx, formatUserAgentVersion(cfg.Version, cfg.UserAgentMetadata))
 	instrumentation, err := util.InstrumentationFromContext(ctx)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to get instrumentation from context: %w", err)
@@ -671,6 +679,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 
 	s := &Server{
 		version:                 cfg.Version,
+		userAgentMetadata:       slices.Clone(cfg.UserAgentMetadata),
 		sqlCommenterEnabled:     cfg.SQLCommenter,
 		srv:                     srv,
 		root:                    r,
