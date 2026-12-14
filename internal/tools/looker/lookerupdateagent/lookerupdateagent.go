@@ -89,7 +89,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 		),
 		parameters.WithArrayRequired(false),
 	)
-	codeInterpreterParameter := parameters.NewBooleanParameter("code_interpreter", "Optional. Enables Code Interpreter for this Agent.", parameters.WithBooleanDefault(false))
+	codeInterpreterParameter := parameters.NewBooleanParameter("code_interpreter", "Optional. Enables or disables Code Interpreter for this Agent. Omit to preserve the current setting.", parameters.WithBooleanRequired(false))
 	allParameters := parameters.Parameters{agentIdParameter, nameParameter, descriptionParameter, instructionsParameter, sourcesParameter, codeInterpreterParameter}
 
 	return Tool{
@@ -160,14 +160,21 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 
 	agentSources := make([]v4.Source, 0)
-	if sources, ok := mapParams["sources"].([]any); ok {
+	if rawSources, ok := mapParams["sources"]; ok && rawSources != nil {
+		sources, ok := rawSources.([]any)
+		if !ok {
+			return nil, util.NewClientServerError(fmt.Sprintf("invalid sources. got %T, expected []any", rawSources), http.StatusBadRequest, nil)
+		}
 		for _, s := range sources {
-			source := s.(map[string]any)
-			model, ok := source["model"].(string)
+			srcMap, ok := s.(map[string]any)
+			if !ok {
+				return nil, util.NewClientServerError(fmt.Sprintf("invalid source format: expected map[string]any, got %T", s), http.StatusBadRequest, nil)
+			}
+			model, ok := srcMap["model"].(string)
 			if !ok {
 				return nil, util.NewClientServerError("invalid source format: expected model of type string", http.StatusBadRequest, nil)
 			}
-			explore, ok := source["explore"].(string)
+			explore, ok := srcMap["explore"].(string)
 			if !ok {
 				return nil, util.NewClientServerError("invalid source format: expected explore of type string", http.StatusBadRequest, nil)
 			}
@@ -175,10 +182,6 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 				Model:   &model,
 				Explore: &explore,
 			})
-		}
-	} else {
-		if _, ok := mapParams["sources"]; ok {
-			return nil, util.NewClientServerError(fmt.Sprintf("invalid sources. got %T, expected []any", mapParams["sources"]), http.StatusBadRequest, nil)
 		}
 	}
 
