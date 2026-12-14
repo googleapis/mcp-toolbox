@@ -59,14 +59,13 @@ description: |
   This tool creates a new Looker Conversational Analytics Data Agent via the
   Looker API.
 
-  Use `get_models` and `get_explores` (available when running with
-  `--prebuilt looker,looker-agents`) to discover valid model and explore names
+  Use `get_models` and `get_explores` to discover valid model and explore names
   before creating an agent.
 
   Parameters:
   - name (required): The name of the agent.
+  - description (required): A short description of the agent's purpose and data scope.
   - sources (required): A list of model and explore objects (e.g., `[{"model": "my_model", "explore": "my_explore"}]`).
-  - description (optional): A short description of the agent's purpose and data scope.
   - instructions (optional): The instructions (system prompt) guiding the agent's behavior, business terms, and filtering rules.
   - code_interpreter (optional): Boolean enabling Code Interpreter (Advanced Analytics / Python) for this agent (defaults to `false`).
 ---
