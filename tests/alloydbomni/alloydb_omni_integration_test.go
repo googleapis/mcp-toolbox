@@ -94,7 +94,12 @@ func setupAlloyDBContainer(ctx context.Context, t *testing.T, columnar bool) (st
 	return tests.SetupGenericPostgresTestContainer(ctx, t, req)
 }
 
-func setupAlloyDBOmniTest(t *testing.T, ctx context.Context, columnar bool) (*pgxpool.Pool, string) {
+// setupAlloyDBOmniTest starts an AlloyDB Omni container and a toolbox server
+// with the alloydb-omni prebuilt tools, and returns a connection pool to the
+// database and a unique ID for test resources. The REST API is only enabled
+// when isMCP is false. When columnar is true, the container is started with
+// the AlloyDB columnar engine enabled. Everything is torn down on cleanup.
+func setupAlloyDBOmniTest(t *testing.T, ctx context.Context, isMCP, columnar bool) (*pgxpool.Pool, string) {
 	t.Helper()
 
 	AlloyDBHost, AlloyDBPort, containerCleanup := setupAlloyDBContainer(ctx, t, columnar)
@@ -115,7 +120,10 @@ func setupAlloyDBOmniTest(t *testing.T, ctx context.Context, columnar bool) (*pg
 	}
 	t.Cleanup(pool.Close)
 
-	args := []string{"--prebuilt", "alloydb-omni", "--enable-api"}
+	args := []string{"--prebuilt", "alloydb-omni"}
+	if !isMCP {
+		args = append(args, "--enable-api")
+	}
 	cmd, cleanup, err := tests.StartCmd(ctx, map[string]any{}, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
@@ -135,33 +143,29 @@ func setupAlloyDBOmniTest(t *testing.T, ctx context.Context, columnar bool) (*pg
 	return pool, uniqueID
 }
 
-func TestAlloyDBOmni(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	pool, uniqueID := setupAlloyDBOmniTest(t, ctx, false)
-
-	// Run Postgres prebuilt tool tests
-	tests.RunPostgresListViewsTest(t, ctx, pool)
-	tests.RunPostgresListSchemasTest(t, ctx, pool, AlloyDBUser, uniqueID)
-	tests.RunPostgresListActiveQueriesTest(t, ctx, pool)
-	tests.RunPostgresListAvailableExtensionsTest(t)
-	tests.RunPostgresListInstalledExtensionsTest(t)
-	tests.RunPostgresDatabaseOverviewTest(t, ctx, pool)
-	tests.RunPostgresListTriggersTest(t, ctx, pool)
-	tests.RunPostgresListIndexesTest(t, ctx, pool)
-	tests.RunPostgresListSequencesTest(t, ctx, pool)
-	tests.RunPostgresLongRunningTransactionsTest(t, ctx, pool)
-	tests.RunPostgresListLocksTest(t, ctx, pool)
-	tests.RunPostgresReplicationStatsTest(t, ctx, pool)
-	tests.RunPostgresGetColumnCardinalityTest(t, ctx, pool)
-	tests.RunPostgresListTableStatsTest(t, ctx, pool)
-	tests.RunPostgresListPublicationTablesTest(t, ctx, pool)
-	tests.RunPostgresListTableSpacesTest(t)
-	tests.RunPostgresListPgSettingsTest(t, ctx, pool)
-	tests.RunPostgresListDatabaseStatsTest(t, ctx, pool)
-	tests.RunPostgresListRolesTest(t, ctx, pool)
-	tests.RunPostgresListStoredProcedureTest(t, ctx, pool)
+// runAlloyDBOmniTests runs the Postgres prebuilt tool tests and the AlloyDB
+// Omni statement tools, passing opts to every helper.
+func runAlloyDBOmniTests(t *testing.T, ctx context.Context, pool *pgxpool.Pool, uniqueID string, opts ...tests.ToolExecOption) {
+	tests.RunPostgresListViewsTest(t, ctx, pool, opts...)
+	tests.RunPostgresListSchemasTest(t, ctx, pool, AlloyDBUser, uniqueID, opts...)
+	tests.RunPostgresListActiveQueriesTest(t, ctx, pool, opts...)
+	tests.RunPostgresListAvailableExtensionsTest(t, opts...)
+	tests.RunPostgresListInstalledExtensionsTest(t, opts...)
+	tests.RunPostgresDatabaseOverviewTest(t, ctx, pool, opts...)
+	tests.RunPostgresListTriggersTest(t, ctx, pool, opts...)
+	tests.RunPostgresListIndexesTest(t, ctx, pool, opts...)
+	tests.RunPostgresListSequencesTest(t, ctx, pool, opts...)
+	tests.RunPostgresLongRunningTransactionsTest(t, ctx, pool, opts...)
+	tests.RunPostgresListLocksTest(t, ctx, pool, opts...)
+	tests.RunPostgresReplicationStatsTest(t, ctx, pool, opts...)
+	tests.RunPostgresGetColumnCardinalityTest(t, ctx, pool, opts...)
+	tests.RunPostgresListTableStatsTest(t, ctx, pool, opts...)
+	tests.RunPostgresListPublicationTablesTest(t, ctx, pool, opts...)
+	tests.RunPostgresListTableSpacesTest(t, opts...)
+	tests.RunPostgresListPgSettingsTest(t, ctx, pool, opts...)
+	tests.RunPostgresListDatabaseStatsTest(t, ctx, pool, opts...)
+	tests.RunPostgresListRolesTest(t, ctx, pool, opts...)
+	tests.RunPostgresListStoredProcedureTest(t, ctx, pool, opts...)
 
 	toolsToTest := map[string]string{
 		"list_autovacuum_configurations": `{}`,
@@ -171,7 +175,7 @@ func TestAlloyDBOmni(t *testing.T) {
 		"list_invalid_indexes":           `{}`,
 		"get_query_plan":                 `{"query": "SELECT 1"}`,
 	}
-	tests.RunStatementToolsTest(t, toolsToTest)
+	tests.RunStatementToolsTest(t, toolsToTest, opts...)
 }
 
 func TestAlloyDBOmniColumnar(t *testing.T) {
@@ -179,11 +183,24 @@ func TestAlloyDBOmniColumnar(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	setupAlloyDBOmniTest(t, ctx, true)
+	setupAlloyDBOmniTest(t, ctx, false, true)
 
 	toolsToTest := map[string]string{
 		"list_columnar_configurations":      `{}`,
 		"list_columnar_recommended_columns": `{}`,
 	}
-	tests.RunStatementToolsTest(t, toolsToTest)
+	t.Run("REST", func(t *testing.T) {
+		tests.RunStatementToolsTest(t, toolsToTest)
+	})
+	t.Run("MCP", func(t *testing.T) {
+		tests.RunStatementToolsTest(t, toolsToTest, tests.WithMCPExec())
+	})
+}
+
+func TestAlloyDBOmni(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	pool, uniqueID := setupAlloyDBOmniTest(t, ctx, false, false)
+	runAlloyDBOmniTests(t, ctx, pool, uniqueID)
 }

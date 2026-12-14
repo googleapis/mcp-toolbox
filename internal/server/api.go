@@ -282,6 +282,13 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		var secErr *parameters.SecureParamError
+		if errors.As(err, &secErr) {
+			s.logger.DebugContext(ctx, fmt.Sprintf("secure parameter validation error: %v", secErr))
+			_ = render.Render(w, r, newErrResponse(secErr, http.StatusBadRequest))
+			return
+		}
+
 		var agentErr *util.AgentError
 		if errors.As(err, &agentErr) {
 			s.logger.DebugContext(ctx, fmt.Sprintf("agent validation error: %v", err))
