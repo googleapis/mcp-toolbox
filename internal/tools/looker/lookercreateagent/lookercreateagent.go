@@ -179,10 +179,8 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewClientServerError(fmt.Sprintf("%s operation: description must be specified", t.Cfg.Type), http.StatusBadRequest, nil)
 	}
 	body := v4.WriteAgent{
-		Name: &name,
-	}
-	if description != "" {
-		body.Description = &description
+		Name:        &name,
+		Description: &description,
 	}
 	if instructions != "" {
 		context := v4.Context{
