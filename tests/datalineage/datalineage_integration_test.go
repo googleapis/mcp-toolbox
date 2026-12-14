@@ -100,8 +100,12 @@ func setupDatalineageResources(t *testing.T, ctx context.Context, client *lineag
 			}
 			return
 		}
-		if err := op.Wait(cleanupCtx); err != nil {
-			t.Logf("Warning: Failed to wait for delete process %s: %v", processName, err)
+		if err := op.Wait(cleanupCtx); err != nil && status.Code(err) != codes.NotFound {
+			if op.Done() {
+				t.Errorf("Failed to delete process %s: %v", processName, err)
+			} else {
+				t.Logf("Warning: Failed to wait for delete process %s: %v", processName, err)
+			}
 		}
 	})
 
@@ -118,18 +122,17 @@ func setupDatalineageResources(t *testing.T, ctx context.Context, client *lineag
 		t.Fatalf("Failed to create process %s: %v", processID, err)
 	}
 
-	// 2. Create Run
-	tTime, err := time.Parse(time.RFC3339Nano, "2026-01-01T01:01:01.010Z")
-	if err != nil {
-		t.Fatalf("failed to parse start time: %v", err)
-	}
-	startTime := timestamppb.New(tTime)
+	// 2. Create Run (within the 30-day retention window)
+	now := time.Now().UTC()
+	startTime := timestamppb.New(now.Add(-1 * time.Minute))
+	endTime := timestamppb.New(now)
 
 	createRunReq := &lineagepb.CreateRunRequest{
 		Parent: process.GetName(),
 		Run: &lineagepb.Run{
 			Name:      fmt.Sprintf("%s/runs/%s", process.GetName(), runID),
 			StartTime: startTime,
+			EndTime:   endTime,
 			State:     lineagepb.Run_COMPLETED,
 		},
 	}
@@ -144,6 +147,7 @@ func setupDatalineageResources(t *testing.T, ctx context.Context, client *lineag
 		LineageEvent: &lineagepb.LineageEvent{
 			Name:      fmt.Sprintf("%s/lineageEvents/%s", run.GetName(), eventID),
 			StartTime: startTime,
+			EndTime:   endTime,
 			Links: []*lineagepb.EventLink{
 				{
 					Source: &lineagepb.EntityReference{FullyQualifiedName: sourceFQN},
