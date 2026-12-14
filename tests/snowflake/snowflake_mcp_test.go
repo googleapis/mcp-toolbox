@@ -26,6 +26,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
+	snowflakesource "github.com/googleapis/mcp-toolbox/internal/sources/snowflake"
 	"github.com/jmoiron/sqlx"
 	_ "github.com/snowflakedb/gosnowflake/v2"
 )
@@ -38,7 +39,7 @@ import (
 func setupSnowflakeMCPServer(t *testing.T, ctx context.Context) (*sqlx.DB, string) {
 	sourceConfig := getSnowflakeVars(t)
 
-	db, err := initSnowflakeConnectionPool(ctx, SnowflakeAccount, SnowflakeUser, SnowflakePassword, SnowflakeDatabase, SnowflakeSchema, SnowflakeWarehouse, SnowflakeRole)
+	db, err := snowflakesource.InitSnowflakeConnection(ctx, nil, "snowflake-test", SnowflakeAccount, SnowflakeUser, SnowflakePassword, SnowflakeDatabase, SnowflakeSchema, SnowflakeWarehouse, SnowflakeRole)
 	if err != nil {
 		t.Fatalf("unable to create snowflake connection pool: %s", err)
 	}

@@ -28,6 +28,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
+	snowflakesource "github.com/googleapis/mcp-toolbox/internal/sources/snowflake"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 	"github.com/jmoiron/sqlx"
@@ -77,28 +78,6 @@ func getSnowflakeVars(t *testing.T) map[string]any {
 	}
 }
 
-// Copied over from snowflake.go
-func initSnowflakeConnectionPool(ctx context.Context, account, user, password, database, schema, warehouse, role string) (*sqlx.DB, error) {
-	// Set defaults for optional parameters
-	if warehouse == "" {
-		warehouse = "COMPUTE_WH"
-	}
-
-	dsnParams := fmt.Sprintf("warehouse=%s", warehouse)
-	if role != "" {
-		dsnParams += fmt.Sprintf("&role=%s", role)
-	}
-
-	// Snowflake DSN format: user:password@account/database/schema?warehouse=warehouse[&role=role]
-	dsn := fmt.Sprintf("%s:%s@%s/%s/%s?%s", user, password, account, database, schema, dsnParams)
-	db, err := sqlx.ConnectContext(ctx, "snowflake", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("unable to create connection: %w", err)
-	}
-
-	return db, nil
-}
-
 func TestSnowflake(t *testing.T) {
 	sourceConfig := getSnowflakeVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -106,7 +85,7 @@ func TestSnowflake(t *testing.T) {
 
 	args := []string{"--enable-api"}
 
-	db, err := initSnowflakeConnectionPool(ctx, SnowflakeAccount, SnowflakeUser, SnowflakePassword, SnowflakeDatabase, SnowflakeSchema, SnowflakeWarehouse, SnowflakeRole)
+	db, err := snowflakesource.InitSnowflakeConnection(ctx, nil, "snowflake-test", SnowflakeAccount, SnowflakeUser, SnowflakePassword, SnowflakeDatabase, SnowflakeSchema, SnowflakeWarehouse, SnowflakeRole)
 	if err != nil {
 		t.Fatalf("unable to create snowflake connection pool: %s", err)
 	}
@@ -217,6 +196,7 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, ctx context.Context, db 
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
+			var got string
 			if isMCP {
 				statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
 				if err != nil || statusCode != http.StatusOK {
@@ -231,20 +211,7 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, ctx context.Context, db 
 					gotObj = []any{}
 				}
 				gotBytes, _ := json.Marshal(gotObj)
-				got := string(gotBytes)
-				if got != tc.want {
-					var gotJSON, wantJSON any
-					errGot := json.Unmarshal([]byte(got), &gotJSON)
-					errWant := json.Unmarshal([]byte(tc.want), &wantJSON)
-
-					if errGot == nil && errWant == nil {
-						if diff := cmp.Diff(wantJSON, gotJSON); diff != "" {
-							t.Fatalf("unexpected JSON value mismatch (-want +got):\n%s\nRaw got: %s\nRaw want: %s", diff, got, tc.want)
-						}
-					} else {
-						t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
-					}
-				}
+				got = string(gotBytes)
 			} else {
 				api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
 				reqBytes, _ := json.Marshal(tc.args)
@@ -256,23 +223,24 @@ func runSnowflakeExecuteSqlToolInvokeTest(t *testing.T, ctx context.Context, db 
 				if err := json.Unmarshal(respBody, &body); err != nil {
 					t.Fatalf("error parsing response body: %v, body: %s", err, string(respBody))
 				}
-				got, ok := body["result"].(string)
+				var ok bool
+				got, ok = body["result"].(string)
 				if !ok {
 					t.Fatalf("unable to find result in response body: %s", string(respBody))
 				}
+			}
 
-				if got != tc.want {
-					var gotJSON, wantJSON any
-					errGot := json.Unmarshal([]byte(got), &gotJSON)
-					errWant := json.Unmarshal([]byte(tc.want), &wantJSON)
+			if got != tc.want {
+				var gotJSON, wantJSON any
+				errGot := json.Unmarshal([]byte(got), &gotJSON)
+				errWant := json.Unmarshal([]byte(tc.want), &wantJSON)
 
-					if errGot == nil && errWant == nil {
-						if diff := cmp.Diff(wantJSON, gotJSON); diff != "" {
-							t.Fatalf("unexpected JSON value mismatch (-want +got):\n%s\nRaw got: %s\nRaw want: %s", diff, got, tc.want)
-						}
-					} else {
-						t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
+				if errGot == nil && errWant == nil {
+					if diff := cmp.Diff(wantJSON, gotJSON); diff != "" {
+						t.Fatalf("unexpected JSON value mismatch (-want +got):\n%s\nRaw got: %s\nRaw want: %s", diff, got, tc.want)
 					}
+				} else {
+					t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
 				}
 			}
 		})
