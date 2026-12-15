@@ -63,7 +63,7 @@ func TestPointLimitExporterOTLP(t *testing.T) {
 			server := grpc.NewServer()
 			receiver := &batchReceiver{}
 			collector.RegisterMetricsServiceServer(server, receiver)
-			go server.Serve(lis)
+			go func() { _ = server.Serve(lis) }()
 			defer server.Stop()
 
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -76,7 +76,7 @@ func TestPointLimitExporterOTLP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer inner.Shutdown(ctx)
+			defer func() { _ = inner.Shutdown(ctx) }()
 			exp := newPointLimitExporter(inner, gcpOTLPMaxPointsPerRequest)
 
 			rm, want := batchHistograms(tc.sizes)
