@@ -482,6 +482,11 @@ func TestBigQueryToolWithDatasetRestriction(t *testing.T) {
 			"source":      "my-instance",
 			"description": "Tool to analyze contribution",
 		},
+		"search-catalog-restricted": map[string]any{
+			"type":        "bigquery-search-catalog",
+			"source":      "my-instance",
+			"description": "Tool to search catalog with dataset restriction",
+		},
 	}
 
 	// Create config file
@@ -532,6 +537,7 @@ func TestBigQueryToolWithDatasetRestriction(t *testing.T) {
 	runForecastWithRestriction(t, allowedForecastTableFullName2, disallowedForecastTableFullName)
 	runAnalyzeContributionWithRestriction(t, allowedAnalyzeContributionTableFullName1, disallowedAnalyzeContributionTableFullName)
 	runAnalyzeContributionWithRestriction(t, allowedAnalyzeContributionTableFullName2, disallowedAnalyzeContributionTableFullName)
+	runSearchCatalogWithRestriction(t, allowedDatasetName1, allowedDatasetName2, disallowedDatasetName)
 }
 
 func TestBigQueryWriteModeAllowed(t *testing.T) {
@@ -1286,6 +1292,30 @@ func runBigQueryExecuteSqlToolInvokeTest(t *testing.T, select1Want, invokeParamW
 			requestHeader: map[string]string{},
 			requestBody:   bytes.NewBuffer([]byte(`{"sql":"SELECT 1"}`)),
 			want:          select1Want,
+			isErr:         false,
+		},
+		{
+			name:          "invoke my-exec-sql-tool with INTERVAL values",
+			api:           "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke",
+			requestHeader: map[string]string{},
+			requestBody:   bytes.NewBuffer([]byte(`{"sql":"SELECT INTERVAL '1-2 3 4:5:6.789' YEAR TO SECOND AS iv, [INTERVAL 1 DAY, INTERVAL 2 HOUR] AS iv_arr, CAST(NULL AS INTERVAL) AS iv_null"}`)),
+			want:          `[{"iv":"1-2 3 4:5:6.789","iv_arr":["0-0 1 0:0:0","0-0 0 2:0:0"],"iv_null":null}]`,
+			isErr:         false,
+		},
+		{
+			name:          "invoke my-exec-sql-tool with STRUCT and ARRAY of STRUCT values",
+			api:           "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke",
+			requestHeader: map[string]string{},
+			requestBody:   bytes.NewBuffer([]byte(`{"sql":"SELECT STRUCT(1 AS b, 'x' AS a) AS s, STRUCT(STRUCT(42 AS inner_val) AS inner_s, CAST(NULL AS STRING) AS missing) AS nested, [STRUCT(NUMERIC '9.5' AS price, 1 AS id), STRUCT(NUMERIC '10' AS price, 2 AS id)] AS arr, CAST(NULL AS STRUCT<a INT64>) AS null_s"}`)),
+			want:          `[{"s":{"b":1,"a":"x"},"nested":{"inner_s":{"inner_val":42},"missing":null},"arr":[{"price":"9.5","id":1},{"price":"10","id":2}],"null_s":null}]`,
+			isErr:         false,
+		},
+		{
+			name:          "invoke my-exec-sql-tool with FLOAT64 NaN and Infinity values",
+			api:           "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke",
+			requestHeader: map[string]string{},
+			requestBody:   bytes.NewBuffer([]byte(`{"sql":"SELECT 1.5 AS finite, IEEE_DIVIDE(0, 0) AS nan_val, IEEE_DIVIDE(1, 0) AS pos_inf, IEEE_DIVIDE(-1, 0) AS neg_inf, [1.5, IEEE_DIVIDE(0, 0), IEEE_DIVIDE(1, 0), IEEE_DIVIDE(-1, 0)] AS arr"}`)),
+			want:          `[{"finite":1.5,"nan_val":"NaN","pos_inf":"Infinity","neg_inf":"-Infinity","arr":[1.5,"NaN","Infinity","-Infinity"]}]`,
 			isErr:         false,
 		},
 		{
@@ -2299,6 +2329,117 @@ func runBigQueryListDatasetToolInvokeTest(t *testing.T, datasetWant string) {
 			}
 		})
 	}
+
+	runListIdsFilterCases(t, "http://127.0.0.1:5000/api/tool/my-list-dataset-ids-tool/invoke", []listIdsFilterTestCase{
+		{
+			name:        "invoke my-list-dataset-ids-tool with prefix matching test dataset",
+			requestBody: fmt.Sprintf(`{"prefix":"%s"}`, datasetWant),
+			wantExact:   []string{datasetWant},
+		},
+		{
+			name:        "invoke my-list-dataset-ids-tool with non-matching prefix",
+			requestBody: fmt.Sprintf(`{"prefix":"nonexistent_prefix_xyz_%s"}`, datasetWant),
+			wantExact:   []string{},
+		},
+		{
+			name:        "invoke my-list-dataset-ids-tool with limit 1",
+			requestBody: `{"limit":1}`,
+			wantCount:   1,
+		},
+		{
+			name:        "invoke my-list-dataset-ids-tool with prefix and limit 1",
+			requestBody: fmt.Sprintf(`{"prefix":"%s","limit":1}`, testDatasetPrefix),
+			wantCount:   1,
+			wantPrefix:  testDatasetPrefix,
+		},
+		{
+			name:        "invoke my-list-dataset-ids-tool with negative limit",
+			requestBody: `{"limit":-1}`,
+			wantInError: "must be >= 0",
+		},
+	})
+}
+
+type listIdsFilterTestCase struct {
+	name        string
+	requestBody string
+	wantExact   []string
+	wantCount   int
+	wantPrefix  string
+	wantSubset  []string
+	wantInError string
+}
+
+func runListIdsFilterCases(t *testing.T, url string, tcs []listIdsFilterTestCase) {
+	t.Helper()
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBufferString(tc.requestBody), nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
+			}
+			var respBody map[string]interface{}
+			if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
+				t.Fatalf("error parsing response body: %v", err)
+			}
+			gotJSON, ok := respBody["result"].(string)
+			if !ok {
+				t.Fatalf("unable to find 'result' as a string in response body: %s", string(bodyBytes))
+			}
+			if tc.wantInError != "" {
+				var errBody struct {
+					Error string `json:"error"`
+				}
+				if err := json.Unmarshal([]byte(gotJSON), &errBody); err != nil || errBody.Error == "" {
+					t.Fatalf("expected error object in result, got %q", gotJSON)
+				}
+				if !strings.Contains(errBody.Error, tc.wantInError) {
+					t.Errorf("unexpected error message: got %q, want to contain %q", errBody.Error, tc.wantInError)
+				}
+				return
+			}
+			var gotElements []string
+			if err := json.Unmarshal([]byte(gotJSON), &gotElements); err != nil {
+				t.Fatalf("error parsing result field JSON %q: %v", gotJSON, err)
+			}
+			if gotElements == nil {
+				t.Fatalf("expected JSON array result, got %q", gotJSON)
+			}
+			if tc.wantCount > 0 {
+				if len(gotElements) != tc.wantCount {
+					t.Fatalf("unexpected element count: got %d (%v), want %d", len(gotElements), gotElements, tc.wantCount)
+				}
+				if tc.wantPrefix != "" {
+					for _, el := range gotElements {
+						if !strings.HasPrefix(el, tc.wantPrefix) {
+							t.Errorf("element %q does not have expected prefix %q", el, tc.wantPrefix)
+						}
+					}
+				}
+				if len(tc.wantSubset) > 0 {
+					allowed := make(map[string]struct{}, len(tc.wantSubset))
+					for _, item := range tc.wantSubset {
+						allowed[item] = struct{}{}
+					}
+					for _, el := range gotElements {
+						if _, ok := allowed[el]; !ok {
+							t.Errorf("element %q not in allowed subset %v", el, tc.wantSubset)
+						}
+					}
+				}
+				return
+			}
+			want := append([]string(nil), tc.wantExact...)
+			sort.Strings(gotElements)
+			sort.Strings(want)
+			if len(gotElements) == 0 && len(want) == 0 {
+				return
+			}
+			if !reflect.DeepEqual(gotElements, want) {
+				t.Errorf("unexpected result:\n got: %v\nwant: %v", gotElements, want)
+			}
+		})
+	}
 }
 
 func runBigQueryGetDatasetInfoToolInvokeTest(t *testing.T, datasetName, datasetInfoWant string) {
@@ -2599,6 +2740,29 @@ func runBigQueryListTableIdsToolInvokeTest(t *testing.T, datasetName, tablename_
 			}
 		})
 	}
+
+	runListIdsFilterCases(t, "http://127.0.0.1:5000/api/tool/my-list-table-ids-tool/invoke", []listIdsFilterTestCase{
+		{
+			name:        "invoke my-list-table-ids-tool with prefix matching table",
+			requestBody: fmt.Sprintf(`{"dataset":"%s","prefix":"%s"}`, datasetName, tablename_want),
+			wantExact:   []string{tablename_want},
+		},
+		{
+			name:        "invoke my-list-table-ids-tool with non-matching prefix",
+			requestBody: fmt.Sprintf(`{"dataset":"%s","prefix":"nonexistent_prefix_xyz"}`, datasetName),
+			wantExact:   []string{},
+		},
+		{
+			name:        "invoke my-list-table-ids-tool with limit 2",
+			requestBody: fmt.Sprintf(`{"dataset":"%s","limit":2}`, datasetName),
+			wantCount:   2,
+		},
+		{
+			name:        "invoke my-list-table-ids-tool with negative limit",
+			requestBody: fmt.Sprintf(`{"dataset":"%s","limit":-1}`, datasetName),
+			wantInError: "must be >= 0",
+		},
+	})
 }
 
 func runBigQueryGetTableInfoToolInvokeTest(t *testing.T, datasetName, tableName, tableInfoWant string) {
@@ -2920,53 +3084,41 @@ func runBigQueryConversationalAnalyticsInvokeTest(t *testing.T, datasetName, tab
 }
 
 func runListDatasetIdsWithRestriction(t *testing.T, allowedDatasetName1, allowedDatasetName2 string) {
-	testCases := []struct {
-		name           string
-		wantStatusCode int
-		wantElements   []string
-	}{
+	fqn1 := fmt.Sprintf("%s.%s", BigqueryProject, allowedDatasetName1)
+	fqn2 := fmt.Sprintf("%s.%s", BigqueryProject, allowedDatasetName2)
+	runListIdsFilterCases(t, "http://127.0.0.1:5000/api/tool/list-dataset-ids-restricted/invoke", []listIdsFilterTestCase{
 		{
-			name:           "invoke list-dataset-ids with restriction",
-			wantStatusCode: http.StatusOK,
-			wantElements: []string{
-				fmt.Sprintf("%s.%s", BigqueryProject, allowedDatasetName1),
-				fmt.Sprintf("%s.%s", BigqueryProject, allowedDatasetName2),
-			},
+			name:        "invoke list-dataset-ids with restriction",
+			requestBody: `{}`,
+			wantExact:   []string{fqn1, fqn2},
 		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			body := bytes.NewBuffer([]byte(`{}`))
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/list-dataset-ids-restricted/invoke", body, nil)
-
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
-
-			var respBody map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-
-			gotJSON, ok := respBody["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find 'result' as a string in response body: %s", string(bodyBytes))
-			}
-
-			// Unmarshal the result string into a slice to compare contents.
-			var gotElements []string
-			if err := json.Unmarshal([]byte(gotJSON), &gotElements); err != nil {
-				t.Fatalf("error parsing result field JSON %q: %v", gotJSON, err)
-			}
-
-			sort.Strings(gotElements)
-			sort.Strings(tc.wantElements)
-			if !reflect.DeepEqual(gotElements, tc.wantElements) {
-				t.Errorf("unexpected result:\n got: %v\nwant: %v", gotElements, tc.wantElements)
-			}
-		})
-	}
+		{
+			name:        "invoke list-dataset-ids with restriction and limit 1",
+			requestBody: `{"limit":1}`,
+			wantCount:   1,
+			wantSubset:  []string{fqn1, fqn2},
+		},
+		{
+			name:        "invoke list-dataset-ids with restriction and dataset id prefix",
+			requestBody: fmt.Sprintf(`{"prefix":"%s"}`, allowedDatasetName1),
+			wantExact:   []string{fqn1},
+		},
+		{
+			name:        "invoke list-dataset-ids with restriction and qualified prefix",
+			requestBody: fmt.Sprintf(`{"prefix":"%s"}`, fqn2),
+			wantExact:   []string{fqn2},
+		},
+		{
+			name:        "invoke list-dataset-ids with restriction and non-matching prefix",
+			requestBody: `{"prefix":"nonexistent_prefix_xyz"}`,
+			wantExact:   []string{},
+		},
+		{
+			name:        "invoke list-dataset-ids with restriction and negative limit",
+			requestBody: `{"limit":-1}`,
+			wantInError: "must be >= 0",
+		},
+	})
 }
 
 func runListTableIdsWithRestriction(t *testing.T, allowedDatasetName, disallowedDatasetName string, allowedTableNames ...string) {
@@ -3051,6 +3203,25 @@ func runListTableIdsWithRestriction(t *testing.T, allowedDatasetName, disallowed
 			}
 		})
 	}
+
+	runListIdsFilterCases(t, "http://127.0.0.1:5000/api/tool/list-table-ids-restricted/invoke", []listIdsFilterTestCase{
+		{
+			name:        "invoke on allowed dataset with prefix",
+			requestBody: fmt.Sprintf(`{"dataset":"%s","prefix":"auth_view_"}`, allowedDatasetName),
+			wantExact:   []string{"auth_view_analyze", "auth_view_forecast"},
+		},
+		{
+			name:        "invoke on allowed dataset with prefix and limit 1",
+			requestBody: fmt.Sprintf(`{"dataset":"%s","prefix":"auth_view_","limit":1}`, allowedDatasetName),
+			wantCount:   1,
+			wantPrefix:  "auth_view_",
+		},
+		{
+			name:        "invoke on allowed dataset with negative limit",
+			requestBody: fmt.Sprintf(`{"dataset":"%s","limit":-1}`, allowedDatasetName),
+			wantInError: "must be >= 0",
+		},
+	})
 }
 
 func runGetDatasetInfoWithRestriction(t *testing.T, allowedDatasetName, disallowedDatasetName string) {
@@ -3161,6 +3332,13 @@ func runExecuteSqlWithRestriction(t *testing.T, allowedTableFullName, disallowed
 	allowedProjectID, allowedDatasetID := allowedTableParts[0], allowedTableParts[1]
 	viewFullName := fmt.Sprintf("`%s.%s.auth_view_forecast`", allowedProjectID, allowedDatasetID)
 
+	disallowedTableParts := strings.Split(strings.Trim(disallowedTableFullName, "`"), ".")
+	if len(disallowedTableParts) != 3 {
+		t.Fatalf("invalid disallowed table name format: %s", disallowedTableFullName)
+	}
+	disallowedDatasetFQN := fmt.Sprintf("%s.%s", disallowedTableParts[0], disallowedTableParts[1])
+	disallowedErr := fmt.Sprintf("access to dataset '%s' is not allowed", disallowedDatasetFQN)
+
 	testCases := []struct {
 		name           string
 		sql            string
@@ -3181,15 +3359,49 @@ func runExecuteSqlWithRestriction(t *testing.T, allowedTableFullName, disallowed
 			name:           "invoke on disallowed table",
 			sql:            fmt.Sprintf("SELECT * FROM %s", disallowedTableFullName),
 			wantStatusCode: http.StatusOK,
-			wantInError: fmt.Sprintf("access to dataset '%s.%s' is not allowed",
-				strings.Split(strings.Trim(disallowedTableFullName, "`"), ".")[0],
-				strings.Split(strings.Trim(disallowedTableFullName, "`"), ".")[1]),
+			wantInError:    disallowedErr,
 		},
 		{
 			name:           "invoke on non-existent disallowed dataset",
 			sql:            fmt.Sprintf("SELECT * FROM `%s.non_existent_disallowed_ds.no_such_table`", allowedProjectID),
 			wantStatusCode: http.StatusOK,
 			wantInError:    fmt.Sprintf("access to dataset '%s.non_existent_disallowed_ds' is not allowed", allowedProjectID),
+		},
+		{
+			name:           "invoke on disallowed CREATE TABLE IF NOT EXISTS",
+			sql:            fmt.Sprintf("CREATE TABLE IF NOT EXISTS `%s.non_existent_disallowed_ds.no_such_table` (id INT64)", allowedProjectID),
+			wantStatusCode: http.StatusOK,
+			wantInError:    fmt.Sprintf("access to dataset '%s.non_existent_disallowed_ds' is not allowed", allowedProjectID),
+		},
+		{
+			name:           "invoke on disallowed DROP TABLE IF EXISTS",
+			sql:            fmt.Sprintf("DROP TABLE IF EXISTS `%s.non_existent_disallowed_ds.no_such_table`", allowedProjectID),
+			wantStatusCode: http.StatusOK,
+			wantInError:    fmt.Sprintf("access to dataset '%s.non_existent_disallowed_ds' is not allowed", allowedProjectID),
+		},
+		{
+			name:           "disallowed table hidden after triple-quoted escaped quote",
+			sql:            fmt.Sprintf(`SELECT '''\'''' FROM %s -- '`, disallowedTableFullName),
+			wantStatusCode: http.StatusOK,
+			wantInError:    disallowedErr,
+		},
+		{
+			name:           "disallowed table hidden after raw string escaped quote",
+			sql:            fmt.Sprintf(`SELECT r'\'' AS c FROM %s -- '`, disallowedTableFullName),
+			wantStatusCode: http.StatusOK,
+			wantInError:    disallowedErr,
+		},
+		{
+			name:           "disallowed table piggybacked behind authorized view after CR-terminated comment",
+			sql:            fmt.Sprintf("SELECT (SELECT COUNT(*) FROM %s) -- comment\rUNION ALL SELECT id FROM %s", viewFullName, disallowedTableFullName),
+			wantStatusCode: http.StatusOK,
+			wantInError:    disallowedErr,
+		},
+		{
+			name:           "disallowed table piggybacked behind authorized view after slash-star-slash comment",
+			sql:            fmt.Sprintf(`SELECT (SELECT COUNT(*) FROM %s), id/*/ ' */ FROM %s -- '`, viewFullName, disallowedTableFullName),
+			wantStatusCode: http.StatusOK,
+			wantInError:    disallowedErr,
 		},
 		{
 			name:           "disallowed create schema",
@@ -3202,6 +3414,12 @@ func runExecuteSqlWithRestriction(t *testing.T, allowedTableFullName, disallowed
 			sql:            fmt.Sprintf("ALTER SCHEMA %s SET OPTIONS(description='new one')", allowedDatasetID),
 			wantStatusCode: http.StatusOK,
 			wantInError:    "dataset-level operations like 'ALTER_SCHEMA' are not allowed",
+		},
+		{
+			name:           "disallowed undrop schema",
+			sql:            fmt.Sprintf("UNDROP SCHEMA IF NOT EXISTS %s", allowedDatasetID),
+			wantStatusCode: http.StatusOK,
+			wantInError:    "dataset-level operations like 'UNDROP_SCHEMA' are not allowed",
 		},
 		{
 			name:           "disallowed create function",
@@ -3237,28 +3455,43 @@ func runExecuteSqlWithRestriction(t *testing.T, allowedTableFullName, disallowed
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			body := bytes.NewBuffer([]byte(fmt.Sprintf(`{"sql":"%s"}`, tc.sql)))
-			req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:5000/api/tool/execute-sql-restricted/invoke", body)
+			reqBytes, err := json.Marshal(map[string]any{"sql": tc.sql})
 			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
+				t.Fatalf("failed to marshal request body: %v", err)
 			}
-			req.Header.Add("Content-type", "application/json")
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
-			}
-			defer resp.Body.Close()
+			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/execute-sql-restricted/invoke", bytes.NewBuffer(reqBytes), nil)
 
 			if resp.StatusCode != tc.wantStatusCode {
-				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
 			}
 
-			if tc.wantInError != "" {
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				if !strings.Contains(string(bodyBytes), tc.wantInError) {
-					t.Errorf("unexpected error message: got %q, want to contain %q", string(bodyBytes), tc.wantInError)
+			var respBody map[string]any
+			if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
+				t.Fatalf("error parsing response body: %v", err)
+			}
+			got, ok := respBody["result"].(string)
+			if !ok {
+				t.Fatalf("unable to find result in response body. Body: %s", string(bodyBytes))
+			}
+
+			var gotError string
+			var innerMap map[string]any
+			if err := json.Unmarshal([]byte(got), &innerMap); err == nil {
+				if errMsg, ok := innerMap["error"].(string); ok {
+					gotError = errMsg
 				}
+			}
+
+			if tc.wantInError != "" {
+				checkStr := got
+				if gotError != "" {
+					checkStr = gotError
+				}
+				if !strings.Contains(checkStr, tc.wantInError) {
+					t.Errorf("unexpected error message: got %q, want to contain %q", checkStr, tc.wantInError)
+				}
+			} else if gotError != "" {
+				t.Errorf("unexpected error in result: %q", gotError)
 			}
 		})
 	}
@@ -3356,6 +3589,7 @@ func runBigQuerySqlWithRestriction(t *testing.T, allowedTableFullName, disallowe
 func runConversationalAnalyticsWithRestriction(t *testing.T, allowedDatasetName, disallowedDatasetName, allowedTableName, disallowedTableName string) {
 	allowedTableRefsJSON := fmt.Sprintf(`[{"projectId":"%s","datasetId":"%s","tableId":"%s"}]`, BigqueryProject, allowedDatasetName, allowedTableName)
 	disallowedTableRefsJSON := fmt.Sprintf(`[{"projectId":"%s","datasetId":"%s","tableId":"%s"}]`, BigqueryProject, disallowedDatasetName, disallowedTableName)
+	emptyTableRefsErr := "at least one table reference in 'table_references' is required when dataset restrictions are in place"
 
 	testCases := []struct {
 		name           string
@@ -3375,6 +3609,18 @@ func runConversationalAnalyticsWithRestriction(t *testing.T, allowedDatasetName,
 			tableRefs:      disallowedTableRefsJSON,
 			wantStatusCode: http.StatusOK,
 			wantInError:    fmt.Sprintf("access to dataset '%s.%s' (from table '%s') is not allowed", BigqueryProject, disallowedDatasetName, disallowedTableName),
+		},
+		{
+			name:           "invoke with empty table references string",
+			tableRefs:      "",
+			wantStatusCode: http.StatusOK,
+			wantInError:    emptyTableRefsErr,
+		},
+		{
+			name:           "invoke with empty table references array",
+			tableRefs:      "[]",
+			wantStatusCode: http.StatusOK,
+			wantInError:    emptyTableRefsErr,
 		},
 	}
 
@@ -3718,6 +3964,112 @@ func runAnalyzeContributionWithRestriction(t *testing.T, allowedTableFullName, d
 				}
 				if !strings.Contains(checkStr, tc.wantInError) {
 					t.Errorf("unexpected error message: got %q, want to contain %q", checkStr, tc.wantInError)
+				}
+			}
+		})
+	}
+}
+
+func runSearchCatalogWithRestriction(t *testing.T, allowedDatasetName1, allowedDatasetName2, disallowedDatasetName string) {
+	testCases := []struct {
+		name        string
+		requestBody string
+		wantInError string
+	}{
+		{
+			name:        "disallowed datasetIds",
+			requestBody: fmt.Sprintf(`{"prompt":"table","datasetIds":["%s"]}`, disallowedDatasetName),
+			wantInError: fmt.Sprintf("dataset '%s' is not in the configured allowedDatasets list", disallowedDatasetName),
+		},
+		{
+			name:        "disallowed projectIds",
+			requestBody: `{"prompt":"table","projectIds":["non-existent-disallowed-project"]}`,
+			wantInError: "project 'non-existent-disallowed-project' has no datasets in the configured allowedDatasets list",
+		},
+		{
+			name:        "disallowed projectIds and datasetIds pair",
+			requestBody: fmt.Sprintf(`{"prompt":"table","projectIds":["%s"],"datasetIds":["%s"]}`, BigqueryProject, disallowedDatasetName),
+			wantInError: fmt.Sprintf("access denied to dataset '%s' in project '%s' because it is not in the configured allowedDatasets list", disallowedDatasetName, BigqueryProject),
+		},
+		{
+			name:        "default scope returns only allowed datasets",
+			requestBody: `{"prompt":"table"}`,
+		},
+	}
+
+	isAllowedDatasetResource := func(resource string) bool {
+		path := resource
+		if strings.HasPrefix(path, "//") {
+			var found bool
+			path, found = strings.CutPrefix(path, "//bigquery.googleapis.com/")
+			if !found {
+				return false
+			}
+		}
+		for _, ds := range []string{allowedDatasetName1, allowedDatasetName2} {
+			prefix := fmt.Sprintf("projects/%s/datasets/%s", BigqueryProject, ds)
+			if path == prefix || strings.HasPrefix(path, prefix+"/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			invokeSearch := func() string {
+				t.Helper()
+				resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/search-catalog-restricted/invoke", bytes.NewBufferString(tc.requestBody), nil)
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
+				}
+
+				var respBody map[string]interface{}
+				if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+				resultStr, ok := respBody["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find 'result' as a string in response body: %s", string(bodyBytes))
+				}
+				return resultStr
+			}
+
+			if tc.wantInError != "" {
+				resultStr := invokeSearch()
+				var errBody struct {
+					Error string `json:"error"`
+				}
+				if err := json.Unmarshal([]byte(resultStr), &errBody); err != nil || errBody.Error == "" {
+					t.Fatalf("expected error object in result, got %q", resultStr)
+				}
+				if !strings.Contains(errBody.Error, tc.wantInError) {
+					t.Errorf("unexpected error message: got %q, want to contain %q", errBody.Error, tc.wantInError)
+				}
+				return
+			}
+
+			// Newly created datasets/tables can experience brief Dataplex Catalog indexing lag.
+			deadline := time.Now().Add(60 * time.Second)
+			var entries []map[string]any
+			var lastResult string
+			for {
+				lastResult = invokeSearch()
+				if err := json.Unmarshal([]byte(lastResult), &entries); err != nil {
+					t.Fatalf("expected JSON array result, got %q: %v", lastResult, err)
+				}
+				if len(entries) > 0 || !time.Now().Before(deadline) {
+					break
+				}
+				time.Sleep(5 * time.Second)
+			}
+			if len(entries) == 0 {
+				t.Fatalf("expected non-empty JSON array result, got %q", lastResult)
+			}
+			for _, entry := range entries {
+				resource, _ := entry["Resource"].(string)
+				if !isAllowedDatasetResource(resource) {
+					t.Errorf("returned search catalog entry outside allowedDatasets: %q", resource)
 				}
 			}
 		})
