@@ -84,7 +84,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	allParameters = append(allParameters, titleParameter)
 	descParameter := parameters.NewStringParameter("description", "The description of the Dashboard", parameters.WithStringDefault(""))
 	allParameters = append(allParameters, descParameter)
-	folderParameter := parameters.NewStringParameter("folder", "The folder id where the Dashboard will be created. Leave blank to use the user's personal folder", parameters.WithStringDefault(""))
+	folderParameter := parameters.NewStringParameter("folder", "Optional folder ID where the Dashboard will be created. Leave blank to use the user's personal folder; if the user has no personal folder (e.g. a service account), pass an explicit folder ID such as '1' for Shared.", parameters.WithStringDefault(""))
 	allParameters = append(allParameters, folderParameter)
 
 	// finish tool setup

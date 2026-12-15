@@ -17,11 +17,13 @@ sandboxed core API entitlement profile on the created extension.
 NOTE: This tool creates the Extension entity in Looker's database, but does NOT automatically create a dashboard or dashboard tile.
 
 LIFECYCLE / ORDER OF OPERATIONS:
-1. Create or identify the target dashboard using `make_dashboard` (leave folder empty for personal folder) or `get_dashboards`.
-2. Switch active layout to full bleed using `update_dashboard_layout` (sets `type: "extension"`).
-3. Configure full-bleed container appearance using `update_dashboard` (sets `show_dashboard_header: false`, `page_side_margins: 0`, `tile_space_between: 0`, `tile_shadow: false`).
-4. Create the extension entity using this tool (`create_data_app_extension`), which returns `extension_id` (`"db::<uuid>"`).
-5. Mount the extension onto the dashboard as a tile by calling `add_dashboard_element` with `type: "extension"`, `extension_id: "db::<uuid>"`, and `title_hidden: true`.
+1. Create the extension entity FIRST using this tool (`create_data_app_extension`), which validates the code and returns `extension_id` (`"db::<uuid>"`) without creating an orphaned dashboard on error.
+2. Create or identify the target dashboard using `make_dashboard` (leave `folder` empty for personal folder, or pass an explicit folder ID like `'1'` if the user lacks a personal folder) or `get_dashboards`.
+3. Fetch the dashboard with `get_dashboard` to obtain `dashboard_layouts[0].id` (`dashboard_layout_id`).
+4. Mount the extension onto the dashboard as a tile by calling `add_dashboard_element` with `type: "extension"`, `extension_id: "db::<uuid>"`, and `title_hidden: true` (omit `model`/`explore`/`fields`).
+5. Configure full-bleed container appearance using `update_dashboard` (`show_dashboard_header: false`, `page_side_margins: 0`, `tile_space_between: 0`, `tile_shadow: false`).
+6. Switch active layout to full bleed using `update_dashboard_layout` with the `dashboard_layout_id` from step 3 and `type: "extension"`, `active: true`.
+IMPORTANT: Execute write steps 2–6 strictly sequentially one tool call at a time and wait for each response before issuing the next (never call `update_dashboard` and `update_dashboard_layout` concurrently in the same turn).
 
 It returns the created extension metadata, including `id` and `extension_id`
 (`"db::<id>"`) for mounting on a dashboard tile.
@@ -40,7 +42,7 @@ It returns the created extension metadata, including `id` and `extension_id`
 | **parameter** | **type** | **required** | **description**                                                                                                 |
 |:--------------|:--------:|:------------:|-----------------------------------------------------------------------------------------------------------------|
 | `label`       |  string  |     true     | The user-friendly display label for the Data App Extension (up to 255 characters).                              |
-| `code`        |  string  |     true     | The uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (`<script type="module">`), not CommonJS or an IIFE `bundle.js`. Relative imports (e.g. `/runtime/data-app.js`) must be rewritten to absolute CDN URLs (e.g. `'https://www.gstatic.com/looker-data-apps/versions/1.2.0/data-app.js'` and `'https://www.gstatic.com/looker-data-apps/vendor/lit/3.3.1/lit.mjs'`). Must end with custom element registration guard: `if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;` |
+| `code`        |  string  |     true     | Uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (`<script type="module">`), not CommonJS or an IIFE bundle. Must complete the Looker Extension SDK handshake and mount into `document.body`: either import `{ DataApp, html }` from `'https://www.gstatic.com/looker-data-apps/versions/1.3.0/data-app.js'`, extend `DataApp`, and end with `if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;`, or call `connectExtensionHost()` from `@looker/extension-sdk` and append to `document.body`. Rewrite relative imports (e.g. `'/runtime/data-app.js'`) to absolute HTTPS CDN URLs. |
 | `description` |  string  |    false     | Optional description of the Data App Extension.                                                                 |
 | `name`        |  string  |    false     | Optional unique system name matching `[a-zA-Z0-9-_]+`. Leave empty to auto-generate a collision-free name.      |
 
@@ -59,15 +61,17 @@ description: |
   NOTE: This tool creates the Extension entity in Looker's database, but does NOT automatically create a dashboard or dashboard tile.
 
   LIFECYCLE / ORDER OF OPERATIONS:
-  1. Create or identify the target dashboard using `make_dashboard` (leave folder empty for personal folder) or `get_dashboards`.
-  2. Switch active layout to full bleed using `update_dashboard_layout` (sets `type: "extension"`).
-  3. Configure full-bleed container appearance using `update_dashboard` (sets `show_dashboard_header: false`, `page_side_margins: 0`, `tile_space_between: 0`, `tile_shadow: false`).
-  4. Create the extension entity using this tool (`create_data_app_extension`), which returns `extension_id` (`"db::<uuid>"`).
-  5. Mount the extension onto the dashboard as a tile by calling `add_dashboard_element` with `type: "extension"`, `extension_id: "db::<uuid>"`, and `title_hidden: true`.
+  1. Create the extension entity FIRST using this tool (`create_data_app_extension`), which validates the code and returns `extension_id` (`"db::<uuid>"`) without creating an orphaned dashboard on error.
+  2. Create or identify the target dashboard using `make_dashboard` (leave `folder` empty for personal folder, or pass an explicit folder ID like `'1'` if the user lacks a personal folder) or `get_dashboards`.
+  3. Fetch the dashboard with `get_dashboard` to obtain `dashboard_layouts[0].id` (`dashboard_layout_id`).
+  4. Mount the extension onto the dashboard as a tile by calling `add_dashboard_element` with `type: "extension"`, `extension_id: "db::<uuid>"`, and `title_hidden: true` (omit `model`/`explore`/`fields`).
+  5. Configure full-bleed container appearance using `update_dashboard` (`show_dashboard_header: false`, `page_side_margins: 0`, `tile_space_between: 0`, `tile_shadow: false`).
+  6. Switch active layout to full bleed using `update_dashboard_layout` with the `dashboard_layout_id` from step 3 and `type: "extension"`, `active: true`.
+  IMPORTANT: Execute write steps 2–6 strictly sequentially one tool call at a time and wait for each response before issuing the next (never call `update_dashboard` and `update_dashboard_layout` concurrently in the same turn).
 
   Required Parameters:
   - label: The user-friendly display label for the Data App Extension (up to 255 characters).
-  - code: The uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (`<script type="module">`), not CommonJS or an IIFE `bundle.js`. Relative imports like `/runtime/data-app.js` used during local preview must be rewritten to absolute CDN URLs (e.g. `'https://www.gstatic.com/looker-data-apps/versions/1.2.0/data-app.js'` and `'https://www.gstatic.com/looker-data-apps/vendor/lit/3.3.1/lit.mjs'`). The module must end with the custom element registration guard: `if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;`
+  - code: Uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (`<script type="module">`), not CommonJS or an IIFE `bundle.js`. To connect to Looker's extension host (avoiding `"Cannot connect to extension"`), the module MUST complete the Looker Extension SDK handshake and mount into `document.body`: either import `{ DataApp, html }` from the Looker Data Apps runtime (`https://www.gstatic.com/looker-data-apps/versions/1.3.0/data-app.js`), extend `DataApp`, and end with `if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;`, or call `connectExtensionHost()` from `@looker/extension-sdk` and append the root element to `document.body`. Rewrite any relative imports (e.g. `/runtime/data-app.js`) to absolute HTTPS CDN URLs (`https://www.gstatic.com/looker-data-apps/versions/1.3.0/data-app.js`, `https://www.gstatic.com/looker-data-apps/vendor/lit/3.3.1/lit.mjs`).
 
   Optional Parameters:
   - description: Brief description of the Data App Extension.
