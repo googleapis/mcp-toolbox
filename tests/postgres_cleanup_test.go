@@ -129,19 +129,19 @@ func TestShouldCleanupPostgresResource(t *testing.T) {
 			want:     false,
 		},
 		{
-			name:     "legacy pre-timestamp test_db_stats database is swept",
+			name:     "untimestamped test_db_stats database is not swept",
 			resource: "test_db_stats_0123456789abcdef0123456789abcdef",
-			want:     true,
+			want:     false,
 		},
 		{
-			name:     "legacy pre-timestamp test_role_normal role is swept",
+			name:     "untimestamped test_role_normal role is not swept",
 			resource: "test_role_normal_0123456789abcdef0123456789abcdef",
-			want:     true,
+			want:     false,
 		},
 		{
-			name:     "unparseable timestamp segment is swept as legacy",
+			name:     "unparseable timestamp segment is not swept",
 			resource: "test_user_legacy_a1b2c3d4",
-			want:     true,
+			want:     false,
 		},
 		{
 			name:     "empty suffix after prefix is not swept",
@@ -220,7 +220,6 @@ func TestFilterStalePostgresResources(t *testing.T) {
 
 	want := []string{
 		staleNormal,
-		legacyNormal,
 		staleSuper,
 		staleAdmin,
 		stalePGX,

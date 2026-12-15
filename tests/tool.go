@@ -2934,8 +2934,9 @@ func newTimestampedPostgresIdentifier(prefix string, now time.Time) string {
 }
 
 // shouldCleanupPostgresResource reports whether a Postgres test resource name
-// matching one of prefixes is older than postgresOrphanedResourceTTL (or uses
-// the legacy pre-timestamp "<prefix><uuid>" naming format).
+// matching one of prefixes carries a valid Unix timestamp older than
+// postgresOrphanedResourceTTL. Names without a parseable timestamp are skipped
+// so concurrently running pre-timestamp test suites are never disrupted.
 func shouldCleanupPostgresResource(name string, now time.Time, prefixes ...string) bool {
 	for _, prefix := range prefixes {
 		if !strings.HasPrefix(name, prefix) {
@@ -2948,13 +2949,11 @@ func shouldCleanupPostgresResource(name string, now time.Time, prefixes ...strin
 		}
 		separator := strings.IndexByte(suffix, '_')
 		if separator < 0 {
-			// Resources created before timestamps were added are already orphaned.
-			return true
+			return false
 		}
 		createdAt, err := strconv.ParseInt(suffix[:separator], 10, 64)
 		if err != nil {
-			// Clean up legacy integration-test resources whose suffix cannot be age-checked.
-			return true
+			return false
 		}
 		return now.Sub(time.Unix(createdAt, 0)) > postgresOrphanedResourceTTL
 	}
@@ -3087,19 +3086,25 @@ func setUpDatabase(t *testing.T, ctx context.Context, pool *pgxpool.Pool, dbName
 	quotedDB := pgx.Identifier{dbName}.Sanitize()
 	quotedOwner := pgx.Identifier{dbOwner}.Sanitize()
 
+	dropOwnerOnSetupErr := func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postgresCleanupTimeout)
+		defer cancel()
+		_, _ = pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedOwner))
+	}
+
 	_, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD 'password';", quotedOwner))
 	if err != nil {
-		_, _ = pool.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedOwner))
+		dropOwnerOnSetupErr()
 		t.Fatalf("failed to create %s: %v", dbOwner, err)
 	}
 	_, err = pool.Exec(ctx, fmt.Sprintf("GRANT %s TO current_user;", quotedOwner))
 	if err != nil {
-		_, _ = pool.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedOwner))
+		dropOwnerOnSetupErr()
 		t.Fatalf("failed to grant %s to current_user: %v", dbOwner, err)
 	}
 	_, err = pool.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s OWNER %s;", quotedDB, quotedOwner))
 	if err != nil {
-		_, _ = pool.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedOwner))
+		dropOwnerOnSetupErr()
 		t.Fatalf("failed to create %s: %v", dbName, err)
 	}
 	return func() {
