@@ -1271,14 +1271,19 @@ func (s *Source) InvokeSearchCatalog(ctx context.Context, params map[string]any,
 }
 
 // bigQueryDatasetFromResource pulls the project and dataset out of a BigQuery
-// resource path like
-// "//bigquery.googleapis.com/projects/{project}/datasets/{dataset}/...".
+// resource path returned by Dataplex Catalog, either relative
+// ("projects/{project}/datasets/{dataset}/...") or full
+// ("//bigquery.googleapis.com/projects/{project}/datasets/{dataset}/...").
 // ok is false for resources that aren't dataset-scoped, e.g. a connection or a
 // project-level policy.
 func bigQueryDatasetFromResource(resource string) (projectID, datasetID string, ok bool) {
-	path, found := strings.CutPrefix(resource, "//bigquery.googleapis.com/")
-	if !found {
-		return "", "", false
+	path := resource
+	if strings.HasPrefix(path, "//") {
+		var found bool
+		path, found = strings.CutPrefix(path, "//bigquery.googleapis.com/")
+		if !found {
+			return "", "", false
+		}
 	}
 	parts := strings.Split(path, "/")
 	// The project and dataset segments must both be present and non-empty; a path

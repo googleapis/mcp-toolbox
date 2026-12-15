@@ -95,14 +95,17 @@ func SetupOTel(ctx context.Context, versionString, telemetryOTLP string, telemet
 // Resource represents the entity producing telemetry.
 func newResource(ctx context.Context, versionString string, telemetryServiceName string) (*resource.Resource, error) {
 	// Ensure default SDK resources and the required service name are set.
+	// Omit resource.WithSchemaURL so the built-in SDK detectors supply the
+	// SDK's native SchemaURL; hardcoding semconv.SchemaURL causes
+	// resource.ErrSchemaURLConflict whenever go.opentelemetry.io/otel/sdk
+	// advances its internal semconv schema version ahead of the import.
 	r, err := resource.New(
 		ctx,
 		resource.WithFromEnv(),      // Discover and provide attributes from OTEL_RESOURCE_ATTRIBUTES and OTEL_SERVICE_NAME environment variables.
 		resource.WithTelemetrySDK(), // Discover and provide information about the OTel SDK used.
 		resource.WithOS(),           // Discover and provide OS information.
 		resource.WithContainer(),    // Discover and provide container information.
-		resource.WithHost(),         //Discover and provide host information.
-		resource.WithSchemaURL(semconv.SchemaURL), // Set the schema url.
+		resource.WithHost(),         // Discover and provide host information.
 		resource.WithAttributes( // Add other custom resource attributes.
 			semconv.ServiceName(telemetryServiceName),
 			semconv.ServiceVersion(versionString),
