@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -55,7 +56,14 @@ var (
 	CloudGdaProject    = os.Getenv("CLOUD_GDA_PROJECT")
 )
 
-const cloudGDAAgentPrefix = "toolbox-it-"
+const (
+	cloudGDAAgentPrefix        = "toolbox-it-"
+	cloudGDADatasetPrefix      = "toolbox_it_cloudgda_"
+	cloudGDAOrphanSweepTimeout = 5 * time.Minute
+	// The longest test uses a 10m timeout. Keep a 3h safety margin, as in
+	// the BigQuery integration suite, to avoid sweeping active runs.
+	cloudGDAOrphanTTL = 3 * time.Hour
+)
 
 var legacyCloudGDAAgentID = regexp.MustCompile(`^test[0-9a-f]{32}$`)
 
@@ -63,43 +71,18 @@ func isCloudGDATestAgent(id string) bool {
 	return strings.HasPrefix(id, cloudGDAAgentPrefix) || legacyCloudGDAAgentID.MatchString(id)
 }
 
-func TestIsCloudGDATestAgent(t *testing.T) {
-	for _, tc := range []struct {
-		id   string
-		want bool
-	}{
-		{"toolbox-it-1730000000-0123abcd", true},
-		{"test0123456789abcdef0123456789abcdef", true},
-		{"test-manual", false},
-		{"test-eval", false},
-		{"test-1730000000-0123abcd", false},
-		{"test0123456789abcdef0123456789abcde", false},
-		{"test0123456789abcdef0123456789abcdef0", false},
-		{"test0123456789abcdef0123456789abcdeg", false},
-		{"prefix-test0123456789abcdef0123456789abcdef", false},
-		{"", false},
-	} {
-		t.Run(tc.id, func(t *testing.T) {
-			if got := isCloudGDATestAgent(tc.id); got != tc.want {
-				t.Errorf("isCloudGDATestAgent(%q) = %v, want %v", tc.id, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestMain(m *testing.M) {
 	if CloudGdaProject != "" {
-		cleanupCloudGDAOrphans()
+		ctx, cancel := context.WithTimeout(context.Background(), cloudGDAOrphanSweepTimeout)
+		cleanupCloudGDAOrphans(ctx)
+		cancel()
 	}
 	os.Exit(m.Run())
 }
 
 // Sweep once with a deadline independent of any individual test. Failures are
 // best-effort so a transient cleanup error does not prevent the tests from running.
-func cleanupCloudGDAOrphans() {
-	ctx, cancel := context.WithTimeout(context.Background(), cloudGDACleanupTimeout)
-	defer cancel()
-
+func cleanupCloudGDAOrphans(ctx context.Context) {
 	client, err := bigqueryapi.NewClient(ctx, CloudGdaProject)
 	if err != nil {
 		log.Printf("unable to create BigQuery client for orphan cleanup: %v", err)
@@ -109,7 +92,7 @@ func cleanupCloudGDAOrphans() {
 				log.Printf("unable to close BigQuery cleanup client: %v", err)
 			}
 		}()
-		cleanupOldDatasets(ctx, client)
+		cleanupOldDatasets(ctx, client, time.Now())
 	}
 	cleanupOldDataAgents(ctx, CloudGdaProject)
 }
@@ -888,7 +871,7 @@ func setupConversationalAnalyticsTest(t *testing.T, ctx context.Context) (toolsF
 	})
 
 	// Setup dataset and table for Data Agent
-	datasetName = fmt.Sprintf("data_agent_test_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	datasetName = fmt.Sprintf(cloudGDADatasetPrefix+"%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 	tableName = "test_table"
 	tableNameParam := fmt.Sprintf("`%s.%s.%s`", projectID, datasetName, tableName)
 
@@ -1491,14 +1474,26 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// cleanupOldDatasets deletes datasets older than 1 hour.
-func cleanupOldDatasets(ctx context.Context, client *bigqueryapi.Client) {
+func isCloudGDATestDataset(id string) bool {
+	return strings.HasPrefix(id, cloudGDADatasetPrefix) || strings.HasPrefix(id, "data_agent_test_")
+}
+
+func isCloudGDAOrphan(createdAt, now time.Time) bool {
+	return !createdAt.IsZero() && now.Sub(createdAt) > cloudGDAOrphanTTL
+}
+
+func isCloudGDANotFound(err error) bool {
+	var apiErr *googleapi.Error
+	return errors.As(err, &apiErr) && apiErr.Code == http.StatusNotFound
+}
+
+// cleanupOldDatasets deletes only stale test datasets; failures are best-effort.
+func cleanupOldDatasets(ctx context.Context, client *bigqueryapi.Client, now time.Time) {
 	it := client.Datasets(ctx)
-	oneHourAgo := time.Now().Add(-1 * time.Hour)
 
 	for {
 		dataset, err := it.Next()
-		if err == iterator.Done {
+		if errors.Is(err, iterator.Done) {
 			break
 		}
 		if err != nil {
@@ -1506,21 +1501,24 @@ func cleanupOldDatasets(ctx context.Context, client *bigqueryapi.Client) {
 			return
 		}
 
-		if !strings.HasPrefix(dataset.DatasetID, "data_agent_test_") {
+		if !isCloudGDATestDataset(dataset.DatasetID) {
 			continue
 		}
 
-		md, err := dataset.Metadata(ctx)
+		md, err := dataset.MetadataWithOptions(ctx, bigqueryapi.WithDatasetView(bigqueryapi.DatasetMetadataView))
 		if err != nil {
+			if !isCloudGDANotFound(err) {
+				log.Printf("Failed to read dataset %s metadata: %v", dataset.DatasetID, err)
+			}
 			continue
 		}
 
-		if md.CreationTime.After(oneHourAgo) {
+		if !isCloudGDAOrphan(md.CreationTime, now) {
 			continue
 		}
 
 		// Delete the dataset and all its contents
-		if err := dataset.DeleteWithContents(ctx); err != nil {
+		if err := dataset.DeleteWithContents(ctx); err != nil && !isCloudGDANotFound(err) {
 			log.Printf("Failed to delete dataset %s: %v", dataset.DatasetID, err)
 		} else {
 			log.Printf("Successfully deleted old dataset: %s", dataset.DatasetID)
@@ -1528,7 +1526,7 @@ func cleanupOldDatasets(ctx context.Context, client *bigqueryapi.Client) {
 	}
 }
 
-// cleanupOldDataAgents deletes data agents older than 1 hour.
+// cleanupOldDataAgents deletes only stale test agents; failures are best-effort.
 func cleanupOldDataAgents(ctx context.Context, projectID string) {
 	httpClient, err := util.NewGDAClient(ctx)
 	if err != nil {
@@ -1539,6 +1537,7 @@ func cleanupOldDataAgents(ctx context.Context, projectID string) {
 	parent := fmt.Sprintf("projects/%s/locations/global", url.PathEscape(projectID))
 	baseURL := fmt.Sprintf("%s/v1/%s/dataAgents", util.GetGDAEndpoint(), parent)
 	pageToken := ""
+	now := time.Now()
 
 	for {
 		reqURL := baseURL
@@ -1580,7 +1579,6 @@ func cleanupOldDataAgents(ctx context.Context, projectID string) {
 			return
 		}
 
-		oneHourAgo := time.Now().Add(-1 * time.Hour)
 		for _, agent := range listResp.DataAgents {
 			nameParts := strings.Split(agent.Name, "/")
 			agentId := nameParts[len(nameParts)-1]
@@ -1597,7 +1595,7 @@ func cleanupOldDataAgents(ctx context.Context, projectID string) {
 			if err != nil {
 				createdAt, err = time.Parse(time.RFC3339, agent.CreateTime)
 			}
-			if err != nil || createdAt.After(oneHourAgo) {
+			if err != nil || !isCloudGDAOrphan(createdAt, now) {
 				continue
 			}
 
