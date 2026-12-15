@@ -29,6 +29,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/tests"
 	"github.com/jmoiron/sqlx"
 	_ "github.com/snowflakedb/gosnowflake/v2"
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 // setupSnowflakeMCPServer sets up the test tables and starts a Toolbox server
@@ -39,7 +40,7 @@ import (
 func setupSnowflakeMCPServer(t *testing.T, ctx context.Context) (*sqlx.DB, string) {
 	sourceConfig := getSnowflakeVars(t)
 
-	db, err := snowflakesource.InitSnowflakeConnection(ctx, nil, "snowflake-test", SnowflakeAccount, SnowflakeUser, SnowflakePassword, SnowflakeDatabase, SnowflakeSchema, SnowflakeWarehouse, SnowflakeRole)
+	db, err := snowflakesource.InitSnowflakeConnection(ctx, noop.NewTracerProvider().Tracer("test"), "snowflake-test", SnowflakeAccount, SnowflakeUser, SnowflakePassword, SnowflakeDatabase, SnowflakeSchema, SnowflakeWarehouse, SnowflakeRole)
 	if err != nil {
 		t.Fatalf("unable to create snowflake connection pool: %s", err)
 	}

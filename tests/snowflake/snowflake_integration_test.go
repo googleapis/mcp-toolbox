@@ -33,6 +33,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/tests"
 	"github.com/jmoiron/sqlx"
 	_ "github.com/snowflakedb/gosnowflake/v2"
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 var (
@@ -85,7 +86,7 @@ func TestSnowflake(t *testing.T) {
 
 	args := []string{"--enable-api"}
 
-	db, err := snowflakesource.InitSnowflakeConnection(ctx, nil, "snowflake-test", SnowflakeAccount, SnowflakeUser, SnowflakePassword, SnowflakeDatabase, SnowflakeSchema, SnowflakeWarehouse, SnowflakeRole)
+	db, err := snowflakesource.InitSnowflakeConnection(ctx, noop.NewTracerProvider().Tracer("test"), "snowflake-test", SnowflakeAccount, SnowflakeUser, SnowflakePassword, SnowflakeDatabase, SnowflakeSchema, SnowflakeWarehouse, SnowflakeRole)
 	if err != nil {
 		t.Fatalf("unable to create snowflake connection pool: %s", err)
 	}
