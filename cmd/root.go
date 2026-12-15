@@ -191,10 +191,10 @@ func checkModTime(path string, mTime time.Time, lastSeen map[string]time.Time) b
 }
 
 // Helper to scan watched files and check their modification times in polling system
-func scanWatchedFiles(watchingFolder bool, folderToWatch string, watchedFiles map[string]bool, lastSeen map[string]time.Time) (map[string]bool, bool, error) {
+func scanWatchedFiles(folderToWatch string, watchedFiles map[string]bool, lastSeen map[string]time.Time) (map[string]bool, bool, error) {
 	changed := false
 	currentDiskFiles := make(map[string]bool)
-	if watchingFolder {
+	if folderToWatch != "" {
 		files, err := os.ReadDir(folderToWatch)
 		if err != nil {
 			return nil, changed, fmt.Errorf("error reading config folder %w", err)
@@ -258,7 +258,7 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 		logger.DebugContext(ctx, fmt.Sprintf("NFS polling enabled every %v", pollTickerSecond))
 
 		// Pre-populate lastSeen to avoid an initial spurious reload
-		_, _, err = scanWatchedFiles(watchingFolder, folderToWatch, watchedFiles, lastSeen)
+		_, _, err = scanWatchedFiles(folderToWatch, watchedFiles, lastSeen)
 		if err != nil {
 			logger.WarnContext(ctx, err.Error())
 		}
@@ -278,7 +278,7 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 			return
 		case <-pollTickerChan:
 			// Get files that are currently on disk
-			currentDiskFiles, changed, err := scanWatchedFiles(watchingFolder, folderToWatch, watchedFiles, lastSeen)
+			currentDiskFiles, changed, err := scanWatchedFiles(folderToWatch, watchedFiles, lastSeen)
 			if err != nil {
 				logger.WarnContext(ctx, err.Error())
 				continue
@@ -357,7 +357,8 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 }
 
 // resolveWatcherInputs returns the directories, files, and config folder to
-// watch. Config inputs are included only when watchConfigs is set.
+// watch, as absolute paths. Config inputs are included only when watchConfigs
+// is set.
 func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder string, allowlistFile string, watchConfigs bool) (map[string]bool, map[string]bool, string) {
 	var relevantFiles []string
 	var watchedFolder string
@@ -372,7 +373,7 @@ func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder str
 		if len(toolsFiles) > 0 {
 			relevantFiles = toolsFiles
 		} else if toolsFolder != "" {
-			watchedFolder = filepath.Clean(toolsFolder)
+			watchedFolder = absPath(toolsFolder)
 			watchDirs[watchedFolder] = true
 		} else if toolsFile != "" {
 			relevantFiles = []string{toolsFile}
@@ -387,12 +388,22 @@ func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder str
 
 	// extract parent dir for relevant files and dedup
 	for _, f := range relevantFiles {
-		cleanFile := filepath.Clean(f)
-		watchedFiles[cleanFile] = true
-		watchDirs[filepath.Dir(cleanFile)] = true
+		absFile := absPath(f)
+		watchedFiles[absFile] = true
+		watchDirs[filepath.Dir(absFile)] = true
 	}
 
 	return watchDirs, watchedFiles, watchedFolder
+}
+
+// absPath returns p as an absolute path, so that relative and absolute paths
+// to the same file match. Symlinks are kept, so that mounted directories, such
+// as Kubernetes ConfigMaps, are still watched.
+func absPath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return filepath.Clean(p)
 }
 
 func run(cmd *cobra.Command, opts *internal.ToolboxOptions) error {

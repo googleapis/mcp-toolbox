@@ -97,6 +97,26 @@ func TestLoadAllowlist(t *testing.T) {
 			content: "tools: [tool_a\n",
 			wantErr: "unable to parse allowlist file",
 		},
+		{
+			desc:    "duplicate field",
+			content: "tools: [tool_a]\ntools: [tool_b]\n",
+			wantErr: "unable to parse allowlist file",
+		},
+		{
+			desc:    "field that is not a string",
+			content: "true: [tool_a]\n",
+			wantErr: "unknown field true",
+		},
+		{
+			desc:    "null tool name",
+			content: "tools: [tool_a, null]\n",
+			wantErr: "tool names must not be empty",
+		},
+		{
+			desc:    "empty tool name",
+			content: "tools: [\"\"]\n",
+			wantErr: "tool names must not be empty",
+		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
@@ -307,13 +327,15 @@ description: A custom tool
 `)
 
 	tcs := []struct {
-		desc            string
-		prebuiltConfigs []string
-		config          string
-		allowlist       string
-		wantTools       []string
-		wantGroupTools  map[string][]string
-		wantErr         string
+		desc                    string
+		prebuiltConfigs         []string
+		config                  string
+		configFolder            string
+		allowlistInConfigFolder bool
+		allowlist               string
+		wantTools               []string
+		wantGroupTools          map[string][]string
+		wantErr                 string
 	}{
 		{
 			desc:            "prebuilt config",
@@ -353,13 +375,31 @@ description: A custom tool
 			allowlist:       "tool: [list_tables]\n",
 			wantErr:         "unable to parse allowlist file",
 		},
+		{
+			desc:         "config folder",
+			configFolder: dir,
+			allowlist:    "tools: [custom_tool]\n",
+			wantTools:    []string{"custom_tool"},
+		},
+		{
+			desc:                    "allowlist file inside the config folder",
+			configFolder:            t.TempDir(),
+			allowlistInConfigFolder: true,
+			allowlist:               "tools: [custom_tool]\n",
+			wantErr:                 "must be outside --config-folder",
+		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
+			allowlistDir := t.TempDir()
+			if tc.allowlistInConfigFolder {
+				allowlistDir = tc.configFolder
+			}
 			opts := &ToolboxOptions{
 				PrebuiltConfigs: tc.prebuiltConfigs,
 				Config:          tc.config,
-				AllowlistFile:   writeTestFile(t, t.TempDir(), "allowlist.yaml", tc.allowlist),
+				ConfigFolder:    tc.configFolder,
+				AllowlistFile:   writeTestFile(t, allowlistDir, "allowlist.yaml", tc.allowlist),
 			}
 			_, err := opts.LoadConfig(ctx, &ConfigParser{})
 			if tc.wantErr != "" {

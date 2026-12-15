@@ -264,9 +264,17 @@ The default endpoint (`/mcp`) and named groups serve only the listed tools.
 Prompts, resources, and sources are loaded as usual.
 
 * A listed name that matches no loaded tool is skipped with a warning.
+* An empty file loads no tools. Named groups are kept even when they end up
+  empty, so their endpoints stay available.
+* With `--prebuilt <source>/<toolset>`, only tools that are in both the toolset
+  and the allowlist are loaded.
+* [`TOOLBOX_DISALLOWED_TOOLS`](#restricting-source-and-tool-types) is checked
+  only against the listed tools.
 * Toolbox fails to start if the file is missing or invalid. When the file
   changes, it is reloaded. If the new file is invalid, the current tools stay
   loaded.
+* The file must be outside `--config-folder`, since every YAML file in that
+  folder is loaded as a configuration. Toolbox fails to start if it is inside.
 * Example: to serve only the `list_tables` tool from the SQLite prebuilt
   config, create `allowlist.yaml`:
   ```yaml

@@ -16,6 +16,7 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -43,7 +44,42 @@ func LoadAllowlist(path string) (Allowlist, error) {
 	if err := yaml.UnmarshalWithOptions(buf, &allowlist, yaml.Strict()); err != nil {
 		return allowlist, fmt.Errorf("unable to parse allowlist file at %q: %w", path, err)
 	}
+	if err := checkAllowlist(buf, allowlist); err != nil {
+		return allowlist, fmt.Errorf("unable to parse allowlist file at %q: %w", path, err)
+	}
 	return allowlist, nil
+}
+
+// checkAllowlist reports what strict decoding lets through: fields that are not
+// strings, such as `true:`, and empty tool names, such as `null`.
+func checkAllowlist(buf []byte, allowlist Allowlist) error {
+	var fields map[any]any
+	if err := yaml.Unmarshal(buf, &fields); err != nil {
+		return err
+	}
+	for field := range fields {
+		if _, ok := field.(string); !ok {
+			return fmt.Errorf("unknown field %v", field)
+		}
+	}
+	if slices.ContainsFunc(allowlist.Tools, func(name string) bool { return strings.TrimSpace(name) == "" }) {
+		return errors.New("tool names must not be empty")
+	}
+	return nil
+}
+
+// checkAllowlistOutsideFolder fails if the allowlist file is one of the files
+// in the config folder, since those are all loaded as configurations.
+func checkAllowlistOutsideFolder(allowlistFile, folder string, folderFiles []string) error {
+	if allowlistInfo, err := os.Stat(allowlistFile); err == nil {
+		for _, f := range folderFiles {
+			if info, err := os.Stat(f); err == nil && os.SameFile(allowlistInfo, info) {
+				return fmt.Errorf("allowlist file %q must be outside --config-folder %q, since every YAML file in it is loaded as a configuration", allowlistFile, folder)
+			}
+		}
+	}
+	// A missing allowlist file is reported when it is loaded.
+	return nil
 }
 
 // applyAllowlist keeps only the allowlisted tools in cfg, and removes the rest

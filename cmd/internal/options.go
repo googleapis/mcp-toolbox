@@ -209,6 +209,13 @@ func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser
 		return isCustomConfigured, err
 	}
 
+	if opts.ConfigFolder != "" && opts.AllowlistFile != "" {
+		if err := checkAllowlistOutsideFolder(opts.AllowlistFile, opts.ConfigFolder, filesPaths); err != nil {
+			logger.ErrorContext(ctx, err.Error())
+			return isCustomConfigured, err
+		}
+	}
+
 	var allConfigs []Config
 
 	// Load Prebuilt Configuration
