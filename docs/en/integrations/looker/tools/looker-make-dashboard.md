@@ -16,7 +16,7 @@ Looker personal folder.
 
 1. the `title`
 2. the `description`
-3. an optional `folder` id. If not provided, the user's personal folder is used; if the user has no personal folder (e.g. a service account), pass an explicit folder ID such as `'1'` for Shared.
+3. an optional `folder` id. If not provided, the user's personal folder is used; when using a service account, pass an explicit folder ID such as `'1'` for Shared.
 
 `looker-make-dashboard` returns `url` and `id` (`dashboard_id`); note that `dashboard_layout_id` is not returned by this tool, so call `get_dashboard` to read `dashboard_layouts[0].id` when needed for `update_dashboard_layout`.
 
@@ -35,9 +35,9 @@ description: |
   This tool creates a new, empty dashboard in Looker. Dashboards are stored
   in the user's personal folder when `folder` is omitted (or in the specified
   folder ID), and the dashboard name must be unique within that folder.
-  If the authenticated user has no personal folder (e.g., a service account),
-  `folder` must be passed explicitly (for example `'1'` for the root Shared folder,
-  discovered via `get_dashboards`).
+  When using a service account (which has no personal folder), `folder` must
+  be passed explicitly (for example `'1'` for the root Shared folder, discovered
+  via `get_dashboards`).
   After creation, use `add_dashboard_filter` to add filters and
   `add_dashboard_element` to add content tiles, or `get_dashboard` to retrieve
   its `dashboard_layouts[0].id` before calling `update_dashboard_layout`.
@@ -47,7 +47,7 @@ description: |
   - description (required): A brief description of the dashboard's purpose.
 
   Optional Parameters:
-  - folder (optional): Target folder ID (defaults to personal folder if omitted; required if personal folder does not exist, e.g. `'1'`).
+  - folder (optional): Target folder ID (defaults to personal folder if omitted; required when using a service account, e.g. `'1'` for Shared).
 
   Output:
   A JSON object containing a link (`url`) to the newly created dashboard and

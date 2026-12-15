@@ -18,9 +18,9 @@ CRITICAL ORDER OF OPERATIONS:
 3. Then, add elements (tiles) using this tool.
 
 DATA APP EXTENSION PUBLISHING LIFECYCLE:
-To publish and mount a full-bleed Data App Extension on a new dashboard without leaving orphaned dashboards on validation errors:
+To publish and mount a full-bleed Data App Extension on a new dashboard:
 1. Create the extension FIRST using `create_data_app_extension` (returns `extension_id: "db::<uuid>"`). Ensure `code` extends `DataApp` (or calls `connectExtensionHost()`) and mounts into `document.body`.
-2. Create or identify the target dashboard using `make_dashboard` (leave `folder` blank for personal folder, or pass an explicit folder ID like `'1'` if the user lacks a personal folder) or `get_dashboards`.
+2. Create or identify the target dashboard using `make_dashboard` (leave `folder` blank for personal folder, or pass an explicit folder ID like `'1'` for Shared when using a service account) or `get_dashboards`.
 3. Retrieve `dashboard_layouts[0].id` (the active layout ID) by calling `get_dashboard` with `dashboard_id`.
 4. Mount the extension onto the dashboard using `add_dashboard_element` with `type: "extension"`, `extension_id: "db::<uuid>"`, `title_hidden: true`, and optional `rich_content_json` (`'{"data_app_queries_version": 1, "data_app_queries": [...]}'`). Omit `model`, `explore`, and `fields`.
 5. Configure full-bleed container appearance using `update_dashboard` (`show_dashboard_header: false`, `page_side_margins: 0`, `tile_space_between: 0`, `tile_shadow: false`).
@@ -50,9 +50,9 @@ description: |
   3. Then, add elements (tiles) using this tool.
 
   DATA APP EXTENSION PUBLISHING LIFECYCLE:
-  To publish and mount a full-bleed Data App Extension on a new dashboard without leaving orphaned dashboards on validation errors:
+  To publish and mount a full-bleed Data App Extension on a new dashboard:
   1. Create the extension FIRST using `create_data_app_extension` (returns `extension_id: "db::<uuid>"`). Ensure `code` extends `DataApp` (or calls `connectExtensionHost()`) and mounts into `document.body`.
-  2. Create or identify the target dashboard using `make_dashboard` (leave `folder` blank for personal folder, or pass an explicit folder ID like `'1'` if the user lacks a personal folder) or `get_dashboards`.
+  2. Create or identify the target dashboard using `make_dashboard` (leave `folder` blank for personal folder, or pass an explicit folder ID like `'1'` for Shared when using a service account) or `get_dashboards`.
   3. Retrieve `dashboard_layouts[0].id` (the active layout ID) by calling `get_dashboard` with `dashboard_id`.
   4. Mount the extension onto the dashboard using `add_dashboard_element` with `type: "extension"`, `extension_id: "db::<uuid>"`, `title_hidden: true`, and optional `rich_content_json` (`'{"data_app_queries_version": 1, "data_app_queries": [...]}'`). Omit `model`, `explore`, and `fields`.
   5. Configure full-bleed container appearance using `update_dashboard` (`show_dashboard_header: false`, `page_side_margins: 0`, `tile_space_between: 0`, `tile_shadow: false`).

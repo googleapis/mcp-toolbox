@@ -1390,7 +1390,7 @@ func TestLooker(t *testing.T) {
 					},
 					map[string]any{
 						"authServices": []any{},
-						"description":  "Optional folder ID where the Dashboard will be created. Leave blank to use the user's personal folder; if the user has no personal folder (e.g. a service account), pass an explicit folder ID such as '1' for Shared.",
+						"description":  "Optional folder ID where the Dashboard will be created. Leave blank to use the user's personal folder; when using a service account, pass an explicit folder ID such as '1' for Shared.",
 						"name":         "folder",
 						"required":     false,
 						"type":         "string",
@@ -2778,7 +2778,7 @@ func TestLooker(t *testing.T) {
 					},
 					map[string]any{
 						"authServices": []any{},
-						"description":  "Uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (<script type=\"module\">), not CommonJS or an IIFE bundle. Must complete the Looker Extension SDK handshake and mount into document.body: either import { DataApp, html } from 'https://www.gstatic.com/looker-data-apps/versions/1.3.0/data-app.js', extend DataApp, and end with if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;, or call connectExtensionHost() from @looker/extension-sdk and append to document.body. Rewrite relative imports (e.g. '/runtime/data-app.js') to absolute HTTPS CDN URLs.",
+						"description":  "Uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (<script type=\"module\">), not CommonJS or an IIFE bundle. Must complete the Looker Extension SDK handshake and mount into document.body: either import { DataApp, html } from 'https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js' (resolve <version> from the project's VERSION / @toolkit-version or https://dl.google.com/looker-data-apps/latest-version.txt rather than hardcoding an old version; if offline without file/HTTP tools, fall back to 1.3.0 rather than guessing), extend DataApp, and end with if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;, or call connectExtensionHost() from @looker/extension-sdk and append to document.body. Rewrite relative imports (e.g. '/runtime/data-app.js') to absolute HTTPS CDN URLs.",
 						"name":         "code",
 						"required":     true,
 						"type":         "string",
@@ -2824,7 +2824,7 @@ func TestLooker(t *testing.T) {
 					},
 					map[string]any{
 						"authServices": []any{},
-						"description":  "Optional updated uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (<script type=\"module\">), not CommonJS or an IIFE bundle. Must complete the Looker Extension SDK handshake (extends DataApp from 'https://www.gstatic.com/looker-data-apps/versions/1.3.0/data-app.js' with customElements.define + export default, or connectExtensionHost() from @looker/extension-sdk mounted into document.body). Rewrite relative imports to absolute HTTPS CDN URLs.",
+						"description":  "Optional updated uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (<script type=\"module\">), not CommonJS or an IIFE bundle. Must complete the Looker Extension SDK handshake (extends DataApp from 'https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js'—resolving <version> from the app's @toolkit-version, local VERSION, or https://dl.google.com/looker-data-apps/latest-version.txt, or falling back to 1.3.0 only when offline without file/HTTP access—with customElements.define + export default, or connectExtensionHost() from @looker/extension-sdk mounted into document.body). Rewrite relative imports to absolute HTTPS CDN URLs.",
 						"name":         "code",
 						"required":     false,
 						"type":         "string",
