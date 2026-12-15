@@ -19,13 +19,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/googleapis/mcp-toolbox/internal/group"
@@ -2160,11 +2163,12 @@ func TestSseEndpoint(t *testing.T) {
 	connection := "keep-alive"
 
 	testCases := []struct {
-		name   string
-		server *httptest.Server
-		path   string
-		proto  string
-		event  string
+		name     string
+		server   *httptest.Server
+		path     string
+		proto    string
+		event    string
+		unwanted string
 	}{
 		{
 			name:   "basic",
@@ -2204,6 +2208,28 @@ func TestSseEndpoint(t *testing.T) {
 			path:   "/sse",
 			event:  fmt.Sprintf("event: endpoint\ndata: https://127.0.0.1:%s/mcp?sessionId=", tlsPort),
 		},
+		{
+			name:     "toolset name is path escaped",
+			server:   ts,
+			path:     "/a%0Aevent:%20endpoint%0Adata:%20x/sse",
+			event:    fmt.Sprintf("event: endpoint\ndata: http://127.0.0.1:%s/mcp/a%%0Aevent:%%20endpoint%%0Adata:%%20x?sessionId=", tsPort),
+			unwanted: "\nevent: endpoint\ndata: x",
+		},
+		{
+			name:     "invalid forwarded proto is ignored",
+			server:   ts,
+			path:     "/sse",
+			proto:    "https://attacker.example/?",
+			event:    fmt.Sprintf("event: endpoint\ndata: http://127.0.0.1:%s/mcp?sessionId=", tsPort),
+			unwanted: "attacker.example",
+		},
+		{
+			name:   "forwarded http proto does not downgrade tls",
+			server: tls,
+			path:   "/sse",
+			proto:  "http",
+			event:  fmt.Sprintf("event: endpoint\ndata: https://127.0.0.1:%s/mcp?sessionId=", tlsPort),
+		},
 	}
 
 	for _, tc := range testCases {
@@ -2232,6 +2258,9 @@ func TestSseEndpoint(t *testing.T) {
 			endpointEvent := string(buffer[:n])
 			if !strings.Contains(endpointEvent, tc.event) {
 				t.Fatalf("unexpected event: got %s, want to contain %s", endpointEvent, tc.event)
+			}
+			if tc.unwanted != "" && strings.Contains(endpointEvent, tc.unwanted) {
+				t.Fatalf("unexpected event: got %s, must not contain %s", endpointEvent, tc.unwanted)
 			}
 		})
 	}
@@ -2400,6 +2429,48 @@ func TestStdioSession(t *testing.T) {
 	want := fmt.Sprintf(`"%s"`, write) + "\n"
 	if read != want {
 		t.Fatalf("unexpected read: got %s, want %s", read, want)
+	}
+}
+
+// notifyingReader closes started on its first Read.
+type notifyingReader struct {
+	r       io.Reader
+	once    sync.Once
+	started chan struct{}
+}
+
+func (n *notifyingReader) Read(p []byte) (int, error) {
+	n.once.Do(func() { close(n.started) })
+	return n.r.Read(p)
+}
+
+// TestStdioSessionReadLineAfterCancel checks that a line arriving after readLine
+// returned on a cancelled context doesn't panic the reading goroutine.
+func TestStdioSessionReadLineAfterCancel(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		pr, pw := io.Pipe()
+		reader := &notifyingReader{r: pr, started: make(chan struct{})}
+		session := &stdioSession{reader: bufio.NewReader(reader)}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := make(chan error, 1)
+		go func() {
+			_, err := session.readLine(ctx)
+			errc <- err
+		}()
+
+		// Cancel only once the reading goroutine is blocked in ReadString.
+		<-reader.started
+		cancel()
+		if err := <-errc; !errors.Is(err, context.Canceled) {
+			t.Fatalf("readLine() error = %v, want %v", err, context.Canceled)
+		}
+
+		// Hand the still-blocked goroutine a line. Write returns once it has been read.
+		if _, err := pw.Write([]byte("{}\n")); err != nil {
+			t.Fatalf("error writing into pipe: %s", err)
+		}
+		pw.Close()
 	}
 }
 

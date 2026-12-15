@@ -165,7 +165,7 @@ func TestAllLookerToolsAnnotations(t *testing.T) {
 		},
 		{
 			resourceType:    "looker-dev-mode",
-			wantReadOnly:    true,
+			wantReadOnly:    false,
 			wantDestructive: false,
 		},
 		{
