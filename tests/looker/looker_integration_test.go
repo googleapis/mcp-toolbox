@@ -421,7 +421,16 @@ func TestLooker(t *testing.T) {
 			"get_models": map[string]any{
 				"description":  "Simple tool to test end to end functionality.",
 				"authRequired": []any{},
-				"parameters":   []any{},
+				"parameters": []any{
+					map[string]any{
+						"authServices": []any{},
+						"description":  "Whether to include Looker self-service models (such as models created from CSV/Excel uploads, Google Sheets, database tables, or Visual Modeling). Defaults to false.",
+						"name":         "show_selfservice_models",
+						"required":     false,
+						"type":         "boolean",
+						"default":      false,
+					},
+				},
 			},
 		},
 	)

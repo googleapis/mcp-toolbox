@@ -345,7 +345,27 @@ func getClickHouseWants() (string, string, string, string, string) {
 	return select1Want, mcpSelect1Want, mcpMyFailToolWant, createTableStatement, nullWant
 }
 
+type clickHouseExecConfig struct {
+	isMCP bool
+}
+
+type clickHouseExecOption func(*clickHouseExecConfig)
+
+func withMCPExec() clickHouseExecOption {
+	return func(c *clickHouseExecConfig) {
+		c.isMCP = true
+	}
+}
+
 func TestClickHouseSQLTool(t *testing.T) {
+	runClickHouseSQLToolTest(t)
+}
+
+func runClickHouseSQLToolTest(t *testing.T, opts ...clickHouseExecOption) {
+	cfg := &clickHouseExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	_ = getClickHouseVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -418,7 +438,10 @@ func TestClickHouseSQLTool(t *testing.T) {
 		},
 	}
 
-	args := []string{"--enable-api"}
+	var args []string
+	if !cfg.isMCP {
+		args = []string{"--enable-api"}
+	}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
@@ -467,24 +490,50 @@ func TestClickHouseSQLTool(t *testing.T) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
-			resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer(tc.requestBody), nil)
-			if resp.StatusCode != http.StatusOK {
-				if tc.isErr {
-					return
+			var got string
+			if cfg.isMCP {
+				args := map[string]any{}
+				if len(tc.requestBody) > 0 {
+					if err := json.Unmarshal(tc.requestBody, &args); err != nil {
+						t.Fatalf("error parsing request body: %s", err)
+					}
 				}
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
-			}
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, args, nil)
+				if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("unexpected MCP error for %s (status %d, err %v): %+v", tc.toolName, statusCode, err, mcpResp)
+				}
+				if tc.isErr {
+					t.Fatalf("expected an error for %s, got: %+v", tc.toolName, mcpResp.Result)
+				}
+				texts := make([]string, 0, len(mcpResp.Result.Content))
+				for _, content := range mcpResp.Result.Content {
+					texts = append(texts, content.Text)
+				}
+				got = "[" + strings.Join(texts, ",") + "]"
+			} else {
+				api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
+				resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer(tc.requestBody), nil)
+				if resp.StatusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
+				}
 
-			var body map[string]interface{}
-			err := json.Unmarshal(respBody, &body)
-			if err != nil {
-				t.Fatalf("error parsing response body")
-			}
+				var body map[string]interface{}
+				err := json.Unmarshal(respBody, &body)
+				if err != nil {
+					t.Fatalf("error parsing response body")
+				}
 
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
 			}
 			t.Logf("result is %s", got)
 
@@ -504,6 +553,14 @@ func TestClickHouseSQLTool(t *testing.T) {
 }
 
 func TestClickHouseExecuteSQLTool(t *testing.T) {
+	runClickHouseExecuteSQLToolTest(t)
+}
+
+func runClickHouseExecuteSQLToolTest(t *testing.T, opts ...clickHouseExecOption) {
+	cfg := &clickHouseExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	_ = getClickHouseVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -529,7 +586,10 @@ func TestClickHouseExecuteSQLTool(t *testing.T) {
 		},
 	}
 
-	args := []string{"--enable-api"}
+	var args []string
+	if !cfg.isMCP {
+		args = []string{"--enable-api"}
+	}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
@@ -584,35 +644,64 @@ func TestClickHouseExecuteSQLTool(t *testing.T) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			param := fmt.Sprintf(`{"sql": "%s"}`, tc.sql)
-			api := "http://127.0.0.1:5000/api/tool/execute-sql-tool/invoke"
-			resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(param)), nil)
-			if resp.StatusCode != http.StatusOK {
+			var got string
+			if cfg.isMCP {
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "execute-sql-tool", map[string]any{"sql": tc.sql}, nil)
+				if err != nil || statusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("response status code is not 200, got %d (err %v): %+v", statusCode, err, mcpResp)
+				}
 				if tc.isErr {
+					t.Fatalf("expecting an error from server")
+				}
+				if tc.isAgentErr {
+					if !mcpResp.Result.IsError && mcpResp.Error == nil {
+						t.Fatalf("expected an error result, got: %+v", mcpResp.Result)
+					}
 					return
 				}
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
-			}
-			if tc.isErr {
-				t.Fatalf("expecting an error from server")
-			}
-			if tc.isAgentErr {
-				return
-			}
+				if mcpResp.Error != nil || mcpResp.Result.IsError {
+					t.Fatalf("unexpected error result: %+v", mcpResp)
+				}
+				texts := make([]string, 0, len(mcpResp.Result.Content))
+				for _, content := range mcpResp.Result.Content {
+					texts = append(texts, content.Text)
+				}
+				got = "[" + strings.Join(texts, ",") + "]"
+			} else {
+				param := fmt.Sprintf(`{"sql": "%s"}`, tc.sql)
+				api := "http://127.0.0.1:5000/api/tool/execute-sql-tool/invoke"
+				resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(param)), nil)
+				if resp.StatusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
+				}
+				if tc.isErr {
+					t.Fatalf("expecting an error from server")
+				}
+				if tc.isAgentErr {
+					return
+				}
 
-			var body map[string]interface{}
-			err := json.Unmarshal(respBody, &body)
-			if err != nil {
-				t.Fatalf("error parsing response body")
-			}
+				var body map[string]interface{}
+				err := json.Unmarshal(respBody, &body)
+				if err != nil {
+					t.Fatalf("error parsing response body")
+				}
 
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
 			}
 
 			var res []any
-			err = json.Unmarshal([]byte(got), &res)
+			err := json.Unmarshal([]byte(got), &res)
 			if err != nil {
 				t.Fatalf("error parsing result")
 			}
@@ -627,6 +716,14 @@ func TestClickHouseExecuteSQLTool(t *testing.T) {
 }
 
 func TestClickHouseEdgeCases(t *testing.T) {
+	runClickHouseEdgeCasesTest(t)
+}
+
+func runClickHouseEdgeCasesTest(t *testing.T, opts ...clickHouseExecOption) {
+	cfg := &clickHouseExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	_ = getClickHouseVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -666,7 +763,10 @@ func TestClickHouseEdgeCases(t *testing.T) {
 		},
 	}
 
-	args := []string{"--enable-api"}
+	var args []string
+	if !cfg.isMCP {
+		args = []string{"--enable-api"}
+	}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
@@ -688,26 +788,40 @@ func TestClickHouseEdgeCases(t *testing.T) {
 		}
 		longQuery := "SELECT 1 WHERE " + strings.Join(conditions, " AND ")
 
-		api := "http://127.0.0.1:5000/api/tool/execute-sql-tool/invoke"
-		param := fmt.Sprintf(`{"sql": "%s"}`, longQuery)
-		resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(param)), nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
-		}
+		var got string
+		if cfg.isMCP {
+			statusCode, mcpResp, err := tests.InvokeMCPTool(t, "execute-sql-tool", map[string]any{"sql": longQuery}, nil)
+			if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+				t.Fatalf("unexpected MCP response (status %d, err %v): %+v", statusCode, err, mcpResp)
+			}
+			texts := make([]string, 0, len(mcpResp.Result.Content))
+			for _, content := range mcpResp.Result.Content {
+				texts = append(texts, content.Text)
+			}
+			got = "[" + strings.Join(texts, ",") + "]"
+		} else {
+			api := "http://127.0.0.1:5000/api/tool/execute-sql-tool/invoke"
+			param := fmt.Sprintf(`{"sql": "%s"}`, longQuery)
+			resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(param)), nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
+			}
 
-		var body map[string]interface{}
-		err := json.Unmarshal(respBody, &body)
-		if err != nil {
-			t.Fatalf("error parsing response body")
-		}
+			var body map[string]interface{}
+			err := json.Unmarshal(respBody, &body)
+			if err != nil {
+				t.Fatalf("error parsing response body")
+			}
 
-		got, ok := body["result"].(string)
-		if !ok {
-			t.Fatalf("unable to find result in response body")
+			var ok bool
+			got, ok = body["result"].(string)
+			if !ok {
+				t.Fatalf("unable to find result in response body")
+			}
 		}
 
 		var res []any
-		err = json.Unmarshal([]byte(got), &res)
+		err := json.Unmarshal([]byte(got), &res)
 		if err != nil {
 			t.Fatalf("error parsing result")
 		}
@@ -741,25 +855,39 @@ func TestClickHouseEdgeCases(t *testing.T) {
 			t.Fatalf("Failed to insert null value: %v", err)
 		}
 
-		api := "http://127.0.0.1:5000/api/tool/test-null-values/invoke"
-		resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(`{}`)), nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
-		}
+		var got string
+		if cfg.isMCP {
+			statusCode, mcpResp, err := tests.InvokeMCPTool(t, "test-null-values", map[string]any{}, nil)
+			if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+				t.Fatalf("unexpected MCP response (status %d, err %v): %+v", statusCode, err, mcpResp)
+			}
+			texts := make([]string, 0, len(mcpResp.Result.Content))
+			for _, content := range mcpResp.Result.Content {
+				texts = append(texts, content.Text)
+			}
+			got = "[" + strings.Join(texts, ",") + "]"
+		} else {
+			api := "http://127.0.0.1:5000/api/tool/test-null-values/invoke"
+			resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(`{}`)), nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
+			}
 
-		var body map[string]interface{}
-		err := json.Unmarshal(respBody, &body)
-		if err != nil {
-			t.Fatalf("error parsing response body")
-		}
+			var body map[string]interface{}
+			err := json.Unmarshal(respBody, &body)
+			if err != nil {
+				t.Fatalf("error parsing response body")
+			}
 
-		got, ok := body["result"].(string)
-		if !ok {
-			t.Fatalf("unable to find result in response body")
+			var ok bool
+			got, ok = body["result"].(string)
+			if !ok {
+				t.Fatalf("unable to find result in response body")
+			}
 		}
 
 		var res []any
-		err = json.Unmarshal([]byte(got), &res)
+		err := json.Unmarshal([]byte(got), &res)
 		if err != nil {
 			t.Fatalf("error parsing result")
 		}
@@ -783,26 +911,41 @@ func TestClickHouseEdgeCases(t *testing.T) {
 			go func(n int) {
 				defer func() { done <- true }()
 
-				params := fmt.Sprintf(`{"limit": %d}`, n+1)
-				api := "http://127.0.0.1:5000/api/tool/test-concurrent/invoke"
-				resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(params)), nil)
-				if resp.StatusCode != http.StatusOK {
-					t.Errorf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
-				}
+				var got string
+				if cfg.isMCP {
+					statusCode, mcpResp, err := tests.InvokeMCPTool(t, "test-concurrent", map[string]any{"limit": n + 1}, nil)
+					if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+						t.Errorf("unexpected MCP response (status %d, err %v): %+v", statusCode, err, mcpResp)
+						return
+					}
+					texts := make([]string, 0, len(mcpResp.Result.Content))
+					for _, content := range mcpResp.Result.Content {
+						texts = append(texts, content.Text)
+					}
+					got = "[" + strings.Join(texts, ",") + "]"
+				} else {
+					params := fmt.Sprintf(`{"limit": %d}`, n+1)
+					api := "http://127.0.0.1:5000/api/tool/test-concurrent/invoke"
+					resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(params)), nil)
+					if resp.StatusCode != http.StatusOK {
+						t.Errorf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
+					}
 
-				var body map[string]interface{}
-				err := json.Unmarshal(respBody, &body)
-				if err != nil {
-					t.Errorf("error parsing response body")
-				}
+					var body map[string]interface{}
+					err := json.Unmarshal(respBody, &body)
+					if err != nil {
+						t.Errorf("error parsing response body")
+					}
 
-				got, ok := body["result"].(string)
-				if !ok {
-					t.Errorf("unable to find result in response body")
+					var ok bool
+					got, ok = body["result"].(string)
+					if !ok {
+						t.Errorf("unable to find result in response body")
+					}
 				}
 
 				var res []any
-				err = json.Unmarshal([]byte(got), &res)
+				err := json.Unmarshal([]byte(got), &res)
 				if err != nil {
 					t.Errorf("error parsing result")
 				}
@@ -880,6 +1023,14 @@ func setupClickHouseSQLTable(t *testing.T, ctx context.Context, pool *sql.DB, cr
 }
 
 func TestClickHouseListDatabasesTool(t *testing.T) {
+	runClickHouseListDatabasesToolTest(t)
+}
+
+func runClickHouseListDatabasesToolTest(t *testing.T, opts ...clickHouseExecOption) {
+	cfg := &clickHouseExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	_ = getClickHouseVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -913,7 +1064,10 @@ func TestClickHouseListDatabasesTool(t *testing.T) {
 		},
 	}
 
-	args := []string{"--enable-api"}
+	var args []string
+	if !cfg.isMCP {
+		args = []string{"--enable-api"}
+	}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
@@ -929,24 +1083,38 @@ func TestClickHouseListDatabasesTool(t *testing.T) {
 	}
 
 	t.Run("ListDatabases", func(t *testing.T) {
-		api := "http://127.0.0.1:5000/api/tool/test-list-databases/invoke"
-		resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(`{}`)), nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
-		}
+		var databases string
+		if cfg.isMCP {
+			statusCode, mcpResp, err := tests.InvokeMCPTool(t, "test-list-databases", map[string]any{}, nil)
+			if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+				t.Fatalf("unexpected MCP response (status %d, err %v): %+v", statusCode, err, mcpResp)
+			}
+			texts := make([]string, 0, len(mcpResp.Result.Content))
+			for _, content := range mcpResp.Result.Content {
+				texts = append(texts, content.Text)
+			}
+			databases = "[" + strings.Join(texts, ",") + "]"
+		} else {
+			api := "http://127.0.0.1:5000/api/tool/test-list-databases/invoke"
+			resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(`{}`)), nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
+			}
 
-		var body map[string]interface{}
-		err := json.Unmarshal(respBody, &body)
-		if err != nil {
-			t.Fatalf("error parsing response body")
-		}
+			var body map[string]interface{}
+			err := json.Unmarshal(respBody, &body)
+			if err != nil {
+				t.Fatalf("error parsing response body")
+			}
 
-		databases, ok := body["result"].(string)
-		if !ok {
-			t.Fatalf("unable to find result in response body")
+			var ok bool
+			databases, ok = body["result"].(string)
+			if !ok {
+				t.Fatalf("unable to find result in response body")
+			}
 		}
 		var res []map[string]any
-		err = json.Unmarshal([]byte(databases), &res)
+		err := json.Unmarshal([]byte(databases), &res)
 		if err != nil {
 			t.Errorf("error parsing result")
 		}
@@ -983,6 +1151,14 @@ func TestClickHouseListDatabasesTool(t *testing.T) {
 }
 
 func TestClickHouseListTablesTool(t *testing.T) {
+	runClickHouseListTablesToolTest(t)
+}
+
+func runClickHouseListTablesToolTest(t *testing.T, opts ...clickHouseExecOption) {
+	cfg := &clickHouseExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	_ = getClickHouseVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -1028,7 +1204,10 @@ func TestClickHouseListTablesTool(t *testing.T) {
 		},
 	}
 
-	args := []string{"--enable-api"}
+	var args []string
+	if !cfg.isMCP {
+		args = []string{"--enable-api"}
+	}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
@@ -1044,25 +1223,44 @@ func TestClickHouseListTablesTool(t *testing.T) {
 	}
 
 	t.Run("ListTables", func(t *testing.T) {
-		api := "http://127.0.0.1:5000/api/tool/test-list-tables/invoke"
-		params := fmt.Sprintf(`{"database": "%s"}`, testDBName)
-		resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(params)), nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
-		}
+		var tables string
+		if cfg.isMCP {
+			statusCode, mcpResp, err := tests.InvokeMCPTool(t, "test-list-tables", map[string]any{"database": testDBName}, nil)
+			if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+				t.Fatalf("unexpected MCP response (status %d, err %v): %+v", statusCode, err, mcpResp)
+			}
+			// clickhouse-list-tables returns []map[string]any, encoded as one JSON array content block.
+			if len(mcpResp.Result.Content) == 1 && strings.HasPrefix(mcpResp.Result.Content[0].Text, "[") {
+				tables = mcpResp.Result.Content[0].Text
+			} else {
+				texts := make([]string, 0, len(mcpResp.Result.Content))
+				for _, content := range mcpResp.Result.Content {
+					texts = append(texts, content.Text)
+				}
+				tables = "[" + strings.Join(texts, ",") + "]"
+			}
+		} else {
+			api := "http://127.0.0.1:5000/api/tool/test-list-tables/invoke"
+			params := fmt.Sprintf(`{"database": "%s"}`, testDBName)
+			resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(params)), nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
+			}
 
-		var body map[string]interface{}
-		err := json.Unmarshal(respBody, &body)
-		if err != nil {
-			t.Fatalf("error parsing response body")
-		}
+			var body map[string]interface{}
+			err := json.Unmarshal(respBody, &body)
+			if err != nil {
+				t.Fatalf("error parsing response body")
+			}
 
-		tables, ok := body["result"].(string)
-		if !ok {
-			t.Fatalf("Expected result to be []map[string]any, got %T", tables)
+			var ok bool
+			tables, ok = body["result"].(string)
+			if !ok {
+				t.Fatalf("Expected result to be []map[string]any, got %T", tables)
+			}
 		}
 		var res []map[string]any
-		err = json.Unmarshal([]byte(tables), &res)
+		err := json.Unmarshal([]byte(tables), &res)
 		if err != nil {
 			t.Errorf("error parsing result")
 		}
@@ -1102,6 +1300,19 @@ func TestClickHouseListTablesTool(t *testing.T) {
 	})
 
 	t.Run("ListTablesWithMissingDatabase", func(t *testing.T) {
+		if cfg.isMCP {
+			statusCode, mcpResp, err := tests.InvokeMCPTool(t, "test-list-tables", map[string]any{}, nil)
+			if err != nil {
+				t.Fatalf("native error executing test-list-tables: %s", err)
+			}
+			if statusCode != http.StatusOK {
+				t.Errorf("Expected 200 OK for missing database parameter, but got %d", statusCode)
+			}
+			if mcpResp.Error == nil && !mcpResp.Result.IsError {
+				t.Errorf("expected error result for missing database parameter, got: %+v", mcpResp.Result)
+			}
+			return
+		}
 		api := "http://127.0.0.1:5000/api/tool/test-list-tables/invoke"
 		resp, _ := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer([]byte(`{}`)), nil)
 		if resp.StatusCode != http.StatusOK {
