@@ -69,6 +69,14 @@ func SetupOTel(ctx context.Context, versionString, telemetryOTLP string, telemet
 		handleErr(errMsg)
 		return
 	}
+	if telemetryGCPOTLP {
+		res, err = gcpOTLPResource(ctx, res, telemetryGCPProject)
+		if err != nil {
+			errMsg := fmt.Errorf("unable to set up resource: %w", err)
+			handleErr(errMsg)
+			return
+		}
+	}
 
 	tracerProvider, err := newTracerProvider(ctx, res, telemetryOTLP, telemetryGCP, telemetryGCPOTLP, telemetryGCPProject)
 	if err != nil {
@@ -198,6 +206,10 @@ func newMeterProvider(ctx context.Context, r *resource.Resource, telemetryOTLP s
 			return nil, err
 		}
 		metricOpts = append(metricOpts, metric.WithReader(metric.NewPeriodicReader(gcpOTLPExporter)))
+		// The Telemetry API rejects metrics without the gcp.project_id
+		// resource attribute. Other exporters keep their current resource
+		// behavior.
+		metricOpts = append(metricOpts, metric.WithResource(r))
 	}
 
 	// Configure custom histogram bucket boundaries for duration metrics as per MCP semantic conventions.

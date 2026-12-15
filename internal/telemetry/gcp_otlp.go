@@ -19,11 +19,17 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
+	"go.opentelemetry.io/contrib/detectors/gcp"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/resource"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	"golang.org/x/oauth2/google"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/oauth"
 )
@@ -42,7 +48,70 @@ const (
 	// gcpUserProjectHeader sets the quota and billing project for the
 	// request.
 	gcpUserProjectHeader = "x-goog-user-project"
+
+	// gcpProjectIDAttribute is the resource attribute the Telemetry API
+	// uses to route traces and metrics. Requests without it are rejected.
+	gcpProjectIDAttribute = "gcp.project_id"
 )
+
+// gcpOTLPResource adds the resource attributes the Telemetry API requires.
+//
+//   - gcp.project_id routes traces and metrics. It comes from
+//     telemetryGCPProject, or from Application Default Credentials when that
+//     is empty.
+//
+//   - service.instance.id becomes the instance label of the
+//     prometheus_target monitored resource that OTLP metrics are written
+//     to. When unset, a random ID is generated for this process, as the
+//     OpenTelemetry semantic conventions recommend.
+//
+//   - cloud.region or cloud.availability_zone becomes the location label of
+//     prometheus_target. On Google Cloud they are detected from the
+//     metadata server. Elsewhere they must be set, for example with
+//     OTEL_RESOURCE_ATTRIBUTES=cloud.region=us-central1; the API rejects
+//     "global".
+//
+// Attributes already on res, for example from OTEL_RESOURCE_ATTRIBUTES,
+// are kept.
+func gcpOTLPResource(ctx context.Context, res *resource.Resource, telemetryGCPProject string) (*resource.Resource, error) {
+	detected, err := resource.New(ctx, resource.WithDetectors(gcp.NewDetector()))
+	if err != nil && !errors.Is(err, resource.ErrPartialResource) {
+		return nil, fmt.Errorf("unable to detect Google Cloud resource: %w", err)
+	}
+	if detected != nil {
+		if res, err = resource.Merge(resource.NewSchemaless(detected.Attributes()...), res); err != nil {
+			return nil, err
+		}
+	}
+	_, hasRegion := res.Set().Value(semconv.CloudRegionKey)
+	_, hasZone := res.Set().Value(semconv.CloudAvailabilityZoneKey)
+	if !hasRegion && !hasZone {
+		return nil, errors.New("telemetry-gcp-otlp needs a location outside Google Cloud: set OTEL_RESOURCE_ATTRIBUTES=cloud.region=<region>, for example us-central1")
+	}
+
+	var attrs []attribute.KeyValue
+
+	if _, ok := res.Set().Value(gcpProjectIDAttribute); !ok {
+		project := telemetryGCPProject
+		if project == "" {
+			if creds, err := google.FindDefaultCredentials(ctx); err == nil {
+				project = creds.ProjectID
+			}
+		}
+		if project == "" {
+			return nil, errors.New("telemetry-gcp-otlp needs a Google Cloud project: set --telemetry-gcp-project or GOOGLE_CLOUD_PROJECT")
+		}
+		attrs = append(attrs, attribute.String(gcpProjectIDAttribute, project))
+	}
+	if _, ok := res.Set().Value(semconv.ServiceInstanceIDKey); !ok {
+		attrs = append(attrs, semconv.ServiceInstanceID(uuid.NewString()))
+	}
+
+	if len(attrs) == 0 {
+		return res, nil
+	}
+	return resource.Merge(resource.NewSchemaless(attrs...), res)
+}
 
 // gcpOTLPHeaders returns the gRPC metadata sent with every export request.
 // OTEL_EXPORTER_OTLP_HEADERS still applies on top of these.

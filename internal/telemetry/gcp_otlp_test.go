@@ -19,10 +19,15 @@ import (
 	"errors"
 	"testing"
 
+	"cloud.google.com/go/compute/metadata"
 	"github.com/google/go-cmp/cmp"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/resource"
 )
+
+func metadataOnGCE() bool { return metadata.OnGCE() }
 
 func TestGCPOTLPHeaders(t *testing.T) {
 	tcs := []struct {
@@ -175,5 +180,66 @@ func TestPointLimitExporterJoinsErrors(t *testing.T) {
 	}
 	if len(rec.exported) != 3 {
 		t.Errorf("got %d requests, want 3: a failed request must not stop the rest", len(rec.exported))
+	}
+}
+
+func TestGCPOTLPResource(t *testing.T) {
+	tcs := []struct {
+		desc         string
+		res          *resource.Resource
+		project      string
+		wantProject  string
+		wantInstance string // empty means any generated ID
+	}{
+		{
+			desc: "adds project and instance",
+			res: resource.NewSchemaless(
+				attribute.String("service.name", "toolbox"),
+				attribute.String("cloud.region", "us-central1"),
+			),
+			project:     "my-project",
+			wantProject: "my-project",
+		},
+		{
+			desc: "keeps attributes already on the resource",
+			res: resource.NewSchemaless(
+				attribute.String("service.name", "toolbox"),
+				attribute.String(gcpProjectIDAttribute, "from-env"),
+				attribute.String("service.instance.id", "pod-1"),
+				attribute.String("cloud.availability_zone", "us-central1-a"),
+			),
+			project:      "my-project",
+			wantProject:  "from-env",
+			wantInstance: "pod-1",
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			got, err := gcpOTLPResource(context.Background(), tc.res, tc.project)
+			if err != nil {
+				t.Fatalf("gcpOTLPResource() returned error: %v", err)
+			}
+			set := got.Set()
+			if v, _ := set.Value(gcpProjectIDAttribute); v.AsString() != tc.wantProject {
+				t.Errorf("gcp.project_id = %q, want %q", v.AsString(), tc.wantProject)
+			}
+			inst, _ := set.Value("service.instance.id")
+			if inst.AsString() == "" || (tc.wantInstance != "" && inst.AsString() != tc.wantInstance) {
+				t.Errorf("service.instance.id = %q, want %q", inst.AsString(), tc.wantInstance)
+			}
+			if v, _ := set.Value("service.name"); v.AsString() != "toolbox" {
+				t.Errorf("service.name = %q, want it kept", v.AsString())
+			}
+		})
+	}
+}
+
+func TestGCPOTLPResourceNeedsLocationOffGCP(t *testing.T) {
+	if metadataOnGCE() {
+		t.Skip("running on Google Cloud, where the location is detected")
+	}
+	res := resource.NewSchemaless(attribute.String("service.name", "toolbox"))
+	if _, err := gcpOTLPResource(context.Background(), res, "my-project"); err == nil {
+		t.Fatal("gcpOTLPResource() returned no error for a resource without cloud.region or cloud.availability_zone")
 	}
 }

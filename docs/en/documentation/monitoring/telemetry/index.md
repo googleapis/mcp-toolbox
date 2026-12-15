@@ -386,6 +386,18 @@ The Telemetry, Cloud Monitoring and Cloud Trace APIs need to be enabled, and
 the identity Toolbox runs as needs `roles/telemetry.tracesWriter` and
 `roles/monitoring.metricWriter` on the telemetry project.
 
+Metrics are written to the `prometheus_target` monitored resource, which needs
+a location. On Google Cloud (Compute Engine, GKE, Cloud Run) Toolbox detects
+it. Elsewhere, set a region, or Toolbox will refuse to start:
+
+```bash
+export OTEL_RESOURCE_ATTRIBUTES=cloud.region=us-central1
+```
+
+Toolbox also sets `gcp.project_id` from `--telemetry-gcp-project` and a random
+`service.instance.id` per process, unless `OTEL_RESOURCE_ATTRIBUTES` already
+provides them.
+
 [telemetry-api]:
     https://docs.cloud.google.com/stackdriver/docs/reference/telemetry/overview
 
