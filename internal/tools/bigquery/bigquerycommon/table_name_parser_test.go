@@ -1281,6 +1281,41 @@ func TestTableParserDetailed(t *testing.T) {
 		wantErr             bool
 	}{
 		{
+			name:                "FROM inside EXTRACT is not a table reference",
+			sql:                 "SELECT EXTRACT(YEAR FROM ts) AS y FROM proj.allowed_ds.v",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.allowed_ds.v"},
+			wantUnqualifiedRefs: []string{},
+		},
+		{
+			name:                "FROM inside TRIM is not a table reference",
+			sql:                 "SELECT TRIM(BOTH ' ' FROM name) FROM proj.allowed_ds.v WHERE EXTRACT(DAY FROM d) = 1",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.allowed_ds.v"},
+			wantUnqualifiedRefs: []string{},
+		},
+		{
+			name:                "subquery inside function arguments is still parsed",
+			sql:                 "SELECT EXTRACT(YEAR FROM (SELECT MAX(d) FROM proj.other_ds.t)) FROM proj.allowed_ds.v",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.allowed_ds.v", "proj.other_ds.t"},
+			wantUnqualifiedRefs: []string{},
+		},
+		{
+			name:                "unqualified table in subquery inside function arguments is still reported",
+			sql:                 "SELECT EXTRACT(YEAR FROM (SELECT MAX(d) FROM secret_table)) FROM proj.allowed_ds.v",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.allowed_ds.v"},
+			wantUnqualifiedRefs: []string{"secret_table"},
+		},
+		{
+			name:                "WITH RECURSIVE CTE is not unqualified reference",
+			sql:                 "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r CROSS JOIN proj.allowed_ds.v",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.allowed_ds.v"},
+			wantUnqualifiedRefs: []string{},
+		},
+		{
 			name:                "unqualified table reference",
 			sql:                 "SELECT * FROM secret_table",
 			defaultProjectID:    "proj",
