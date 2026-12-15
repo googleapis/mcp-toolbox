@@ -15,6 +15,7 @@
 package v20260728
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -29,6 +30,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/resources"
 	"github.com/googleapis/mcp-toolbox/internal/server/mcp/jsonrpc"
 	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
@@ -305,14 +307,18 @@ func TestServerDiscoverHandler(t *testing.T) {
 	ctx = util.WithEnableDraftSpecs(ctx, true)
 	defer cancel()
 	ctxVersion := util.WithToolboxVersionKey(ctx, fakeVersionString)
+	customTTLMs := 60000
 	tests := []struct {
-		name        string
-		body        DiscoverRequest
-		rawBody     []byte
-		header      http.Header
-		context     context.Context
-		wantErr     bool
-		errContains string
+		name           string
+		body           DiscoverRequest
+		rawBody        []byte
+		header         http.Header
+		context        context.Context
+		g              group.Group
+		wantErr        bool
+		errContains    string
+		wantTTLMs      int
+		wantCacheScope cacheScope
 	}{
 		{
 			name: "missing version in context",
@@ -383,9 +389,36 @@ func TestServerDiscoverHandler(t *testing.T) {
 					},
 				},
 			},
-			header:  http.Header{"Mcp-Method": []string{SERVER_DISCOVER}},
-			context: ctxVersion,
-			wantErr: false,
+			header:         http.Header{"Mcp-Method": []string{SERVER_DISCOVER}},
+			context:        ctxVersion,
+			g:              group.NewGroup(group.GroupConfig{Name: ""}),
+			wantErr:        false,
+			wantTTLMs:      group.DefaultTTLMs,
+			wantCacheScope: cacheScopePublic,
+		},
+		{
+			name: "success with group cache hints",
+			body: DiscoverRequest{
+				Request: jsonrpc.Request{
+					Method: "server/discover",
+				},
+				Params: RequestParams{
+					Meta: &RequestMetaObject{
+						ProtocolVersion: PROTOCOL_VERSION,
+						ClientInfo: Implementation{
+							BaseMetadata: BaseMetadata{Name: "TestClient"},
+							Version:      "1.0",
+						},
+						MetaClientCapabilities: &ClientCapabilities{},
+					},
+				},
+			},
+			header:         http.Header{"Mcp-Method": []string{SERVER_DISCOVER}},
+			context:        ctxVersion,
+			g:              group.NewGroup(group.GroupConfig{Name: "custom_group", TTLMs: &customTTLMs, CacheScope: "private"}),
+			wantErr:        false,
+			wantTTLMs:      customTTLMs,
+			wantCacheScope: cacheScopePrivate,
 		},
 	}
 
@@ -399,7 +432,7 @@ func TestServerDiscoverHandler(t *testing.T) {
 					t.Fatalf("unexpected error during marshaling")
 				}
 			}
-			got, err := serverDiscoverHandler(tt.context, dummyID, body, tt.header)
+			got, err := serverDiscoverHandler(tt.context, dummyID, tt.g, body, tt.header)
 
 			if tt.wantErr {
 				if err == nil {
@@ -437,6 +470,13 @@ func TestServerDiscoverHandler(t *testing.T) {
 				}
 				if discoverResult.Capabilities.Extensions == nil || discoverResult.Capabilities.Extensions["io.modelcontextprotocol/ui"] == nil {
 					t.Errorf("expected %s in Extensions capabilities, got %v", "io.modelcontextprotocol/ui", discoverResult.Capabilities.Extensions)
+				}
+				// ttlMs and cacheScope are required on DiscoverResult and must come from the group.
+				if discoverResult.TtlMs != tt.wantTTLMs {
+					t.Errorf("discoverResult.TtlMs = %d, want %d", discoverResult.TtlMs, tt.wantTTLMs)
+				}
+				if discoverResult.CacheScope != tt.wantCacheScope {
+					t.Errorf("discoverResult.CacheScope = %q, want %q", discoverResult.CacheScope, tt.wantCacheScope)
 				}
 			}
 		})
@@ -855,6 +895,142 @@ func TestToolsCallHandler(t *testing.T) {
 						t.Errorf("callResult.Content[0].Text = %q, want string containing %q", callResult.Content[0].Text, tt.wantContentText)
 					}
 				}
+			}
+		})
+	}
+}
+
+type clientIPCapturingTool struct {
+	testutils.MockTool
+	invoked bool
+	gotIP   string
+	gotOK   bool
+}
+
+func (t *clientIPCapturingTool) Invoke(ctx context.Context, s sources.Source, params parameters.ParamValues, token tools.AccessToken) (any, util.ToolboxError) {
+	t.invoked = true
+	t.gotIP, t.gotOK = util.ClientIPFromContext(ctx)
+	return t.MockTool.Invoke(ctx, s, params, token)
+}
+
+func TestToolsCallHandlerClientIPPropagation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = util.WithToolboxVersionKey(ctx, "v0.0.0")
+	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
+	if err != nil {
+		t.Fatalf("unable to initialize logger: %s", err)
+	}
+	ctxLogger := util.WithLogger(ctx, testLogger)
+
+	const toolName = "ip_capture_tool"
+	reqBody := CallToolRequest{
+		Request: jsonrpc.Request{
+			Method: TOOLS_CALL,
+		},
+		Params: CallToolRequestParams{
+			Name: toolName,
+			RequestParams: RequestParams{
+				Meta: &RequestMetaObject{
+					ProtocolVersion: PROTOCOL_VERSION,
+					ClientInfo: Implementation{
+						BaseMetadata: BaseMetadata{Name: "TestClient"},
+						Version:      "1.0",
+					},
+					MetaClientCapabilities: &ClientCapabilities{},
+				},
+			},
+		},
+	}
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		t.Fatalf("unexpected error during marshaling: %v", err)
+	}
+
+	makeHTTPHeader := func(extra map[string]string) http.Header {
+		h := http.Header{}
+		h.Set("Mcp-Method", TOOLS_CALL)
+		h.Set("Mcp-Name", toolName)
+		for k, v := range extra {
+			h.Set(k, v)
+		}
+		return h
+	}
+
+	tests := []struct {
+		name   string
+		header http.Header
+		wantIP string
+		wantOK bool
+	}{
+		{
+			name: "X-Forwarded-For propagates rightmost client IP",
+			header: makeHTTPHeader(map[string]string{
+				"X-Forwarded-For": "127.0.0.1, 203.0.113.10",
+			}),
+			wantIP: "203.0.113.10",
+			wantOK: true,
+		},
+		{
+			name: "X-Real-IP propagates client IP when X-Forwarded-For is absent",
+			header: makeHTTPHeader(map[string]string{
+				"X-Real-IP": "198.51.100.7",
+			}),
+			wantIP: "198.51.100.7",
+			wantOK: true,
+		},
+		{
+			name:   "HTTP request without client IP headers leaves context unset",
+			header: makeHTTPHeader(nil),
+			wantIP: "",
+			wantOK: false,
+		},
+		{
+			name:   "nil header (stdio) leaves context unset",
+			header: nil,
+			wantIP: "",
+			wantOK: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			capturingTool := &clientIPCapturingTool{
+				MockTool: testutils.NewMockTool(toolName, "", "", []parameters.Parameter{}, false, false),
+			}
+			toolsMap := map[string]tools.Tool{
+				toolName: capturingTool,
+			}
+			g := group.NewGroup(group.GroupConfig{
+				Name:      "",
+				ToolNames: []string{toolName},
+			})
+			groups := map[string]group.Group{
+				"": g,
+			}
+			primitiveMgr := primitives.NewPrimitiveManager(nil, nil, nil, toolsMap, nil, nil, nil, groups)
+
+			got, err := toolsCallHandler(ctxLogger, dummyID, g, primitiveMgr, body, tt.header)
+			if err != nil {
+				t.Fatalf("toolsCallHandler() unexpected error: %v", err)
+			}
+			res, ok := got.(jsonrpc.JSONRPCResponse)
+			if !ok {
+				t.Fatalf("expected jsonrpc.JSONRPCResponse, got %T", got)
+			}
+			callResult, ok := res.Result.(CallToolResult)
+			if !ok {
+				t.Fatalf("expected CallToolResult, got %T", res.Result)
+			}
+			if callResult.IsError {
+				t.Fatalf("expected IsError == false, got true (content=%+v)", callResult.Content)
+			}
+			if !capturingTool.invoked {
+				t.Fatalf("expected tool.Invoke to be called")
+			}
+			if capturingTool.gotIP != tt.wantIP || capturingTool.gotOK != tt.wantOK {
+				t.Errorf("ClientIPFromContext(ctx) = (%q, %v), want (%q, %v)",
+					capturingTool.gotIP, capturingTool.gotOK, tt.wantIP, tt.wantOK)
 			}
 		})
 	}
@@ -1740,6 +1916,250 @@ func TestToolsCallHandlerWithSecureParams(t *testing.T) {
 	}
 }
 
+func TestToolsCallHandlerSecureParamsValidationAndRedaction(t *testing.T) {
+	origExts := ServerExtensions
+	t.Cleanup(func() {
+		ServerExtensions = origExts
+	})
+	Initialize(nil)
+
+	const secretVal = "super-secret-token-xyz-999"
+	const badIntSecret = "secret-not-an-integer-888"
+
+	allowedTool := testutils.NewMockTool(
+		"secure_allowed_tool",
+		"Tool with secure allowed/excluded string param and valueFromParam",
+		"",
+		parameters.Parameters{
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:           "api_key",
+					Type:           parameters.TypeString,
+					Desc:           "Secure API key",
+					Secure:         true,
+					AllowedValues:  []any{"^allowed-.*"},
+					ExcludedValues: []any{"allowed-forbidden"},
+				},
+			},
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:           "api_key_copy",
+					Type:           parameters.TypeString,
+					Desc:           "Copied secure key",
+					ValueFromParam: "api_key",
+				},
+			},
+			parameters.NewStringParameter("query", "Standard query"),
+		},
+		false,
+		false,
+	)
+
+	intTool := testutils.NewMockTool(
+		"secure_int_tool",
+		"Tool with secure int param",
+		"",
+		parameters.Parameters{
+			&parameters.IntParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:   "pin",
+					Type:   parameters.TypeInt,
+					Desc:   "Secure numeric pin",
+					Secure: true,
+				},
+			},
+		},
+		false,
+		false,
+	)
+
+	toolsMap := map[string]tools.Tool{
+		"secure_allowed_tool": allowedTool,
+		"secure_int_tool":     intTool,
+	}
+	g := group.NewGroup(group.GroupConfig{
+		Name:      "sec-group",
+		ToolNames: []string{"secure_allowed_tool", "secure_int_tool"},
+	})
+	groups := map[string]group.Group{
+		"":          g,
+		"sec-group": g,
+	}
+	primitiveMgr := primitives.NewPrimitiveManager(nil, nil, nil, toolsMap, nil, nil, nil, groups)
+
+	t.Run("validation failures and null secureArguments return INVALID_PARAMS without leaking secrets", func(t *testing.T) {
+		tcs := []struct {
+			name        string
+			body        string
+			secret      string
+			errContains string
+		}{
+			{
+				name: "allowedValues failure",
+				body: `{
+					"jsonrpc": "2.0",
+					"id": 1,
+					"method": "tools/call",
+					"params": {
+						"name": "secure_allowed_tool",
+						"arguments": {"query": "hello"},
+						"secureArguments": {"api_key": "` + secretVal + `"},
+						"_meta": {
+							"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+							"io.modelcontextprotocol/clientInfo": {"name": "TestClient", "version": "1.0"},
+							"io.modelcontextprotocol/clientCapabilities": {"extensions": {"com.google.cloud/toolbox.v1": {}}}
+						}
+					}
+				}`,
+				secret:      secretVal,
+				errContains: `invalid secure parameter "api_key": is not an allowed value`,
+			},
+			{
+				name: "excludedValues failure",
+				body: `{
+					"jsonrpc": "2.0",
+					"id": 1,
+					"method": "tools/call",
+					"params": {
+						"name": "secure_allowed_tool",
+						"arguments": {"query": "hello"},
+						"secureArguments": {"api_key": "allowed-forbidden"},
+						"_meta": {
+							"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+							"io.modelcontextprotocol/clientInfo": {"name": "TestClient", "version": "1.0"},
+							"io.modelcontextprotocol/clientCapabilities": {"extensions": {"com.google.cloud/toolbox.v1": {}}}
+						}
+					}
+				}`,
+				secret:      "allowed-forbidden",
+				errContains: `invalid secure parameter "api_key": is an excluded value`,
+			},
+			{
+				name: "type mismatch failure",
+				body: `{
+					"jsonrpc": "2.0",
+					"id": 1,
+					"method": "tools/call",
+					"params": {
+						"name": "secure_int_tool",
+						"arguments": {},
+						"secureArguments": {"pin": "` + badIntSecret + `"},
+						"_meta": {
+							"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+							"io.modelcontextprotocol/clientInfo": {"name": "TestClient", "version": "1.0"},
+							"io.modelcontextprotocol/clientCapabilities": {"extensions": {"com.google.cloud/toolbox.v1": {}}}
+						}
+					}
+				}`,
+				secret:      badIntSecret,
+				errContains: `invalid secure parameter "pin": invalid type, expected "integer"`,
+			},
+			{
+				name: "null value in secureArguments returns protocol INVALID_PARAMS",
+				body: `{
+					"jsonrpc": "2.0",
+					"id": 1,
+					"method": "tools/call",
+					"params": {
+						"name": "secure_allowed_tool",
+						"arguments": {"query": "hello"},
+						"secureArguments": {"api_key": null},
+						"_meta": {
+							"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+							"io.modelcontextprotocol/clientInfo": {"name": "TestClient", "version": "1.0"},
+							"io.modelcontextprotocol/clientCapabilities": {"extensions": {"com.google.cloud/toolbox.v1": {}}}
+						}
+					}
+				}`,
+				errContains: `missing required secure parameter "api_key" in secureArguments`,
+			},
+		}
+
+		for _, tc := range tcs {
+			t.Run(tc.name, func(t *testing.T) {
+				var outBuf, errBuf bytes.Buffer
+				debugLogger, err := log.NewStdLogger(&outBuf, &errBuf, "debug")
+				if err != nil {
+					t.Fatalf("unable to initialize logger: %s", err)
+				}
+				ctx := util.WithLogger(util.WithToolboxVersionKey(context.Background(), "v0.0.0"), debugLogger)
+
+				got, err := toolsCallHandler(ctx, dummyID, g, primitiveMgr, []byte(tc.body), nil)
+				if err == nil {
+					t.Fatalf("expected error, got nil (response: %#v)", got)
+				}
+				rpcErr, ok := got.(jsonrpc.JSONRPCError)
+				if !ok {
+					t.Fatalf("expected jsonrpc.JSONRPCError (never CallToolResult IsError), got %T (%#v)", got, got)
+				}
+				if rpcErr.Error.Code != jsonrpc.INVALID_PARAMS {
+					t.Errorf("rpcErr.Error.Code = %d, want %d (INVALID_PARAMS)", rpcErr.Error.Code, jsonrpc.INVALID_PARAMS)
+				}
+				if !strings.Contains(rpcErr.Error.Message, tc.errContains) {
+					t.Errorf("rpcErr.Error.Message = %q, want substring %q", rpcErr.Error.Message, tc.errContains)
+				}
+				if tc.secret != "" {
+					if strings.Contains(err.Error(), tc.secret) {
+						t.Errorf("error leaked secret %q: %q", tc.secret, err.Error())
+					}
+					if strings.Contains(rpcErr.Error.Message, tc.secret) {
+						t.Errorf("rpcErr message leaked secret %q: %q", tc.secret, rpcErr.Error.Message)
+					}
+					if strings.Contains(outBuf.String()+errBuf.String(), tc.secret) {
+						t.Errorf("logs leaked secret %q: stdout=%q stderr=%q", tc.secret, outBuf.String(), errBuf.String())
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("debug logs redact invocation params for secure and valueFromParam parameters", func(t *testing.T) {
+		const validSecret = "allowed-secret-value-42"
+		var outBuf, errBuf bytes.Buffer
+		debugLogger, err := log.NewStdLogger(&outBuf, &errBuf, "debug")
+		if err != nil {
+			t.Fatalf("unable to initialize logger: %s", err)
+		}
+		ctx := util.WithLogger(util.WithToolboxVersionKey(context.Background(), "v0.0.0"), debugLogger)
+
+		body := `{
+			"jsonrpc": "2.0",
+			"id": 1,
+			"method": "tools/call",
+			"params": {
+				"name": "secure_allowed_tool",
+				"arguments": {"query": "visible-query"},
+				"secureArguments": {"api_key": "` + validSecret + `"},
+				"_meta": {
+					"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+					"io.modelcontextprotocol/clientInfo": {"name": "TestClient", "version": "1.0"},
+					"io.modelcontextprotocol/clientCapabilities": {"extensions": {"com.google.cloud/toolbox.v1": {}}}
+				}
+			}
+		}`
+		got, err := toolsCallHandler(ctx, dummyID, g, primitiveMgr, []byte(body), nil)
+		if err != nil {
+			t.Fatalf("toolsCallHandler() unexpected error: %v", err)
+		}
+		if _, ok := got.(jsonrpc.JSONRPCResponse); !ok {
+			t.Fatalf("expected jsonrpc.JSONRPCResponse, got %T", got)
+		}
+		logs := outBuf.String() + errBuf.String()
+		if !strings.Contains(logs, "invocation params:") {
+			t.Fatalf("expected 'invocation params:' debug log, got: %q", logs)
+		}
+		if !strings.Contains(logs, "{api_key [REDACTED]}") || !strings.Contains(logs, "{api_key_copy [REDACTED]}") {
+			t.Errorf("expected redacted secure params in debug log, got: %q", logs)
+		}
+		if !strings.Contains(logs, "{query visible-query}") {
+			t.Errorf("expected non-secure param in debug log, got: %q", logs)
+		}
+		if strings.Contains(logs, validSecret) {
+			t.Errorf("debug log leaked secret %q: %q", validSecret, logs)
+		}
+	})
+}
+
 func TestResourcesListHandler(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -2276,6 +2696,484 @@ func TestGetResourceOrTemplateByURI(t *testing.T) {
 		_, _, _, err := getResourceOrTemplateByURI("file:///unknown", g, primMgr)
 		if err == nil {
 			t.Fatal("expected error for unknown URI")
+		}
+	})
+}
+
+// skillsTestResources holds one skill with one supporting file, plus a
+// resource outside any skill.
+func skillsTestResources() map[string]resources.Resource {
+	return map[string]resources.Resource{
+		"guide": testutils.NewMockTextResource("guide", "skill://analytics-guide/SKILL.md",
+			"---\nname: analytics-guide\ndescription: Query the warehouse\n---\n\n# analytics-guide\n"),
+		"queries": testutils.NewMockTextResource("queries", "skill://analytics-guide/references/queries.md",
+			"# Common queries\n"),
+		"plain": testutils.NewMockTextResource("plain", "text:///not-a-skill", "unrelated"),
+	}
+}
+
+func skillsTestContext(t *testing.T) context.Context {
+	t.Helper()
+	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
+	if err != nil {
+		t.Fatalf("unable to initialize logger: %s", err)
+	}
+	ctx := util.WithLogger(context.Background(), testLogger)
+	return util.WithToolboxVersionKey(ctx, fakeVersionString)
+}
+
+func skillsValidMeta() *RequestMetaObject {
+	return &RequestMetaObject{
+		ProtocolVersion: PROTOCOL_VERSION,
+		ClientInfo: Implementation{
+			BaseMetadata: BaseMetadata{Name: "TestClient"},
+			Version:      "1.0",
+		},
+		MetaClientCapabilities: &ClientCapabilities{
+			Extensions: map[string]any{SkillsExtensionURI: map[string]any{}},
+		},
+	}
+}
+
+// skillsMetaWithoutExtension is valid metadata from a client that did not
+// declare the skills extension.
+func skillsMetaWithoutExtension() *RequestMetaObject {
+	meta := skillsValidMeta()
+	meta.MetaClientCapabilities = &ClientCapabilities{}
+	return meta
+}
+
+// defaultGroupOf returns a groups map holding only the default group, seeded
+// with every resource in resourcesMap, as server startup seeds it.
+func defaultGroupOf(resourcesMap map[string]resources.Resource) map[string]group.Group {
+	names := make([]string, 0, len(resourcesMap))
+	for name := range resourcesMap {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return map[string]group.Group{"": group.NewGroup(group.GroupConfig{Name: "", ResourceNames: names})}
+}
+
+// checkSkillsError asserts that a handler failed with a JSON-RPC error whose
+// message contains wantMsg and, when wantCode is set, carries that code.
+func checkSkillsError(t *testing.T, res any, err error, wantCode int, wantMsg string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("handler = nil error, want one containing %q", wantMsg)
+	}
+	if !strings.Contains(err.Error(), wantMsg) {
+		t.Errorf("error = %q, want it to contain %q", err, wantMsg)
+	}
+	if wantCode == 0 {
+		return
+	}
+	rpcErr, ok := res.(jsonrpc.JSONRPCError)
+	if !ok {
+		t.Fatalf("response is %T, want jsonrpc.JSONRPCError", res)
+	}
+	if rpcErr.Error.Code != wantCode {
+		t.Errorf("error code = %d, want %d", rpcErr.Error.Code, wantCode)
+	}
+}
+
+func TestSkillsListHandler(t *testing.T) {
+	ctx := skillsTestContext(t)
+	t.Cleanup(func() { Initialize(nil) })
+	listHeader := http.Header{"Mcp-Method": []string{SKILLS_LIST}}
+
+	tests := []struct {
+		name      string
+		rawBody   []byte
+		meta      *RequestMetaObject // nil means skillsValidMeta()
+		noMeta    bool
+		header    http.Header // nil means listHeader
+		resources map[string]resources.Resource
+		disabled  []string
+		wantCode  int
+		wantErr   string
+		wantURIs  []string
+	}{
+		{
+			name:    "invalid json body",
+			rawBody: []byte(`{invalid json}`),
+			wantErr: "invalid mcp skills/list request",
+		},
+		{
+			name:     "missing metadata",
+			noMeta:   true,
+			wantCode: jsonrpc.INVALID_PARAMS,
+			wantErr:  "_meta error: missing required fields in request metadata",
+		},
+		{
+			name:    "header method mismatch",
+			header:  http.Header{"Mcp-Method": []string{SKILLS_GET}},
+			wantErr: "does not match body value",
+		},
+		{
+			name:     "extension not declared by client",
+			meta:     skillsMetaWithoutExtension(),
+			wantCode: jsonrpc.MISSING_REQUIRED_CLIENT_CAPABILITY,
+			wantErr:  "missing required client capability",
+		},
+		{
+			name:     "extension disabled by server",
+			disabled: []string{SkillsExtensionURI},
+			wantCode: jsonrpc.MISSING_REQUIRED_CLIENT_CAPABILITY,
+			wantErr:  "missing required client capability",
+		},
+		{
+			// The operator fixes the config from this message, so it is sent whole.
+			name: "config error reaches the client whole",
+			resources: map[string]resources.Resource{
+				"broken": testutils.NewMockTextResource("broken", "skill://broken/SKILL.md", "no frontmatter here\n"),
+			},
+			wantCode: jsonrpc.INTERNAL_ERROR,
+			wantErr:  `skill "skill://broken/SKILL.md": SKILL.md must open with YAML frontmatter delimited by ---`,
+		},
+		{
+			name: "empty catalogue",
+			resources: map[string]resources.Resource{
+				"plain": testutils.NewMockTextResource("plain", "text:///not-a-skill", "unrelated"),
+			},
+		},
+		{
+			name:     "lists every skill, ignoring non-skill resources",
+			wantURIs: []string{"skill://analytics-guide/SKILL.md"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			Initialize(tc.disabled)
+			resourcesMap := tc.resources
+			if resourcesMap == nil {
+				resourcesMap = skillsTestResources()
+			}
+			primitiveMgr := primitives.NewPrimitiveManager(nil, nil, nil, nil, nil, resourcesMap, nil, defaultGroupOf(resourcesMap))
+
+			body := tc.rawBody
+			if body == nil {
+				meta := tc.meta
+				if meta == nil && !tc.noMeta {
+					meta = skillsValidMeta()
+				}
+				var err error
+				body, err = json.Marshal(ListSkillsRequest{
+					Request: jsonrpc.Request{Method: SKILLS_LIST},
+					Params:  RequestParams{Meta: meta},
+				})
+				if err != nil {
+					t.Fatalf("unable to marshal body: %s", err)
+				}
+			}
+			header := tc.header
+			if header == nil {
+				header = listHeader
+			}
+
+			res, err := skillsListHandler(ctx, "id", primitiveMgr, body, header)
+			if tc.wantErr != "" {
+				checkSkillsError(t, res, err, tc.wantCode, tc.wantErr)
+				return
+			}
+			if err != nil {
+				t.Fatalf("skillsListHandler() = %v, want nil", err)
+			}
+			response, ok := res.(jsonrpc.JSONRPCResponse)
+			if !ok {
+				t.Fatalf("response is %T, want jsonrpc.JSONRPCResponse", res)
+			}
+			result, ok := response.Result.(ListSkillsResult)
+			if !ok {
+				t.Fatalf("result is %T, want ListSkillsResult", response.Result)
+			}
+			if result.ResultType != resultTypeComplete {
+				t.Errorf("resultType = %q, want %q", result.ResultType, resultTypeComplete)
+			}
+			if result.Meta == nil {
+				t.Error("result _meta is nil, want serverInfo")
+			}
+			if result.TtlMs != skillsTTLMs || result.CacheScope != skillsCacheScope {
+				t.Errorf("ttlMs/cacheScope = %d/%q, want %d/%q",
+					result.TtlMs, result.CacheScope, skillsTTLMs, skillsCacheScope)
+			}
+			var gotURIs []string
+			for _, s := range result.Skills {
+				switch s := s.(type) {
+				case StaticSkill:
+					gotURIs = append(gotURIs, s.URI)
+				case DynamicSkill:
+					gotURIs = append(gotURIs, s.URI)
+				}
+			}
+			if !slices.Equal(gotURIs, tc.wantURIs) {
+				t.Errorf("skills = %v, want %v", gotURIs, tc.wantURIs)
+			}
+			if len(result.Skills) == 0 {
+				// A nil slice would marshal to null; the wire shape is a list.
+				encoded, err := json.Marshal(result)
+				if err != nil {
+					t.Fatalf("unable to marshal result: %s", err)
+				}
+				if !strings.Contains(string(encoded), `"skills":[]`) {
+					t.Errorf("result marshalled to %s, want it to carry \"skills\":[]", encoded)
+				}
+				return
+			}
+			skill, ok := result.Skills[0].(StaticSkill)
+			if !ok {
+				t.Fatalf("skill is %T, want StaticSkill", result.Skills[0])
+			}
+			refs := skill.Resources
+			// The manifest must carry a fresh digest for every member.
+			for _, ref := range refs {
+				if !strings.HasPrefix(ref.Digest, "sha256:") {
+					t.Errorf("ref %q digest = %q, want a sha256: prefix", ref.URI, ref.Digest)
+				}
+			}
+			if got := len(refs); got != 2 {
+				t.Errorf("got %d refs, want 2 (SKILL.md and its supporting file)", got)
+			}
+		})
+	}
+}
+
+func TestSkillsGetHandler(t *testing.T) {
+	ctx := skillsTestContext(t)
+	t.Cleanup(func() { Initialize(nil) })
+	const skillURI = "skill://analytics-guide/SKILL.md"
+
+	tests := []struct {
+		name      string
+		rawBody   []byte
+		uri       string                        // "" means skillURI
+		meta      *RequestMetaObject            // nil means skillsValidMeta()
+		resources map[string]resources.Resource // nil means skillsTestResources()
+		disabled  []string
+		wantCode  int
+		wantErr   string
+	}{
+		{
+			name:    "invalid json body",
+			rawBody: []byte(`{invalid json}`),
+			wantErr: "invalid mcp skills/get request",
+		},
+		{
+			name:     "extension not declared by client",
+			meta:     skillsMetaWithoutExtension(),
+			wantCode: jsonrpc.MISSING_REQUIRED_CLIENT_CAPABILITY,
+			wantErr:  "missing required client capability",
+		},
+		{
+			name:     "extension disabled by server",
+			disabled: []string{SkillsExtensionURI},
+			wantCode: jsonrpc.MISSING_REQUIRED_CLIENT_CAPABILITY,
+			wantErr:  "missing required client capability",
+		},
+		{
+			name:     "unknown uri",
+			uri:      "skill://nope/SKILL.md",
+			wantCode: jsonrpc.INVALID_PARAMS,
+			wantErr:  "unknown skill: skill://nope/SKILL.md",
+		},
+		{
+			name:     "a supporting file is not a skill",
+			uri:      "skill://analytics-guide/references/queries.md",
+			wantCode: jsonrpc.INVALID_PARAMS,
+			wantErr:  "unknown skill",
+		},
+		{
+			name: "returns the skill",
+		},
+		{
+			// Only the requested skill is read.
+			name: "returns the skill when another skill is broken",
+			resources: func() map[string]resources.Resource {
+				m := skillsTestResources()
+				m["broken"] = testutils.NewMockTextResource("broken", "skill://broken/SKILL.md", "no frontmatter here\n")
+				return m
+			}(),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			Initialize(tc.disabled)
+			resourcesMap := tc.resources
+			if resourcesMap == nil {
+				resourcesMap = skillsTestResources()
+			}
+			primitiveMgr := primitives.NewPrimitiveManager(nil, nil, nil, nil, nil, resourcesMap, nil, defaultGroupOf(resourcesMap))
+
+			uri := tc.uri
+			if uri == "" {
+				uri = skillURI
+			}
+			body := tc.rawBody
+			if body == nil {
+				meta := tc.meta
+				if meta == nil {
+					meta = skillsValidMeta()
+				}
+				var err error
+				body, err = json.Marshal(GetSkillRequest{
+					Request: jsonrpc.Request{Method: SKILLS_GET},
+					Params: GetSkillRequestParams{
+						RequestParams: RequestParams{Meta: meta},
+						URI:           uri,
+					},
+				})
+				if err != nil {
+					t.Fatalf("unable to marshal body: %s", err)
+				}
+			}
+			header := http.Header{"Mcp-Method": []string{SKILLS_GET}, "Mcp-Name": []string{uri}}
+
+			res, err := skillsGetHandler(ctx, "id", primitiveMgr, body, header)
+			if tc.wantErr != "" {
+				checkSkillsError(t, res, err, tc.wantCode, tc.wantErr)
+				return
+			}
+			if err != nil {
+				t.Fatalf("skillsGetHandler() = %v, want nil", err)
+			}
+			response, ok := res.(jsonrpc.JSONRPCResponse)
+			if !ok {
+				t.Fatalf("response is %T, want jsonrpc.JSONRPCResponse", res)
+			}
+			result, ok := response.Result.(GetSkillResult)
+			if !ok {
+				t.Fatalf("result is %T, want GetSkillResult", response.Result)
+			}
+			skill, ok := result.Skill.(StaticSkill)
+			if !ok {
+				t.Fatalf("skill is %T, want StaticSkill", result.Skill)
+			}
+			if skill.URI != uri {
+				t.Errorf("skill uri = %q, want %q", skill.URI, uri)
+			}
+			if result.ResultType != resultTypeComplete {
+				t.Errorf("resultType = %q, want %q", result.ResultType, resultTypeComplete)
+			}
+			if result.Meta == nil {
+				t.Error("result _meta is nil, want serverInfo")
+			}
+			if result.TtlMs != skillsTTLMs || result.CacheScope != skillsCacheScope {
+				t.Errorf("ttlMs/cacheScope = %d/%q, want %d/%q",
+					result.TtlMs, result.CacheScope, skillsTTLMs, skillsCacheScope)
+			}
+		})
+	}
+}
+
+// TestSkillsMethodsDynamicSkill pins the wire shape of a dynamic skill. The
+// marker is a JSON string where a static skill carries an array. A host
+// distinguishes the two by that type alone.
+func TestSkillsMethodsDynamicSkill(t *testing.T) {
+	ctx := skillsTestContext(t)
+	t.Cleanup(func() { Initialize(nil) })
+	Initialize(nil)
+
+	const (
+		staticURI  = "skill://analytics-guide/SKILL.md"
+		dynamicURI = "skill://live-report/SKILL.md"
+	)
+	resourcesMap := skillsTestResources()
+	resourcesMap["report"] = testutils.NewMockDynamicTextResource("report", dynamicURI,
+		"---\nname: live-report\ndescription: Summarize the current run\n---\n\n# live-report\n")
+	resourcesMap["rows"] = testutils.NewMockTextResource("rows", "skill://live-report/rows.csv", "a,b\n1,2\n")
+	primitiveMgr := primitives.NewPrimitiveManager(nil, nil, nil, nil, nil, resourcesMap, nil, defaultGroupOf(resourcesMap))
+
+	// resourcesOf marshals one entry the way the server does and returns the
+	// resources field. The assertion then sees the JSON type a client sees.
+	resourcesOf := func(t *testing.T, s Skill) any {
+		t.Helper()
+		raw, err := json.Marshal(s)
+		if err != nil {
+			t.Fatalf("unable to marshal skill %#v: %s", s, err)
+		}
+		var decoded struct {
+			Resources any `json:"resources"`
+		}
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("unable to unmarshal skill %#v: %s", s, err)
+		}
+		return decoded.Resources
+	}
+
+	t.Run("skills/list", func(t *testing.T) {
+		body, err := json.Marshal(ListSkillsRequest{
+			Request: jsonrpc.Request{Method: SKILLS_LIST},
+			Params:  RequestParams{Meta: skillsValidMeta()},
+		})
+		if err != nil {
+			t.Fatalf("unable to marshal body: %s", err)
+		}
+		res, err := skillsListHandler(ctx, "id", primitiveMgr, body,
+			http.Header{"Mcp-Method": []string{SKILLS_LIST}})
+		if err != nil {
+			t.Fatalf("skillsListHandler() = %v, want nil", err)
+		}
+		result := res.(jsonrpc.JSONRPCResponse).Result.(ListSkillsResult)
+		if len(result.Skills) != 2 {
+			t.Fatalf("got %d skills, want 2", len(result.Skills))
+		}
+
+		byURI := map[string]Skill{}
+		for _, s := range result.Skills {
+			switch s := s.(type) {
+			case StaticSkill:
+				byURI[s.URI] = s
+			case DynamicSkill:
+				byURI[s.URI] = s
+			}
+		}
+
+		if got := resourcesOf(t, byURI[dynamicURI]); got != "dynamic" {
+			t.Errorf("dynamic skill resources = %#v, want the string \"dynamic\"", got)
+		}
+		// Discover never hashes the dynamic skill's supporting file, so the
+		// static skill beside it must still publish its own array.
+		got, ok := resourcesOf(t, byURI[staticURI]).([]any)
+		if !ok {
+			t.Fatalf("static skill resources = %#v, want an array", resourcesOf(t, byURI[staticURI]))
+		}
+		if len(got) != 2 {
+			t.Errorf("static skill has %d refs, want 2", len(got))
+		}
+	})
+
+	t.Run("skills/get", func(t *testing.T) {
+		body, err := json.Marshal(GetSkillRequest{
+			Request: jsonrpc.Request{Method: SKILLS_GET},
+			Params: GetSkillRequestParams{
+				RequestParams: RequestParams{Meta: skillsValidMeta()},
+				URI:           dynamicURI,
+			},
+		})
+		if err != nil {
+			t.Fatalf("unable to marshal body: %s", err)
+		}
+		res, err := skillsGetHandler(ctx, "id", primitiveMgr, body, http.Header{
+			"Mcp-Method": []string{SKILLS_GET},
+			"Mcp-Name":   []string{dynamicURI},
+		})
+		if err != nil {
+			t.Fatalf("skillsGetHandler() = %v, want nil", err)
+		}
+		result := res.(jsonrpc.JSONRPCResponse).Result.(GetSkillResult)
+		skill, ok := result.Skill.(DynamicSkill)
+		if !ok {
+			t.Fatalf("skill is %T, want DynamicSkill", result.Skill)
+		}
+		if skill.URI != dynamicURI {
+			t.Fatalf("skill uri = %q, want %q", skill.URI, dynamicURI)
+		}
+		if got := resourcesOf(t, result.Skill); got != "dynamic" {
+			t.Errorf("resources = %#v, want the string \"dynamic\"", got)
+		}
+		if name := skill.Frontmatter["name"]; name != "live-report" {
+			t.Errorf("frontmatter name = %v, want live-report", name)
 		}
 	})
 }

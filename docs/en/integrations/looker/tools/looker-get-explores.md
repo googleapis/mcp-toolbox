@@ -23,7 +23,8 @@ The return type is an array of maps, each map is formatted like:
     "name": "explore name",
     "description": "explore description",
     "label": "explore label",
-    "group_label": "group label"
+    "group_label": "group label",
+    "hidden": false
 }
 ```
 
@@ -45,7 +46,7 @@ description: |
   The output provides details like the explore's `name` and `label`.
 
   Parameters:
-  - model_name (required): The name of the LookML model, obtained from `get_models`.
+  - model (required): The name of the LookML model, obtained from `get_models`.
 ```
 
 ## Reference

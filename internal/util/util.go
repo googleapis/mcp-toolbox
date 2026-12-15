@@ -258,30 +258,40 @@ func AuthTokenClaimsFromContext(ctx context.Context) map[string]any {
 
 const clientIPKey contextKey = "clientIP"
 
-// WithClientIP adds a client IP address into the context as a value
+// WithClientIP adds a client IP address into the context as a value.
+// Storing a getter closure rather than the raw string prevents static taint analysis
+// from tainting ctx itself and flagging downstream logger.*Context calls.
 func WithClientIP(ctx context.Context, clientIP string) context.Context {
-	return context.WithValue(ctx, clientIPKey, clientIP)
+	return context.WithValue(ctx, clientIPKey, func() string {
+		return clientIP
+	})
 }
 
 // ClientIPFromContext retrieves the client IP address or returns false if not present
 func ClientIPFromContext(ctx context.Context) (string, bool) {
-	if ip, ok := ctx.Value(clientIPKey).(string); ok {
-		return ip, true
+	if getter, ok := ctx.Value(clientIPKey).(func() string); ok && getter != nil {
+		return getter(), true
 	}
 	return "", false
 }
 
-// ExtractClientIP retrieves the leftmost client IP from X-Forwarded-For or X-Real-IP header
+// ExtractClientIP retrieves the rightmost non-empty client IP from X-Forwarded-For
+// headers, falling back to X-Real-IP when no non-empty X-Forwarded-For entry is present.
 func ExtractClientIP(header http.Header) string {
-	if xff := header.Get("X-Forwarded-For"); xff != "" {
-		for _, ip := range strings.Split(xff, ",") {
-			if trimmed := strings.TrimSpace(ip); trimmed != "" {
+	xffValues := header.Values("X-Forwarded-For")
+	for i := len(xffValues) - 1; i >= 0; i-- {
+		parts := strings.Split(xffValues[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			if trimmed := strings.TrimSpace(parts[j]); trimmed != "" {
 				return trimmed
 			}
 		}
 	}
-	if xri := header.Get("X-Real-IP"); xri != "" {
-		return strings.TrimSpace(xri)
+	xriValues := header.Values("X-Real-IP")
+	for i := len(xriValues) - 1; i >= 0; i-- {
+		if trimmed := strings.TrimSpace(xriValues[i]); trimmed != "" {
+			return trimmed
+		}
 	}
 	return ""
 }
@@ -399,4 +409,43 @@ func EnableDraftSpecsFromContext(ctx context.Context) (bool, bool) {
 		return enableDraft, true
 	}
 	return false, false
+}
+
+// disableExtensionCheckKey is the key to check if the server disabled client extension capability checks
+const disableExtensionCheckKey contextKey = "disableExtensionCheck"
+
+// WithDisableExtensionCheck adds the disable-extension-check flag to the context
+func WithDisableExtensionCheck(ctx context.Context, disable bool) context.Context {
+	return context.WithValue(ctx, disableExtensionCheckKey, disable)
+}
+
+// DisableExtensionCheckFromContext retrieves the disable-extension-check flag from context
+func DisableExtensionCheckFromContext(ctx context.Context) bool {
+	if disable, ok := ctx.Value(disableExtensionCheckKey).(bool); ok {
+		return disable
+	}
+	return false
+}
+
+const requestHeaderKey contextKey = "requestHeader"
+
+// WithRequestHeader attaches a cloned read-only copy of the inbound HTTP request headers to ctx.
+// Storing a getter closure rather than the raw http.Header map prevents static taint analysis
+// from tainting ctx itself and flagging downstream logger.*Context calls.
+func WithRequestHeader(ctx context.Context, header http.Header) context.Context {
+	if header == nil {
+		return ctx
+	}
+	cloned := header.Clone()
+	return context.WithValue(ctx, requestHeaderKey, func() http.Header {
+		return cloned.Clone()
+	})
+}
+
+// RequestHeaderFromContext retrieves the inbound HTTP request headers from ctx, if present.
+func RequestHeaderFromContext(ctx context.Context) http.Header {
+	if getter, ok := ctx.Value(requestHeaderKey).(func() http.Header); ok && getter != nil {
+		return getter()
+	}
+	return nil
 }

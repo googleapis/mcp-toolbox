@@ -236,7 +236,7 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check if any of the specified auth services is verified
-	isAuthorized := tool.Authorized(verifiedAuthServices)
+	isAuthorized := tools.IsAuthorized(tool.GetAuthRequired(), verifiedAuthServices)
 	if !isAuthorized {
 		err = fmt.Errorf("tool invocation not authorized. Please make sure you specify correct auth headers")
 		s.logger.DebugContext(ctx, err.Error())
@@ -279,6 +279,13 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &clientServerErr) && clientServerErr.Code == http.StatusUnauthorized {
 			s.logger.DebugContext(ctx, fmt.Sprintf("auth error: %v", err))
 			_ = render.Render(w, r, newErrResponse(err, http.StatusUnauthorized))
+			return
+		}
+
+		var secErr *parameters.SecureParamError
+		if errors.As(err, &secErr) {
+			s.logger.DebugContext(ctx, fmt.Sprintf("secure parameter validation error: %v", secErr))
+			_ = render.Render(w, r, newErrResponse(secErr, http.StatusBadRequest))
 			return
 		}
 
@@ -354,6 +361,14 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 			s.logger.ErrorContext(ctx, fmt.Sprintf("Tool invocation unknown error: %v", err))
 			_ = render.Render(w, r, newErrResponse(err, http.StatusInternalServerError))
 			return
+		}
+	}
+
+	if structuredRes, ok := res.(tools.StructuredToolResult); ok {
+		if structuredRes.StructuredContent != nil {
+			res = structuredRes.StructuredContent
+		} else {
+			res = structuredRes.Content
 		}
 	}
 
