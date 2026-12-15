@@ -1930,6 +1930,7 @@ func TestPrebuiltTools(t *testing.T) {
 	elasticsearch_config, _ := prebuiltconfigs.Get("elasticsearch")
 	firestoreconfig, _ := prebuiltconfigs.Get("firestore")
 	looker_config, _ := prebuiltconfigs.Get("looker")
+	looker_agents_config, _ := prebuiltconfigs.Get("looker-agents")
 	looker_dev_config, _ := prebuiltconfigs.Get("looker-dev")
 	lookerca_config, _ := prebuiltconfigs.Get("looker-conversational-analytics")
 	mindsdb_config, _ := prebuiltconfigs.Get("mindsdb")
@@ -2467,6 +2468,17 @@ func TestPrebuiltTools(t *testing.T) {
 			},
 		},
 		{
+			name: "looker agents prebuilt tools",
+			in:   looker_agents_config,
+			wantGroups: server.GroupConfigs{
+				"looker_agents_tools": group.GroupConfig{
+					Name:        "looker_agents_tools",
+					Description: "These skills are built for managing Looker Conversational Analytics Data Agents via the Looker API.",
+					ToolNames:   []string{"list_agents", "get_agent", "create_agent", "update_agent", "delete_agent"},
+				},
+			},
+		},
+		{
 			name: "looker-conversational-analytics prebuilt tools",
 			in:   lookerca_config,
 			wantGroups: server.GroupConfigs{
@@ -2745,6 +2757,66 @@ func TestPrebuiltTools(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestMergeLookerPrebuiltConfigs(t *testing.T) {
+	t.Setenv("LOOKER_BASE_URL", "https://looker.example.com")
+	t.Setenv("LOOKER_CLIENT_ID", "your_client_id")
+	t.Setenv("LOOKER_CLIENT_SECRET", "your_client_secret")
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	parser := ConfigParser{}
+	parsePrebuilt := func(name string) Config {
+		t.Helper()
+		raw, err := prebuiltconfigs.Get(name)
+		if err != nil {
+			t.Fatalf("failed to load prebuilt config %q: %v", name, err)
+		}
+		cfg, err := parser.ParseConfig(ctx, raw)
+		if err != nil {
+			t.Fatalf("failed to parse prebuilt config %q: %v", name, err)
+		}
+		return cfg
+	}
+
+	lookerCfg := parsePrebuilt("looker")
+	lookerDevCfg := parsePrebuilt("looker-dev")
+	lookerAgentsCfg := parsePrebuilt("looker-agents")
+
+	t.Run("merge looker and looker-agents", func(t *testing.T) {
+		merged, err := mergeConfigs(lookerCfg, lookerAgentsCfg)
+		if err != nil {
+			t.Fatalf("expected looker and looker-agents to merge without conflicts, got: %v", err)
+		}
+		if len(merged.Sources) != 1 {
+			t.Errorf("expected 1 shared source, got %d: %v", len(merged.Sources), merged.Sources)
+		}
+		if _, ok := merged.Groups["looker_tools"]; !ok {
+			t.Errorf("expected group looker_tools in merged config")
+		}
+		if _, ok := merged.Groups["looker_agents_tools"]; !ok {
+			t.Errorf("expected group looker_agents_tools in merged config")
+		}
+	})
+
+	t.Run("merge looker, looker-dev, and looker-agents", func(t *testing.T) {
+		merged, err := mergeConfigs(lookerCfg, lookerDevCfg, lookerAgentsCfg)
+		if err != nil {
+			t.Fatalf("expected looker, looker-dev, and looker-agents to merge without conflicts, got: %v", err)
+		}
+		if len(merged.Sources) != 1 {
+			t.Errorf("expected 1 shared source, got %d: %v", len(merged.Sources), merged.Sources)
+		}
+		for _, grp := range []string{"looker_tools", "looker_dev_tools", "looker_agents_tools"} {
+			if _, ok := merged.Groups[grp]; !ok {
+				t.Errorf("expected group %q in merged config", grp)
+			}
+		}
+	})
 }
 
 func TestPrebuiltConversationalAnalyticsReadOnly(t *testing.T) {
