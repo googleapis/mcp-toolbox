@@ -61,7 +61,7 @@ func (r Config) SourceConfigType() string {
 }
 
 func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.Source, error) {
-	db, err := InitSnowflakeConnection(ctx, tracer, r.Name, r.Account, r.User, r.Password, r.Database, r.Schema, r.Warehouse, r.Role)
+	db, err := initSnowflakeConnection(ctx, tracer, r.Name, r.Account, r.User, r.Password, r.Database, r.Schema, r.Warehouse, r.Role)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create connection: %w", err)
 	}
@@ -140,7 +140,7 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 	return out, nil
 }
 
-func InitSnowflakeConnection(ctx context.Context, tracer trace.Tracer, name, account, user, password, database, schema, warehouse, role string) (*sqlx.DB, error) {
+func initSnowflakeConnection(ctx context.Context, tracer trace.Tracer, name, account, user, password, database, schema, warehouse, role string) (*sqlx.DB, error) {
 	//nolint:all // Reassigned ctx
 	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
 	defer span.End()
@@ -149,14 +149,12 @@ func InitSnowflakeConnection(ctx context.Context, tracer trace.Tracer, name, acc
 	if warehouse == "" {
 		warehouse = "COMPUTE_WH"
 	}
-
-	dsnParams := fmt.Sprintf("warehouse=%s", warehouse)
-	if role != "" {
-		dsnParams += fmt.Sprintf("&role=%s", role)
+	if role == "" {
+		role = "ACCOUNTADMIN"
 	}
 
-	// Snowflake DSN format: user:password@account/database/schema?warehouse=warehouse[&role=role]
-	dsn := fmt.Sprintf("%s:%s@%s/%s/%s?%s", user, password, account, database, schema, dsnParams)
+	// Snowflake DSN format: user:password@account/database/schema?warehouse=warehouse&role=role
+	dsn := fmt.Sprintf("%s:%s@%s/%s/%s?warehouse=%s&role=%s", user, password, account, database, schema, warehouse, role)
 	db, err := sqlx.ConnectContext(ctx, "snowflake", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create connection: %w", err)

@@ -17,6 +17,7 @@ package snowflake
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -24,12 +25,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	snowflakesource "github.com/googleapis/mcp-toolbox/internal/sources/snowflake"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
-	"github.com/jmoiron/sqlx"
 	_ "github.com/snowflakedb/gosnowflake/v2"
-	"go.opentelemetry.io/otel/trace/noop"
 )
 
 // setupSnowflakeMCPServer sets up the test tables and starts a Toolbox server
@@ -37,10 +35,10 @@ import (
 // registered with t.Cleanup, so nothing leaks if setup fails partway through.
 // Cleanups run LIFO, so the server stops before the tables it queries are
 // dropped, and the connection is closed last.
-func setupSnowflakeMCPServer(t *testing.T, ctx context.Context) (*sqlx.DB, string) {
+func setupSnowflakeMCPServer(t *testing.T, ctx context.Context) (string, string) {
 	sourceConfig := getSnowflakeVars(t)
 
-	db, err := snowflakesource.InitSnowflakeConnection(ctx, noop.NewTracerProvider().Tracer("test"), "snowflake-test", SnowflakeAccount, SnowflakeUser, SnowflakePassword, SnowflakeDatabase, SnowflakeSchema, SnowflakeWarehouse, SnowflakeRole)
+	db, err := initSnowflakeConnectionPool(ctx, SnowflakeAccount, SnowflakeUser, SnowflakePassword, SnowflakeDatabase, SnowflakeSchema, SnowflakeWarehouse, SnowflakeRole)
 	if err != nil {
 		t.Fatalf("unable to create snowflake connection pool: %s", err)
 	}
@@ -50,6 +48,16 @@ func setupSnowflakeMCPServer(t *testing.T, ctx context.Context) (*sqlx.DB, strin
 	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	tableNameAuth := "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	tableNameTemplateParam := "template_param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	tableNameExecSQL := "exec_sql_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		for _, tableName := range []string{tableNameExecSQL, tableNameTemplateParam} {
+			if _, err := db.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName)); err != nil {
+				t.Errorf("Teardown failed for table %s: %s", tableName, err)
+			}
+		}
+	})
 
 	// set up data for param tool
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getSnowflakeParamToolInfo(tableNameParam)
@@ -69,13 +77,8 @@ func setupSnowflakeMCPServer(t *testing.T, ctx context.Context) (*sqlx.DB, strin
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	// Registered last so it runs first. StartCmd's cleanup only removes the
-	// temporary config file, so Close is what stops the server and closes its
-	// pipes, before the tables it queries are dropped.
-	t.Cleanup(func() {
-		cmd.Close()
-		cleanup()
-	})
+	// Stop the server before dropping the tables it queries.
+	t.Cleanup(cleanup)
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelWait()
@@ -85,7 +88,7 @@ func setupSnowflakeMCPServer(t *testing.T, ctx context.Context) (*sqlx.DB, strin
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	return db, tableNameTemplateParam
+	return tableNameExecSQL, tableNameTemplateParam
 }
 
 func TestSnowflakeMCPListTools(t *testing.T) {
@@ -107,9 +110,9 @@ func TestSnowflakeMCPCallTool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 
-	db, tableNameTemplateParam := setupSnowflakeMCPServer(t, ctx)
+	tableNameExecSQL, tableNameTemplateParam := setupSnowflakeMCPServer(t, ctx)
 
-	select1Want, failInvocationWant, mcpSelect1Want := getSnowflakeWants()
+	select1Want, failInvocationWant, createTableStatement, mcpSelect1Want := getSnowflakeWants(tableNameExecSQL)
 
 	// Snowflake returns upper-case column names and numeric columns as strings,
 	// so the row expectations from the legacy test are carried over unchanged.
@@ -138,11 +141,12 @@ func TestSnowflakeMCPCallTool(t *testing.T) {
 		tests.WithMcpMyToolId3NameAliceWant(`{"jsonrpc":"2.0","id":"my-tool","result":{"content":[{"type":"text","text":"{\"ID\":\"1\",\"NAME\":\"Alice\"}"},{"type":"text","text":"{\"ID\":\"3\",\"NAME\":\"Sid\"}"}]}}`),
 		tests.WithMcpMySecureToolWant(`[{"ID":"1","NAME":"Alice"},{"ID":"3","NAME":"Sid"}]`),
 	)
-	tableNameExecute := "execute_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	tableNameExecuteUpper := strings.ToUpper(tableNameExecute)
-
-	// Run execute sql test locally with a UUID table to prevent CI concurrency conflicts
-	runSnowflakeExecuteSqlToolInvokeTest(t, ctx, db, tableNameExecute, tableNameExecuteUpper, select1Want, true)
+	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want,
+		tests.WithExecuteTableName(tableNameExecSQL),
+		tests.WithExecuteCreateWant(fmt.Sprintf(`[{"status":"Table %s successfully created."}]`, strings.ToUpper(tableNameExecSQL))),
+		tests.WithExecuteDropWant(fmt.Sprintf(`[{"status":"%s successfully dropped."}]`, strings.ToUpper(tableNameExecSQL))),
+		tests.WithMCPSql(),
+	)
 
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithMCPTemplate())
 }
