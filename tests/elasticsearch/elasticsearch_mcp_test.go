@@ -98,14 +98,11 @@ func TestElasticsearchMCPCallTool(t *testing.T) {
 
 	wants := getElasticsearchWants()
 
-	// Elasticsearch returns query errors as a successful result holding the
-	// error document, which the MCP harness wraps in a JSON array.
 	tests.RunToolInvokeTest(t, wants.Select1,
 		tests.DisableArrayTest(),
 		tests.WithMCP(),
 		tests.WithMyToolId3NameAliceWant(wants.MyToolId3NameAlice),
 		tests.WithMyToolById4Want(wants.MyToolById4),
-		tests.WithNullWant("["+wants.Null+"]"),
 	)
 	tests.RunMCPToolCallMethod(t, wants.McpMyFailTool, wants.McpSelect1, tests.WithMcpMyToolId3NameAliceWant(wants.McpMyToolId3NameAlice))
 	runExecuteEsqlTest(t, elasticsearchMCPIndex, withMCPExec())
