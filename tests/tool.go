@@ -6056,6 +6056,7 @@ func RunStatementToolsTest(t *testing.T, tools map[string]string, opts ...ToolEx
 				if mcpResp.Result.IsError {
 					t.Fatalf("tool %s returned an error: %s", toolName, result)
 				}
+				return
 			}
 
 			var errPayload struct {

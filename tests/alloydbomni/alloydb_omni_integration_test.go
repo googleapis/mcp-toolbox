@@ -57,17 +57,9 @@ func initPostgresConnectionPool(host, port, user, pass, dbname string) (*pgxpool
 	return pool, nil
 }
 
-// columnarEnvVar gates the tests that need the AlloyDB columnar engine. Only CI
-// sets it: a columnar-enabled container needs more memory than a typical
-// development machine has to spare.
-const columnarEnvVar = "ALLOYDB_OMNI_COLUMNAR"
-
-// skipUnlessColumnar skips the test unless columnarEnvVar is set to "true".
-func skipUnlessColumnar(t *testing.T) {
-	t.Helper()
-	if os.Getenv(columnarEnvVar) != "true" {
-		t.Skipf("%s not set; columnar engine tests run only in CI", columnarEnvVar)
-	}
+type alloyDBOmniOpts struct {
+	enableAPI bool
+	columnar  bool
 }
 
 // setupAlloyDBContainer starts an AlloyDB Omni container, with the columnar
@@ -96,13 +88,13 @@ func setupAlloyDBContainer(ctx context.Context, t *testing.T, columnar bool) (st
 
 // setupAlloyDBOmniTest starts an AlloyDB Omni container and a toolbox server
 // with the alloydb-omni prebuilt tools, and returns a connection pool to the
-// database and a unique ID for test resources. The REST API is only enabled
-// when isMCP is false. When columnar is true, the container is started with
-// the AlloyDB columnar engine enabled. Everything is torn down on cleanup.
-func setupAlloyDBOmniTest(t *testing.T, ctx context.Context, isMCP, columnar bool) (*pgxpool.Pool, string) {
+// database and a unique ID for test resources. The REST API is enabled when
+// opts.enableAPI is true, and the AlloyDB columnar engine is enabled when
+// opts.columnar is true. Everything is torn down on cleanup.
+func setupAlloyDBOmniTest(t *testing.T, ctx context.Context, opts alloyDBOmniOpts) (*pgxpool.Pool, string) {
 	t.Helper()
 
-	AlloyDBHost, AlloyDBPort, containerCleanup := setupAlloyDBContainer(ctx, t, columnar)
+	AlloyDBHost, AlloyDBPort, containerCleanup := setupAlloyDBContainer(ctx, t, opts.columnar)
 	t.Cleanup(containerCleanup)
 
 	t.Setenv("ALLOYDB_OMNI_HOST", AlloyDBHost)
@@ -121,7 +113,7 @@ func setupAlloyDBOmniTest(t *testing.T, ctx context.Context, isMCP, columnar boo
 	t.Cleanup(pool.Close)
 
 	args := []string{"--prebuilt", "alloydb-omni"}
-	if !isMCP {
+	if opts.enableAPI {
 		args = append(args, "--enable-api")
 	}
 	cmd, cleanup, err := tests.StartCmd(ctx, map[string]any{}, args...)
@@ -179,11 +171,15 @@ func runAlloyDBOmniTests(t *testing.T, ctx context.Context, pool *pgxpool.Pool, 
 }
 
 func TestAlloyDBOmniColumnar(t *testing.T) {
-	skipUnlessColumnar(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	// A columnar-enabled container needs more memory than a typical
+	// development machine has to spare, so CI enables it explicitly.
+	if os.Getenv("ALLOYDB_OMNI_COLUMNAR") != "true" {
+		t.Skip("set ALLOYDB_OMNI_COLUMNAR=true to run columnar engine tests")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 
-	setupAlloyDBOmniTest(t, ctx, false, true)
+	setupAlloyDBOmniTest(t, ctx, alloyDBOmniOpts{enableAPI: true, columnar: true})
 
 	toolsToTest := map[string]string{
 		"list_columnar_configurations":      `{}`,
@@ -201,6 +197,6 @@ func TestAlloyDBOmni(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	pool, uniqueID := setupAlloyDBOmniTest(t, ctx, false, false)
+	pool, uniqueID := setupAlloyDBOmniTest(t, ctx, alloyDBOmniOpts{enableAPI: true})
 	runAlloyDBOmniTests(t, ctx, pool, uniqueID)
 }
