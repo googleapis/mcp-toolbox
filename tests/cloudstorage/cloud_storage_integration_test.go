@@ -1095,11 +1095,49 @@ func setupCloudStorageTestData(t *testing.T, ctx context.Context, client *storag
 	}
 }
 
-// invokeTool POSTs to the tool invoke endpoint and returns the parsed `result`
-// string (which is itself a JSON-encoded payload). On non-200 responses, the
-// full body is returned as the error.
-func invokeTool(t *testing.T, toolName, requestBody string) (string, int) {
+type cloudStorageExecConfig struct {
+	isMCP bool
+}
+
+type cloudStorageExecOption func(*cloudStorageExecConfig)
+
+func withMCPExec() cloudStorageExecOption {
+	return func(c *cloudStorageExecConfig) {
+		c.isMCP = true
+	}
+}
+
+// invokeTool POSTs to the tool invoke endpoint (or /mcp when withMCPExec is
+// passed) and returns the parsed `result` string (which is itself a
+// JSON-encoded payload). On non-200 responses, the full body is returned as
+// the error.
+func invokeTool(t *testing.T, toolName, requestBody string, opts ...cloudStorageExecOption) (string, int) {
 	t.Helper()
+	cfg := &cloudStorageExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	if cfg.isMCP {
+		var args map[string]any
+		if err := json.Unmarshal([]byte(requestBody), &args); err != nil {
+			t.Fatalf("unable to parse request body %q: %s", requestBody, err)
+		}
+		statusCode, mcpResp, err := tests.InvokeMCPTool(t, toolName, args, nil)
+		if err != nil {
+			return err.Error(), statusCode
+		}
+		if mcpResp.Error != nil {
+			return mcpResp.Error.Message, statusCode
+		}
+		texts := make([]string, 0, len(mcpResp.Result.Content))
+		for _, content := range mcpResp.Result.Content {
+			texts = append(texts, content.Text)
+		}
+		if mcpResp.Result.IsError || len(texts) == 1 {
+			return strings.Join(texts, ""), statusCode
+		}
+		return "[" + strings.Join(texts, ",") + "]", statusCode
+	}
 	url := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewBufferString(requestBody))
 	if err != nil {
@@ -1125,7 +1163,7 @@ func invokeTool(t *testing.T, toolName, requestBody string) (string, int) {
 	return result, resp.StatusCode
 }
 
-func runCloudStorageListObjectsTest(t *testing.T, bucket string) {
+func runCloudStorageListObjectsTest(t *testing.T, bucket string, opts ...cloudStorageExecOption) {
 	fakeBucket := "toolbox-it-does-not-exist-" + strings.ReplaceAll(uuid.New().String(), "-", "")[:12]
 	tcs := []struct {
 		name           string
@@ -1175,7 +1213,7 @@ func runCloudStorageListObjectsTest(t *testing.T, bucket string) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			result, status := invokeTool(t, "my_list_objects", tc.body)
+			result, status := invokeTool(t, "my_list_objects", tc.body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
@@ -1191,7 +1229,7 @@ func runCloudStorageListObjectsTest(t *testing.T, bucket string) {
 	// page two), so it doesn't fit the single-request table above.
 	t.Run("pagination via max_results and page_token", func(t *testing.T) {
 		result, status := invokeTool(t, "my_list_objects",
-			fmt.Sprintf(`{"bucket": %q, "prefix": "seed/", "max_results": 1}`, bucket))
+			fmt.Sprintf(`{"bucket": %q, "prefix": "seed/", "max_results": 1}`, bucket), opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1201,7 +1239,7 @@ func runCloudStorageListObjectsTest(t *testing.T, bucket string) {
 		}
 
 		result2, status := invokeTool(t, "my_list_objects",
-			fmt.Sprintf(`{"bucket": %q, "prefix": "seed/", "page_token": %q}`, bucket, token))
+			fmt.Sprintf(`{"bucket": %q, "prefix": "seed/", "page_token": %q}`, bucket, token), opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result2)
 		}
@@ -1213,7 +1251,7 @@ func runCloudStorageListObjectsTest(t *testing.T, bucket string) {
 	})
 }
 
-func runCloudStorageReadObjectTest(t *testing.T, bucket string) {
+func runCloudStorageReadObjectTest(t *testing.T, bucket string, opts ...cloudStorageExecOption) {
 	tcs := []struct {
 		name            string
 		body            string
@@ -1275,7 +1313,7 @@ func runCloudStorageReadObjectTest(t *testing.T, bucket string) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			result, status := invokeTool(t, "my_read_object", tc.body)
+			result, status := invokeTool(t, "my_read_object", tc.body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
@@ -1310,7 +1348,7 @@ func extractStringField(t *testing.T, result, field string) string {
 	return v
 }
 
-func runCloudStorageListBucketsTest(t *testing.T, bucket string) {
+func runCloudStorageListBucketsTest(t *testing.T, bucket string, opts ...cloudStorageExecOption) {
 	tcs := []struct {
 		name             string
 		body             string
@@ -1345,7 +1383,7 @@ func runCloudStorageListBucketsTest(t *testing.T, bucket string) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			result, status := invokeTool(t, "my_list_buckets", tc.body)
+			result, status := invokeTool(t, "my_list_buckets", tc.body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
@@ -1363,10 +1401,10 @@ func runCloudStorageListBucketsTest(t *testing.T, bucket string) {
 	}
 }
 
-func runCloudStorageCreateBucketTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string) {
+func runCloudStorageCreateBucketTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string, opts ...cloudStorageExecOption) {
 	t.Run("create bucket with omitted location", func(t *testing.T) {
 		body := fmt.Sprintf(`{"bucket": %q, "uniform_bucket_level_access": true}`, bucket)
-		result, status := invokeTool(t, "my_create_bucket", body)
+		result, status := invokeTool(t, "my_create_bucket", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1388,7 +1426,7 @@ func runCloudStorageCreateBucketTest(ctx context.Context, t *testing.T, client *
 	})
 
 	t.Run("missing bucket returns agent error", func(t *testing.T) {
-		result, status := invokeTool(t, "my_create_bucket", `{}`)
+		result, status := invokeTool(t, "my_create_bucket", `{}`, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1398,7 +1436,7 @@ func runCloudStorageCreateBucketTest(ctx context.Context, t *testing.T, client *
 	})
 }
 
-func runCloudStorageGetBucketMetadataTest(t *testing.T, bucket string) {
+func runCloudStorageGetBucketMetadataTest(t *testing.T, bucket string, opts ...cloudStorageExecOption) {
 	fakeBucket := "toolbox-it-does-not-exist-" + strings.ReplaceAll(uuid.New().String(), "-", "")[:12]
 	tcs := []struct {
 		name           string
@@ -1423,7 +1461,7 @@ func runCloudStorageGetBucketMetadataTest(t *testing.T, bucket string) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			result, status := invokeTool(t, "my_get_bucket_metadata", tc.body)
+			result, status := invokeTool(t, "my_get_bucket_metadata", tc.body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
@@ -1436,7 +1474,7 @@ func runCloudStorageGetBucketMetadataTest(t *testing.T, bucket string) {
 	}
 }
 
-func runCloudStorageGetBucketIAMPolicyTest(t *testing.T, bucket string) {
+func runCloudStorageGetBucketIAMPolicyTest(t *testing.T, bucket string, opts ...cloudStorageExecOption) {
 	fakeBucket := "toolbox-it-does-not-exist-" + strings.ReplaceAll(uuid.New().String(), "-", "")[:12]
 	tcs := []struct {
 		name           string
@@ -1461,7 +1499,7 @@ func runCloudStorageGetBucketIAMPolicyTest(t *testing.T, bucket string) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			result, status := invokeTool(t, "my_get_bucket_iam_policy", tc.body)
+			result, status := invokeTool(t, "my_get_bucket_iam_policy", tc.body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
@@ -1474,10 +1512,10 @@ func runCloudStorageGetBucketIAMPolicyTest(t *testing.T, bucket string) {
 	}
 }
 
-func runCloudStorageDeleteBucketTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string) {
+func runCloudStorageDeleteBucketTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string, opts ...cloudStorageExecOption) {
 	t.Run("delete empty bucket", func(t *testing.T) {
 		body := fmt.Sprintf(`{"bucket": %q}`, bucket)
-		result, status := invokeTool(t, "my_delete_bucket", body)
+		result, status := invokeTool(t, "my_delete_bucket", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1507,7 +1545,7 @@ func runCloudStorageDeleteBucketTest(ctx context.Context, t *testing.T, client *
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			result, status := invokeTool(t, "my_delete_bucket", tc.body)
+			result, status := invokeTool(t, "my_delete_bucket", tc.body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
@@ -1520,7 +1558,7 @@ func runCloudStorageDeleteBucketTest(ctx context.Context, t *testing.T, client *
 	}
 }
 
-func runCloudStorageGetObjectMetadataTest(t *testing.T, bucket string) {
+func runCloudStorageGetObjectMetadataTest(t *testing.T, bucket string, opts ...cloudStorageExecOption) {
 	tcs := []struct {
 		name           string
 		body           string
@@ -1554,7 +1592,7 @@ func runCloudStorageGetObjectMetadataTest(t *testing.T, bucket string) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			result, status := invokeTool(t, "my_get_object_metadata", tc.body)
+			result, status := invokeTool(t, "my_get_object_metadata", tc.body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
@@ -1572,9 +1610,9 @@ func runCloudStorageGetObjectMetadataTest(t *testing.T, bucket string) {
 // parameters (they are absent from the schema) and relies on the configured
 // values instead. The seeded `bucket` is the configured bucket for the
 // bucket-scoped tools.
-func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, client *storage.Client, bucket, configuredDownloadDir string) {
+func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, client *storage.Client, bucket, configuredDownloadDir string, opts ...cloudStorageExecOption) {
 	t.Run("list_objects uses configured bucket and prefix", func(t *testing.T) {
-		result, status := invokeTool(t, "my_list_objects_configured", `{}`)
+		result, status := invokeTool(t, "my_list_objects_configured", `{}`, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1586,7 +1624,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 	})
 
 	t.Run("list_buckets uses configured project and prefix", func(t *testing.T) {
-		result, status := invokeTool(t, "my_list_buckets_configured", `{}`)
+		result, status := invokeTool(t, "my_list_buckets_configured", `{}`, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1597,7 +1635,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 
 	t.Run("read_object uses configured bucket", func(t *testing.T) {
 		body := fmt.Sprintf(`{"object": %q}`, helloObject)
-		result, status := invokeTool(t, "my_read_object_configured", body)
+		result, status := invokeTool(t, "my_read_object_configured", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1608,7 +1646,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 
 	t.Run("get_object_metadata uses configured bucket", func(t *testing.T) {
 		body := fmt.Sprintf(`{"object": %q}`, helloObject)
-		result, status := invokeTool(t, "my_get_object_metadata_configured", body)
+		result, status := invokeTool(t, "my_get_object_metadata_configured", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1618,7 +1656,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 	})
 
 	t.Run("get_bucket_metadata uses configured bucket", func(t *testing.T) {
-		result, status := invokeTool(t, "my_get_bucket_metadata_configured", `{}`)
+		result, status := invokeTool(t, "my_get_bucket_metadata_configured", `{}`, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1628,7 +1666,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 	})
 
 	t.Run("get_bucket_iam_policy uses configured bucket", func(t *testing.T) {
-		result, status := invokeTool(t, "my_get_bucket_iam_policy_configured", `{}`)
+		result, status := invokeTool(t, "my_get_bucket_iam_policy_configured", `{}`, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1644,7 +1682,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 		defer cleanupGCSBucket(ctx, t, client, newBucket)
 
 		body := fmt.Sprintf(`{"bucket": %q}`, newBucket)
-		result, status := invokeTool(t, "my_create_bucket_configured", body)
+		result, status := invokeTool(t, "my_create_bucket_configured", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1675,7 +1713,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 			t.Fatalf("setup: %v", err)
 		}
 		body := fmt.Sprintf(`{"object": %q, "destination": %q}`, downloadObject, relDest)
-		result, status := invokeTool(t, "my_download_object_configured", body)
+		result, status := invokeTool(t, "my_download_object_configured", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1696,7 +1734,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 		}
 		obj := "configured/upload.txt"
 		body := fmt.Sprintf(`{"object": %q, "source": %q, "content_type": "text/plain"}`, obj, srcPath)
-		result, status := invokeTool(t, "my_upload_object_configured", body)
+		result, status := invokeTool(t, "my_upload_object_configured", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1713,7 +1751,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 		obj := "configured/write.txt"
 		content := "configured write"
 		body := fmt.Sprintf(`{"object": %q, "content": %q, "content_type": "text/plain"}`, obj, content)
-		result, status := invokeTool(t, "my_write_object_configured", body)
+		result, status := invokeTool(t, "my_write_object_configured", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1729,7 +1767,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 	t.Run("copy_object uses configured buckets", func(t *testing.T) {
 		dest := "configured/copied.txt"
 		body := fmt.Sprintf(`{"source_object": %q, "destination_object": %q}`, helloObject, dest)
-		result, status := invokeTool(t, "my_copy_object_configured", body)
+		result, status := invokeTool(t, "my_copy_object_configured", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1744,7 +1782,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 		dest := "configured/move-destination.txt"
 		writeGCSObject(t, ctx, client, bucket, src, "text/plain", "configured move")
 		body := fmt.Sprintf(`{"source_object": %q, "destination_object": %q}`, src, dest)
-		result, status := invokeTool(t, "my_move_object_configured", body)
+		result, status := invokeTool(t, "my_move_object_configured", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1761,7 +1799,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 		obj := "configured/delete.txt"
 		writeGCSObject(t, ctx, client, bucket, obj, "text/plain", "configured delete")
 		body := fmt.Sprintf(`{"object": %q}`, obj)
-		result, status := invokeTool(t, "my_delete_object_configured", body)
+		result, status := invokeTool(t, "my_delete_object_configured", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1774,11 +1812,11 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 	})
 }
 
-func runCloudStorageDownloadObjectTest(t *testing.T, bucket string) {
+func runCloudStorageDownloadObjectTest(t *testing.T, bucket string, opts ...cloudStorageExecOption) {
 	t.Run("happy path writes expected bytes", func(t *testing.T) {
 		dest := filepath.Join(t.TempDir(), "downloaded.txt")
 		body := fmt.Sprintf(`{"bucket": %q, "object": %q, "destination": %q}`, bucket, downloadObject, dest)
-		result, status := invokeTool(t, "my_download_object", body)
+		result, status := invokeTool(t, "my_download_object", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1800,7 +1838,7 @@ func runCloudStorageDownloadObjectTest(t *testing.T, bucket string) {
 			t.Fatalf("setup: %v", err)
 		}
 		body := fmt.Sprintf(`{"bucket": %q, "object": %q, "destination": %q}`, bucket, downloadObject, dest)
-		result, status := invokeTool(t, "my_download_object", body)
+		result, status := invokeTool(t, "my_download_object", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1819,7 +1857,7 @@ func runCloudStorageDownloadObjectTest(t *testing.T, bucket string) {
 			t.Fatalf("setup: %v", err)
 		}
 		body := fmt.Sprintf(`{"bucket": %q, "object": %q, "destination": %q, "overwrite": true}`, bucket, downloadObject, dest)
-		result, status := invokeTool(t, "my_download_object", body)
+		result, status := invokeTool(t, "my_download_object", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1860,7 +1898,7 @@ func runCloudStorageDownloadObjectTest(t *testing.T, bucket string) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			result, status := invokeTool(t, "my_download_object", tc.body)
+			result, status := invokeTool(t, "my_download_object", tc.body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
@@ -1873,7 +1911,7 @@ func runCloudStorageDownloadObjectTest(t *testing.T, bucket string) {
 	}
 }
 
-func runCloudStorageUploadObjectTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string) {
+func runCloudStorageUploadObjectTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string, opts ...cloudStorageExecOption) {
 	// Seed a local file that the explicit-content-type and MIME-auto-detect
 	// cases both read from.
 	srcDir := t.TempDir()
@@ -1890,7 +1928,7 @@ func runCloudStorageUploadObjectTest(ctx context.Context, t *testing.T, client *
 		obj := "uploaded/explicit.bin"
 		body := fmt.Sprintf(`{"bucket": %q, "object": %q, "source": %q, "content_type": "application/octet-stream"}`,
 			bucket, obj, csvPath)
-		result, status := invokeTool(t, "my_upload_object", body)
+		result, status := invokeTool(t, "my_upload_object", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1909,7 +1947,7 @@ func runCloudStorageUploadObjectTest(ctx context.Context, t *testing.T, client *
 	t.Run("upload infers MIME from .csv extension", func(t *testing.T) {
 		obj := "uploaded/inferred.csv"
 		body := fmt.Sprintf(`{"bucket": %q, "object": %q, "source": %q}`, bucket, obj, csvPath)
-		result, status := invokeTool(t, "my_upload_object", body)
+		result, status := invokeTool(t, "my_upload_object", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1923,7 +1961,7 @@ func runCloudStorageUploadObjectTest(ctx context.Context, t *testing.T, client *
 	t.Run("upload with unknown extension lets GCS auto-detect", func(t *testing.T) {
 		obj := "uploaded/unknown.bin"
 		body := fmt.Sprintf(`{"bucket": %q, "object": %q, "source": %q}`, bucket, obj, binPath)
-		result, status := invokeTool(t, "my_upload_object", body)
+		result, status := invokeTool(t, "my_upload_object", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -1966,7 +2004,7 @@ func runCloudStorageUploadObjectTest(ctx context.Context, t *testing.T, client *
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			result, status := invokeTool(t, "my_upload_object", tc.body)
+			result, status := invokeTool(t, "my_upload_object", tc.body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
@@ -1979,7 +2017,7 @@ func runCloudStorageUploadObjectTest(ctx context.Context, t *testing.T, client *
 	}
 }
 
-func runCloudStorageWriteObjectTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string) {
+func runCloudStorageWriteObjectTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string, opts ...cloudStorageExecOption) {
 	tcs := []struct {
 		name            string
 		body            string
@@ -2026,7 +2064,7 @@ func runCloudStorageWriteObjectTest(ctx context.Context, t *testing.T, client *s
 				body = fmt.Sprintf(`{"bucket": %q, "object": %q, "content": %q, "content_type": %q}`,
 					bucket, tc.object, tc.wantContent, tc.wantContentType)
 			}
-			result, status := invokeTool(t, "my_write_object", body)
+			result, status := invokeTool(t, "my_write_object", body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
@@ -2054,12 +2092,12 @@ func runCloudStorageWriteObjectTest(ctx context.Context, t *testing.T, client *s
 	}
 }
 
-func runCloudStorageCopyObjectTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string) {
+func runCloudStorageCopyObjectTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string, opts ...cloudStorageExecOption) {
 	t.Run("copy creates destination and leaves source", func(t *testing.T) {
 		dest := "copied/hello.txt"
 		body := fmt.Sprintf(`{"source_bucket": %q, "source_object": %q, "destination_bucket": %q, "destination_object": %q}`,
 			bucket, helloObject, bucket, dest)
-		result, status := invokeTool(t, "my_copy_object", body)
+		result, status := invokeTool(t, "my_copy_object", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -2108,7 +2146,7 @@ func runCloudStorageCopyObjectTest(ctx context.Context, t *testing.T, client *st
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			result, status := invokeTool(t, "my_copy_object", tc.body)
+			result, status := invokeTool(t, "my_copy_object", tc.body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
@@ -2121,14 +2159,14 @@ func runCloudStorageCopyObjectTest(ctx context.Context, t *testing.T, client *st
 	}
 }
 
-func runCloudStorageMoveObjectTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string) {
+func runCloudStorageMoveObjectTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string, opts ...cloudStorageExecOption) {
 	t.Run("move atomically renames within bucket", func(t *testing.T) {
 		src := "move/source.txt"
 		dest := "move/destination.txt"
 		writeGCSObject(t, ctx, client, bucket, src, "text/plain", "move me")
 		body := fmt.Sprintf(`{"bucket": %q, "source_object": %q, "destination_object": %q}`,
 			bucket, src, dest)
-		result, status := invokeTool(t, "my_move_object", body)
+		result, status := invokeTool(t, "my_move_object", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -2169,7 +2207,7 @@ func runCloudStorageMoveObjectTest(ctx context.Context, t *testing.T, client *st
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			result, status := invokeTool(t, "my_move_object", tc.body)
+			result, status := invokeTool(t, "my_move_object", tc.body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
@@ -2182,12 +2220,12 @@ func runCloudStorageMoveObjectTest(ctx context.Context, t *testing.T, client *st
 	}
 }
 
-func runCloudStorageDeleteObjectTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string) {
+func runCloudStorageDeleteObjectTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string, opts ...cloudStorageExecOption) {
 	t.Run("delete removes object", func(t *testing.T) {
 		obj := "delete/delete-me.txt"
 		writeGCSObject(t, ctx, client, bucket, obj, "text/plain", "delete me")
 		body := fmt.Sprintf(`{"bucket": %q, "object": %q}`, bucket, obj)
-		result, status := invokeTool(t, "my_delete_object", body)
+		result, status := invokeTool(t, "my_delete_object", body, opts...)
 		if status != http.StatusOK {
 			t.Fatalf("unexpected status %d: %s", status, result)
 		}
@@ -2222,7 +2260,7 @@ func runCloudStorageDeleteObjectTest(ctx context.Context, t *testing.T, client *
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			result, status := invokeTool(t, "my_delete_object", tc.body)
+			result, status := invokeTool(t, "my_delete_object", tc.body, opts...)
 			if status != http.StatusOK {
 				t.Fatalf("unexpected status %d: %s", status, result)
 			}
