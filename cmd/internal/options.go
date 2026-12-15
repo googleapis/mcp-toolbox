@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -65,6 +66,9 @@ const (
 	// disallowedToolsEnvVar holds a comma-separated denylist of tool types.
 	// When it is unset or empty, every tool type is allowed.
 	disallowedToolsEnvVar = "TOOLBOX_DISALLOWED_TOOLS"
+	// disableClientOAuthEnvVar is a boolean env var that rejects any source or
+	// tool configured to use caller-supplied OAuth tokens.
+	disableClientOAuthEnvVar = "TOOLBOX_DISABLE_CLIENT_OAUTH"
 )
 
 // NewToolboxOptions creates a new instance with defaults, then applies any
@@ -120,7 +124,10 @@ func (opts *ToolboxOptions) Setup(ctx context.Context) (context.Context, func(co
 
 	ctx = util.WithIgnoreUnknownTools(ctx, opts.Cfg.IgnoreUnknownTools)
 
-	opts.loadRestrictionsFromEnv()
+	if err := opts.loadRestrictionsFromEnv(); err != nil {
+		logger.ErrorContext(ctx, err.Error())
+		return ctx, nil, err
+	}
 
 	logger.InfoContext(ctx, fmt.Sprintf("Starting MCP Toolbox for Databases version %s", opts.Cfg.Version))
 
@@ -382,15 +389,24 @@ func (opts *ToolboxOptions) checkVersion(ctx context.Context) {
 	}
 }
 
-// loadRestrictionsFromEnv reads the source and tool type restrictions from
-// TOOLBOX_ALLOWED_SOURCES and TOOLBOX_DISALLOWED_TOOLS into opts.Cfg.
-func (opts *ToolboxOptions) loadRestrictionsFromEnv() {
+// loadRestrictionsFromEnv reads the source, tool, and client OAuth restrictions
+// from TOOLBOX_ALLOWED_SOURCES, TOOLBOX_DISALLOWED_TOOLS, and
+// TOOLBOX_DISABLE_CLIENT_OAUTH into opts.Cfg.
+func (opts *ToolboxOptions) loadRestrictionsFromEnv() error {
 	if items := parseCommaSeparatedList(os.Getenv(allowedSourcesEnvVar)); len(items) > 0 {
 		opts.Cfg.AllowedSources = items
 	}
 	if items := parseCommaSeparatedList(os.Getenv(disallowedToolsEnvVar)); len(items) > 0 {
 		opts.Cfg.DisallowedTools = items
 	}
+	if raw := strings.TrimSpace(os.Getenv(disableClientOAuthEnvVar)); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return fmt.Errorf("invalid %s value %q: %w", disableClientOAuthEnvVar, raw, err)
+		}
+		opts.Cfg.DisableClientOAuth = v
+	}
+	return nil
 }
 
 // parseCommaSeparatedList splits a comma-separated string, trims surrounding

@@ -105,6 +105,10 @@ type ServerConfig struct {
 	// DisallowedTools lists the tool types Toolbox must not load. It is
 	// populated from TOOLBOX_DISALLOWED_TOOLS; there is no flag.
 	DisallowedTools []string
+	// DisableClientOAuth rejects any source or tool configured to use
+	// caller-supplied OAuth tokens (useClientOAuth / use_client_oauth). It is
+	// populated from TOOLBOX_DISABLE_CLIENT_OAUTH; there is no flag.
+	DisableClientOAuth bool
 	// UserAgentMetadata specifies additional metadata to append to the User-Agent string.
 	UserAgentMetadata []string
 	// PollInterval sets the polling frequency for configuration file updates.
