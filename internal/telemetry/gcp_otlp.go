@@ -16,6 +16,7 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
@@ -114,10 +115,131 @@ func newPointLimitExporter(exp metric.Exporter, maxPoints int) *pointLimitExport
 }
 
 // Export sends rm in one or more requests of at most maxPoints points each.
-//
-// TODO(#4805): split rm by data point. Until then this passes the batch
-// through unchanged, so batches over maxPoints are rejected by the
-// Telemetry API.
+// Batches within the limit are passed through unchanged. Larger batches are
+// split by data point, keeping the resource, scope and metric metadata on
+// every request. A failed request does not stop the rest; the errors are
+// joined.
 func (e *pointLimitExporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) error {
-	return e.Exporter.Export(ctx, rm)
+	if e.maxPoints <= 0 || countDataPoints(rm) <= e.maxPoints {
+		return e.Exporter.Export(ctx, rm)
+	}
+
+	var errs []error
+	var batch *metricdata.ResourceMetrics
+	points, lastScope := 0, -1
+	flush := func() {
+		if batch != nil {
+			if err := e.Exporter.Export(ctx, batch); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		batch, points, lastScope = nil, 0, -1
+	}
+	add := func(scope int, m metricdata.Metrics) {
+		if batch == nil {
+			batch = &metricdata.ResourceMetrics{Resource: rm.Resource}
+		}
+		if lastScope != scope {
+			batch.ScopeMetrics = append(batch.ScopeMetrics, metricdata.ScopeMetrics{Scope: rm.ScopeMetrics[scope].Scope})
+			lastScope = scope
+		}
+		sm := &batch.ScopeMetrics[len(batch.ScopeMetrics)-1]
+		sm.Metrics = append(sm.Metrics, m)
+	}
+
+	for i, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			total := dataPointCount(m.Data)
+			if total == 0 {
+				add(i, m)
+				continue
+			}
+			for start := 0; start < total; {
+				if points == e.maxPoints {
+					flush()
+				}
+				end := min(total, start+e.maxPoints-points)
+				part := m
+				part.Data = sliceDataPoints(m.Data, start, end)
+				add(i, part)
+				points += end - start
+				start = end
+			}
+		}
+	}
+	flush()
+	return errors.Join(errs...)
+}
+
+func countDataPoints(rm *metricdata.ResourceMetrics) int {
+	n := 0
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			n += dataPointCount(m.Data)
+		}
+	}
+	return n
+}
+
+// dataPointCount returns the number of data points in an aggregation. Types
+// it does not know count as zero, so they are never split.
+func dataPointCount(data metricdata.Aggregation) int {
+	switch d := data.(type) {
+	case metricdata.Gauge[int64]:
+		return len(d.DataPoints)
+	case metricdata.Gauge[float64]:
+		return len(d.DataPoints)
+	case metricdata.Sum[int64]:
+		return len(d.DataPoints)
+	case metricdata.Sum[float64]:
+		return len(d.DataPoints)
+	case metricdata.Histogram[int64]:
+		return len(d.DataPoints)
+	case metricdata.Histogram[float64]:
+		return len(d.DataPoints)
+	case metricdata.ExponentialHistogram[int64]:
+		return len(d.DataPoints)
+	case metricdata.ExponentialHistogram[float64]:
+		return len(d.DataPoints)
+	case metricdata.Summary:
+		return len(d.DataPoints)
+	default:
+		return 0
+	}
+}
+
+// sliceDataPoints returns a copy of data holding only points [start, end),
+// with the rest of the aggregation (temporality, monotonicity) unchanged.
+func sliceDataPoints(data metricdata.Aggregation, start, end int) metricdata.Aggregation {
+	switch d := data.(type) {
+	case metricdata.Gauge[int64]:
+		d.DataPoints = d.DataPoints[start:end:end]
+		return d
+	case metricdata.Gauge[float64]:
+		d.DataPoints = d.DataPoints[start:end:end]
+		return d
+	case metricdata.Sum[int64]:
+		d.DataPoints = d.DataPoints[start:end:end]
+		return d
+	case metricdata.Sum[float64]:
+		d.DataPoints = d.DataPoints[start:end:end]
+		return d
+	case metricdata.Histogram[int64]:
+		d.DataPoints = d.DataPoints[start:end:end]
+		return d
+	case metricdata.Histogram[float64]:
+		d.DataPoints = d.DataPoints[start:end:end]
+		return d
+	case metricdata.ExponentialHistogram[int64]:
+		d.DataPoints = d.DataPoints[start:end:end]
+		return d
+	case metricdata.ExponentialHistogram[float64]:
+		d.DataPoints = d.DataPoints[start:end:end]
+		return d
+	case metricdata.Summary:
+		d.DataPoints = d.DataPoints[start:end:end]
+		return d
+	default:
+		return data
+	}
 }
