@@ -73,7 +73,11 @@ type ServerConfig struct {
 	// LogLevel defines the levels to log.
 	LogLevel StringLevel
 	// TelemetryGCP defines whether GCP exporter is used.
+	// Deprecated: use TelemetryGCPOTLP.
 	TelemetryGCP bool
+	// TelemetryGCPOTLP defines whether telemetry is exported to the Google
+	// Cloud Telemetry API over OTLP/gRPC.
+	TelemetryGCPOTLP bool
 	// TelemetryOTLP defines OTLP collector url for telemetry exports.
 	TelemetryOTLP string
 	// TelemetryGCPProject defines the Google Cloud project ID to use for telemetry exports.

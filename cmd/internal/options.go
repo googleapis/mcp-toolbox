@@ -127,7 +127,7 @@ func (opts *ToolboxOptions) Setup(ctx context.Context) (context.Context, func(co
 	go opts.checkVersion(context.WithoutCancel(ctx))
 
 	// Set up OpenTelemetry
-	otelShutdown, err := telemetry.SetupOTel(ctx, opts.Cfg.Version, opts.Cfg.TelemetryOTLP, opts.Cfg.TelemetryGCP, opts.Cfg.TelemetryGCPProject, opts.Cfg.TelemetryServiceName)
+	otelShutdown, err := telemetry.SetupOTel(ctx, opts.Cfg.Version, opts.Cfg.TelemetryOTLP, opts.Cfg.TelemetryGCP, opts.Cfg.TelemetryGCPProject, opts.Cfg.TelemetryServiceName, opts.Cfg.TelemetryGCPOTLP)
 	if err != nil {
 		errMsg := fmt.Errorf("error setting up OpenTelemetry: %w", err)
 		logger.ErrorContext(ctx, errMsg.Error())

@@ -52,7 +52,7 @@ func setUpServer(t *testing.T, router string, tools map[string]tools.Tool, promp
 		t.Fatalf("unable to initialize logger: %s", err)
 	}
 
-	otelShutdown, err := telemetry.SetupOTel(ctx, testutils.MockVersionString, "", false, "", "toolbox")
+	otelShutdown, err := telemetry.SetupOTel(ctx, testutils.MockVersionString, "", false, "", "toolbox", false)
 	if err != nil {
 		t.Fatalf("unable to setup otel: %s", err)
 	}
