@@ -253,6 +253,307 @@ class ApplyTest(unittest.TestCase):
                 ]
             )
 
+    def test_triggers_reassignment_when_mapped_product_label_added_on_new_issue(self):
+        env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"}
+        args = mock.Mock(issue=7, labels='["type: bug", "priority: p1", "product: bigquery"]')
+        existing = [{"name": "type: bug"}]
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(label_issue, "github", side_effect=[existing, []]),
+            mock.patch.object(
+                label_issue, "blunderbuss_issue_config", return_value=({"core1"}, {"product: bigquery"})
+            ),
+            mock.patch.object(
+                label_issue,
+                "reassign_with_blunderbuss",
+                return_value="- reassigned from `core1` to `bq1` via `blunderbuss: assign`",
+            ) as reassign,
+            mock.patch.object(label_issue, "report") as report,
+        ):
+            label_issue.apply(args)
+            reassign.assert_called_once_with(7, {"core1"})
+            report.assert_called_once_with(
+                [
+                    "- `type: bug` not added: the issue already has it",
+                    "- added: `priority: p1`, `product: bigquery`",
+                    "- reassigned from `core1` to `bq1` via `blunderbuss: assign`",
+                ]
+            )
+
+    def test_skips_reassignment_for_unmapped_product_or_workflow_dispatch(self):
+        cases = [
+            (
+                "unmapped product",
+                {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"},
+                '["product: sqlite"]',
+            ),
+            (
+                "manual workflow_dispatch",
+                {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"},
+                '["product: bigquery"]',
+            ),
+        ]
+        for name, env, labels_json in cases:
+            with (
+                self.subTest(name),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(label_issue, "github", side_effect=[[], []]),
+                mock.patch.object(
+                    label_issue, "blunderbuss_issue_config", return_value=({"core1"}, {"product: bigquery"})
+                ),
+                mock.patch.object(label_issue, "reassign_with_blunderbuss") as reassign,
+                mock.patch.object(label_issue, "report"),
+            ):
+                label_issue.apply(mock.Mock(issue=7, labels=labels_json))
+                reassign.assert_not_called()
+
+    def test_dry_run_logs_reassignment_without_writes(self):
+        env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "true"}
+        args = mock.Mock(issue=7, labels='["product: bigquery"]')
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(label_issue, "github", return_value=[]) as github,
+            mock.patch.object(
+                label_issue, "blunderbuss_issue_config", return_value=({"core1"}, {"product: bigquery"})
+            ),
+            mock.patch.object(label_issue, "reassign_with_blunderbuss") as reassign,
+            mock.patch.object(label_issue, "report") as report,
+        ):
+            label_issue.apply(args)
+            github.assert_called_once_with("GET", "issues/7/labels?per_page=100")
+            reassign.assert_not_called()
+            report.assert_called_once_with(
+                [
+                    "- [dry-run] would add: `product: bigquery`",
+                    "- [dry-run] would trigger `blunderbuss: assign` for `product: bigquery`",
+                ]
+            )
+
+    def test_reassignment_error_does_not_fail_apply(self):
+        env = {"GITHUB_EVENT_NAME": "issues", "GITHUB_RUN_ATTEMPT": "1", "DRY_RUN": "false"}
+        args = mock.Mock(issue=7, labels='["product: bigquery"]')
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(label_issue, "github", side_effect=[[], []]),
+            mock.patch.object(
+                label_issue, "blunderbuss_issue_config", return_value=({"core1"}, {"product: bigquery"})
+            ),
+            mock.patch.object(label_issue, "reassign_with_blunderbuss", side_effect=OSError("api timeout")),
+            mock.patch.object(label_issue, "report") as report,
+        ):
+            label_issue.apply(args)
+            report.assert_called_once_with(
+                [
+                    "- added: `product: bigquery`",
+                    "- reassignment skipped after error: api timeout",
+                ]
+            )
+
+
+class BlunderbussConfigTest(unittest.TestCase):
+    def test_repo_blunderbuss_file_has_fallbacks_and_product_rules(self):
+        fallback, mapped = label_issue.blunderbuss_issue_config()
+        self.assertTrue(fallback)
+        self.assertIn("product: bigquery", mapped)
+        self.assertNotIn("product: sqlite", mapped)
+
+    def test_parses_sections_and_ignores_prs_and_empty_targets(self):
+        text = """\
+# comment
+assign_issues:
+  - core1
+  - 'core2' # inline comment
+assign_issues_by:
+  - labels:
+    - 'product: bigquery'
+    - "product: postgres"
+    to:
+    - 'googleapis/team-a'
+  - labels:
+    - 'product: empty'
+    to: []
+  - to:
+    - 'googleapis/team-b'
+    labels:
+    - 'product: reversed'
+assign_prs:
+  - pr_only
+assign_prs_by:
+  - labels:
+    - 'product: pr-only'
+    to:
+    - 'googleapis/pr-team'
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
+            f.write(text)
+        self.addCleanup(os.unlink, f.name)
+        with mock.patch.object(label_issue, "BLUNDERBUSS_FILE", f.name):
+            fallback, mapped = label_issue.blunderbuss_issue_config()
+        self.assertEqual(fallback, {"core1", "core2"})
+        self.assertEqual(mapped, {"product: bigquery", "product: postgres", "product: reversed"})
+
+    def test_missing_file_returns_empty(self):
+        with mock.patch.object(label_issue, "BLUNDERBUSS_FILE", "/nonexistent/blunderbuss.yml"):
+            self.assertEqual(label_issue.blunderbuss_issue_config(), (set(), set()))
+
+
+class ReassignWithBlunderbussTest(unittest.TestCase):
+    def issue_payload(self, assignees, labels=(), state="open"):
+        return {
+            "state": state,
+            "assignees": [{"login": login} for login in assignees],
+            "labels": [{"name": name} for name in labels],
+        }
+
+    def assigned_event(self, assignee, assigner):
+        return {
+            "event": "assigned",
+            "actor": {"login": assignee},
+            "assignee": {"login": assignee},
+            "assigner": {"login": assigner},
+        }
+
+    def test_reassigns_when_blunderbuss_adds_product_owner(self):
+        responses = [
+            self.issue_payload(["core1"], labels=["product: bigquery"]),
+            [self.assigned_event("core1", label_issue.BLUNDERBUSS_BOT)],
+            [],  # POST blunderbuss: assign
+            self.issue_payload(["core1"], labels=["product: bigquery", label_issue.BLUNDERBUSS_ASSIGN_LABEL]),
+            self.issue_payload(["core1"], labels=["product: bigquery"]),  # label removed, assign still in flight
+            self.issue_payload(["core1", "bq1"], labels=["product: bigquery"]),
+            {},  # DELETE assignees
+        ]
+        clock = iter([0, 3, 6, 9])
+        with (
+            mock.patch.object(label_issue, "github", side_effect=responses) as github,
+            mock.patch.object(label_issue.time, "sleep"),
+            mock.patch.object(label_issue.time, "monotonic", side_effect=clock),
+        ):
+            note = label_issue.reassign_with_blunderbuss(4837, {"core1"})
+        self.assertEqual(note, "- reassigned from `core1` to `bq1` via `blunderbuss: assign`")
+        self.assertEqual(
+            github.call_args_list[-1],
+            mock.call("DELETE", "issues/4837/assignees", {"assignees": ["core1"]}),
+        )
+
+    def test_keeps_fallback_assignee_when_team_is_empty(self):
+        responses = [
+            self.issue_payload(["core1"], labels=["product: dataproc"]),
+            [self.assigned_event("core1", label_issue.BLUNDERBUSS_BOT)],
+            [],  # POST blunderbuss: assign
+            self.issue_payload(["core1"], labels=["product: dataproc"]),  # label removed, no new assignee
+            self.issue_payload(["core1"], labels=["product: dataproc"]),
+            self.issue_payload(["core1"], labels=["product: dataproc"]),
+        ]
+        clock = iter([0, 3, 6, 9])
+        with (
+            mock.patch.object(label_issue, "github", side_effect=responses) as github,
+            mock.patch.object(label_issue.time, "sleep"),
+            mock.patch.object(label_issue.time, "monotonic", side_effect=clock),
+        ):
+            note = label_issue.reassign_with_blunderbuss(4837, {"core1"})
+        self.assertEqual(note, "- kept `core1` assigned (Blunderbuss did not add a product-team assignee)")
+        self.assertTrue(all(call.args[0] != "DELETE" for call in github.call_args_list), github.call_args_list)
+
+    def test_cleans_up_label_and_keeps_fallback_when_bot_times_out(self):
+        responses = [
+            self.issue_payload(["core1"], labels=["product: bigquery"]),
+            [self.assigned_event("core1", label_issue.BLUNDERBUSS_BOT)],
+            [],  # POST blunderbuss: assign
+            self.issue_payload(["core1"], labels=["product: bigquery", label_issue.BLUNDERBUSS_ASSIGN_LABEL]),
+            [],  # DELETE blunderbuss: assign
+        ]
+        clock = iter([0, 30])
+        with (
+            mock.patch.object(label_issue, "github", side_effect=responses) as github,
+            mock.patch.object(label_issue.time, "sleep"),
+            mock.patch.object(label_issue.time, "monotonic", side_effect=clock),
+        ):
+            note = label_issue.reassign_with_blunderbuss(4837, {"core1"})
+        self.assertEqual(note, "- kept `core1` assigned (Blunderbuss did not add a product-team assignee)")
+        self.assertEqual(
+            github.call_args_list[-1],
+            mock.call("DELETE", "issues/4837/labels/blunderbuss%3A%20assign"),
+        )
+
+    def test_ignores_404_when_cleaning_up_label_on_timeout(self):
+        not_found = urllib.error.HTTPError("https://example.test", 404, "not found", {}, io.BytesIO(b""))
+        responses = [
+            self.issue_payload(["core1"], labels=["product: bigquery"]),
+            [self.assigned_event("core1", label_issue.BLUNDERBUSS_BOT)],
+            [],
+            self.issue_payload(["core1"], labels=["product: bigquery", label_issue.BLUNDERBUSS_ASSIGN_LABEL]),
+            not_found,
+        ]
+        with (
+            mock.patch.object(label_issue, "github", side_effect=responses),
+            mock.patch.object(label_issue.time, "sleep"),
+            mock.patch.object(label_issue.time, "monotonic", side_effect=iter([0, 30])),
+        ):
+            note = label_issue.reassign_with_blunderbuss(4837, {"core1"})
+        self.assertEqual(note, "- kept `core1` assigned (Blunderbuss did not add a product-team assignee)")
+
+    def test_skips_when_not_a_bot_assigned_fallback_assignee(self):
+        cases = [
+            ("closed issue", self.issue_payload(["core1"], state="closed"), None),
+            ("label already present", self.issue_payload(["core1"], labels=[label_issue.BLUNDERBUSS_ASSIGN_LABEL]), None),
+            ("unassigned", self.issue_payload([]), None),
+            ("multiple assignees", self.issue_payload(["core1", "bq1"]), None),
+            ("non-fallback assignee", self.issue_payload(["bq1"]), None),
+            ("human assigned", self.issue_payload(["core1"]), [self.assigned_event("core1", "human")]),
+            (
+                "human reassigned after bot",
+                self.issue_payload(["core1"]),
+                [
+                    self.assigned_event("core1", label_issue.BLUNDERBUSS_BOT),
+                    self.assigned_event("core1", "human"),
+                ],
+            ),
+        ]
+        for name, issue, events in cases:
+            responses = [issue] if events is None else [issue, events]
+            with (
+                self.subTest(name),
+                mock.patch.object(label_issue, "github", side_effect=responses) as github,
+            ):
+                self.assertIsNone(label_issue.reassign_with_blunderbuss(4837, {"core1"}))
+                self.assertTrue(all(call.args[0] == "GET" for call in github.call_args_list))
+
+    def test_stops_without_deleting_if_fallback_assignee_removed_mid_poll(self):
+        responses = [
+            self.issue_payload(["core1"], labels=["product: bigquery"]),
+            [self.assigned_event("core1", label_issue.BLUNDERBUSS_BOT)],
+            [],
+            self.issue_payload(["bq1"], labels=["product: bigquery"]),
+        ]
+        with (
+            mock.patch.object(label_issue, "github", side_effect=responses) as github,
+            mock.patch.object(label_issue.time, "sleep"),
+            mock.patch.object(label_issue.time, "monotonic", side_effect=iter([0, 3])),
+        ):
+            note = label_issue.reassign_with_blunderbuss(4837, {"core1"})
+        self.assertEqual(note, "- assignee `core1` changed while waiting for Blunderbuss; left as-is")
+        self.assertTrue(all(call.args[0] != "DELETE" for call in github.call_args_list))
+
+    def test_waits_for_label_removal_before_unassigning(self):
+        responses = [
+            self.issue_payload(["core1"], labels=["product: bigquery"]),
+            [self.assigned_event("core1", label_issue.BLUNDERBUSS_BOT)],
+            [],
+            # Human adds another assignee while blunderbuss: assign is still pending.
+            self.issue_payload(["core1", "bq1"], labels=["product: bigquery", label_issue.BLUNDERBUSS_ASSIGN_LABEL]),
+            self.issue_payload(["core1", "bq1"], labels=["product: bigquery"]),
+            {},
+        ]
+        with (
+            mock.patch.object(label_issue, "github", side_effect=responses) as github,
+            mock.patch.object(label_issue.time, "sleep"),
+            mock.patch.object(label_issue.time, "monotonic", side_effect=iter([0, 3, 6])),
+        ):
+            note = label_issue.reassign_with_blunderbuss(4837, {"core1"})
+        self.assertEqual(note, "- reassigned from `core1` to `bq1` via `blunderbuss: assign`")
+        self.assertEqual(len(github.call_args_list), 6)
+
 
 class SendTest(unittest.TestCase):
     def fake_response(self, payload):

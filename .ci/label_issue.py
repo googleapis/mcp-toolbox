@@ -15,8 +15,9 @@
 """Labels a GitHub issue and drafts a triage comment for it from fixed templates.
 
   classify --issue N                 one Gemini call; proposed labels go to $GITHUB_OUTPUT
-  apply --issue N --labels '[...]'   adds the proposed labels the rules allow; the first
-                                     run for a new issue also replaces its type label
+  apply --issue N --labels '[...]'   adds the proposed labels the rules allow; on a new
+                                     issue, replaces its type label on attempt 1 and asks
+                                     Blunderbuss to reassign mapped product labels
   triage --issue N                   one Gemini call; likely duplicates and missing bug
                                      details go to $GITHUB_OUTPUT
   comment --issue N --triage '{...}' posts one comment that points to the duplicates and
@@ -44,11 +45,17 @@ ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:gen
 REPO = os.environ.get("GITHUB_REPOSITORY", "googleapis/mcp-toolbox")
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LABELS_FILE = os.path.join(REPO_ROOT, ".github", "labels.yaml")
+BLUNDERBUSS_FILE = os.path.join(REPO_ROOT, ".github", "blunderbuss.yml")
+BLUNDERBUSS_ASSIGN_LABEL = "blunderbuss: assign"
+BLUNDERBUSS_BOT = "blunderbuss-gcf[bot]"
 GROUPS = ("type", "priority", "product")
 NO_PRODUCT = "none"  # Not a label. The model picks it when no product applies.
 MAX_BODY_CHARS = 20000
 REQUEST_TIMEOUT_SECONDS = 120
 RETRY_DELAY_SECONDS = 10
+REASSIGN_POLL_INTERVAL_SECONDS = 3
+REASSIGN_MAX_WAIT_SECONDS = 30
+REASSIGN_POST_REMOVE_WAIT_SECONDS = 6
 
 # Wording follows the Labels section of maintainer-playbook.md and
 # skills/maintainer/triage-issues/SKILL.md. The lean towards p0 for bugs and the
@@ -139,6 +146,71 @@ def allowed_labels():
     if not all(allowed.values()):
         sys.exit(f"{LABELS_FILE} is missing one of the groups {GROUPS}")
     return allowed
+
+
+def _strip_yaml_value(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def blunderbuss_issue_config():
+    """Returns (fallback_assignees, mapped_labels) from .github/blunderbuss.yml.
+
+    fallback_assignees is the assign_issues list. mapped_labels holds every label
+    under an assign_issues_by rule that lists at least one target under `to`.
+    """
+    try:
+        with open(BLUNDERBUSS_FILE, encoding="utf-8") as f:
+            raw_lines = f.readlines()
+    except FileNotFoundError:
+        return set(), set()
+
+    fallback = set()
+    rules = []  # Each item is [labels, targets].
+    section = None
+    subsection = None
+    for raw in raw_lines:
+        line = re.sub(r"(?:^|\s)#.*$", "", raw).rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        text = line.strip()
+        if indent == 0:
+            section = text[:-1].strip() if text.endswith(":") else None
+            subsection = None
+            continue
+        if section == "assign_issues":
+            if text.startswith("- "):
+                value = _strip_yaml_value(text[2:])
+                if value:
+                    fallback.add(value)
+        elif section == "assign_issues_by":
+            if text.startswith("- "):
+                rest = text[2:].strip()
+                if rest.startswith("labels:"):
+                    rules.append([[], []])
+                    subsection = "labels"
+                elif rest.startswith("to:"):
+                    rules.append([[], []])
+                    subsection = "to"
+                elif subsection in ("labels", "to") and rules:
+                    value = _strip_yaml_value(rest)
+                    if value:
+                        rules[-1][0 if subsection == "labels" else 1].append(value)
+            elif text.startswith("labels:"):
+                if not rules or rules[-1][0]:
+                    rules.append([[], []])
+                subsection = "labels"
+            elif text.startswith("to:"):
+                if not rules or rules[-1][1]:
+                    rules.append([[], []])
+                subsection = "to"
+            elif ":" in text:
+                subsection = None
+    mapped = {label for labels, targets in rules if targets for label in labels}
+    return fallback, mapped
 
 
 class NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -490,6 +562,73 @@ def classify(args):
             f.write(f"labels={json.dumps(labels)}\n")
 
 
+def bot_assigned_fallback_assignee(issue_number, fallback_assignees):
+    """Returns the sole assignee if Blunderbuss assigned them from the fallback list, else None."""
+    issue = github("GET", f"issues/{issue_number}")
+    if issue.get("state") != "open":
+        return None
+    if any(label["name"] == BLUNDERBUSS_ASSIGN_LABEL for label in issue.get("labels") or []):
+        return None
+    assignees = [user["login"] for user in issue.get("assignees") or []]
+    if len(assignees) != 1 or assignees[0] not in fallback_assignees:
+        return None
+    assignee = assignees[0]
+    events = github("GET", f"issues/{issue_number}/events?per_page=100")
+    last_assigner = None
+    for event in events:
+        if (
+            event.get("event") == "assigned"
+            and (event.get("assignee") or {}).get("login") == assignee
+        ):
+            # In GitHub's /events endpoint, `actor` is the assignee and `assigner` is who assigned them.
+            last_assigner = (event.get("assigner") or {}).get("login")
+    if last_assigner != BLUNDERBUSS_BOT:
+        return None
+    return assignee
+
+
+def reassign_with_blunderbuss(issue_number, fallback_assignees):
+    """Triggers Blunderbuss to add a product-team owner, keeping the fallback assignee if none is added."""
+    original = bot_assigned_fallback_assignee(issue_number, fallback_assignees)
+    if not original:
+        return None
+    github("POST", f"issues/{issue_number}/labels", {"labels": [BLUNDERBUSS_ASSIGN_LABEL]})
+    deadline = time.monotonic() + REASSIGN_MAX_WAIT_SECONDS
+    removed_at = None
+    label_present = True
+    while True:
+        time.sleep(REASSIGN_POLL_INTERVAL_SECONDS)
+        current = github("GET", f"issues/{issue_number}")
+        assignees = [user["login"] for user in current.get("assignees") or []]
+        if original not in assignees:
+            return f"- assignee `{original}` changed while waiting for Blunderbuss; left as-is"
+        labels = [label["name"] for label in current.get("labels") or []]
+        label_present = BLUNDERBUSS_ASSIGN_LABEL in labels
+        new_assignees = [login for login in assignees if login != original]
+        if not label_present and new_assignees:
+            github("DELETE", f"issues/{issue_number}/assignees", {"assignees": [original]})
+            shown = ", ".join(f"`{login}`" for login in new_assignees)
+            return f"- reassigned from `{original}` to {shown} via `{BLUNDERBUSS_ASSIGN_LABEL}`"
+        now = time.monotonic()
+        if not label_present and removed_at is None:
+            removed_at = now
+            # Blunderbuss removes the label before calling addAssignees, so wait briefly for that call.
+            deadline = removed_at + REASSIGN_POST_REMOVE_WAIT_SECONDS
+        if now >= deadline:
+            break
+    if label_present:
+        try:
+            github(
+                "DELETE",
+                f"issues/{issue_number}/labels/{urllib.parse.quote(BLUNDERBUSS_ASSIGN_LABEL, safe='')}",
+            )
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            error.close()
+    return f"- kept `{original}` assigned (Blunderbuss did not add a product-team assignee)"
+
+
 def apply(args):
     proposed = json.loads(args.labels)
     allowed = {label for labels in allowed_labels().values() for label in labels}
@@ -500,7 +639,8 @@ def apply(args):
     existing = [label["name"] for label in github("GET", f"issues/{args.issue}/labels?per_page=100")]
     # Only the first run for a new issue replaces its type, which is then still the issue
     # template's default. By the time of a re-run or a manual run, a maintainer may have set it.
-    first_run = os.environ.get("GITHUB_EVENT_NAME") == "issues" and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
+    is_new_issue = os.environ.get("GITHUB_EVENT_NAME") == "issues"
+    first_run = is_new_issue and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
     add, remove, skipped = plan(existing, proposed, replace_type=first_run)
     dry_run = os.environ.get("DRY_RUN", "true") != "false"
     if not dry_run:
@@ -515,6 +655,21 @@ def apply(args):
     if remove:
         shown = ", ".join(f"`{label}`" for label in remove)
         lines.append(f"- {'[dry-run] would remove' if dry_run else 'removed'}: {shown}")
+    if is_new_issue and add:
+        fallback_assignees, mapped_labels = blunderbuss_issue_config()
+        mapped_added = [label for label in add if label in mapped_labels]
+        if mapped_added and fallback_assignees:
+            if dry_run:
+                labels_text = ", ".join(f"`{label}`" for label in mapped_added)
+                lines.append(f"- [dry-run] would trigger `{BLUNDERBUSS_ASSIGN_LABEL}` for {labels_text}")
+            else:
+                try:
+                    note = reassign_with_blunderbuss(args.issue, fallback_assignees)
+                except (OSError, ValueError) as error:
+                    # Labels are already applied; a reassignment error must not fail the job.
+                    note = f"- reassignment skipped after error: {error}"
+                if note:
+                    lines.append(note)
     report(lines)
 
 
