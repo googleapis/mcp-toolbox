@@ -128,7 +128,7 @@ func (s *Source) getService(ctx context.Context, accessToken string) (*alloydbre
 	if s.UseClientOAuth {
 		tokenStr, err := tools.AccessToken(accessToken).ParseBearerToken()
 		if err != nil {
-			return nil, fmt.Errorf("error parsing access token: %w", err)
+			return nil, util.NewClientServerError("error parsing access token", http.StatusUnauthorized, err)
 		}
 		token := &oauth2.Token{AccessToken: tokenStr}
 		client := oauth2.NewClient(ctx, oauth2.StaticTokenSource(token))

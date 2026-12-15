@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -25,6 +26,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/googleapis/mcp-toolbox/internal/util"
 )
 
 func TestParseConnectionName(t *testing.T) {
@@ -192,6 +195,13 @@ func TestGetComputeService_BearerToken(t *testing.T) {
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error for %q, got nil", tc.accessToken)
+				}
+				var csErr *util.ClientServerError
+				if !errors.As(err, &csErr) {
+					t.Fatalf("expected ClientServerError for %q, got %T (%v)", tc.accessToken, err, err)
+				}
+				if csErr.Code != http.StatusUnauthorized {
+					t.Fatalf("expected status %d for %q, got %d", http.StatusUnauthorized, tc.accessToken, csErr.Code)
 				}
 				mu.Lock()
 				wasCalled := called

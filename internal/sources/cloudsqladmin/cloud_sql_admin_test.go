@@ -17,6 +17,7 @@ package cloudsqladmin_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/sources/cloudsqladmin"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"golang.org/x/oauth2"
 )
 
@@ -233,6 +235,18 @@ func TestGetService_BearerToken(t *testing.T) {
 				}
 				if called {
 					t.Fatalf("expected no outbound HTTP request on invalid token")
+				}
+				for name, gotErr := range map[string]error{
+					"direct":          err,
+					"ProcessGcpError": util.ProcessGcpError(err),
+				} {
+					var csErr *util.ClientServerError
+					if !errors.As(gotErr, &csErr) {
+						t.Fatalf("%s: expected ClientServerError for %q, got %T (%v)", name, tc.accessToken, gotErr, gotErr)
+					}
+					if csErr.Code != http.StatusUnauthorized {
+						t.Fatalf("%s: expected status %d for %q, got %d", name, http.StatusUnauthorized, tc.accessToken, csErr.Code)
+					}
 				}
 				return
 			}
