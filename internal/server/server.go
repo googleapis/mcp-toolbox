@@ -57,7 +57,7 @@ import (
 // Server contains info for running an instance of Toolbox. Should be instantiated with NewServer().
 type Server struct {
 	version                 string
-	userAgentMetadata       []string
+	userAgentVersion        string
 	sqlCommenterEnabled     bool
 	toolboxUrl              string
 	prmURL                  string
@@ -80,10 +80,6 @@ func formatUserAgentVersion(version string, metadata []string) string {
 		return version
 	}
 	return version + "+" + strings.Join(metadata, "+")
-}
-
-func (s *Server) userAgentVersion() string {
-	return formatUserAgentVersion(s.version, s.userAgentMetadata)
 }
 
 func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
@@ -679,7 +675,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 
 	s := &Server{
 		version:                 cfg.Version,
-		userAgentMetadata:       slices.Clone(cfg.UserAgentMetadata),
+		userAgentVersion:        formatUserAgentVersion(cfg.Version, cfg.UserAgentMetadata),
 		sqlCommenterEnabled:     cfg.SQLCommenter,
 		srv:                     srv,
 		root:                    r,

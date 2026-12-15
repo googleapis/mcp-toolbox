@@ -2843,9 +2843,28 @@ func TestMcpSkillsMethods(t *testing.T) {
 	})
 }
 
+func TestFormatUserAgentVersion(t *testing.T) {
+	tests := []struct {
+		name     string
+		metadata []string
+		want     string
+	}{
+		{name: "no metadata", metadata: nil, want: "1.0.0"},
+		{name: "single token", metadata: []string{"plugin-geminicli"}, want: "1.0.0+plugin-geminicli"},
+		{name: "multiple tokens", metadata: []string{"foo", "bar"}, want: "1.0.0+foo+bar"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatUserAgentVersion("1.0.0", tc.metadata); got != tc.want {
+				t.Errorf("formatUserAgentVersion() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 type userAgentCaptureTool struct {
 	testutils.MockTool
-	mu sync.Mutex
 	ua string
 }
 
@@ -2854,110 +2873,68 @@ func (u *userAgentCaptureTool) Invoke(ctx context.Context, _ sources.Source, _ p
 	if err != nil {
 		return nil, util.NewClientServerError(err.Error(), http.StatusInternalServerError, err)
 	}
-	u.mu.Lock()
 	u.ua = ua
-	u.mu.Unlock()
 	return []any{ua}, nil
 }
 
-func (u *userAgentCaptureTool) capturedUA() string {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	return u.ua
-}
-
 func TestUserAgentMetadataInMCPRequests(t *testing.T) {
-	tests := []struct {
-		name     string
-		metadata []string
-		wantUA   string
-	}{
-		{
-			name:     "no metadata",
-			metadata: nil,
-			wantUA:   "genai-toolbox/" + testutils.MockVersionString,
-		},
-		{
-			name:     "single metadata token",
-			metadata: []string{"plugin-geminicli"},
-			wantUA:   "genai-toolbox/" + testutils.MockVersionString + "+plugin-geminicli",
-		},
-		{
-			name:     "multiple metadata tokens",
-			metadata: []string{"foo", "bar"},
-			wantUA:   "genai-toolbox/" + testutils.MockVersionString + "+foo+bar",
-		},
+	testLogger, err := log.NewStdLogger(io.Discard, io.Discard, "error")
+	if err != nil {
+		t.Fatalf("unable to initialize logger: %v", err)
+	}
+	instrumentation, err := telemetry.CreateTelemetryInstrumentation(testutils.MockVersionString)
+	if err != nil {
+		t.Fatalf("unable to create instrumentation: %v", err)
+	}
+	ctx := util.WithInstrumentation(util.WithLogger(context.Background(), testLogger), instrumentation)
+
+	srv, err := NewServer(ctx, ServerConfig{
+		Version:           testutils.MockVersionString,
+		UserAgentMetadata: []string{"foo", "bar"},
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	if srv.version != testutils.MockVersionString {
+		t.Errorf("srv.version = %q, want %q", srv.version, testutils.MockVersionString)
 	}
 
-	callBody := `{"jsonrpc":"2.0","id":"ua-call","method":"tools/call","params":{"name":"ua_tool","arguments":{}}}`
+	capture := &userAgentCaptureTool{
+		MockTool: testutils.NewMockTool("ua_tool", "captures request user agent", "", nil, false, false),
+	}
+	toolsMap := map[string]tools.Tool{"ua_tool": capture}
+	defaultGroup, err := group.GroupConfig{Name: "", ToolNames: []string{"ua_tool"}}.Initialize(toolsMap, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("failed to initialize default group: %v", err)
+	}
+	srv.PrimitiveMgr = primitives.NewPrimitiveManager(
+		nil, nil, nil,
+		toolsMap,
+		nil, nil, nil,
+		map[string]group.Group{"": defaultGroup},
+	)
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			testLogger, err := log.NewStdLogger(io.Discard, io.Discard, "error")
-			if err != nil {
-				t.Fatalf("unable to initialize logger: %v", err)
-			}
-			ctx = util.WithLogger(ctx, testLogger)
-			instrumentation, err := telemetry.CreateTelemetryInstrumentation(testutils.MockVersionString)
-			if err != nil {
-				t.Fatalf("unable to create instrumentation: %v", err)
-			}
-			ctx = util.WithInstrumentation(ctx, instrumentation)
+	const callBody = `{"jsonrpc":"2.0","id":"ua-call","method":"tools/call","params":{"name":"ua_tool","arguments":{}}}`
+	const wantUA = "genai-toolbox/" + testutils.MockVersionString + "+foo+bar"
 
-			srv, err := NewServer(ctx, ServerConfig{
-				Version:           testutils.MockVersionString,
-				UserAgentMetadata: tc.metadata,
-			})
-			if err != nil {
-				t.Fatalf("NewServer failed: %v", err)
-			}
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(callBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("MCP-Protocol-Version", protocolVersion20250618)
+	rec := httptest.NewRecorder()
+	httpHandler(srv, rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("httpHandler status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if capture.ua != wantUA {
+		t.Errorf("HTTP MCP User-Agent = %q, want %q", capture.ua, wantUA)
+	}
 
-			capture := &userAgentCaptureTool{
-				MockTool: testutils.NewMockTool("ua_tool", "captures request user agent", "", nil, false, false),
-			}
-			toolsMap := map[string]tools.Tool{"ua_tool": capture}
-			defaultGroup, err := group.GroupConfig{Name: "", ToolNames: []string{"ua_tool"}}.Initialize(toolsMap, nil, nil, nil)
-			if err != nil {
-				t.Fatalf("failed to initialize default group: %v", err)
-			}
-			srv.PrimitiveMgr = primitives.NewPrimitiveManager(
-				nil, nil, nil,
-				toolsMap,
-				nil, nil, nil,
-				map[string]group.Group{"": defaultGroup},
-			)
-
-			// Verify HTTP MCP handler preserves UserAgentMetadata.
-			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(callBody))
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("MCP-Protocol-Version", protocolVersion20250618)
-			rec := httptest.NewRecorder()
-			httpHandler(srv, rec, req)
-			if rec.Code != http.StatusOK {
-				t.Fatalf("httpHandler status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
-			}
-			if got := capture.capturedUA(); got != tc.wantUA {
-				t.Errorf("HTTP MCP User-Agent = %q, want %q", got, tc.wantUA)
-			}
-
-			// Verify stdio MCP session preserves UserAgentMetadata.
-			capture.mu.Lock()
-			capture.ua = ""
-			capture.mu.Unlock()
-			var out bytes.Buffer
-			stdio := NewStdioSession(srv, strings.NewReader(callBody+"\n"), &out)
-			if err := stdio.Start(ctx); err != nil {
-				t.Fatalf("stdio.Start failed: %v", err)
-			}
-			if got := capture.capturedUA(); got != tc.wantUA {
-				t.Errorf("stdio MCP User-Agent = %q, want %q (out: %s)", got, tc.wantUA, out.String())
-			}
-
-			// Verify bare server version is unchanged for protocol version reporting.
-			if srv.version != testutils.MockVersionString {
-				t.Errorf("srv.version = %q, want %q", srv.version, testutils.MockVersionString)
-			}
-		})
+	capture.ua = ""
+	var out bytes.Buffer
+	if err := NewStdioSession(srv, strings.NewReader(callBody+"\n"), &out).Start(ctx); err != nil {
+		t.Fatalf("stdio.Start failed: %v", err)
+	}
+	if capture.ua != wantUA {
+		t.Errorf("stdio MCP User-Agent = %q, want %q (out: %s)", capture.ua, wantUA, out.String())
 	}
 }

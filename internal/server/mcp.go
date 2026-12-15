@@ -208,7 +208,7 @@ func (s *stdioSession) Start(ctx context.Context) error {
 // readInputStream reads requests/notifications from MCP clients through stdin
 func (s *stdioSession) readInputStream(ctx context.Context) error {
 	sessionStart := time.Now()
-	ctx = util.WithUserAgent(ctx, s.server.userAgentVersion())
+	ctx = util.WithUserAgent(ctx, s.server.userAgentVersion)
 	ctx = util.WithSQLCommenterEnabled(ctx, s.server.sqlCommenterEnabled)
 
 	// Define attributes for session metrics
@@ -501,7 +501,7 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	ctx = util.WithLogger(ctx, s.logger)
-	ctx = util.WithUserAgent(ctx, s.userAgentVersion())
+	ctx = util.WithUserAgent(ctx, s.userAgentVersion)
 	ctx = util.WithSQLCommenterEnabled(ctx, s.sqlCommenterEnabled)
 
 	queryParams := r.URL.Query()
