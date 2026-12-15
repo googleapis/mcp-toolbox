@@ -1309,6 +1309,13 @@ func TestTableParserDetailed(t *testing.T) {
 			wantUnqualifiedRefs: []string{"secret_table"},
 		},
 		{
+			name:                "backquoted CTE named recursive is not unqualified reference",
+			sql:                 "WITH `recursive` AS (SELECT 1 AS n) SELECT * FROM `recursive` CROSS JOIN proj.allowed_ds.v",
+			defaultProjectID:    "proj",
+			wantTableIDs:        []string{"proj.allowed_ds.v"},
+			wantUnqualifiedRefs: []string{},
+		},
+		{
 			name:                "WITH RECURSIVE CTE is not unqualified reference",
 			sql:                 "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r CROSS JOIN proj.allowed_ds.v",
 			defaultProjectID:    "proj",

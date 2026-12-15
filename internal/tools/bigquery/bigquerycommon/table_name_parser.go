@@ -600,11 +600,10 @@ func parseSQL(
 							expectingAlias = true
 						}
 						expectingTable = false
-					} else if keyword == "from" && parenDepth > 0 {
+					} else if _, ok := tableFollowsKeywords[keyword]; ok && !(keyword == "from" && parenDepth > 0) {
 						// FROM inside function arguments, e.g. EXTRACT(YEAR FROM ts) or
-						// TRIM(BOTH ' ' FROM s). Subqueries in parentheses are parsed
-						// recursively with parenDepth reset, so this is never a table clause.
-					} else if _, ok := tableFollowsKeywords[keyword]; ok {
+						// TRIM(BOTH ' ' FROM s), is skipped. Subqueries in parentheses are parsed
+						// recursively with parenDepth reset, so that FROM is never a table clause.
 						expectingTable = true
 						lastTableKeyword = keyword
 						expectingAlias = false
