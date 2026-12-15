@@ -57,10 +57,9 @@ describe(`${ORCH_NAME} Quickstart Agent`, () => {
         maxBuffer: MAX_BUFFER,
       }));
     } catch (err) {
-      const status =
-        err.killed && err.signal
-          ? `killed by ${err.signal}`
-          : `exit code ${err.code}`;
+      const status = err.signal
+        ? `killed by ${err.signal}`
+        : `exit code ${err.code}`;
       assert.fail(
         `Quickstart script failed (${status}): ${err.message}\n--- STDOUT ---\n${err.stdout || ""}\n--- STDERR ---\n${err.stderr || ""}`
       );
@@ -80,7 +79,7 @@ describe(`${ORCH_NAME} Quickstart Agent`, () => {
 
     assert.ok(
       missingKeywords.length === 0,
-      `Assertion Failed: The following keywords were missing from the output: [${missingKeywords.join(", ")}]\n--- STDOUT ---\n${stdout}`
+      `Assertion Failed: The following keywords were missing from the output: [${missingKeywords.join(", ")}]\n--- STDOUT ---\n${stdout}\n--- STDERR ---\n${stderr}`
     );
   });
 });
