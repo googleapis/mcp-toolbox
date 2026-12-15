@@ -9,7 +9,6 @@ require (
 	cloud.google.com/go/bigquery v1.86.4
 	cloud.google.com/go/bigtable v1.58.2
 	cloud.google.com/go/cloudsqlconn v1.27.1
-	cloud.google.com/go/compute/metadata v0.10.0
 	cloud.google.com/go/datacatalog v1.35.1
 	cloud.google.com/go/dataplex v1.39.0
 	cloud.google.com/go/dataproc/v2 v2.28.1
@@ -101,6 +100,7 @@ require (
 	cloud.google.com/go/alloydb v1.29.0 // indirect
 	cloud.google.com/go/auth v0.24.4 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
+	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	cloud.google.com/go/iam v1.15.1 // indirect
 	cloud.google.com/go/sql v0.7.0 // indirect
 	dario.cat/mergo v1.0.2 // indirect

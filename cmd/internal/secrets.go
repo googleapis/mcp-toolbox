@@ -66,14 +66,6 @@ type SecretManagerClient interface {
 // ("" means the global endpoint).
 type secretManagerClientFactory func(ctx context.Context, location string, opts ...option.ClientOption) (SecretManagerClient, error)
 
-// runtimeRegionDetector returns the region detector that tests set, or the real detector.
-func (p *ConfigParser) runtimeRegionDetector() runtimeRegionFunc {
-	if p.runtimeRegion != nil {
-		return p.runtimeRegion
-	}
-	return detectRuntimeRegion
-}
-
 func regionalSecretManagerEndpoint(location string) string {
 	return fmt.Sprintf("secretmanager.%s.rep.googleapis.com:443", location)
 }
@@ -371,34 +363,6 @@ func replaceSecretRefs(v any, resolved map[string]string) (any, error) {
 	return v, nil
 }
 
-// checkSecretRegions returns an error if Toolbox runs on Cloud Run or GKE and
-// a secret is not a regional secret in the same region as Toolbox.
-func checkSecretRegions(ctx context.Context, refs []SecretRef, detectRegion runtimeRegionFunc) error {
-	region, err := detectRegion(ctx)
-	if err != nil {
-		return err
-	}
-	if region == "" {
-		// Toolbox does is not running on Cloud Run or GKE.
-		return nil
-	}
-	for _, ref := range refs {
-		if ref.Location == "" {
-			return fmt.Errorf(
-				"secret %q is a global secret, but Toolbox runs on Cloud Run or GKE in region %q: use a regional secret in the same region (\"//secretmanager.googleapis.com/projects/<project>/locations/%s/secrets/<secret>/versions/<version>\")",
-				ref.ResourceName(), region, region,
-			)
-		}
-		if ref.Location != region {
-			return fmt.Errorf(
-				"secret %q is in region %q, but Toolbox runs on Cloud Run or GKE in region %q: the secret must be in the same region as Toolbox",
-				ref.ResourceName(), ref.Location, region,
-			)
-		}
-	}
-	return nil
-}
-
 // resolveSecretRefsInYAML replaces __REF__(...) references in YAML string
 // values with secrets from Secret Manager. It returns nil when raw has no
 // references, or when p.AllowMissingEnvVars is true (offline commands such as
@@ -406,14 +370,9 @@ func checkSecretRegions(ctx context.Context, refs []SecretRef, detectRegion runt
 // missing environment variable in a reference (for example,
 // locations/${SECRET_REGION}) is replaced with the variable name, which is
 // not a valid reference.
-// On Cloud Run and GKE, each secret must be in the same region as Toolbox.
 func (p *ConfigParser) resolveSecretRefsInYAML(ctx context.Context, raw []byte) ([]byte, error) {
 
 	if p.AllowMissingEnvVars || !bytes.Contains(raw, []byte(refKey)) {
-		return nil, nil
-	}
-
-	if !bytes.Contains(raw, []byte(refKey)) {
 		return nil, nil
 	}
 
@@ -440,10 +399,6 @@ func (p *ConfigParser) resolveSecretRefsInYAML(ctx context.Context, raw []byte) 
 	}
 	if len(refs) == 0 {
 		return nil, nil
-	}
-
-	if err := checkSecretRegions(ctx, refs, p.runtimeRegionDetector()); err != nil {
-		return nil, err
 	}
 
 	resolved, err := FetchSecretRefs(ctx, refs, p.secretManagerClientFactory())

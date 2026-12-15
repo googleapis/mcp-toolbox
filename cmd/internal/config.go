@@ -62,10 +62,6 @@ type ConfigParser struct {
 	// secretClientFactory overrides the Secret Manager client factory in tests.
 	// When nil, the real client is used.
 	secretClientFactory secretManagerClientFactory
-
-	// runtimeRegion overrides the Cloud Run / GKE region detection in tests.
-	// When nil, the region is read from the metadata server.
-	runtimeRegion runtimeRegionFunc
 }
 
 // parseEnv replaces environment variables ${ENV_NAME} with their values.
