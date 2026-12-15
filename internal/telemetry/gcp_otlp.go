@@ -55,7 +55,7 @@ func gcpOTLPHeaders(telemetryGCPProject string) map[string]string {
 // gcpOTLPCredentials returns per-RPC credentials from Application Default
 // Credentials. gRPC refreshes the OAuth token as needed.
 func gcpOTLPCredentials(ctx context.Context) (grpc.DialOption, error) {
-	creds, err := oauth.NewApplicationDefault(ctx)
+	creds, err := oauth.NewApplicationDefault(ctx, "https://www.googleapis.com/auth/cloud-platform")
 	if err != nil {
 		return nil, fmt.Errorf("unable to load application default credentials for telemetry-gcp-otlp: %w", err)
 	}
