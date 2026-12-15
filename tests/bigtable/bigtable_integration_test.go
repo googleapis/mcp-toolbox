@@ -35,6 +35,8 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/googleapis/mcp-toolbox/tests"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -44,14 +46,13 @@ var (
 	BigtableInstance   = os.Getenv("BIGTABLE_INSTANCE")
 )
 
-const orphanedResourceTTL = 20 * time.Minute
+const orphanedResourceTTL = 2 * time.Hour
 
 var integrationTablePrefixes = []string{
 	"admin_test_table_",
 	"auth_table_",
 	"param_table_",
 	"tmpl_param_table_",
-	"test_table_",
 }
 
 func TestMain(m *testing.M) {
@@ -60,13 +61,7 @@ func TestMain(m *testing.M) {
 		cleanupOrphanedBigtableResources(ctx)
 		cancel()
 	}
-	code := m.Run()
-	if BigtableProject != "" && BigtableInstance != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		cleanupOrphanedBigtableResources(ctx)
-		cancel()
-	}
-	os.Exit(code)
+	os.Exit(m.Run())
 }
 
 func cleanupOrphanedBigtableResources(ctx context.Context) {
@@ -92,7 +87,7 @@ func cleanupOrphanedBigtableResources(ctx context.Context) {
 		log.Printf("INTEGRATION CLEANUP: Failed to list Bigtable logical views: %v", err)
 	} else {
 		for _, view := range views {
-			if shouldCleanupBigtableResource(view.LogicalViewID, now, "admin_test_view_", "test_view_") {
+			if shouldCleanupBigtableResource(view.LogicalViewID, now, "admin_test_view_") {
 				log.Printf("INTEGRATION CLEANUP: Deleting orphaned logical view %s", view.LogicalViewID)
 				if err := instanceAdminClient.DeleteLogicalView(ctx, BigtableInstance, view.LogicalViewID); err != nil {
 					log.Printf("INTEGRATION CLEANUP: Failed to delete logical view %s: %v", view.LogicalViewID, err)
@@ -124,7 +119,7 @@ func cleanupOrphanedBigtableResources(ctx context.Context) {
 		if idx := strings.LastIndex(instanceID, "/"); idx >= 0 {
 			instanceID = instanceID[idx+1:]
 		}
-		if shouldCleanupBigtableResource(instanceID, now, "testi-", "test_inst_") {
+		if shouldCleanupBigtableResource(instanceID, now, "testi-") {
 			log.Printf("INTEGRATION CLEANUP: Deleting orphaned instance %s", instanceID)
 			if err := instanceAdminClient.DeleteInstance(ctx, instanceID); err != nil {
 				log.Printf("INTEGRATION CLEANUP: Failed to delete instance %s: %v", instanceID, err)
@@ -202,11 +197,6 @@ func TestBigtableToolEndpoints(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		instanceAdminClient.Close()
-	})
-
-	t.Cleanup(func() {
-		t.Logf("Running global cleanup for resourceID: %s", resourceID)
-		tests.CleanupBigtableTables(t, context.Background(), adminClient, resourceID)
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
@@ -395,7 +385,7 @@ func setupBtTable(t *testing.T, adminClient *bigtable.AdminClient, ctx context.C
 		t.Cleanup(func() {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			if err := adminClient.DeleteTable(cleanupCtx, tableName); err != nil {
+			if err := adminClient.DeleteTable(cleanupCtx, tableName); err != nil && status.Code(err) != codes.NotFound {
 				t.Logf("cleanup: failed to delete Bigtable table %q: %v", tableName, err)
 			}
 		})
@@ -547,9 +537,9 @@ func runBigTableAdminToolsTest(t *testing.T, ctx context.Context, instanceId str
 	testInstId := "testi-" + createdAt + "-" + uniqueID[:8]
 	testClusterId1 := "testc1-" + uniqueID[:8]
 	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
-		if err := instanceAdminClient.DeleteInstance(cleanupCtx, testInstId); err != nil {
+		if err := instanceAdminClient.DeleteInstance(cleanupCtx, testInstId); err != nil && status.Code(err) != codes.NotFound {
 			t.Logf("cleanup: failed to delete Bigtable instance %q: %v", testInstId, err)
 		}
 	})
@@ -606,9 +596,9 @@ func runBigTableAdminToolsTest(t *testing.T, ctx context.Context, instanceId str
 
 	// Make sure we clean up the table!
 	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
-		if err := adminClient.DeleteTable(cleanupCtx, tableName); err != nil {
+		if err := adminClient.DeleteTable(cleanupCtx, tableName); err != nil && status.Code(err) != codes.NotFound {
 			t.Logf("cleanup: failed to delete Bigtable table %q: %v", tableName, err)
 		}
 	})
@@ -647,9 +637,9 @@ func runBigTableAdminToolsTest(t *testing.T, ctx context.Context, instanceId str
 
 	// Make sure we clean up the view!
 	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
-		if err := instanceAdminClient.DeleteLogicalView(cleanupCtx, instanceId, viewName); err != nil {
+		if err := instanceAdminClient.DeleteLogicalView(cleanupCtx, instanceId, viewName); err != nil && status.Code(err) != codes.NotFound {
 			t.Logf("cleanup: failed to delete Bigtable logical view %q: %v", viewName, err)
 		}
 	})
