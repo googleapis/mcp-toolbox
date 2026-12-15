@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -53,6 +54,65 @@ var (
 	CloudGDASourceType = "cloud-gemini-data-analytics"
 	CloudGdaProject    = os.Getenv("CLOUD_GDA_PROJECT")
 )
+
+const cloudGDAAgentPrefix = "toolbox-it-"
+
+var legacyCloudGDAAgentID = regexp.MustCompile(`^test[0-9a-f]{32}$`)
+
+func isCloudGDATestAgent(id string) bool {
+	return strings.HasPrefix(id, cloudGDAAgentPrefix) || legacyCloudGDAAgentID.MatchString(id)
+}
+
+func TestIsCloudGDATestAgent(t *testing.T) {
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"toolbox-it-1730000000-0123abcd", true},
+		{"test0123456789abcdef0123456789abcdef", true},
+		{"test-manual", false},
+		{"test-eval", false},
+		{"test-1730000000-0123abcd", false},
+		{"test0123456789abcdef0123456789abcde", false},
+		{"test0123456789abcdef0123456789abcdef0", false},
+		{"test0123456789abcdef0123456789abcdeg", false},
+		{"prefix-test0123456789abcdef0123456789abcdef", false},
+		{"", false},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			if got := isCloudGDATestAgent(tc.id); got != tc.want {
+				t.Errorf("isCloudGDATestAgent(%q) = %v, want %v", tc.id, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMain(m *testing.M) {
+	if CloudGdaProject != "" {
+		cleanupCloudGDAOrphans()
+	}
+	os.Exit(m.Run())
+}
+
+// Sweep once with a deadline independent of any individual test. Failures are
+// best-effort so a transient cleanup error does not prevent the tests from running.
+func cleanupCloudGDAOrphans() {
+	ctx, cancel := context.WithTimeout(context.Background(), cloudGDACleanupTimeout)
+	defer cancel()
+
+	client, err := bigqueryapi.NewClient(ctx, CloudGdaProject)
+	if err != nil {
+		log.Printf("unable to create BigQuery client for orphan cleanup: %v", err)
+	} else {
+		defer func() {
+			if err := client.Close(); err != nil {
+				log.Printf("unable to close BigQuery cleanup client: %v", err)
+			}
+		}()
+		cleanupOldDatasets(ctx, client)
+	}
+	cleanupOldDataAgents(ctx, CloudGdaProject)
+}
 
 func getCloudGDAProject(t *testing.T) string {
 	if CloudGdaProject == "" {
@@ -468,7 +528,7 @@ func setupDataAgent(t *testing.T, ctx context.Context, projectID, datasetID, tab
 	t.Helper()
 	t.Logf("Setting up data agent with ProjectID: %q, DatasetID: %q, TableID: %q, DisplayName: %q", projectID, datasetID, tableID, dataAgentDisplayName)
 
-	dataAgentId := fmt.Sprintf("test-%d-%s", time.Now().Unix(), strings.ReplaceAll(uuid.New().String(), "-", "")[:8])
+	dataAgentId := fmt.Sprintf(cloudGDAAgentPrefix+"%d-%s", time.Now().Unix(), strings.ReplaceAll(uuid.New().String(), "-", "")[:8])
 	parent := fmt.Sprintf("projects/%s/locations/global", url.PathEscape(projectID))
 	reqURL := fmt.Sprintf("%s/v1/%s/dataAgents?dataAgentId=%s", util.GetGDAEndpoint(), parent, dataAgentId)
 
@@ -826,10 +886,6 @@ func setupConversationalAnalyticsTest(t *testing.T, ctx context.Context) (toolsF
 			t.Errorf("unable to close BigQuery client: %s", err)
 		}
 	})
-
-	// Clean up old datasets and data agents before starting the test.
-	cleanupOldDatasets(t, ctx, client)
-	cleanupOldDataAgents(t, ctx, projectID)
 
 	// Setup dataset and table for Data Agent
 	datasetName = fmt.Sprintf("data_agent_test_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
@@ -1269,7 +1325,7 @@ func runCreateDataAgentInvokeTest(t *testing.T, ctx context.Context, tr cloudGDA
 		t.Fatalf("error getting access token from ADC: %s", err)
 	}
 
-	dataAgentId := fmt.Sprintf("test-%d-%s", time.Now().Unix(), strings.ReplaceAll(uuid.New().String(), "-", "")[:8])
+	dataAgentId := fmt.Sprintf(cloudGDAAgentPrefix+"%d-%s", time.Now().Unix(), strings.ReplaceAll(uuid.New().String(), "-", "")[:8])
 	dataAgentDisplayName := fmt.Sprintf("test-agent-%d-%s", time.Now().Unix(), strings.ReplaceAll(uuid.New().String(), "-", "")[:8])
 
 	client, err := util.NewGDAClient(context.WithoutCancel(ctx))
@@ -1436,8 +1492,7 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 // cleanupOldDatasets deletes datasets older than 1 hour.
-func cleanupOldDatasets(t *testing.T, ctx context.Context, client *bigqueryapi.Client) {
-	t.Helper()
+func cleanupOldDatasets(ctx context.Context, client *bigqueryapi.Client) {
 	it := client.Datasets(ctx)
 	oneHourAgo := time.Now().Add(-1 * time.Hour)
 
@@ -1447,7 +1502,7 @@ func cleanupOldDatasets(t *testing.T, ctx context.Context, client *bigqueryapi.C
 			break
 		}
 		if err != nil {
-			t.Logf("Failed to list datasets during cleanup: %v", err)
+			log.Printf("Failed to list datasets during cleanup: %v", err)
 			return
 		}
 
@@ -1466,19 +1521,18 @@ func cleanupOldDatasets(t *testing.T, ctx context.Context, client *bigqueryapi.C
 
 		// Delete the dataset and all its contents
 		if err := dataset.DeleteWithContents(ctx); err != nil {
-			t.Logf("Failed to delete dataset %s: %v", dataset.DatasetID, err)
+			log.Printf("Failed to delete dataset %s: %v", dataset.DatasetID, err)
 		} else {
-			t.Logf("Successfully deleted old dataset: %s", dataset.DatasetID)
+			log.Printf("Successfully deleted old dataset: %s", dataset.DatasetID)
 		}
 	}
 }
 
 // cleanupOldDataAgents deletes data agents older than 1 hour.
-func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
-	t.Helper()
-	httpClient, err := util.NewGDAClient(context.WithoutCancel(ctx))
+func cleanupOldDataAgents(ctx context.Context, projectID string) {
+	httpClient, err := util.NewGDAClient(ctx)
 	if err != nil {
-		t.Logf("failed to create GDA client for cleanup: %v", err)
+		log.Printf("failed to create GDA client for cleanup: %v", err)
 		return
 	}
 
@@ -1494,20 +1548,20 @@ func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
-			t.Logf("failed to build data agents list request: %v", err)
+			log.Printf("failed to build data agents list request: %v", err)
 			return
 		}
 
 		resp, err := httpClient.Do(req)
 		if err != nil {
-			t.Logf("failed to list data agents: %v", err)
+			log.Printf("failed to list data agents: %v", err)
 			return
 		}
 
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			t.Logf("failed to list data agents, status %d: %s", resp.StatusCode, string(body))
+			log.Printf("failed to list data agents, status %d: %s", resp.StatusCode, string(body))
 			return
 		}
 
@@ -1522,7 +1576,7 @@ func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
 			NextPageToken string `json:"nextPageToken"`
 		}
 		if err := json.Unmarshal(body, &listResp); err != nil {
-			t.Logf("failed to unmarshal data agents list: %v", err)
+			log.Printf("failed to unmarshal data agents list: %v", err)
 			return
 		}
 
@@ -1531,7 +1585,7 @@ func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
 			nameParts := strings.Split(agent.Name, "/")
 			agentId := nameParts[len(nameParts)-1]
 
-			if !strings.HasPrefix(agentId, "test") {
+			if !isCloudGDATestAgent(agentId) {
 				continue
 			}
 
@@ -1547,7 +1601,7 @@ func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
 				continue
 			}
 
-			deleteDataAgentBestEffort(t, ctx, httpClient, agent.Name)
+			deleteDataAgentBestEffort(ctx, httpClient, agent.Name)
 		}
 
 		pageToken = listResp.NextPageToken
@@ -1558,21 +1612,20 @@ func cleanupOldDataAgents(t *testing.T, ctx context.Context, projectID string) {
 }
 
 // deleteDataAgentBestEffort deletes a data agent without failing the test on error.
-func deleteDataAgentBestEffort(t *testing.T, ctx context.Context, client *http.Client, agentName string) {
-	t.Helper()
-	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+func deleteDataAgentBestEffort(ctx context.Context, client *http.Client, agentName string) {
+	deleteCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	deleteUrl := fmt.Sprintf("%s/v1/%s", util.GetGDAEndpoint(), agentName)
 	delReq, err := http.NewRequestWithContext(deleteCtx, http.MethodDelete, deleteUrl, nil)
 	if err != nil {
-		t.Logf("failed to build delete request for old data agent %s: %v", agentName, err)
+		log.Printf("failed to build delete request for old data agent %s: %v", agentName, err)
 		return
 	}
 
 	delResp, err := client.Do(delReq)
 	if err != nil {
-		t.Logf("failed to delete old data agent %s: %v", agentName, err)
+		log.Printf("failed to delete old data agent %s: %v", agentName, err)
 		return
 	}
 	defer delResp.Body.Close()
@@ -1585,6 +1638,6 @@ func deleteDataAgentBestEffort(t *testing.T, ctx context.Context, client *http.C
 		if isAlreadySoftDeleted(delResp.StatusCode, body) {
 			return
 		}
-		t.Logf("failed to delete old data agent %s, status: %d, body: %s", agentName, delResp.StatusCode, string(body))
+		log.Printf("failed to delete old data agent %s, status: %d, body: %s", agentName, delResp.StatusCode, string(body))
 	}
 }
