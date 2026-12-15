@@ -148,7 +148,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if err != nil {
 		return nil, util.NewClientServerError(fmt.Sprintf("error extracting get_parameters response: %v", err), http.StatusInternalServerError, err)
 	}
-	logger.DebugContext(ctx, "data = ", data)
+	logger.DebugContext(ctx, "got data", "data", data)
 
 	return data, nil
 }

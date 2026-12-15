@@ -145,10 +145,10 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 			return nil, util.ProcessGeneralError(err)
 		}
 		vMap["supports_multiple_databases"] = *conn.MultipleDatabases
-		logger.DebugContext(ctx, "Converted to %v\n", vMap)
+		logger.DebugContext(ctx, "converted response element", "value", vMap)
 		data = append(data, vMap)
 	}
-	logger.DebugContext(ctx, "data = ", data)
+	logger.DebugContext(ctx, "got data", "data", data)
 
 	return data, nil
 }

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -423,6 +424,11 @@ type ErrorMessage struct {
 }
 
 func getStream(ctx context.Context, client *http.Client, url string, payload CAPayload, headers map[string]string) ([]map[string]any, error) {
+	logger, err := util.LoggerFromContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("unable to get logger from ctx: %w", err)
+	}
+
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal payload: %w", err)
@@ -470,15 +476,15 @@ func getStream(ctx context.Context, client *http.Client, url string, payload CAP
 		var newMessage map[string]any
 		if msg.SystemMessage != nil {
 			if msg.SystemMessage.Text != nil {
-				newMessage = handleTextResponse(ctx, msg.SystemMessage.Text)
+				newMessage = handleTextResponse(ctx, logger, msg.SystemMessage.Text)
 			} else if msg.SystemMessage.Schema != nil {
-				newMessage = handleSchemaResponse(ctx, msg.SystemMessage.Schema)
+				newMessage = handleSchemaResponse(ctx, logger, msg.SystemMessage.Schema)
 			} else if msg.SystemMessage.Data != nil {
-				newMessage = handleDataResponse(ctx, msg.SystemMessage.Data)
+				newMessage = handleDataResponse(ctx, logger, msg.SystemMessage.Data)
 			} else if msg.SystemMessage.Analysis != nil {
-				newMessage = handleAnalysisResponse(ctx, msg.SystemMessage.Analysis)
+				newMessage = handleAnalysisResponse(ctx, logger, msg.SystemMessage.Analysis)
 			} else if msg.SystemMessage.Error != nil {
-				newMessage = handleError(ctx, msg.SystemMessage.Error)
+				newMessage = handleError(ctx, logger, msg.SystemMessage.Error)
 			}
 			messages = appendMessage(messages, newMessage)
 		}
@@ -487,9 +493,8 @@ func getStream(ctx context.Context, client *http.Client, url string, payload CAP
 	return messages, nil
 }
 
-func formatDatasourceAsDict(ctx context.Context, datasource *Datasource) map[string]any {
-	logger, _ := util.LoggerFromContext(ctx)
-	logger.DebugContext(ctx, "Datasource %s", *datasource)
+func formatDatasourceAsDict(ctx context.Context, logger *slog.Logger, datasource *Datasource) map[string]any {
+	logger.DebugContext(ctx, "datasource", "datasource", *datasource)
 	ds := make(map[string]any)
 	ds["model"] = datasource.LookerExploreReference.LookmlModel
 	ds["explore"] = datasource.LookerExploreReference.Explore
@@ -497,42 +502,39 @@ func formatDatasourceAsDict(ctx context.Context, datasource *Datasource) map[str
 	return map[string]any{"Datasource": ds}
 }
 
-func handleAnalysisResponse(ctx context.Context, resp *AnalysisMessage) map[string]any {
-	logger, _ := util.LoggerFromContext(ctx)
+func handleAnalysisResponse(ctx context.Context, logger *slog.Logger, resp *AnalysisMessage) map[string]any {
 	jsonData, err := json.Marshal(*resp)
 	if err != nil {
-		logger.ErrorContext(ctx, "error marshaling struct: %w", err)
+		logger.ErrorContext(ctx, "error marshaling struct", "error", err)
 		return map[string]any{"Analysis": "error"}
 	}
 	return map[string]any{"Analysis": jsonData}
 }
 
-func handleTextResponse(ctx context.Context, resp *TextMessage) map[string]any {
-	logger, _ := util.LoggerFromContext(ctx)
-	logger.DebugContext(ctx, "Text Response: %s", strings.Join(resp.Parts, ""))
+func handleTextResponse(ctx context.Context, logger *slog.Logger, resp *TextMessage) map[string]any {
+	logger.DebugContext(ctx, "text response", "response", strings.Join(resp.Parts, ""))
 	return map[string]any{"Answer": strings.Join(resp.Parts, "")}
 }
 
-func handleSchemaResponse(ctx context.Context, resp *SchemaMessage) map[string]any {
+func handleSchemaResponse(ctx context.Context, logger *slog.Logger, resp *SchemaMessage) map[string]any {
 	if resp.Query != nil {
 		return map[string]any{"Question": resp.Query.Question}
 	}
 	if resp.Result != nil {
 		var formattedSources []map[string]any
 		for _, ds := range resp.Result.Datasources {
-			formattedSources = append(formattedSources, formatDatasourceAsDict(ctx, &ds))
+			formattedSources = append(formattedSources, formatDatasourceAsDict(ctx, logger, &ds))
 		}
 		return map[string]any{"Schema Resolved": formattedSources}
 	}
 	return nil
 }
 
-func handleDataResponse(ctx context.Context, resp *DataMessage) map[string]any {
+func handleDataResponse(ctx context.Context, logger *slog.Logger, resp *DataMessage) map[string]any {
 	if resp.GeneratedLookerQuery != nil {
-		logger, _ := util.LoggerFromContext(ctx)
 		jsonData, err := json.Marshal(resp.GeneratedLookerQuery)
 		if err != nil {
-			logger.ErrorContext(ctx, "error marshaling struct: %w", err)
+			logger.ErrorContext(ctx, "error marshaling struct", "error", err)
 			return map[string]any{"Retrieval Query": "error"}
 		}
 		return map[string]any{
@@ -548,9 +550,8 @@ func handleDataResponse(ctx context.Context, resp *DataMessage) map[string]any {
 	return nil
 }
 
-func handleError(ctx context.Context, resp *ErrorMessage) map[string]any {
-	logger, _ := util.LoggerFromContext(ctx)
-	logger.DebugContext(ctx, "Error Response: %s", resp.Text)
+func handleError(ctx context.Context, logger *slog.Logger, resp *ErrorMessage) map[string]any {
+	logger.DebugContext(ctx, "error response", "response", resp.Text)
 	return map[string]any{
 		"Error": map[string]any{
 			"Message": resp.Text,

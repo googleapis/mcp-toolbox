@@ -180,7 +180,7 @@ func initTrinoConnectionPool(ctx context.Context, tracer trace.Tracer, name, hos
 	}
 
 	if disableSslVerification {
-		logger.WarnContext(ctx, "SSL verification is disabled for trino source %s. This is an insecure setting and should not be used in production.\n", name)
+		logger.WarnContext(ctx, "SSL verification is disabled for trino source. This is an insecure setting and should not be used in production.", "source", name)
 		tr := &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		}

@@ -138,7 +138,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	var data []any
 	for _, v := range *resp.Explores {
-		logger.DebugContext(ctx, "Got response element of %v\n", v)
+		logger.DebugContext(ctx, "got response element", "element", v)
 		if !source.LookerShowHiddenExplores() && v.Hidden != nil && *v.Hidden {
 			continue
 		}
@@ -158,10 +158,10 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		if v.Hidden != nil {
 			vMap["hidden"] = *v.Hidden
 		}
-		logger.DebugContext(ctx, "Converted to %v\n", vMap)
+		logger.DebugContext(ctx, "converted response element", "value", vMap)
 		data = append(data, vMap)
 	}
-	logger.DebugContext(ctx, "data = ", data)
+	logger.DebugContext(ctx, "got data", "data", data)
 
 	return data, nil
 }

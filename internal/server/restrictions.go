@@ -18,11 +18,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
-
-	"github.com/googleapis/mcp-toolbox/internal/log"
 )
 
 // sourcePresets maps preset names accepted in TOOLBOX_ALLOWED_SOURCES to the
@@ -55,7 +54,7 @@ var sourcePresets = map[string][]string{
 
 // checkRestrictions validates cfg against AllowedSources and DisallowedTools
 // before any source opens a connection.
-func checkRestrictions(ctx context.Context, cfg ServerConfig, l log.Logger) error {
+func checkRestrictions(ctx context.Context, cfg ServerConfig, l *slog.Logger) error {
 	// rejectedSources maps each rejected source name to its type.
 	rejectedSources := make(map[string]string)
 	allowed := make(map[string]struct{}, len(cfg.AllowedSources))

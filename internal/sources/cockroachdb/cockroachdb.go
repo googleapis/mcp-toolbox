@@ -159,7 +159,7 @@ func (s *Source) Query(ctx context.Context, sql string, args ...interface{}) (pg
 	}
 
 	// MCP Security Check 2: Apply query limits (row limit)
-	modifiedSQL, err := s.ApplyQueryLimits(sql)
+	modifiedSQL, err := s.ApplyQueryLimits(ctx, sql)
 	if err != nil {
 		return nil, err
 	}
@@ -396,7 +396,7 @@ func stripSQLCommentsAndQuotedText(sql string) (string, bool) {
 // ApplyQueryLimits applies row limits to a SQL query for MCP security compliance.
 // Context timeout management is the responsibility of the caller (following Go best practices).
 // Returns potentially modified SQL with LIMIT clause for SELECT queries.
-func (s *Source) ApplyQueryLimits(sql string) (string, error) {
+func (s *Source) ApplyQueryLimits(ctx context.Context, sql string) (string, error) {
 	sqlType := ClassifySQL(sql)
 
 	// Apply row limit only to SELECT queries
@@ -404,7 +404,11 @@ func (s *Source) ApplyQueryLimits(sql string) (string, error) {
 		// Check if query already has LIMIT clause
 		searchableSQL, trailingLineComment := stripSQLCommentsAndQuotedText(sql)
 		if limitClauseRegexp.MatchString(searchableSQL) {
-			slog.Warn("configured row limit skipped because query already contains a LIMIT clause", "source", s.Name, "maxRowLimit", s.MaxRowLimit)
+			if logger, err := util.LoggerFromContext(ctx); err == nil {
+				logger.WarnContext(ctx, "configured row limit skipped because query already contains a LIMIT clause", "source", s.Name, "maxRowLimit", s.MaxRowLimit)
+			} else {
+				slog.WarnContext(ctx, "configured row limit skipped because query already contains a LIMIT clause", "source", s.Name, "maxRowLimit", s.MaxRowLimit)
+			}
 		} else {
 			// Add LIMIT clause - trim trailing whitespace and semicolon
 			trimmedSearchable := strings.TrimRight(searchableSQL, " \t\r\n")
@@ -458,12 +462,16 @@ func (s *Source) EmitTelemetry(ctx context.Context, event TelemetryEvent) {
 	}
 
 	// Log as structured JSON
+	logger, err := util.LoggerFromContext(ctx)
+	if err != nil {
+		logger = slog.Default()
+	}
 	if s.TelemetryVerbose {
 		jsonBytes, _ := json.Marshal(event)
-		slog.Info("CockroachDB MCP Telemetry", "event", string(jsonBytes))
+		logger.InfoContext(ctx, "CockroachDB MCP Telemetry", "event", string(jsonBytes))
 	} else {
 		// Minimal logging
-		slog.Info("CockroachDB MCP",
+		logger.InfoContext(ctx, "CockroachDB MCP",
 			"tool", event.ToolName,
 			"status", event.Status,
 			"latency_ms", event.LatencyMs,

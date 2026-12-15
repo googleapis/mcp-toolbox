@@ -122,7 +122,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if err != nil {
 		return nil, util.NewClientServerError("unable to get logger from ctx", http.StatusInternalServerError, err)
 	}
-	logger.DebugContext(ctx, "params = ", params)
+	logger.DebugContext(ctx, "invoking tool", "params", params)
 	paramsMap := params.AsMap()
 
 	dashboard_id := paramsMap["dashboard_id"].(string)
@@ -157,7 +157,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		data["tiles"] = append(data["tiles"].([]any), resp)
 	}
 
-	logger.DebugContext(ctx, "data = ", data)
+	logger.DebugContext(ctx, "got data", "data", data)
 
 	return data, nil
 }

@@ -176,7 +176,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewAgentError(fmt.Sprintf("Looker API error: %s", *resp.Error), nil)
 	}
 
-	logger.DebugContext(ctx, "suggestions = ", resp.Suggestions)
+	logger.DebugContext(ctx, "got suggestions", "suggestions", resp.Suggestions)
 
 	if resp.Suggestions == nil {
 		return map[string]any{"suggestions": []string{}}, nil

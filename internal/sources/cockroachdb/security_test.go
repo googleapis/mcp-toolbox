@@ -329,7 +329,7 @@ func TestApplyQueryLimits(t *testing.T) {
 				},
 			}
 
-			modifiedSQL, err := source.ApplyQueryLimits(tt.sql)
+			modifiedSQL, err := source.ApplyQueryLimits(t.Context(), tt.sql)
 
 			if err != nil {
 				t.Errorf("Unexpected error: %v", err)
@@ -350,7 +350,7 @@ func TestApplyQueryLimitsLogsExistingLimit(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(originalLogger) })
 
 	source := &Source{Config: Config{Name: "test-source", MaxRowLimit: 100}}
-	_, err := source.ApplyQueryLimits("SELECT * FROM users LIMIT 50")
+	_, err := source.ApplyQueryLimits(t.Context(), "SELECT * FROM users LIMIT 50")
 	if err != nil {
 		t.Fatalf("ApplyQueryLimits returned an error: %v", err)
 	}
@@ -377,7 +377,7 @@ func TestApplyQueryTimeout(t *testing.T) {
 	defer cancel()
 
 	// Apply query limits (doesn't modify context anymore)
-	modifiedSQL, err := source.ApplyQueryLimits("SELECT * FROM users")
+	modifiedSQL, err := source.ApplyQueryLimits(ctx, "SELECT * FROM users")
 	if err != nil {
 		t.Errorf("Unexpected error: %v", err)
 		return
