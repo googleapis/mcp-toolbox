@@ -15,50 +15,52 @@
 package mariadb
 
 import (
+	"context"
+	"regexp"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
+	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
 func TestMariaDBMCPListTools(t *testing.T) {
-	setupMariaDBTest(t)
-	tests.RunMCPToolsListMethod(t, getMariaDBMCPExpectedTools())
-}
+	sourceConfig := getMariaDBVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
 
-func TestMariaDBMCPCallTools(t *testing.T) {
-	fixture := setupMariaDBTest(t)
+	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
+	tableNameParam := "param_table_" + uniqueID
+	tableNameAuth := "auth_table_" + uniqueID
 
-	// Get configs for tests
-	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := GetMariaDBWants()
+	// get tool statements; tools/list does not execute them, so no tables are created
+	_, _, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, _ := tests.GetMySQLParamToolInfo(tableNameParam)
+	_, _, authToolStmt, _ := tests.GetMySQLAuthToolInfo(tableNameAuth)
 
-	t.Run("invoke", func(t *testing.T) {
-		tests.RunToolInvokeTest(t, select1Want, tests.DisableArrayTest(), tests.WithMCP())
-	})
-	t.Run("mcp_call", func(t *testing.T) {
-		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
-	})
-	t.Run("execute_sql", func(t *testing.T) {
-		tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithMCPSql())
-	})
-	t.Run("template_parameters", func(t *testing.T) {
-		tests.RunToolInvokeWithTemplateParameters(t, fixture.templateTable, tests.WithMCPTemplate())
-	})
-	t.Run("list_tables", func(t *testing.T) {
-		RunMariDBListTablesTest(t, MariaDBDatabase, fixture.paramTable, fixture.authTable, withMCPExec())
-	})
-	t.Run("list_active_queries", func(t *testing.T) {
-		tests.RunMySQLListActiveQueriesTest(t, t.Context(), fixture.pool, tests.WithMCPExec())
-	})
-	t.Run("list_tables_missing_unique_indexes", func(t *testing.T) {
-		tests.RunMySQLListTablesMissingUniqueIndexes(t, t.Context(), fixture.pool, MariaDBDatabase, tests.WithMCPExec())
-	})
-	t.Run("list_table_fragmentation", func(t *testing.T) {
-		tests.RunMySQLListTableFragmentationTest(t, MariaDBDatabase, fixture.paramTable, fixture.authTable, tests.WithMCPExec())
-	})
-}
+	// Write config into a file and pass it to command
+	toolsFile := tests.GetToolsConfig(sourceConfig, MariaDBToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
+	toolsFile = tests.AddMySqlExecuteSqlConfig(t, toolsFile)
+	tmplSelectCombined, tmplSelectFilterCombined := tests.GetMySQLTmplToolStatement()
+	toolsFile = tests.AddTemplateParamConfig(t, toolsFile, MariaDBToolType, tmplSelectCombined, tmplSelectFilterCombined, "")
+	toolsFile = tests.AddMySQLPrebuiltToolConfig(t, toolsFile)
 
-// MariaDB exposes the same tool schemas as the shared MySQL fixtures.
-func getMariaDBMCPExpectedTools() []tests.MCPToolManifest {
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	// Expected Manifest
 	expectedTools := tests.GetBaseMCPExpectedTools()
 	expectedTools = append(expectedTools, tests.GetExecuteSQLMCPExpectedTools()...)
 	expectedTools = append(expectedTools, tests.GetTemplateParamMCPExpectedTools()...)
@@ -168,5 +170,74 @@ func getMariaDBMCPExpectedTools() []tests.MCPToolManifest {
 		},
 	}...)
 
-	return expectedTools
+	tests.RunMCPToolsListMethod(t, expectedTools)
+}
+
+func TestMariaDBMCPCallTools(t *testing.T) {
+	sourceConfig := getMariaDBVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+
+	pool, err := initMariaDB(MariaDBHost, MariaDBPort, MariaDBUser, MariaDBPass, MariaDBDatabase)
+	if err != nil {
+		t.Fatalf("unable to create MySQL connection pool: %s", err)
+	}
+	t.Cleanup(func() { pool.Close() })
+
+	// Generate a unique ID for per-run table isolation
+	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
+	t.Cleanup(func() {
+		tests.CleanupMySQLTables(t, context.Background(), pool, uniqueID)
+	})
+
+	// create table name with UUID
+	tableNameParam := "param_table_" + uniqueID
+	tableNameAuth := "auth_table_" + uniqueID
+	tableNameTemplateParam := "template_param_table_" + uniqueID
+
+	// set up data for param tool
+	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := tests.GetMySQLParamToolInfo(tableNameParam)
+	teardownTable1 := tests.SetupMySQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
+	t.Cleanup(func() { teardownTable1(t) })
+
+	// set up data for auth tool
+	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := tests.GetMySQLAuthToolInfo(tableNameAuth)
+	teardownTable2 := tests.SetupMySQLTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
+	t.Cleanup(func() { teardownTable2(t) })
+
+	// Write config into a file and pass it to command
+	toolsFile := tests.GetToolsConfig(sourceConfig, MariaDBToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
+	toolsFile = tests.AddMySqlExecuteSqlConfig(t, toolsFile)
+	tmplSelectCombined, tmplSelectFilterCombined := tests.GetMySQLTmplToolStatement()
+	toolsFile = tests.AddTemplateParamConfig(t, toolsFile, MariaDBToolType, tmplSelectCombined, tmplSelectFilterCombined, "")
+	toolsFile = tests.AddMySQLPrebuiltToolConfig(t, toolsFile)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	// Get configs for tests
+	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := GetMariaDBWants()
+
+	// Run tests
+	tests.RunToolInvokeTest(t, select1Want, tests.DisableArrayTest(), tests.WithMCP())
+	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
+	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithMCPSql())
+	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithMCPTemplate())
+
+	// Run specific MySQL tool tests
+	RunMariDBListTablesTest(t, MariaDBDatabase, tableNameParam, tableNameAuth, withMCPExec())
+	tests.RunMySQLListActiveQueriesTest(t, t.Context(), pool, tests.WithMCPExec())
+	tests.RunMySQLListTablesMissingUniqueIndexes(t, t.Context(), pool, MariaDBDatabase, tests.WithMCPExec())
+	tests.RunMySQLListTableFragmentationTest(t, MariaDBDatabase, tableNameParam, tableNameAuth, tests.WithMCPExec())
 }

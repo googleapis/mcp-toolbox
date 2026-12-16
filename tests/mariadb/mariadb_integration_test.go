@@ -80,44 +80,17 @@ func initMariaDB(host, port, user, pass, dbname string) (*sql.DB, error) {
 	return pool, nil
 }
 
-type mariaDBTestFixture struct {
-	pool                                 *sql.DB
-	paramTable, authTable, templateTable string
-}
-
 func TestMySQLToolEndpoints(t *testing.T) {
-	fixture := setupMariaDBTest(t, "--enable-api")
-
-	// Get configs for tests
-	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := GetMariaDBWants()
-
-	// Run tests
-	tests.RunToolGetTest(t)
-	tests.RunToolInvokeTest(t, select1Want, tests.DisableArrayTest())
-	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
-	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want)
-	tests.RunToolInvokeWithTemplateParameters(t, fixture.templateTable)
-
-	// Run specific MySQL tool tests
-	RunMariDBListTablesTest(t, MariaDBDatabase, fixture.paramTable, fixture.authTable)
-	tests.RunMySQLListActiveQueriesTest(t, t.Context(), fixture.pool)
-	tests.RunMySQLListTablesMissingUniqueIndexes(t, t.Context(), fixture.pool, MariaDBDatabase)
-	tests.RunMySQLListTableFragmentationTest(t, MariaDBDatabase, fixture.paramTable, fixture.authTable)
-}
-
-func setupMariaDBTest(t *testing.T, args ...string) mariaDBTestFixture {
-	t.Helper()
-
 	sourceConfig := getMariaDBVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	t.Cleanup(cancel)
+	defer cancel()
+
+	args := []string{"--enable-api"}
 
 	pool, err := initMariaDB(MariaDBHost, MariaDBPort, MariaDBUser, MariaDBPass, MariaDBDatabase)
 	if err != nil {
 		t.Fatalf("unable to create MySQL connection pool: %s", err)
 	}
-
-	t.Cleanup(func() { pool.Close() })
 
 	// Generate a unique ID for per-run table isolation
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -133,12 +106,12 @@ func setupMariaDBTest(t *testing.T, args ...string) mariaDBTestFixture {
 	// set up data for param tool
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := tests.GetMySQLParamToolInfo(tableNameParam)
 	teardownTable1 := tests.SetupMySQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
-	t.Cleanup(func() { teardownTable1(t) })
+	defer teardownTable1(t)
 
 	// set up data for auth tool
 	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := tests.GetMySQLAuthToolInfo(tableNameAuth)
 	teardownTable2 := tests.SetupMySQLTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
-	t.Cleanup(func() { teardownTable2(t) })
+	defer teardownTable2(t)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, MariaDBToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
@@ -152,7 +125,7 @@ func setupMariaDBTest(t *testing.T, args ...string) mariaDBTestFixture {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	t.Cleanup(cleanup)
+	defer cleanup()
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -162,7 +135,21 @@ func setupMariaDBTest(t *testing.T, args ...string) mariaDBTestFixture {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	return mariaDBTestFixture{pool, tableNameParam, tableNameAuth, tableNameTemplateParam}
+	// Get configs for tests
+	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := GetMariaDBWants()
+
+	// Run tests
+	tests.RunToolGetTest(t)
+	tests.RunToolInvokeTest(t, select1Want, tests.DisableArrayTest())
+	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
+	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want)
+	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam)
+
+	// Run specific MySQL tool tests
+	RunMariDBListTablesTest(t, MariaDBDatabase, tableNameParam, tableNameAuth)
+	tests.RunMySQLListActiveQueriesTest(t, ctx, pool)
+	tests.RunMySQLListTablesMissingUniqueIndexes(t, ctx, pool, MariaDBDatabase)
+	tests.RunMySQLListTableFragmentationTest(t, MariaDBDatabase, tableNameParam, tableNameAuth)
 }
 
 type mariaDBExecConfig struct {
