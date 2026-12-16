@@ -61,6 +61,29 @@ func TestNormalizeValueBits(t *testing.T) {
 	}
 }
 
+func TestPgBitsTextInvalidLen(t *testing.T) {
+	tcs := []struct {
+		name string
+		val  pgtype.Bits
+	}{
+		{name: "negative Len", val: pgtype.Bits{Bytes: []byte{0xa0}, Len: -1, Valid: true}},
+		{name: "negative Len without bytes", val: pgtype.Bits{Len: -8, Valid: true}},
+		{name: "Len longer than Bytes", val: pgtype.Bits{Bytes: []byte{0xa0}, Len: 9, Valid: true}},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, ok := pgBitsText(tc.val); ok {
+				t.Errorf("pgBitsText(%#v) = %q, true; want false", tc.val, got)
+			}
+			// NormalizeValue must not panic and returns the value unchanged.
+			got, ok := NormalizeValue(tc.val, 1562).(pgtype.Bits)
+			if !ok || got.Len != tc.val.Len || got.Valid != tc.val.Valid {
+				t.Errorf("NormalizeValue(%#v, 1562) = %#v, want the value unchanged", tc.val, got)
+			}
+		})
+	}
+}
+
 func TestNormalizeValue(t *testing.T) {
 	// Test case 1: UUID OID (2950) with [16]byte
 	uuidBytes := [16]byte{1, 158, 103, 138, 45, 22, 120, 229, 146, 32, 191, 118, 245, 114, 247, 50}
