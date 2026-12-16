@@ -771,6 +771,7 @@ func RunExecuteSqlToolInvokeTest(t *testing.T, createTableStatement, select1Want
 		createWant:       "[]",
 		dropWant:         "[]",
 		selectEmptyWant:  "[]",
+		tableName:        "t",
 	}
 
 	// Apply provided options
@@ -814,7 +815,7 @@ func RunExecuteSqlToolInvokeTest(t *testing.T, createTableStatement, select1Want
 			name:          "invoke my-exec-sql-tool select table",
 			toolName:      "my-exec-sql-tool",
 			requestHeader: map[string]string{},
-			args:          map[string]any{"sql": "SELECT * FROM t"},
+			args:          map[string]any{"sql": "SELECT * FROM " + configs.tableName},
 			want:          configs.selectEmptyWant,
 			isErr:         false,
 		},
@@ -822,7 +823,7 @@ func RunExecuteSqlToolInvokeTest(t *testing.T, createTableStatement, select1Want
 			name:          "invoke my-exec-sql-tool drop table",
 			toolName:      "my-exec-sql-tool",
 			requestHeader: map[string]string{},
-			args:          map[string]any{"sql": "DROP TABLE t"},
+			args:          map[string]any{"sql": "DROP TABLE " + configs.tableName},
 			want:          configs.dropWant,
 			isErr:         false,
 		},
