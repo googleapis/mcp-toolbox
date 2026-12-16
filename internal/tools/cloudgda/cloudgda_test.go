@@ -34,9 +34,11 @@ import (
 	cloudgdatool "github.com/googleapis/mcp-toolbox/internal/tools/cloudgda"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	grpccodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/protoadapt"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
 func TestParseFromYaml(t *testing.T) {
@@ -324,10 +326,17 @@ func TestSanitizeQueryDataError(t *testing.T) {
 	const leakedPSCHost = "psc-internal-10-0-0-42.private.internal:443"
 
 	wrapWithDebugInfo := func(code grpccodes.Code, msg string) error {
-		st, err := status.New(code, msg).WithDetails(&errdetails.DebugInfo{
-			StackEntries: []string{leakedStack, "at org.example.Service.call(Service.java:42)"},
-			Detail:       leakedDetail,
-		})
+		mt, err := protoregistry.GlobalTypes.FindMessageByName("google.rpc.DebugInfo")
+		if err != nil {
+			t.Fatalf("FindMessageByName(google.rpc.DebugInfo): %v", err)
+		}
+		dbg := mt.New()
+		desc := dbg.Descriptor()
+		stackList := dbg.Mutable(desc.Fields().ByName("stack_entries")).List()
+		stackList.Append(protoreflect.ValueOfString(leakedStack))
+		stackList.Append(protoreflect.ValueOfString("at org.example.Service.call(Service.java:42)"))
+		dbg.Set(desc.Fields().ByName("detail"), protoreflect.ValueOfString(leakedDetail))
+		st, err := status.New(code, msg).WithDetails(protoadapt.MessageV1Of(dbg.Interface()))
 		if err != nil {
 			t.Fatalf("WithDetails: %v", err)
 		}
