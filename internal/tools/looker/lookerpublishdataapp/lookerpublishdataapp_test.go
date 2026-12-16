@@ -538,3 +538,102 @@ func TestInvokePublishDataAppUpdateFlow(t *testing.T) {
 		t.Fatalf("expected unauthorized error, got: %v", invokeErr)
 	}
 }
+
+func TestInvokePublishDataAppUpdateSlugNormalization(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	const slugID = "aBcDeFgHiJkLmNoPqRsTuV"
+	var callOrder []string
+	var extPatchQuery string
+	var patchedDashPath string
+	var elemPatchPayload map[string]any
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/4.0/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "mock-token",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/dashboards/"+slugID:
+			callOrder = append(callOrder, "GET /dashboards/"+slugID)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    "277",
+				"url":   "/dashboards/277",
+				"title": "Slug Dashboard",
+				"dashboard_elements": []map[string]any{
+					{"id": "elem-277", "type": "extension", "extension_id": "db::ext-277"},
+				},
+				"dashboard_layouts": []map[string]any{
+					{"id": "layout-277", "active": true, "type": "extension"},
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/4.0/data_app_extension/ext-277":
+			callOrder = append(callOrder, "PATCH /data_app_extension/ext-277")
+			extPatchQuery = r.URL.RawQuery
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "ext-277", "label": "Slug Updated App"})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/4.0/dashboards/277":
+			callOrder = append(callOrder, "PATCH /dashboards/277")
+			patchedDashPath = r.URL.Path
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "277"})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/4.0/dashboard_elements/elem-277":
+			callOrder = append(callOrder, "PATCH /dashboard_elements/elem-277")
+			_ = json.NewDecoder(r.Body).Decode(&elemPatchPayload)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "elem-277"})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/4.0/dashboard_layouts/layout-277":
+			callOrder = append(callOrder, "PATCH /dashboard_layouts/layout-277")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "layout-277", "type": "extension", "active": true})
+		default:
+			t.Errorf("unexpected HTTP request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	tool := newTestTool(t)
+	mockSrc := MockSource{baseURL: ts.URL, hostURL: "https://looker.example.com"}
+
+	res, invokeErr := tool.Invoke(ctx, mockSrc, parameters.ParamValues{
+		{Name: "title", Value: "Slug Updated App"},
+		{Name: "code", Value: "export default class SlugV2 {}"},
+		{Name: "dashboard_id", Value: slugID},
+	}, "")
+	if invokeErr != nil {
+		t.Fatalf("unexpected invoke error: %v", invokeErr)
+	}
+
+	wantMap := map[string]any{
+		"dashboard_id":         "277",
+		"url":                  "https://looker.example.com/dashboards/277",
+		"extension_id":         "db::ext-277",
+		"dashboard_element_id": "elem-277",
+		"dashboard_layout_id":  "layout-277",
+	}
+	if diff := cmp.Diff(wantMap, res); diff != "" {
+		t.Errorf("result mismatch (-want +got):\n%s", diff)
+	}
+	if extPatchQuery != "dashboard_id=277" {
+		t.Errorf("expected extension PATCH query dashboard_id=277, got %q", extPatchQuery)
+	}
+	if patchedDashPath != "/api/4.0/dashboards/277" {
+		t.Errorf("expected dashboard PATCH path /api/4.0/dashboards/277, got %q", patchedDashPath)
+	}
+	if elemPatchPayload["dashboard_id"] != "277" {
+		t.Errorf("expected element PATCH dashboard_id '277', got %v", elemPatchPayload["dashboard_id"])
+	}
+	wantOrder := []string{
+		"GET /dashboards/" + slugID,
+		"PATCH /data_app_extension/ext-277",
+		"PATCH /dashboards/277",
+		"PATCH /dashboard_elements/elem-277",
+		"PATCH /dashboard_layouts/layout-277",
+	}
+	if diff := cmp.Diff(wantOrder, callOrder); diff != "" {
+		t.Errorf("call order mismatch (-want +got):\n%s", diff)
+	}
+}

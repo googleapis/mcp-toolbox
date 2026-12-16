@@ -70,6 +70,10 @@ func (cfg Config) ToolConfigType() string {
 	return resourceType
 }
 
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if cfg.Description == "" {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
@@ -99,10 +103,6 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -411,6 +411,12 @@ func publishUpdate(
 	dashResp, err := sdk.Dashboard(dashboardID, dashFields, opts)
 	if err != nil {
 		return nil, handleLookerError(err)
+	}
+
+	// Normalize portable dashboard slugs to Looker's canonical numeric ID returned in dashResp.Id
+	// before calling downstream extension, dashboard PATCH, and element endpoints.
+	if dashResp.Id != nil && strings.TrimSpace(*dashResp.Id) != "" {
+		dashboardID = strings.TrimSpace(*dashResp.Id)
 	}
 
 	dashURL := ""
