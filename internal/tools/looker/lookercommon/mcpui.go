@@ -705,6 +705,7 @@ type LookerUISource interface {
 
 var (
 	baseTagRe          = regexp.MustCompile(`(?i)<base\b[^>]*\/?>`)
+	headOpenTagRe      = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
 	htmlTagWithNonceRe = regexp.MustCompile(`(?i)<[a-zA-Z][^>]*\s+nonce\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"'/]+)[^>]*>`)
 	nonceAttrRe        = regexp.MustCompile(`(?i)\s+nonce\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"'/]+)`)
 )
@@ -886,7 +887,32 @@ func (m *LookerUIResourceManager) RenderHTML(rawHTML, publicOrigin string) strin
 	res = htmlTagWithNonceRe.ReplaceAllStringFunc(res, func(tag string) string {
 		return nonceAttrRe.ReplaceAllString(tag, "")
 	})
+	if shim := buildSrcdocBaseURIShim(assetBaseURL); shim != "" {
+		if loc := headOpenTagRe.FindStringIndex(res); loc != nil {
+			res = res[:loc[1]] + shim + res[loc[1]:]
+		} else {
+			res = shim + res
+		}
+	}
 	return res
+}
+
+// buildSrcdocBaseURIShim returns an inline <script> that repairs document.baseURI
+// and relative URL resolution inside <iframe srcdoc> sandboxes (where base tags
+// are stripped for base-uri 'self' CSP and document.baseURI is "about:srcdoc").
+func buildSrcdocBaseURIShim(assetBaseURL string) string {
+	origin := extractURLOrigin(assetBaseURL)
+	if origin == "" {
+		return ""
+	}
+	encodedBase, err := json.Marshal(origin + "/")
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf(
+		`<script>(function(){if(typeof document==="undefined"||typeof document.baseURI!=="string"||document.baseURI.indexOf("about:")!==0)return;var b=%s;try{Object.defineProperty(document,"baseURI",{configurable:true,get:function(){return b;}});}catch(e){}var U=typeof URL==="function"?URL:null;if(U){function P(u,r){return arguments.length>=2&&r!==undefined?new U(u,String(r).indexOf("about:")===0?b:r):new U(u);}P.prototype=U.prototype;Object.setPrototypeOf(P,U);try{self.URL=P;}catch(e){}}})();</script>`,
+		string(encodedBase),
+	)
 }
 
 func (m *LookerUIResourceManager) resolveRemoteUIURL(apiSettings *rtl.ApiSettings) string {
