@@ -1358,10 +1358,6 @@ func invokeToolForResult(t *testing.T, toolName string, args map[string]any, isM
 		return statusCode, errText, mcpResp
 	}
 
-	if len(mcpResp.Result.Content) == 1 && mcpResp.Result.Content[0].Text == "null" {
-		return statusCode, "[]", mcpResp
-	}
-
 	gotBytes, err := json.Marshal(getMCPResultText(t, mcpResp))
 	if err != nil {
 		t.Fatalf("error marshaling MCP result: %v", err)
@@ -1629,6 +1625,15 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 
 	wantSchema := map[string]any{"functions": float64(0), "grants": map[string]any{}, "owner": owner, "schema_name": schemaName, "tables": float64(0), "views": float64(0)}
 
+	// A schema whose only table is partitioned must report it in "tables".
+	partitionedSchemaName := "test_schema_partitioned_" + uniqueID
+	cleanupPartitioned := setupPostgresSchemas(t, ctx, pool, partitionedSchemaName)
+	defer cleanupPartitioned()
+	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE TABLE %s.measurements (id int) PARTITION BY RANGE (id)", partitionedSchemaName)); err != nil {
+		t.Fatalf("failed to create partitioned table: %v", err)
+	}
+	wantPartitionedSchema := map[string]any{"functions": float64(0), "grants": map[string]any{}, "owner": owner, "schema_name": partitionedSchemaName, "tables": float64(1), "views": float64(0)}
+
 	invokeTcs := []struct {
 		name           string
 		toolName       string
@@ -1659,6 +1664,13 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 			args:           map[string]any{"schema_name": schemaName, "limit": 1},
 			wantStatusCode: http.StatusOK,
 			want:           []map[string]any{wantSchema},
+		},
+		{
+			name:           "invoke list_schemas counts partitioned tables",
+			toolName:       "list_schemas",
+			args:           map[string]any{"schema_name": partitionedSchemaName},
+			wantStatusCode: http.StatusOK,
+			want:           []map[string]any{wantPartitionedSchema},
 		},
 		{
 			name:           "invoke list_schemas with non-existent schema",
@@ -2844,6 +2856,73 @@ func RunPostgresListDatabaseStatsTest(t *testing.T, ctx context.Context, pool *p
 			}
 		})
 	}
+
+	// rollback_ratio_percent must be xact_rollback / (xact_commit + xact_rollback).
+	// dbName1 has no other activity, so its counters stay small enough that a
+	// biased denominator would change the reported percentage.
+	t.Run("rollback_ratio_percent is the share of rolled back transactions", func(t *testing.T) {
+		connConfig := pool.Config().ConnConfig.Copy()
+		connConfig.Database = dbName1
+		conn, err := pgx.ConnectConfig(ctx, connConfig)
+		if err != nil {
+			t.Fatalf("failed to connect to %s: %v", dbName1, err)
+		}
+		tx, err := conn.Begin(ctx)
+		if err != nil {
+			_ = conn.Close(ctx)
+			t.Fatalf("failed to begin transaction: %v", err)
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			_ = conn.Close(ctx)
+			t.Fatalf("failed to roll back transaction: %v", err)
+		}
+		if err := conn.Close(ctx); err != nil {
+			t.Fatalf("failed to close connection to %s: %v", dbName1, err)
+		}
+
+		// The backend reports its counters when it exits; wait until they are visible.
+		var rollbacks int64
+		for deadline := time.Now().Add(15 * time.Second); ; {
+			if err := pool.QueryRow(ctx, "SELECT xact_rollback FROM pg_stat_database WHERE datname = $1", dbName1).Scan(&rollbacks); err != nil {
+				t.Fatalf("failed to read pg_stat_database for %s: %v", dbName1, err)
+			}
+			if rollbacks > 0 || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		if rollbacks == 0 {
+			t.Fatalf("pg_stat_database did not report the rolled back transaction for %s", dbName1)
+		}
+
+		statusCode, resultString, _ := invokeToolForResult(t, "list_database_stats", map[string]any{"database_name": dbName1}, config.isMCP)
+		if statusCode != http.StatusOK {
+			t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, http.StatusOK, resultString)
+		}
+		var got []map[string]any
+		if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+			t.Fatalf("failed to unmarshal nested result string: %v", err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("expected exactly one row for %s, got %d: %s", dbName1, len(got), resultString)
+		}
+
+		toFloat := func(key string) float64 {
+			f, err := strconv.ParseFloat(fmt.Sprint(got[0][key]), 64)
+			if err != nil {
+				t.Fatalf("unable to parse %s=%v as a number: %v", key, got[0][key], err)
+			}
+			return f
+		}
+		commits, rolledBack, ratio := toFloat("xact_commit"), toFloat("xact_rollback"), toFloat("rollback_ratio_percent")
+		if rolledBack == 0 {
+			t.Fatalf("list_database_stats reported no rolled back transactions for %s", dbName1)
+		}
+		want := rolledBack * 100 / (commits + rolledBack)
+		if diff := ratio - want; diff > 0.006 || diff < -0.006 {
+			t.Errorf("rollback_ratio_percent = %v, want %.2f (xact_commit=%v, xact_rollback=%v)", ratio, want, commits, rolledBack)
+		}
+	})
 }
 
 func setUpDatabase(t *testing.T, ctx context.Context, pool *pgxpool.Pool, dbName, dbOwner string) func() {
@@ -6053,24 +6132,32 @@ func RunPostgresListStoredProcedureTest(t *testing.T, ctx context.Context, pool 
 	}
 }
 
-func RunStatementToolsTest(t *testing.T, tools map[string]string) {
+// RunStatementToolsTest invokes each tool with its JSON parameter body and
+// checks that the call succeeds. The output is not checked.
+func RunStatementToolsTest(t *testing.T, tools map[string]string, opts ...ToolExecOption) {
+	config := &ToolExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
+
 	for toolName, paramBody := range tools {
 		t.Run(toolName, func(t *testing.T) {
-			api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
-			req, err := http.NewRequest(http.MethodPost, api, bytes.NewBufferString(paramBody))
-			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
+			var args map[string]any
+			if err := json.Unmarshal([]byte(paramBody), &args); err != nil {
+				t.Fatalf("error parsing parameters %q: %s", paramBody, err)
 			}
-			req.Header.Add("Content-type", "application/json")
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
-			}
-			defer resp.Body.Close()
 
-			if resp.StatusCode != http.StatusOK {
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+			statusCode, result, mcpResp := invokeToolForResult(t, toolName, args, config.isMCP)
+			if statusCode != http.StatusOK {
+				t.Fatalf("response status code is not 200, got %d: %s", statusCode, result)
+			}
+			// Match REST's existing status-code-only check (agent-level tool errors
+			// return HTTP 200 over REST and Result.IsError over MCP, e.g. AlloyDB
+			// Omni's list_columnar_recommended_columns when columnar engine is off).
+			// Only fail on JSON-RPC protocol errors here; enforcing agent errors
+			// alongside enabling the columnar engine is tracked separately.
+			if mcpResp != nil && mcpResp.Error != nil {
+				t.Fatalf("tool %s returned a JSON-RPC error: %v", toolName, mcpResp.Error)
 			}
 		})
 	}
