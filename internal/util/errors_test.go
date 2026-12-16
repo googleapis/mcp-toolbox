@@ -210,3 +210,44 @@ func TestProcessGcpErrorPreservesAuthFailuresAsScrubbedServerErrors(t *testing.T
 		})
 	}
 }
+
+func TestProcessErrorsPreservesClientServerError(t *testing.T) {
+	direct := NewClientServerError("error parsing access token", http.StatusUnauthorized, nil)
+	wrapped := fmt.Errorf("failed to get service: %w", direct)
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "direct", err: direct},
+		{name: "wrapped", err: wrapped},
+	} {
+		t.Run("ProcessGcpError/"+tc.name, func(t *testing.T) {
+			got := ProcessGcpError(tc.err)
+			var csErr *ClientServerError
+			if !errors.As(got, &csErr) {
+				t.Fatalf("expected ClientServerError, got %T (%v)", got, got)
+			}
+			if csErr.Code != http.StatusUnauthorized {
+				t.Fatalf("expected code %d, got %d", http.StatusUnauthorized, csErr.Code)
+			}
+			if got.Category() != CategoryServer {
+				t.Fatalf("expected category %q, got %q", CategoryServer, got.Category())
+			}
+		})
+
+		t.Run("ProcessGeneralError/"+tc.name, func(t *testing.T) {
+			got := ProcessGeneralError(tc.err)
+			var csErr *ClientServerError
+			if !errors.As(got, &csErr) {
+				t.Fatalf("expected ClientServerError, got %T (%v)", got, got)
+			}
+			if csErr.Code != http.StatusUnauthorized {
+				t.Fatalf("expected code %d, got %d", http.StatusUnauthorized, csErr.Code)
+			}
+			if got.Category() != CategoryServer {
+				t.Fatalf("expected category %q, got %q", CategoryServer, got.Category())
+			}
+		})
+	}
+}
