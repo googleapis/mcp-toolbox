@@ -711,7 +711,27 @@ func TestSingleEdit(t *testing.T) {
 	watchedFiles := map[string]bool{cleanFileToWatch: true}
 	watchDirs := map[string]bool{watchDir: true}
 
-	go watchChanges(ctx, watchDirs, watchedFiles, mockServer, &internal.ToolboxOptions{})
+	watcherDone := make(chan struct{})
+	// watchChanges holds an fsnotify watcher on watchDir and only closes it
+	// when it returns, which it does once the context is cancelled. Wait for
+	// that here: t.Cleanup runs last registered first, and t.TempDir
+	// registered its RemoveAll back in tmpFileWithCleanup, so this closes the
+	// watcher before the directory it is holding open is removed. Without the
+	// wait the test returns while the watcher is still live, and on macOS the
+	// kqueue backend still has descriptors on that directory when RemoveAll
+	// runs, which fails the test in cleanup after every assertion has passed.
+	t.Cleanup(func() {
+		cancelCtx()
+		select {
+		case <-watcherDone:
+		case <-time.After(10 * time.Second):
+			t.Error("file watcher did not shut down within 10s of the context being cancelled")
+		}
+	})
+	go func() {
+		defer close(watcherDone)
+		watchChanges(ctx, watchDirs, watchedFiles, mockServer, &internal.ToolboxOptions{})
+	}()
 
 	// escape backslash so regex doesn't fail on windows filepaths
 	regexEscapedPathFile := strings.ReplaceAll(cleanFileToWatch, `\`, `\\\\*\\`)
