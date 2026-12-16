@@ -17,6 +17,7 @@ package snowflake
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
@@ -140,21 +141,30 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 	return out, nil
 }
 
+// snowflakeDSN builds a Snowflake driver DSN from connection parameters.
+// Values are query-escaped because gosnowflake's ParseDSN query-unescapes
+// user, password, database, schema, warehouse, and role. The account is passed
+// through unchanged because the driver reads it as the host authority. An empty
+// role is omitted so Snowflake applies the user's default role.
+func snowflakeDSN(account, user, password, database, schema, warehouse, role string) string {
+	if warehouse == "" {
+		warehouse = "COMPUTE_WH"
+	}
+	dsn := fmt.Sprintf("%s:%s@%s/%s/%s?warehouse=%s",
+		url.QueryEscape(user), url.QueryEscape(password), account,
+		url.QueryEscape(database), url.QueryEscape(schema), url.QueryEscape(warehouse))
+	if role != "" {
+		dsn += "&role=" + url.QueryEscape(role)
+	}
+	return dsn
+}
+
 func initSnowflakeConnection(ctx context.Context, tracer trace.Tracer, name, account, user, password, database, schema, warehouse, role string) (*sqlx.DB, error) {
 	//nolint:all // Reassigned ctx
 	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
 	defer span.End()
 
-	// Set defaults for optional parameters
-	if warehouse == "" {
-		warehouse = "COMPUTE_WH"
-	}
-	if role == "" {
-		role = "ACCOUNTADMIN"
-	}
-
-	// Snowflake DSN format: user:password@account/database/schema?warehouse=warehouse&role=role
-	dsn := fmt.Sprintf("%s:%s@%s/%s/%s?warehouse=%s&role=%s", user, password, account, database, schema, warehouse, role)
+	dsn := snowflakeDSN(account, user, password, database, schema, warehouse, role)
 	db, err := sqlx.ConnectContext(ctx, "snowflake", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create connection: %w", err)
