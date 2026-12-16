@@ -40,6 +40,7 @@ import (
 type fakeSource struct {
 	sources.Source
 	projectID  string
+	endpoint   string
 	clientAuth bool
 }
 
@@ -47,6 +48,7 @@ func (f *fakeSource) GoogleCloudTokenSourceWithScope(ctx context.Context, scope 
 	return oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "fake-token"}), nil
 }
 func (f *fakeSource) GetProjectID() string         { return f.projectID }
+func (f *fakeSource) GetEndpoint() string          { return f.endpoint }
 func (f *fakeSource) UseClientAuthorization() bool { return f.clientAuth }
 
 func TestParseFromYamlConversationalAnalyticsCreateDataAgent(t *testing.T) {
@@ -533,6 +535,35 @@ func TestInvokeCreateDataAgent(t *testing.T) {
 		_, tbErr := tool.Invoke(ctx, src, params, "")
 		if tbErr == nil || !strings.Contains(tbErr.Error(), "409") {
 			t.Fatalf("expected 409 error, got: %v", tbErr)
+		}
+	})
+
+	t.Run("routes requests to source custom endpoint", func(t *testing.T) {
+		var hit bool
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hit = true
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"done":true,"response":{"name":"projects/test-proj/locations/eu/dataAgents/my-agent"}}`))
+		}))
+		defer srv.Close()
+
+		tool := baseTool
+		tool.endpoint = ""
+		tool.httpClient = srv.Client()
+
+		customSrc := &fakeSource{
+			projectID: "test-proj",
+			endpoint:  strings.TrimPrefix(srv.URL, "https://"),
+		}
+		params := parameters.ParamValues{
+			{Name: "data_agent_id", Value: "my-agent"},
+			{Name: "agent_config", Value: map[string]any{"displayName": "My EU Agent"}},
+		}
+		if _, tbErr := tool.Invoke(ctx, customSrc, params, ""); tbErr != nil {
+			t.Fatalf("expected request via custom source endpoint to succeed, got: %v", tbErr)
+		}
+		if !hit {
+			t.Fatal("expected request to hit custom source TLS endpoint")
 		}
 	})
 }

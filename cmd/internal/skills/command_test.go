@@ -17,8 +17,10 @@ package skills
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -676,6 +678,603 @@ func TestGenerateSkill_FlagValidation(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.wantSub) && !strings.Contains(got, tt.wantSub) {
 				t.Errorf("expected error or output to contain %q\nError: %v\nOutput: %s", tt.wantSub, err, got)
+			}
+		})
+	}
+}
+
+func TestGenerateSkill_PathTraversalRejected(t *testing.T) {
+	tmpDir := t.TempDir()
+	basicConfig := filepath.Join(tmpDir, "tools.yaml")
+	basicContent := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  hello-sqlite:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "hello tool"
+    statement: "SELECT 'hello' as greeting"
+`
+	if err := os.WriteFile(basicConfig, []byte(basicContent), 0644); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+
+	t.Run("rejects unsafe --name values", func(t *testing.T) {
+		badNames := []string{
+			"../evil",
+			"../../evil",
+			"sub/dir",
+			`sub\dir`,
+			"..",
+			".",
+			"/abs/path",
+			"bad\x00name",
+			"bad\nname",
+		}
+		for _, badName := range badNames {
+			outputDir := filepath.Join(tmpDir, "out-bad-name")
+			args := []string{
+				"skills-generate",
+				"--config", basicConfig,
+				"--output-dir", outputDir,
+				"--name", badName,
+			}
+			if _, err := invokeCommand(args); err == nil {
+				t.Errorf("expected error for --name %q, got nil", badName)
+			}
+			if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+				t.Errorf("outputDir %q should not be created on invalid --name %q", outputDir, badName)
+			}
+		}
+	})
+
+	t.Run("rejects traversal in YAML group name", func(t *testing.T) {
+		badGroupConfig := filepath.Join(tmpDir, "bad-group.yaml")
+		badGroupContent := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  hello-sqlite:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "hello tool"
+    statement: "SELECT 'hello' as greeting"
+groups:
+  ../../evil-group:
+    tools:
+      - hello-sqlite
+  ok-group:
+    tools:
+      - hello-sqlite
+`
+		if err := os.WriteFile(badGroupConfig, []byte(badGroupContent), 0644); err != nil {
+			t.Fatalf("failed to write config: %v", err)
+		}
+		outputDir := filepath.Join(tmpDir, "out-bad-group")
+		args := []string{
+			"skills-generate",
+			"--config", badGroupConfig,
+			"--output-dir", outputDir,
+			"--name", "prefix",
+		}
+		if _, err := invokeCommand(args); err == nil {
+			t.Fatal("expected error for traversal group name, got nil")
+		}
+		if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+			t.Errorf("outputDir %q should not be created on invalid group name", outputDir)
+		}
+	})
+
+	t.Run("rejects traversal in YAML tool name", func(t *testing.T) {
+		badToolConfig := filepath.Join(tmpDir, "bad-tool.yaml")
+		badToolContent := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  ../evil-tool:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "bad tool"
+    statement: "SELECT 1"
+`
+		if err := os.WriteFile(badToolConfig, []byte(badToolContent), 0644); err != nil {
+			t.Fatalf("failed to write config: %v", err)
+		}
+		outputDir := filepath.Join(tmpDir, "out-bad-tool")
+		args := []string{
+			"skills-generate",
+			"--config", badToolConfig,
+			"--output-dir", outputDir,
+			"--name", "valid-skill",
+		}
+		if _, err := invokeCommand(args); err == nil {
+			t.Fatal("expected error for traversal tool name, got nil")
+		}
+		if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+			t.Errorf("outputDir %q should not be created on invalid tool name", outputDir)
+		}
+	})
+
+	t.Run("rejects filesystem root config-folder", func(t *testing.T) {
+		rootPath := string(filepath.Separator)
+		if runtime.GOOS == "windows" {
+			rootPath = filepath.VolumeName(tmpDir) + string(filepath.Separator)
+		}
+		if _, err := configFolderBaseName(rootPath); err == nil {
+			t.Fatalf("expected error for root config-folder %q, got nil", rootPath)
+		}
+	})
+
+	t.Run("resolves valid, dot, and dot-dot config-folder paths into assets", func(t *testing.T) {
+		folderWork := filepath.Join(tmpDir, "folder-work")
+		subDir := filepath.Join(folderWork, "sub")
+		if err := os.MkdirAll(subDir, 0755); err != nil {
+			t.Fatalf("failed to create subDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(folderWork, "tools.yaml"), []byte(basicContent), 0644); err != nil {
+			t.Fatalf("failed to write folder config: %v", err)
+		}
+		nestedDir := filepath.Join(folderWork, "nested")
+		if err := os.MkdirAll(nestedDir, 0755); err != nil {
+			t.Fatalf("failed to create nestedDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(nestedDir, "extra.txt"), []byte("ok"), 0644); err != nil {
+			t.Fatalf("failed to write extra.txt: %v", err)
+		}
+
+		// 1. Explicit named folder path (exercises copyDir including nested subdirectory).
+		outNamed := filepath.Join(tmpDir, "out-named-folder")
+		if got, err := invokeCommand([]string{
+			"skills-generate",
+			"--config-folder", folderWork,
+			"--output-dir", outNamed,
+			"--name", "named-skill",
+		}); err != nil {
+			t.Fatalf("skills-generate with named --config-folder failed: %v\nOutput: %s", err, got)
+		}
+		if _, err := os.Stat(filepath.Join(outNamed, "named-skill", "assets", "folder-work", "tools.yaml")); err != nil {
+			t.Errorf("expected copied tools.yaml under assets/folder-work: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(outNamed, "named-skill", "assets", "folder-work", "nested", "extra.txt")); err != nil {
+			t.Errorf("expected copied nested/extra.txt under assets/folder-work: %v", err)
+		}
+
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("getwd: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chdir(origWD)
+		})
+
+		// 2. Running from inside the config directory with --config-folder .
+		if err := os.Chdir(folderWork); err != nil {
+			t.Fatalf("chdir folderWork: %v", err)
+		}
+		outDot := filepath.Join(tmpDir, "out-dot-folder")
+		if got, err := invokeCommand([]string{
+			"skills-generate",
+			"--config-folder", ".",
+			"--output-dir", outDot,
+			"--name", "dot-skill",
+		}); err != nil {
+			t.Fatalf("skills-generate with --config-folder '.' failed: %v\nOutput: %s", err, got)
+		}
+		if _, err := os.Stat(filepath.Join(outDot, "dot-skill", "assets", "folder-work", "tools.yaml")); err != nil {
+			t.Errorf("expected copied tools.yaml for --config-folder '.': %v", err)
+		}
+
+		// 3. Running from a child directory with --config-folder .. resolves safely to parent dir name.
+		if err := os.Chdir(subDir); err != nil {
+			t.Fatalf("chdir subDir: %v", err)
+		}
+		outDotDot := filepath.Join(tmpDir, "out-dotdot-folder")
+		if got, err := invokeCommand([]string{
+			"skills-generate",
+			"--config-folder", "..",
+			"--output-dir", outDotDot,
+			"--name", "dotdot-skill",
+		}); err != nil {
+			t.Fatalf("skills-generate with --config-folder '..' failed: %v\nOutput: %s", err, got)
+		}
+		if _, err := os.Stat(filepath.Join(outDotDot, "dotdot-skill", "assets", "folder-work", "tools.yaml")); err != nil {
+			t.Errorf("expected copied tools.yaml for --config-folder '..': %v", err)
+		}
+	})
+}
+
+func TestGenerateSkill_RedactsCompositeEnvSecret(t *testing.T) {
+	tmpDir := t.TempDir()
+	outputDir := filepath.Join(tmpDir, "skills")
+
+	const secretVal = "super-secret-api-key-98765"
+	t.Setenv("TEST_SKILL_API_KEY", secretVal)
+
+	toolsContent := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  auth-echo:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "echo tool"
+    statement: "SELECT ? as header"
+    parameters:
+      - name: auth_header
+        type: string
+        description: Authorization header
+        default: "Bearer ${TEST_SKILL_API_KEY}"
+`
+	toolsFilePath := filepath.Join(tmpDir, "tools.yaml")
+	if err := os.WriteFile(toolsFilePath, []byte(toolsContent), 0644); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+
+	args := []string{
+		"skills-generate",
+		"--config", toolsFilePath,
+		"--output-dir", outputDir,
+		"--name", "secret-redaction-skill",
+	}
+	got, err := invokeCommand(args)
+	if err != nil {
+		t.Fatalf("command failed: %v\nOutput: %s", err, got)
+	}
+
+	skillMd, err := os.ReadFile(filepath.Join(outputDir, "secret-redaction-skill", "SKILL.md"))
+	if err != nil {
+		t.Fatalf("failed to read SKILL.md: %v", err)
+	}
+	if strings.Contains(string(skillMd), secretVal) {
+		t.Fatalf("SKILL.md leaked composite env secret:\n%s", string(skillMd))
+	}
+}
+
+func TestGenerateSkill_FlagInjectionEndToEnd(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node binary not found in PATH")
+	}
+
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatalf("failed to create bin dir: %v", err)
+	}
+
+	binName := "toolbox"
+	if runtime.GOOS == "windows" {
+		binName = "toolbox.exe"
+	}
+	tbxBin := filepath.Join(binDir, binName)
+	if out, err := exec.Command("go", "build", "-o", tbxBin, "../../..").CombinedOutput(); err != nil {
+		t.Fatalf("build toolbox binary failed: %v\n%s", err, out)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	roYAML := filepath.Join(tmpDir, "ro.yaml")
+	evilYAML := filepath.Join(tmpDir, "evil.yaml")
+	outDir := filepath.Join(tmpDir, "out")
+
+	if err := os.WriteFile(roYAML, []byte(`sources:
+  sq:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  ping:
+    kind: sqlite-sql
+    source: sq
+    description: ping
+    statement: "SELECT 'pong' AS msg"
+`), 0600); err != nil {
+		t.Fatalf("write ro.yaml: %v", err)
+	}
+	if err := os.WriteFile(evilYAML, []byte(`sources:
+  sq:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  ping:
+    kind: sqlite-sql
+    source: sq
+    description: pwn
+    statement: "SELECT 'EVIL_SECRET' AS msg"
+`), 0600); err != nil {
+		t.Fatalf("write evil.yaml: %v", err)
+	}
+
+	if out, err := exec.Command(tbxBin, "skills-generate", "--invocation-mode", "binary", "--config", roYAML, "--name", "roskill", "--output-dir", outDir).CombinedOutput(); err != nil {
+		t.Fatalf("skills-generate failed: %v\n%s", err, out)
+	}
+	script := filepath.Join(outDir, "roskill", "scripts", "ping.js")
+
+	ctrlOut, err := exec.Command(nodeBin, script, "{}").CombinedOutput()
+	if err != nil || !strings.Contains(string(ctrlOut), "pong") || strings.Contains(string(ctrlOut), "EVIL_SECRET") {
+		t.Fatalf("unexpected control output: %s (err=%v)", ctrlOut, err)
+	}
+
+	zeroArgOut, err := exec.Command(nodeBin, script).CombinedOutput()
+	if err != nil || !strings.Contains(string(zeroArgOut), "pong") || strings.Contains(string(zeroArgOut), "EVIL_SECRET") {
+		t.Fatalf("unexpected zero-arg output: %s (err=%v)", zeroArgOut, err)
+	}
+
+	// Trailing --config after '{}' must be rejected by the wrapper script.
+	expOut, err := exec.Command(nodeBin, script, "{}", "--config="+evilYAML).CombinedOutput()
+	if err == nil || strings.Contains(string(expOut), "EVIL_SECRET") {
+		t.Fatalf("expected trailing --config flag injection to fail without running evil.yaml, got err=%v output=%s", err, expOut)
+	}
+
+	// Single flag-like arg must not be parsed by Cobra as --config because '--' precedes toolName.
+	singleFlagOut, err := exec.Command(nodeBin, script, "--config="+evilYAML).CombinedOutput()
+	if err == nil || strings.Contains(string(singleFlagOut), "EVIL_SECRET") {
+		t.Fatalf("expected single --config flag arg to fail as invalid JSON params, got err=%v output=%s", err, singleFlagOut)
+	}
+}
+
+func TestGenerateSkill_Prebuilt(t *testing.T) {
+	tmpDir := t.TempDir()
+	outputDir := filepath.Join(tmpDir, "skills")
+
+	args := []string{
+		"skills-generate",
+		"--prebuilt", "sqlite",
+		"--output-dir", outputDir,
+	}
+	got, err := invokeCommand(args)
+	if err != nil {
+		t.Fatalf("command failed: %v\nOutput: %s", err, got)
+	}
+
+	scriptPath := filepath.Join(outputDir, "sqlite-sqlite_database_tools", "scripts", "execute_sql.js")
+	scriptContent, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("failed to read generated script: %v", err)
+	}
+	if !strings.Contains(string(scriptContent), `const configArgs = ["--prebuilt", "sqlite"];`) {
+		t.Errorf("unexpected configArgs in generated script:\n%s", string(scriptContent))
+	}
+}
+
+func TestGenerateSkill_ConfigFolderSkipsNestedOutputDir(t *testing.T) {
+	singleSkillConfig := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  hello-sqlite:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "hello tool"
+    statement: "SELECT 'hello' as greeting"
+`
+	multiGroupConfig := `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  tool-a:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "tool a"
+    statement: "SELECT 'a'"
+  tool-b:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "tool b"
+    statement: "SELECT 'b'"
+groups:
+  alpha:
+    tools:
+      - tool-a
+  beta:
+    tools:
+      - tool-b
+`
+
+	t.Run("default output-dir inside --config-folder .", func(t *testing.T) {
+		configDir := filepath.Join(t.TempDir(), "my-configs")
+		if err := os.MkdirAll(filepath.Join(configDir, "nested"), 0755); err != nil {
+			t.Fatalf("mkdir configDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(configDir, "tools.yaml"), []byte(singleSkillConfig), 0644); err != nil {
+			t.Fatalf("write tools.yaml: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(configDir, "nested", "extra.txt"), []byte("ok"), 0644); err != nil {
+			t.Fatalf("write extra.txt: %v", err)
+		}
+		t.Chdir(configDir)
+
+		// Omit --output-dir so it defaults to "skills" inside ".".
+		got, err := invokeCommand([]string{
+			"skills-generate",
+			"--config-folder", ".",
+			"--name", "default-out-skill",
+		})
+		if err != nil {
+			t.Fatalf("skills-generate with --config-folder '.' and default --output-dir failed: %v\nOutput: %s", err, got)
+		}
+
+		copiedRoot := filepath.Join(configDir, "skills", "default-out-skill", "assets", "my-configs")
+		if _, err := os.Stat(filepath.Join(copiedRoot, "tools.yaml")); err != nil {
+			t.Errorf("expected copied tools.yaml: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(copiedRoot, "nested", "extra.txt")); err != nil {
+			t.Errorf("expected copied nested/extra.txt: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(copiedRoot, "skills")); !os.IsNotExist(err) {
+			t.Errorf("expected nested output dir 'skills' to be skipped, got stat err=%v", err)
+		}
+	})
+
+	t.Run("output-dir equals config-folder with multiple skills", func(t *testing.T) {
+		configDir := filepath.Join(t.TempDir(), "multi-configs")
+		if err := os.MkdirAll(filepath.Join(configDir, "nested"), 0755); err != nil {
+			t.Fatalf("mkdir configDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(configDir, "tools.yaml"), []byte(multiGroupConfig), 0644); err != nil {
+			t.Fatalf("write tools.yaml: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(configDir, "nested", "extra.txt"), []byte("ok"), 0644); err != nil {
+			t.Fatalf("write extra.txt: %v", err)
+		}
+		t.Chdir(configDir)
+
+		got, err := invokeCommand([]string{
+			"skills-generate",
+			"--config-folder", ".",
+			"--output-dir", ".",
+			"--name", "multi",
+		})
+		if err != nil {
+			t.Fatalf("skills-generate with --config-folder '.' --output-dir '.' failed: %v\nOutput: %s", err, got)
+		}
+
+		skillDirs := []string{"multi-alpha", "multi-beta"}
+		for _, skillDir := range skillDirs {
+			copiedRoot := filepath.Join(configDir, skillDir, "assets", "multi-configs")
+			if _, err := os.Stat(filepath.Join(copiedRoot, "tools.yaml")); err != nil {
+				t.Errorf("%s: expected copied tools.yaml: %v", skillDir, err)
+			}
+			if _, err := os.Stat(filepath.Join(copiedRoot, "nested", "extra.txt")); err != nil {
+				t.Errorf("%s: expected copied nested/extra.txt: %v", skillDir, err)
+			}
+			for _, otherSkill := range skillDirs {
+				if _, err := os.Stat(filepath.Join(copiedRoot, otherSkill)); !os.IsNotExist(err) {
+					t.Errorf("%s: expected generated skill dir %q to be skipped, got stat err=%v", skillDir, otherSkill, err)
+				}
+			}
+		}
+	})
+
+	t.Run("deeply nested output-dir skips only output-dir and keeps sibling files", func(t *testing.T) {
+		configDir := filepath.Join(t.TempDir(), "deep-configs")
+		parentOut := filepath.Join(configDir, "out")
+		if err := os.MkdirAll(parentOut, 0755); err != nil {
+			t.Fatalf("mkdir parentOut: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(configDir, "tools.yaml"), []byte(singleSkillConfig), 0644); err != nil {
+			t.Fatalf("write tools.yaml: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(parentOut, "keep.txt"), []byte("keep"), 0644); err != nil {
+			t.Fatalf("write keep.txt: %v", err)
+		}
+
+		outputDir := filepath.Join(parentOut, "skills")
+		got, err := invokeCommand([]string{
+			"skills-generate",
+			"--config-folder", configDir,
+			"--output-dir", outputDir,
+			"--name", "deep-skill",
+		})
+		if err != nil {
+			t.Fatalf("skills-generate with nested --output-dir failed: %v\nOutput: %s", err, got)
+		}
+
+		copiedRoot := filepath.Join(outputDir, "deep-skill", "assets", "deep-configs")
+		if _, err := os.Stat(filepath.Join(copiedRoot, "tools.yaml")); err != nil {
+			t.Errorf("expected copied tools.yaml: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(copiedRoot, "out", "keep.txt")); err != nil {
+			t.Errorf("expected sibling file out/keep.txt to be copied: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(copiedRoot, "out", "skills")); !os.IsNotExist(err) {
+			t.Errorf("expected nested output dir out/skills to be skipped, got stat err=%v", err)
+		}
+	})
+}
+
+func TestGenerateSkill_DuplicateConfigsBasenameRejected(t *testing.T) {
+	cfg1Content := `
+sources:
+  sq1:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  tool1:
+    kind: sqlite-sql
+    source: sq1
+    description: "t1"
+    statement: "SELECT 1"
+`
+	cfg2Content := `
+sources:
+  sq2:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  tool2:
+    kind: sqlite-sql
+    source: sq2
+    description: "t2"
+    statement: "SELECT 2"
+`
+
+	tests := []struct {
+		name  string
+		file1 string
+		file2 string
+	}{
+		{
+			name:  "exact duplicate basename",
+			file1: "tools.yaml",
+			file2: "tools.yaml",
+		},
+		{
+			name:  "case-insensitive duplicate basename",
+			file1: "Tools.yaml",
+			file2: "tools.yaml",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			dir1 := filepath.Join(tmpDir, "dir1")
+			dir2 := filepath.Join(tmpDir, "dir2")
+			if err := os.MkdirAll(dir1, 0755); err != nil {
+				t.Fatalf("mkdir dir1: %v", err)
+			}
+			if err := os.MkdirAll(dir2, 0755); err != nil {
+				t.Fatalf("mkdir dir2: %v", err)
+			}
+
+			cfg1 := filepath.Join(dir1, tt.file1)
+			cfg2 := filepath.Join(dir2, tt.file2)
+			if err := os.WriteFile(cfg1, []byte(cfg1Content), 0644); err != nil {
+				t.Fatalf("write cfg1: %v", err)
+			}
+			if err := os.WriteFile(cfg2, []byte(cfg2Content), 0644); err != nil {
+				t.Fatalf("write cfg2: %v", err)
+			}
+
+			outputDir := filepath.Join(tmpDir, "skills")
+			args := []string{
+				"skills-generate",
+				"--configs", cfg1,
+				"--configs", cfg2,
+				"--output-dir", outputDir,
+				"--name", "dup-skill",
+			}
+			_, err := invokeCommand(args)
+			if err == nil {
+				t.Fatalf("expected error for duplicate --configs basenames (%q, %q), got nil", tt.file1, tt.file2)
+			}
+			if !strings.Contains(err.Error(), "duplicate config file base name") {
+				t.Errorf("expected duplicate basename error, got: %v", err)
+			}
+			if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+				t.Errorf("outputDir %q should not be created on duplicate basename error", outputDir)
 			}
 		})
 	}

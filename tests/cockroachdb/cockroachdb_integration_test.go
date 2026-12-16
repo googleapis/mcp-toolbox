@@ -175,6 +175,7 @@ func TestCockroachDB(t *testing.T) {
 
 	tmplSelectCombined, tmplSelectFilterCombined := tests.GetPostgresSQLTmplToolStatement()
 	toolsFile = tests.AddTemplateParamConfig(t, toolsFile, CockroachDBToolType, tmplSelectCombined, tmplSelectFilterCombined, "")
+	toolsFile = configureReadOnlyCockroachDBTools(t, toolsFile)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
@@ -260,6 +261,47 @@ func addCockroachDBExecuteSqlConfig(t *testing.T, config map[string]any, baseSou
 		},
 	}
 
+	return config
+}
+
+// configureReadOnlyCockroachDBTools aligns CockroachDB test tools with
+// read-only default sources: write template tools target my-write-instance, and
+// read-only cockroachdb-sql tools on my-instance declare readOnlyHint: true so
+// tools.ShouldSuppress keeps them registered.
+func configureReadOnlyCockroachDBTools(t *testing.T, config map[string]any) map[string]any {
+	t.Helper()
+	toolsMap, ok := config["tools"].(map[string]any)
+	if !ok {
+		t.Fatalf("unable to get tools from config")
+	}
+
+	writeTemplateTools := map[string]bool{
+		"create-table-templateParams-tool": true,
+		"insert-table-templateParams-tool": true,
+		"drop-table-templateParams-tool":   true,
+	}
+
+	for name, rawTool := range toolsMap {
+		toolCfg, ok := rawTool.(map[string]any)
+		if !ok {
+			continue
+		}
+		if toolCfg["type"] != CockroachDBToolType {
+			continue
+		}
+		if writeTemplateTools[name] {
+			toolCfg["source"] = "my-write-instance"
+			continue
+		}
+		if toolCfg["source"] == "my-instance" {
+			ann, ok := toolCfg["annotations"].(map[string]any)
+			if !ok {
+				ann = make(map[string]any)
+				toolCfg["annotations"] = ann
+			}
+			ann["readOnlyHint"] = true
+		}
+	}
 	return config
 }
 

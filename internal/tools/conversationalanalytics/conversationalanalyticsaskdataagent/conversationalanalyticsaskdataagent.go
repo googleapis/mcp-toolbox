@@ -26,12 +26,10 @@ import (
 
 	yaml "github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
-	cloudgdads "github.com/googleapis/mcp-toolbox/internal/sources/cloudgda"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/tools/conversationalanalytics"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
-	"golang.org/x/oauth2"
-	"google.golang.org/api/option"
 )
 
 const resourceType string = "conversational-analytics-ask-data-agent"
@@ -49,15 +47,6 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 	}
 	return actual, nil
 }
-
-type compatibleSource interface {
-	GoogleCloudTokenSourceWithScope(ctx context.Context, scope string) (oauth2.TokenSource, error)
-	GetProjectID() string
-	UseClientAuthorization() bool
-}
-
-// validate compatible sources are still compatible
-var _ compatibleSource = &cloudgdads.Source{}
 
 type BQTableReference struct {
 	ProjectID string `json:"projectId"`
@@ -142,7 +131,7 @@ func (t Tool) ToConfig() tools.ToolConfig {
 }
 
 func (t Tool) ValidateSource(source sources.Source) error {
-	_, ok := source.(compatibleSource)
+	_, ok := source.(conversationalanalytics.CompatibleSource)
 	if !ok {
 		return fmt.Errorf("invalid source for %q tool: source %q is not a compatible type", t.Cfg.Type, t.Cfg.Source)
 	}
@@ -150,34 +139,13 @@ func (t Tool) ValidateSource(source sources.Source) error {
 }
 
 func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.ParamValues, accessToken tools.AccessToken) (any, util.ToolboxError) {
-	source, ok := s.(compatibleSource)
+	source, ok := s.(conversationalanalytics.CompatibleSource)
 	if !ok {
 		return nil, util.NewClientServerError("source used is not compatible with the tool", http.StatusInternalServerError, nil)
 	}
-	var tokenSource oauth2.TokenSource
-	var err error
-	// Get credentials for the API call
-	if source.UseClientAuthorization() {
-		// Use client-side access token
-		if accessToken == "" {
-			return nil, util.NewClientServerError("tool is configured for client OAuth but no token was provided in the request header", http.StatusUnauthorized, nil)
-		}
-		tokenStr, err := accessToken.ParseBearerToken()
-		if err != nil {
-			return nil, util.NewClientServerError("error parsing access token", http.StatusUnauthorized, err)
-		}
-		tokenSource = oauth2.StaticTokenSource(&oauth2.Token{AccessToken: tokenStr})
-	} else {
-		// Get a token source for the Gemini Data Analytics API.
-		tokenSource, err = source.GoogleCloudTokenSourceWithScope(ctx, "")
-		if err != nil {
-			return nil, util.NewClientServerError("failed to get token source", http.StatusInternalServerError, err)
-		}
-
-		// Use cloud-platform token source for Gemini Data Analytics API
-		if tokenSource == nil {
-			return nil, util.NewClientServerError("cloud-platform token source is missing", http.StatusInternalServerError, nil)
-		}
+	tokenSource, tbErr := conversationalanalytics.GetTokenSource(ctx, source, accessToken)
+	if tbErr != nil {
+		return nil, tbErr
 	}
 
 	// Extract parameters from the map
@@ -187,7 +155,8 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	// Construct URL, headers, and payload
 	projectID := source.GetProjectID()
-	caURL := fmt.Sprintf("%s/v1/projects/%s/locations/%s:chat", util.GetGDAEndpoint(), projectID, t.Cfg.Location)
+	endpoint := conversationalanalytics.ResolveEndpoint(source)
+	caURL := fmt.Sprintf("%s/v1/projects/%s/locations/%s:chat", endpoint, projectID, t.Cfg.Location)
 
 	headers := map[string]string{
 		"Content-Type":      "application/json",
@@ -204,7 +173,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		ClientIdEnum: util.GDAClientID,
 	}
 
-	client, err := util.NewGDAClient(ctx, option.WithTokenSource(tokenSource))
+	client, err := conversationalanalytics.NewGDAClient(ctx, source, tokenSource)
 	if err != nil {
 		return nil, util.NewClientServerError("failed to create GDA client", http.StatusInternalServerError, err)
 	}
@@ -220,7 +189,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 }
 
 func (t Tool) RequiresClientAuthorization(source sources.Source) (bool, error) {
-	s, ok := source.(compatibleSource)
+	s, ok := source.(conversationalanalytics.CompatibleSource)
 	if !ok {
 		return false, fmt.Errorf("invalid source for %q tool: source %q is not a compatible type", t.Cfg.Type, t.Cfg.Source)
 	}
