@@ -16,6 +16,10 @@ package cloudgda
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
 
 	geminidataanalytics "cloud.google.com/go/geminidataanalytics/apiv1beta"
 	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
@@ -55,12 +59,70 @@ type Config struct {
 	Name           string `yaml:"name" validate:"required"`
 	Type           string `yaml:"type" validate:"required"`
 	ProjectID      string `yaml:"projectId" validate:"required"`
+	Endpoint       string `yaml:"endpoint,omitempty"`
 	UseClientOAuth bool   `yaml:"useClientOAuth"`
 	ReadOnly       bool   `yaml:"readOnly"`
 }
 
 func (r Config) SourceConfigType() string {
 	return SourceType
+}
+
+// validateAndNormalizeEndpoint validates an optional custom or regional (DRZ REP)
+// endpoint and returns the normalized host:port target suitable for TLS gRPC dialing.
+// Only https:// or bare host[:port] targets are accepted; plaintext http:// is rejected.
+func validateAndNormalizeEndpoint(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	for _, ch := range raw {
+		if ch <= 0x20 || ch == 0x7f {
+			return "", fmt.Errorf("invalid endpoint %q: must not contain whitespace or control characters", raw)
+		}
+	}
+	if strings.ContainsAny(raw, "?#") {
+		return "", fmt.Errorf("invalid endpoint %q: must not contain query or fragment", raw)
+	}
+
+	var u *url.URL
+	var err error
+	if strings.Contains(raw, "://") {
+		u, err = url.Parse(raw)
+		if err != nil {
+			return "", fmt.Errorf("invalid endpoint %q: %w", raw, err)
+		}
+		if u.Scheme != "https" {
+			return "", fmt.Errorf("invalid endpoint %q: unsupported scheme %q (expected https or host:port)", raw, u.Scheme)
+		}
+	} else {
+		if strings.Contains(raw, "/") {
+			return "", fmt.Errorf("invalid endpoint %q: must not contain a path", raw)
+		}
+		u, err = url.Parse("https://" + raw)
+		if err != nil {
+			return "", fmt.Errorf("invalid endpoint %q: %w", raw, err)
+		}
+	}
+
+	if u.User != nil {
+		return "", fmt.Errorf("invalid endpoint %q: must not contain userinfo", u.Redacted())
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", fmt.Errorf("invalid endpoint %q: must not contain a path", raw)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "", fmt.Errorf("invalid endpoint %q: missing host", raw)
+	}
+	port := u.Port()
+	if port != "" {
+		p, pErr := strconv.Atoi(port)
+		if pErr != nil || p < 1 || p > 65535 {
+			return "", fmt.Errorf("invalid endpoint %q: invalid port %q", raw, port)
+		}
+		return net.JoinHostPort(host, strconv.Itoa(p)), nil
+	}
+	return net.JoinHostPort(host, "443"), nil
 }
 
 // Initialize initializes a Gemini Data Analytics Source instance.
@@ -70,13 +132,23 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 		return nil, fmt.Errorf("error in User Agent retrieval: %s", err)
 	}
 
+	grpcEndpoint, err := validateAndNormalizeEndpoint(r.Endpoint)
+	if err != nil {
+		return nil, err
+	}
+
 	s := &Source{
-		Config:    r,
-		userAgent: ua,
+		Config:       r,
+		userAgent:    ua,
+		grpcEndpoint: grpcEndpoint,
 	}
 
 	if !r.UseClientOAuth {
-		client, err := NewDataChatClient(ctx, option.WithUserAgent(ua))
+		opts := []option.ClientOption{option.WithUserAgent(ua)}
+		if grpcEndpoint != "" {
+			opts = append(opts, option.WithEndpoint(grpcEndpoint))
+		}
+		client, err := NewDataChatClient(ctx, opts...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create DataChatClient: %w", err)
 		}
@@ -90,8 +162,9 @@ var _ sources.Source = &Source{}
 
 type Source struct {
 	Config
-	Client    *geminidataanalytics.DataChatClient
-	userAgent string
+	Client       *geminidataanalytics.DataChatClient
+	userAgent    string
+	grpcEndpoint string
 }
 
 func (s *Source) IsReadOnly() bool {
@@ -108,6 +181,12 @@ func (s *Source) ToConfig() sources.SourceConfig {
 
 func (s *Source) GetProjectID() string {
 	return s.ProjectID
+}
+
+// GetEndpoint returns the configured custom or regional endpoint normalized to
+// host:port, or empty string for the default global endpoint.
+func (s *Source) GetEndpoint() string {
+	return s.grpcEndpoint
 }
 
 func (s *Source) GoogleCloudTokenSourceWithScope(ctx context.Context, scope string) (oauth2.TokenSource, error) {
@@ -135,6 +214,9 @@ func (s *Source) GetClient(ctx context.Context, tokenStr string) (*geminidataana
 		opts := []option.ClientOption{
 			option.WithUserAgent(s.userAgent),
 			option.WithTokenSource(oauth2.StaticTokenSource(token)),
+		}
+		if ep := s.GetEndpoint(); ep != "" {
+			opts = append(opts, option.WithEndpoint(ep))
 		}
 
 		client, err := NewDataChatClient(ctx, opts...)
