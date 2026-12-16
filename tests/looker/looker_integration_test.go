@@ -2875,7 +2875,7 @@ func TestLooker(t *testing.T) {
 					},
 					map[string]any{
 						"authServices": []any{},
-						"description":  "The uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (<script type=\"module\">), not CommonJS or an IIFE bundle. To connect to Looker's extension host (avoiding 'Cannot connect to extension'), the module MUST establish the Looker Extension SDK handshake and mount into document.body: either import { DataApp, html } from the Looker Data Apps runtime (https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js, e.g. 1.3.0), extend DataApp, and end with the custom element registration guard (if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;), or call connectExtensionHost() from @looker/extension-sdk and append the root element to document.body. Any relative imports (e.g. '/runtime/data-app.js') must be rewritten to absolute HTTPS URLs.",
+						"description":  "The uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (<script type=\"module\">), not CommonJS or an IIFE bundle. To connect to Looker's extension host (avoiding 'Cannot connect to extension'), the module MUST establish the Looker Extension SDK handshake and mount into document.body: either import { DataApp, html } from the Looker Data Apps runtime (https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js — resolve <version> from the project's VERSION / @toolkit-version or https://dl.google.com/looker-data-apps/latest-version.txt rather than hardcoding an old version; if offline without file/HTTP tools, fall back to 1.3.0 rather than guessing), extend DataApp, and end with the custom element registration guard (if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;), or call connectExtensionHost() from @looker/extension-sdk and append the root element to document.body. Inside a DataApp subclass, execute Looker queries via await this.runQuery({ model, explore, fields, filters, sorts, limit }) (returns an array of row objects keyed by dotted LookML fields; do not call this.query or this.sdk). Any relative imports (e.g. '/runtime/data-app.js') must be rewritten to absolute HTTPS URLs.",
 						"name":         "code",
 						"required":     true,
 						"type":         "string",
@@ -2889,7 +2889,7 @@ func TestLooker(t *testing.T) {
 					},
 					map[string]any{
 						"authServices": []any{},
-						"description":  "Optional target folder ID when creating a new Data App dashboard. Leave blank to use the authenticated user's personal folder. Ignored when dashboard_id is provided.",
+						"description":  "Optional target folder ID when creating a new Data App dashboard. Leave blank to use the authenticated user's personal folder; when using a service account (which has no personal folder), pass an explicit folder ID such as '1' for Shared (discover folders via get_dashboards). Ignored when dashboard_id is provided.",
 						"name":         "folder",
 						"required":     false,
 						"type":         "string",
@@ -2897,7 +2897,7 @@ func TestLooker(t *testing.T) {
 					},
 					map[string]any{
 						"authServices": []any{},
-						"description":  "Optional existing dashboard ID to update in-place. When omitted, creates a new full-bleed Data App dashboard.",
+						"description":  "Optional existing dashboard ID or 22-character portable slug to update in-place (server-side resolution updates the mounted db:: extension, full-bleed appearance, and extension layout automatically). When omitted, creates a new full-bleed Data App dashboard.",
 						"name":         "dashboard_id",
 						"required":     false,
 						"type":         "string",

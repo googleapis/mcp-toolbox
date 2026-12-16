@@ -21,8 +21,9 @@ single tool call:
   `tile_space_between: 0`, `tile_shadow: false`), mounts the `type: "extension"`
   dashboard element (`title_hidden: true`, optional `rich_content_json`), and
   switches the active layout to `type: "extension"`.
-* **Update flow (`dashboard_id` provided):** Inspects the target dashboard to
-  locate its `extension` element and active layout, updates the existing
+* **Update flow (`dashboard_id` provided):** Accepts a numeric dashboard ID or
+  22-character portable slug. Inspects the target dashboard to locate its
+  `extension` element and active layout, auto-resolves and updates the existing
   `db::<id>` extension in-place via
   `PATCH /api/4.0/data_app_extension/{id}?dashboard_id={dashboard_id}` (falling
   back to creating a new extension and repointing the element if the referenced
@@ -44,10 +45,10 @@ single tool call:
 | **parameter**       | **type** | **required** | **description**                                                                                                 |
 |:--------------------|:--------:|:------------:|-----------------------------------------------------------------------------------------------------------------|
 | `title`             |  string  |     true     | Display title for the Data App dashboard and extension label (up to 255 characters).                            |
-| `code`              |  string  |     true     | Uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (`<script type="module">`), not CommonJS or an IIFE `bundle.js`. To connect to Looker's extension host (avoiding `"Cannot connect to extension"`), the module MUST complete the Looker Extension SDK handshake and mount into `document.body`: either import `{ DataApp, html }` from the Looker Data Apps runtime (`https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js`, e.g. `1.3.0`), extend `DataApp`, and end with the custom element registration guard (`if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;`), or call `connectExtensionHost()` from `@looker/extension-sdk` and append the root element to `document.body`. Rewrite any relative imports (e.g. `/runtime/data-app.js`) to absolute HTTPS URLs. |
+| `code`              |  string  |     true     | Uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (`<script type="module">`), not CommonJS or an IIFE `bundle.js`. To connect to Looker's extension host (avoiding `"Cannot connect to extension"`), the module MUST complete the Looker Extension SDK handshake and mount into `document.body`: either import `{ DataApp, html }` from the Looker Data Apps runtime (`https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js`, resolving `<version>` from the project's `VERSION` / `@toolkit-version` or `https://dl.google.com/looker-data-apps/latest-version.txt` rather than hardcoding an old version, or falling back to `1.3.0` only when offline without file/HTTP access), extend `DataApp`, and end with the custom element registration guard (`if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;`), or call `connectExtensionHost()` from `@looker/extension-sdk` and append the root element to `document.body`. Inside a `DataApp` subclass, execute Looker queries via `await this.runQuery({ model, explore, fields, filters, sorts, limit })` (returns an array of row objects keyed by dotted LookML fields; do not call `this.query` or `this.sdk`). Rewrite any relative imports (e.g. `/runtime/data-app.js`) to absolute HTTPS URLs. |
 | `description`       |  string  |    false     | Optional description for the Data App dashboard and extension.                                                  |
-| `folder`            |  string  |    false     | Optional target folder ID when creating a new dashboard. Defaults to the user's personal folder; ignored when `dashboard_id` is provided. |
-| `dashboard_id`      |  string  |    false     | Optional existing dashboard ID to update in-place. When omitted, creates a new full-bleed Data App dashboard.   |
+| `folder`            |  string  |    false     | Optional target folder ID when creating a new dashboard. Defaults to the user's personal folder; when using a service account (which has no personal folder), pass an explicit folder ID such as `'1'` for Shared. Ignored when `dashboard_id` is provided. |
+| `dashboard_id`      |  string  |    false     | Optional existing dashboard ID or 22-character portable slug to update in-place (auto-resolves and updates the mounted `db::` extension on the server). When omitted, creates a new full-bleed Data App dashboard. |
 | `rich_content_json` |  string  |    false     | Optional JSON string (e.g. `'{"data_app_queries_version": 1, "data_app_queries": [...]}'`) to attach to the extension dashboard element. |
 
 ## Example
@@ -67,8 +68,8 @@ description: |
 
   Optional Parameters:
   - description: Dashboard and extension description.
-  - folder: Target folder ID when creating a new dashboard.
-  - dashboard_id: Existing dashboard ID to update in-place.
+  - folder: Target folder ID when creating a new dashboard (for example `'1'` for the root Shared folder when using a service account).
+  - dashboard_id: Existing dashboard ID or 22-character portable slug to update in-place (auto-resolves the attached `db::` extension server-side).
   - rich_content_json: Optional JSON string to attach to the extension dashboard element.
 
   Output:
