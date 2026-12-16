@@ -181,29 +181,28 @@ func validateReloadEdits(
 	return sourcesMap, authServicesMap, embeddingModelsMap, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groupsMap, nil
 }
 
-// Helper to check if a file has a newer ModTime than stored in the map
+// Helper to check if a file's ModTime differs from the last seen snapshot
 func checkModTime(path string, mTime time.Time, lastSeen map[string]time.Time) bool {
-	if mTime.After(lastSeen[path]) {
-		lastSeen[path] = mTime
-		return true
-	}
-	return false
+	prev, ok := lastSeen[path]
+	return !ok || !mTime.Equal(prev)
 }
 
-// Helper to scan watched files and check their modification times in polling system
-func scanWatchedFiles(folderToWatch string, watchedFiles map[string]bool, lastSeen map[string]time.Time) (map[string]bool, bool, error) {
+// Helper to scan watched files and check whether any modification time changed
+// or any previously seen file was deleted. It does not mutate lastSeen so the
+// caller can commit the new snapshot only after a reload succeeds.
+func scanWatchedFiles(folderToWatch string, watchedFiles map[string]bool, lastSeen map[string]time.Time) (map[string]time.Time, bool, error) {
 	changed := false
-	currentDiskFiles := make(map[string]bool)
+	currentDiskFiles := make(map[string]time.Time)
 	if folderToWatch != "" {
 		files, err := os.ReadDir(folderToWatch)
 		if err != nil {
-			return nil, changed, fmt.Errorf("error reading config folder %w", err)
+			return nil, false, fmt.Errorf("error reading config folder %w", err)
 		}
 		for _, f := range files {
 			if !f.IsDir() && (strings.HasSuffix(f.Name(), ".yaml") || strings.HasSuffix(f.Name(), ".yml")) {
 				fullPath := filepath.Join(folderToWatch, f.Name())
-				currentDiskFiles[fullPath] = true
 				if info, err := f.Info(); err == nil {
+					currentDiskFiles[fullPath] = info.ModTime()
 					if checkModTime(fullPath, info.ModTime(), lastSeen) {
 						changed = true
 					}
@@ -213,10 +212,15 @@ func scanWatchedFiles(folderToWatch string, watchedFiles map[string]bool, lastSe
 	}
 	for f := range watchedFiles {
 		if info, err := os.Stat(f); err == nil {
-			currentDiskFiles[f] = true
+			currentDiskFiles[f] = info.ModTime()
 			if checkModTime(f, info.ModTime(), lastSeen) {
 				changed = true
 			}
+		}
+	}
+	for path := range lastSeen {
+		if _, ok := currentDiskFiles[path]; !ok {
+			changed = true
 		}
 	}
 	return currentDiskFiles, changed, nil
@@ -249,6 +253,7 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 	}
 
 	lastSeen := make(map[string]time.Time)
+	var pendingLastSeen map[string]time.Time
 	var pollTickerChan <-chan time.Time
 	pollTickerSecond := opts.Cfg.PollInterval
 	if pollTickerSecond > 0 {
@@ -258,9 +263,10 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 		logger.DebugContext(ctx, fmt.Sprintf("NFS polling enabled every %v", pollTickerSecond))
 
 		// Pre-populate lastSeen to avoid an initial spurious reload
-		_, _, err = scanWatchedFiles(folderToWatch, watchedFiles, lastSeen)
-		if err != nil {
+		if initial, _, err := scanWatchedFiles(folderToWatch, watchedFiles, lastSeen); err != nil {
 			logger.WarnContext(ctx, err.Error())
+		} else {
+			lastSeen = initial
 		}
 	} else {
 		logger.DebugContext(ctx, "NFS polling disabled (interval is 0)")
@@ -283,19 +289,9 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 				logger.WarnContext(ctx, err.Error())
 				continue
 			}
-
-			// Check for Deletions
-			// If it was in lastSeen but is NOT in currentDiskFiles, it's
-			// deleted; we will need to reload the server.
-			for path := range lastSeen {
-				if !currentDiskFiles[path] {
-					logger.DebugContext(ctx, fmt.Sprintf("File deleted (detected via polling): %s", path))
-					delete(lastSeen, path)
-					changed = true
-				}
-			}
 			if changed {
 				logger.DebugContext(ctx, "File change detected via polling")
+				pendingLastSeen = currentDiskFiles
 				// once this timer runs out, it will trigger debounce.C
 				debounce.Reset(debounceDelay)
 			}
@@ -328,7 +324,11 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 				filepath.Dir(cleanedFilename) == folderToWatch &&
 				(strings.HasSuffix(cleanedFilename, ".yaml") || strings.HasSuffix(cleanedFilename, ".yml"))
 
-			if folderChanged || watchedFiles[cleanedFilename] {
+			// Kubernetes updates ConfigMaps by atomically swapping the ..data
+			// symlink in the mount directory without touching the file symlinks.
+			configMapChanged := filepath.Base(cleanedFilename) == "..data" && watchDirs[filepath.Dir(cleanedFilename)]
+
+			if folderChanged || watchedFiles[cleanedFilename] || configMapChanged {
 				// indicates the write event is on a relevant file
 				debounce.Reset(debounceDelay)
 			}
@@ -352,6 +352,11 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 				logger.WarnContext(ctx, fmt.Sprintf("Error reloading server: %s", err))
 				continue
 			}
+
+			if pendingLastSeen != nil {
+				lastSeen = pendingLastSeen
+				pendingLastSeen = nil
+			}
 		}
 	}
 }
@@ -368,13 +373,16 @@ func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder str
 
 	// dirs that will be added to watcher (fsnotify prefers watching directory then filtering for file)
 	watchDirs := make(map[string]bool)
+	addWatchDir := func(dir string) {
+		watchDirs[canonicalPath(dir)] = true
+	}
 
 	if watchConfigs {
 		if len(toolsFiles) > 0 {
 			relevantFiles = toolsFiles
 		} else if toolsFolder != "" {
-			watchedFolder = absPath(toolsFolder)
-			watchDirs[watchedFolder] = true
+			watchedFolder = canonicalPath(absPath(toolsFolder))
+			addWatchDir(watchedFolder)
 		} else if toolsFile != "" {
 			relevantFiles = []string{toolsFile}
 		} else {
@@ -390,20 +398,33 @@ func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder str
 	for _, f := range relevantFiles {
 		absFile := absPath(f)
 		watchedFiles[absFile] = true
-		watchDirs[filepath.Dir(absFile)] = true
+		addWatchDir(filepath.Dir(absFile))
+
+		// Also watch the resolved symlink target so edits to a symlinked file or
+		// through a symlinked parent directory (e.g. /var/run -> /run) match.
+		if resolved, err := filepath.EvalSymlinks(absFile); err == nil && resolved != absFile {
+			watchedFiles[resolved] = true
+			addWatchDir(filepath.Dir(resolved))
+		}
 	}
 
 	return watchDirs, watchedFiles, watchedFolder
 }
 
 // absPath returns p as an absolute path, so that relative and absolute paths
-// to the same file match. Symlinks are kept, so that mounted directories, such
-// as Kubernetes ConfigMaps, are still watched.
+// to the same file match.
 func absPath(p string) string {
 	if abs, err := filepath.Abs(p); err == nil {
 		return abs
 	}
 	return filepath.Clean(p)
+}
+
+func canonicalPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return p
 }
 
 func run(cmd *cobra.Command, opts *internal.ToolboxOptions) error {

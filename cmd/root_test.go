@@ -906,23 +906,33 @@ func TestScanWatchedFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if diff := cmp.Diff(map[string]bool{configFile: true, allowlistFile: true}, gotFiles); diff != "" {
-		t.Errorf("unexpected files (-want +got):\n%s", diff)
-	}
 	if !changed {
 		t.Errorf("expected the first scan to report a change")
 	}
+	if _, ok := gotFiles[configFile]; !ok {
+		t.Errorf("expected %s in scanned files", configFile)
+	}
+	if _, ok := gotFiles[allowlistFile]; !ok {
+		t.Errorf("expected %s in scanned files", allowlistFile)
+	}
+	// lastSeen is not mutated until the caller commits after a successful reload,
+	// so a failed reload will be retried on the next poll.
+	if _, changed, err := scanWatchedFiles(configFolder, watchedFiles, lastSeen); err != nil || !changed {
+		t.Errorf("expected uncommitted change to still be reported: changed %v, err %v", changed, err)
+	}
 
+	lastSeen = gotFiles
 	if _, changed, err := scanWatchedFiles(configFolder, watchedFiles, lastSeen); err != nil || changed {
 		t.Errorf("expected no change when no file was modified: changed %v, err %v", changed, err)
 	}
 
-	later := time.Now().Add(time.Hour)
-	if err := os.Chtimes(allowlistFile, later, later); err != nil {
+	// Rolling back to an earlier mtime is also detected as a change.
+	earlier := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(allowlistFile, earlier, earlier); err != nil {
 		t.Fatalf("unable to update the modification time: %v", err)
 	}
 	if _, changed, err := scanWatchedFiles(configFolder, watchedFiles, lastSeen); err != nil || !changed {
-		t.Errorf("expected a change to the allowlist file to be detected: changed %v, err %v", changed, err)
+		t.Errorf("expected an earlier mtime on the allowlist file to be detected: changed %v, err %v", changed, err)
 	}
 }
 
@@ -1019,6 +1029,83 @@ func TestAllowlistFileReload(t *testing.T) {
 	if err := <-cmdErr; err != nil && err != context.Canceled {
 		t.Fatalf("unexpected error: %v; output:\n%s", err, buf.String())
 	}
+}
+
+func TestAllowlistFileSymlinkReload(t *testing.T) {
+	t.Setenv("SQLITE_DATABASE", "\":memory:\"")
+
+	t.Run("symlink target in another directory", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+
+		targetDir := resolvedTempDir(t)
+		targetFile := filepath.Join(targetDir, "real-allowlist.yaml")
+		writeTestFile(t, targetFile, "tools: [list_tables, execute_sql]\n")
+
+		linkDir := resolvedTempDir(t)
+		linkFile := filepath.Join(linkDir, "allowlist.yaml")
+		if err := os.Symlink(targetFile, linkFile); err != nil {
+			t.Fatalf("unable to create symlink: %v", err)
+		}
+
+		buf, cmdErr := startCommand(ctx, "--prebuilt", "sqlite", "--allowlist-file", linkFile, "--log-level", "debug")
+		waitForCount(ctx, t, buf, "Initialized 2 tools:", 1)
+		waitForCount(ctx, t, buf, "NFS polling disabled", 1)
+
+		writeTestFile(t, targetFile, "tools: [list_tables]\n")
+		waitForCount(ctx, t, buf, "Initialized 1 tools: list_tables", 1)
+
+		cancel()
+		if err := <-cmdErr; err != nil && err != context.Canceled {
+			t.Fatalf("unexpected error: %v; output:\n%s", err, buf.String())
+		}
+	})
+
+	t.Run("kubernetes configmap ..data swap", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+
+		mountDir := resolvedTempDir(t)
+		v1Dir := filepath.Join(mountDir, "..2026_01_01_00_00_00")
+		if err := os.Mkdir(v1Dir, 0755); err != nil {
+			t.Fatalf("unable to create v1 dir: %v", err)
+		}
+		writeTestFile(t, filepath.Join(v1Dir, "allowlist.yaml"), "tools: [list_tables, execute_sql]\n")
+
+		dataLink := filepath.Join(mountDir, "..data")
+		if err := os.Symlink(filepath.Base(v1Dir), dataLink); err != nil {
+			t.Fatalf("unable to create ..data symlink: %v", err)
+		}
+		allowlistLink := filepath.Join(mountDir, "allowlist.yaml")
+		if err := os.Symlink(filepath.Join("..data", "allowlist.yaml"), allowlistLink); err != nil {
+			t.Fatalf("unable to create allowlist symlink: %v", err)
+		}
+
+		buf, cmdErr := startCommand(ctx, "--prebuilt", "sqlite", "--allowlist-file", allowlistLink, "--log-level", "debug")
+		waitForCount(ctx, t, buf, "Initialized 2 tools:", 1)
+		waitForCount(ctx, t, buf, "NFS polling disabled", 1)
+
+		// Simulate a ConfigMap update: write v2 dir and atomically swap ..data.
+		v2Dir := filepath.Join(mountDir, "..2026_01_01_00_01_00")
+		if err := os.Mkdir(v2Dir, 0755); err != nil {
+			t.Fatalf("unable to create v2 dir: %v", err)
+		}
+		writeTestFile(t, filepath.Join(v2Dir, "allowlist.yaml"), "tools: [list_tables]\n")
+		dataTmp := filepath.Join(mountDir, "..data_tmp")
+		if err := os.Symlink(filepath.Base(v2Dir), dataTmp); err != nil {
+			t.Fatalf("unable to create ..data_tmp symlink: %v", err)
+		}
+		if err := os.Rename(dataTmp, dataLink); err != nil {
+			t.Fatalf("unable to swap ..data symlink: %v", err)
+		}
+
+		waitForCount(ctx, t, buf, "Initialized 1 tools: list_tables", 1)
+
+		cancel()
+		if err := <-cmdErr; err != nil && err != context.Canceled {
+			t.Fatalf("unexpected error: %v; output:\n%s", err, buf.String())
+		}
+	})
 }
 
 func TestAllowlistFileWithDisallowedTools(t *testing.T) {

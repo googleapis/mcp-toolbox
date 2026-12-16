@@ -108,6 +108,16 @@ func TestLoadAllowlist(t *testing.T) {
 			wantErr: "unknown field true",
 		},
 		{
+			desc:    "binary key",
+			content: "!!binary \"\": []\n",
+			wantErr: "unknown field",
+		},
+		{
+			desc:    "multiple documents",
+			content: "tools: [tool_a, tool_b]\n---\ntools: [tool_a]\n",
+			wantErr: "multiple YAML documents",
+		},
+		{
 			desc:    "null tool name",
 			content: "tools: [tool_a, null]\n",
 			wantErr: "tool names must not be empty",

@@ -15,9 +15,11 @@
 package internal
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -33,15 +35,23 @@ type Allowlist struct {
 	Tools []string `yaml:"tools"`
 }
 
-// LoadAllowlist reads the allowlist file at path. Unknown fields are rejected,
-// so that a typo such as `tool:` fails instead of silently hiding every tool.
+// LoadAllowlist reads the allowlist file at path. Unknown fields and multiple
+// YAML documents are rejected, so that a typo such as `tool:` or an appended
+// document fails instead of silently changing the exposed tools.
 func LoadAllowlist(path string) (Allowlist, error) {
 	var allowlist Allowlist
 	buf, err := os.ReadFile(path)
 	if err != nil {
 		return allowlist, fmt.Errorf("unable to read allowlist file at %q: %w", path, err)
 	}
-	if err := yaml.UnmarshalWithOptions(buf, &allowlist, yaml.Strict()); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(buf), yaml.Strict(), yaml.UseOrderedMap())
+	if err := decoder.Decode(&allowlist); err != nil && !errors.Is(err, io.EOF) {
+		return allowlist, fmt.Errorf("unable to parse allowlist file at %q: %w", path, err)
+	}
+	var secondDoc any
+	if err := decoder.Decode(&secondDoc); err == nil {
+		return allowlist, fmt.Errorf("unable to parse allowlist file at %q: multiple YAML documents are not allowed", path)
+	} else if !errors.Is(err, io.EOF) {
 		return allowlist, fmt.Errorf("unable to parse allowlist file at %q: %w", path, err)
 	}
 	if err := checkAllowlist(buf, allowlist); err != nil {
@@ -51,15 +61,15 @@ func LoadAllowlist(path string) (Allowlist, error) {
 }
 
 // checkAllowlist reports what strict decoding lets through: fields that are not
-// strings, such as `true:`, and empty tool names, such as `null`.
+// strings, such as `true:` or `!!binary`, and empty tool names, such as `null`.
 func checkAllowlist(buf []byte, allowlist Allowlist) error {
-	var fields map[any]any
+	var fields yaml.MapSlice
 	if err := yaml.Unmarshal(buf, &fields); err != nil {
 		return err
 	}
-	for field := range fields {
-		if _, ok := field.(string); !ok {
-			return fmt.Errorf("unknown field %v", field)
+	for _, item := range fields {
+		if _, ok := item.Key.(string); !ok {
+			return fmt.Errorf("unknown field %v", item.Key)
 		}
 	}
 	if slices.ContainsFunc(allowlist.Tools, func(name string) bool { return strings.TrimSpace(name) == "" }) {
