@@ -225,10 +225,22 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 		}
 		isSecure := p.GetSecure() || secureByName[sourceParamName]
 		params[i].Secure = isSecure
-		if resolved[sourceParamName] == nil {
+		v := resolved[sourceParamName]
+		if v == nil {
+			// Nothing to copy: fall back to the parameter's own default and
+			// required settings, as for any other parameter.
+			v = p.GetDefault()
+			if CheckParamRequired(p.GetRequired(), v) {
+				if isSecure {
+					return nil, &SecureParamError{Name: p.GetName(), Reason: "value is required"}
+				}
+				return nil, util.NewAgentError(fmt.Sprintf("parameter %q is required, but its source parameter %q has no value", p.GetName(), sourceParamName), nil)
+			}
+		}
+		if v == nil {
 			continue
 		}
-		newV, err := p.Parse(resolved[sourceParamName])
+		newV, err := p.Parse(v)
 		if err != nil {
 			if isSecure {
 				return nil, &SecureParamError{Name: p.GetName(), Reason: redactSecureParseError(p, err)}
@@ -649,7 +661,9 @@ func (p *CommonParameter) IsExcludedValues(v any) bool {
 		return false
 	}
 	for _, av := range p.ExcludedValues {
-		if MatchStringOrRegex(v, av) {
+		// "." also matches a newline here, so a newline in the value cannot
+		// keep an excluded pattern from matching.
+		if matchStringOrRegex(v, av, true) {
 			return true
 		}
 	}
@@ -668,20 +682,66 @@ func (p *CommonParameter) GetValueFromParam() string {
 
 // MatchStringOrRegex checks if the entire input matches the target value or regex pattern.
 func MatchStringOrRegex(input, target any) bool {
+	return matchStringOrRegex(input, target, false)
+}
+
+// matchStringOrRegex is MatchStringOrRegex with a choice of whether "." in a
+// regex pattern also matches a newline. MatchStringOrRegex keeps the regexp
+// default, where it does not, so an allowed pattern such as "users_.*" still
+// rejects multi-line input.
+func matchStringOrRegex(input, target any, dotMatchesNewline bool) bool {
 	targetS, ok := target.(string)
 	if !ok {
-		return input == target
+		return input == target || equalNumbers(input, target)
 	}
 	if _, err := regexp.Compile(targetS); err != nil {
 		// if target is not a valid regex, run direct comparison
 		return input == target
 	}
-	re, err := regexp.Compile(`\A(?:` + targetS + `)\z`)
+	pattern := `\A(?:` + targetS + `)\z`
+	if dotMatchesNewline {
+		pattern = `(?s)` + pattern
+	}
+	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return input == target
 	}
 	inputS := fmt.Sprintf("%v", input)
 	return re.MatchString(inputS)
+}
+
+// equalNumbers reports whether a and b are numbers with the same value. The
+// comparison ignores the Go type: a YAML integer decodes to uint64 or int64,
+// while IntParameter and FloatParameter parse to int and float64.
+func equalNumbers(a, b any) bool {
+	x, y := reflect.ValueOf(a), reflect.ValueOf(b)
+	switch {
+	case x.CanInt() && y.CanInt():
+		return x.Int() == y.Int()
+	case x.CanUint() && y.CanUint():
+		return x.Uint() == y.Uint()
+	case x.CanInt() && y.CanUint():
+		return x.Int() >= 0 && uint64(x.Int()) == y.Uint()
+	case x.CanUint() && y.CanInt():
+		return y.Int() >= 0 && uint64(y.Int()) == x.Uint()
+	}
+	// Not two integers: equal only if both are numbers with the same float value.
+	xf, xok := toFloat64(x)
+	yf, yok := toFloat64(y)
+	return xok && yok && xf == yf
+}
+
+// toFloat64 returns v as a float64 when v is an integer or a float.
+func toFloat64(v reflect.Value) (float64, bool) {
+	switch {
+	case v.CanInt():
+		return float64(v.Int()), true
+	case v.CanUint():
+		return float64(v.Uint()), true
+	case v.CanFloat():
+		return v.Float(), true
+	}
+	return 0, false
 }
 
 // McpManifest returns the MCP manifest for the Parameter.

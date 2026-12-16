@@ -88,10 +88,15 @@ func NewClientServerError(msg string, code int, cause error) *ClientServerError 
 }
 
 // ProcessGcpError catches auth related errors in GCP requests results and return 401/403 error codes
-// Returns AgentError for all other errors
+// Preserves existing ClientServerError values and returns AgentError for all other errors.
 func ProcessGcpError(err error) ToolboxError {
 	if err == nil {
 		return nil
+	}
+
+	var csErr *ClientServerError
+	if errors.As(err, &csErr) {
+		return csErr
 	}
 
 	var gErr *googleapi.Error
@@ -135,11 +140,16 @@ func ProcessGcpError(err error) ToolboxError {
 	return NewAgentError("error processing GCP request", err)
 }
 
-// ProcessGeneralError handles generic errors by inspecting the error string
-// for common status code patterns.
+// ProcessGeneralError handles generic errors by preserving existing ClientServerError values
+// and inspecting the error string for common status code patterns.
 func ProcessGeneralError(err error) ToolboxError {
 	if err == nil {
 		return nil
+	}
+
+	var csErr *ClientServerError
+	if errors.As(err, &csErr) {
+		return csErr
 	}
 
 	errStr := err.Error()
