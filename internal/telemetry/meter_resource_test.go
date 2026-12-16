@@ -15,7 +15,6 @@
 package telemetry
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -53,7 +52,7 @@ func TestMeterProviderUsesResource(t *testing.T) {
 	defer srv.Close()
 	t.Setenv("OTEL_EXPORTER_OTLP_INSECURE", "true")
 
-	ctx := context.Background()
+	ctx := t.Context()
 	res := resource.NewSchemaless(
 		attribute.String("service.name", "toolbox-test"),
 		attribute.String("service.version", "1.2.3"),
