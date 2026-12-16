@@ -142,6 +142,10 @@ func TestInitializeAndResourceProvider(t *testing.T) {
 		Source: "my-instance",
 	}
 
+	if got := cfg.GetSourceName(); got != "my-instance" {
+		t.Errorf("GetSourceName() = %q, want %q", got, "my-instance")
+	}
+
 	toolInstance, err := cfg.Initialize(ctx)
 	if err != nil {
 		t.Fatalf("Initialize failed: %v", err)
@@ -287,6 +291,10 @@ func TestRemoteUIFetching(t *testing.T) {
 		},
 		Type:   "looker-render-visualization",
 		Source: "my-instance",
+	}
+
+	if got := cfg.GetSourceName(); got != "my-instance" {
+		t.Errorf("GetSourceName() = %q, want %q", got, "my-instance")
 	}
 
 	toolInstance, err := cfg.Initialize(ctx)
