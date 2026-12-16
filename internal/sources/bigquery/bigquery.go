@@ -705,7 +705,7 @@ func NormalizeValue(v any) any {
 		if iv == nil {
 			return nil
 		}
-		return iv.String()
+		return formatInterval(iv)
 	}
 
 	// FLOAT64 NaN and ±Infinity have no JSON number form, so encoding/json
@@ -763,6 +763,28 @@ func NormalizeValue(v any) any {
 	}
 
 	return v
+}
+
+// formatInterval returns an INTERVAL in BigQuery's canonical string format.
+// IntervalValue.String trims trailing zeros from fractional seconds
+// ("0-0 0 0:0:0.5"), but BigQuery prints the fraction with exactly 3 digits
+// when it fits in milliseconds and 6 digits otherwise ("0-0 0 0:0:0.500",
+// "0-0 0 0:0:0.123456"). This pads the fraction back to that width.
+func formatInterval(iv *bigqueryapi.IntervalValue) string {
+	s := iv.String()
+	i := strings.LastIndexByte(s, '.')
+	if i < 0 {
+		return s
+	}
+	frac := len(s) - i - 1
+	width := 6
+	if frac <= 3 {
+		width = 3
+	}
+	if pad := width - frac; pad > 0 {
+		s += strings.Repeat("0", pad)
+	}
+	return s
 }
 
 // NormalizeFieldValue converts a BigQuery value using its schema field, so that
@@ -1271,14 +1293,19 @@ func (s *Source) InvokeSearchCatalog(ctx context.Context, params map[string]any,
 }
 
 // bigQueryDatasetFromResource pulls the project and dataset out of a BigQuery
-// resource path like
-// "//bigquery.googleapis.com/projects/{project}/datasets/{dataset}/...".
+// resource path returned by Dataplex Catalog, either relative
+// ("projects/{project}/datasets/{dataset}/...") or full
+// ("//bigquery.googleapis.com/projects/{project}/datasets/{dataset}/...").
 // ok is false for resources that aren't dataset-scoped, e.g. a connection or a
 // project-level policy.
 func bigQueryDatasetFromResource(resource string) (projectID, datasetID string, ok bool) {
-	path, found := strings.CutPrefix(resource, "//bigquery.googleapis.com/")
-	if !found {
-		return "", "", false
+	path := resource
+	if strings.HasPrefix(path, "//") {
+		var found bool
+		path, found = strings.CutPrefix(path, "//bigquery.googleapis.com/")
+		if !found {
+			return "", "", false
+		}
 	}
 	parts := strings.Split(path, "/")
 	// The project and dataset segments must both be present and non-empty; a path
