@@ -57,6 +57,26 @@ description: |
   - vis_config (optional): Optional JSON string specifying the visualization configuration (e.g. chart type, legend, colors).
 ```
 
+## UI Asset and Public Origin Precedence
+
+Because `render_visualization` serves an interactive MCP Apps UI inside a
+sandboxed host iframe, Toolbox resolves browser-facing public HTTPS origins for
+Content Security Policy (CSP) allowlisting and asset URL rewriting in the
+following precedence order:
+
+1. `LOOKER_UI_URL` (optional environment variable): Takes highest precedence.
+   Set this when the browser-facing Looker UI origin differs from the API URL
+   (for example, when Toolbox connects to Looker over an internal or loopback
+   API address behind a reverse proxy).
+2. The Looker source's `base_url` (`apiSettings.BaseUrl`): Used when it declares
+   a public HTTPS origin. If the source does not declare a public HTTPS
+   `base_url`, Toolbox falls back to the `LOOKER_BASE_URL` environment variable.
+3. `window.__LOOKER_BASE_URL__` from the Looker HTML shell: Used as a fallback
+   only when neither `LOOKER_UI_URL` nor the configured base URL provides a
+   public HTTPS origin.
+
+Loopback and non-HTTPS URLs are excluded from public HTTPS origin discovery.
+
 ## Reference
 
 | **field**   | **type** | **required** | **description**                                    |

@@ -9,6 +9,7 @@ description: "Details of the Looker prebuilt configuration."
 *   `--prebuilt` value: `looker`
 *   **Environment Variables:**
     *   `LOOKER_BASE_URL`: The URL of your Looker instance.
+    *   `LOOKER_UI_URL`: Optional browser-facing Looker UI URL used for MCP Apps UI asset and CSP origin resolution when it differs from `LOOKER_BASE_URL` (see `looker-render-visualization` for origin precedence).
     *   `LOOKER_CLIENT_ID`: The client ID for the Looker API.
     *   `LOOKER_CLIENT_SECRET`: The client secret for the Looker API.
     *   `LOOKER_VERIFY_SSL`: Whether to verify SSL certificates.

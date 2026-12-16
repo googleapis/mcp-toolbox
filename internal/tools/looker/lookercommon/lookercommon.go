@@ -407,8 +407,9 @@ func NormalizeFilterKeys(filters map[string]any, fields []string, hints ...strin
 	}
 
 	var knownFields []string
+	exactDotlessFields := make(map[string]bool)
 	viewPrefixSet := make(map[string]bool)
-	addCandidate := func(raw string) {
+	addCandidate := func(raw string, isField bool) {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			return
@@ -419,14 +420,18 @@ func NormalizeFilterKeys(filters map[string]any, fields []string, hints ...strin
 			knownFields = append(knownFields, token)
 			viewPrefixSet[token[:dotIdx]] = true
 		} else if token != "" {
-			viewPrefixSet[token] = true
+			if isField {
+				exactDotlessFields[token] = true
+			} else {
+				viewPrefixSet[token] = true
+			}
 		}
 	}
 	for _, f := range fields {
-		addCandidate(f)
+		addCandidate(f, true)
 	}
 	for _, h := range hints {
-		addCandidate(h)
+		addCandidate(h, false)
 	}
 
 	viewPrefixes := make([]string, 0, len(viewPrefixSet))
@@ -445,7 +450,7 @@ func NormalizeFilterKeys(filters map[string]any, fields []string, hints ...strin
 	for _, k := range slices.Sorted(maps.Keys(filters)) {
 		v := filters[k]
 		newKey := stripWrappingQuotesAndBrackets(k, true)
-		if !strings.Contains(newKey, ".") && strings.Contains(newKey, "_") {
+		if !exactDotlessFields[newKey] && !strings.Contains(newKey, ".") && strings.Contains(newKey, "_") {
 			matched := false
 			for _, vf := range knownFields {
 				if strings.ReplaceAll(vf, ".", "_") == newKey {
@@ -501,13 +506,14 @@ func EnsurePivotsInFields(fields, pivots []string) ([]string, error) {
 		if trimmed == "" {
 			continue
 		}
+		if fieldSet[trimmed] {
+			continue
+		}
 		if !strings.Contains(trimmed, ".") {
 			return nil, fmt.Errorf("invalid pivot field %q: pivot fields must be in 'view.field' format and included in fields", trimmed)
 		}
-		if !fieldSet[trimmed] {
-			out = append(out, trimmed)
-			fieldSet[trimmed] = true
-		}
+		out = append(out, trimmed)
+		fieldSet[trimmed] = true
 	}
 	return out, nil
 }

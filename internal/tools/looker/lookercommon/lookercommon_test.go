@@ -1099,6 +1099,19 @@ func TestNormalizeFilterKeys(t *testing.T) {
 			fields:  []string{"inventory_items.count"},
 			want:    map[string]any{"inventory_items.created_date": "7 days"},
 		},
+		{
+			desc:    "preserves exact dotless custom/dynamic field names present in fields",
+			filters: map[string]any{"my_tier": "High"},
+			fields:  []string{"my_tier", "orders.count"},
+			hints:   []string{"orders"},
+			want:    map[string]any{"my_tier": "High"},
+		},
+		{
+			desc:    "preserves values with internal quotes",
+			filters: map[string]any{"orders.status": `"Complete", "Pending"`},
+			fields:  []string{"orders.count"},
+			want:    map[string]any{"orders.status": `"Complete", "Pending"`},
+		},
 	}
 
 	for _, tc := range tcs {
@@ -1123,6 +1136,15 @@ func TestEnsurePivotsInFieldsAndValidateDetailResponse(t *testing.T) {
 
 	if _, err := lookercommon.EnsurePivotsInFields([]string{"orders.count"}, []string{"invalid_pivot_without_dot"}); err == nil {
 		t.Errorf("expected error for pivot field without dot")
+	}
+
+	// Dotless custom/dynamic field already present in fields is preserved as a valid pivot
+	customFields, err := lookercommon.EnsurePivotsInFields([]string{"my_tier", "orders.count"}, []string{"my_tier"})
+	if err != nil {
+		t.Fatalf("unexpected error for dotless pivot already in fields: %v", err)
+	}
+	if diff := cmp.Diff([]string{"my_tier", "orders.count"}, customFields); diff != "" {
+		t.Errorf("EnsurePivotsInFields() custom field mismatch (-want +got):\n%s", diff)
 	}
 
 	// Valid pivot present in fields.pivots
