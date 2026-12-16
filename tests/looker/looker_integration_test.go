@@ -24,6 +24,7 @@ import (
 	neturl "net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -74,22 +75,8 @@ func getLookerVars(t *testing.T) map[string]any {
 	}
 }
 
-func TestLooker(t *testing.T) {
-	sourceConfig := getLookerVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
-	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithLogger(ctx, testLogger)
-
-	args := []string{"--enable-api"}
-
-	// Write config into a file and pass it to command
-
-	toolsFile := map[string]any{
+func getLookerToolsConfig(sourceConfig map[string]any) map[string]any {
+	return map[string]any{
 		"sources": map[string]any{
 			"my-instance": sourceConfig,
 		},
@@ -401,6 +388,145 @@ func TestLooker(t *testing.T) {
 			},
 		},
 	}
+}
+
+type lookerExecConfig struct {
+	isMCP          bool
+	allowToolError bool
+}
+
+type lookerExecOption func(*lookerExecConfig)
+
+func withMCPExec() lookerExecOption {
+	return func(c *lookerExecConfig) {
+		c.isMCP = true
+	}
+}
+
+func withAllowToolError() lookerExecOption {
+	return func(c *lookerExecConfig) {
+		c.allowToolError = true
+	}
+}
+
+func resolveLookerExecConfig(options ...lookerExecOption) lookerExecConfig {
+	var cfg lookerExecConfig
+	for _, opt := range options {
+		opt(&cfg)
+	}
+	return cfg
+}
+
+func invokeLookerTool(t *testing.T, toolName string, args map[string]any, options ...lookerExecOption) []byte {
+	t.Helper()
+	cfg := resolveLookerExecConfig(options...)
+	if args == nil {
+		args = map[string]any{}
+	}
+
+	if !cfg.isMCP {
+		reqBody, err := json.Marshal(args)
+		if err != nil {
+			t.Fatalf("failed to marshal args for %s: %v", toolName, err)
+		}
+		url := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
+		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(reqBody), nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("unexpected status code for %s: got %d, want %d. Body: %s", toolName, resp.StatusCode, http.StatusOK, string(bodyBytes))
+		}
+
+		var respBody map[string]any
+		if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
+			t.Fatalf("error parsing response body for %s: %v. Body: %s", toolName, err, string(bodyBytes))
+		}
+		result, ok := respBody["result"].(string)
+		if !ok {
+			t.Fatalf("unable to find result in response body for %s: %s", toolName, string(bodyBytes))
+		}
+		return []byte(result)
+	}
+
+	status, mcpResp, err := tests.InvokeMCPTool(t, toolName, args, nil)
+	if err != nil {
+		t.Fatalf("error invoking MCP tool %s: %v", toolName, err)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("unexpected status code for MCP tool %s: got %d, want %d", toolName, status, http.StatusOK)
+	}
+	if mcpResp.Error != nil {
+		t.Fatalf("MCP JSON-RPC error for %s: %+v", toolName, mcpResp.Error)
+	}
+	if mcpResp.Result.IsError {
+		errParts := make([]string, 0, len(mcpResp.Result.Content))
+		for _, block := range mcpResp.Result.Content {
+			if block.Type == "text" {
+				errParts = append(errParts, block.Text)
+			}
+		}
+		errText := strings.Join(errParts, "\n")
+		if cfg.allowToolError {
+			errBytes, err := json.Marshal(map[string]string{"error": errText})
+			if err != nil {
+				t.Fatalf("failed to marshal MCP tool error for %s: %v", toolName, err)
+			}
+			return errBytes
+		}
+		t.Fatalf("MCP tool %s returned error result: %s", toolName, errText)
+	}
+	if mcpResp.Result.Content == nil {
+		t.Fatalf("MCP tool %s returned nil content", toolName)
+	}
+
+	values := make([]json.RawMessage, 0, len(mcpResp.Result.Content))
+	for _, block := range mcpResp.Result.Content {
+		if block.Type != "text" {
+			t.Fatalf("unexpected MCP content block type for %s: %+v", toolName, block)
+		}
+		if json.Valid([]byte(block.Text)) {
+			values = append(values, json.RawMessage(block.Text))
+		} else {
+			quoted, err := json.Marshal(block.Text)
+			if err != nil {
+				t.Fatalf("failed to marshal MCP text content for %s: %v", toolName, err)
+			}
+			values = append(values, json.RawMessage(quoted))
+		}
+	}
+	if len(values) == 1 {
+		return values[0]
+	}
+	marshaled, err := json.Marshal(values)
+	if err != nil {
+		t.Fatalf("failed to marshal MCP results for %s: %v", toolName, err)
+	}
+	return marshaled
+}
+
+func runLookerToolContains(t *testing.T, toolName string, args map[string]any, want string, options ...lookerExecOption) {
+	t.Helper()
+	t.Run("invoke "+toolName, func(t *testing.T) {
+		got := invokeLookerTool(t, toolName, args, options...)
+		if !strings.Contains(string(got), want) {
+			t.Fatalf("unexpected value: got %q, want to contain %q", string(got), want)
+		}
+	})
+}
+
+func TestLooker(t *testing.T) {
+	sourceConfig := getLookerVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	ctx = util.WithLogger(ctx, testLogger)
+
+	args := []string{"--enable-api"}
+
+	// Write config into a file and pass it to command
+	toolsFile := getLookerToolsConfig(sourceConfig)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
@@ -2856,230 +2982,242 @@ func TestLooker(t *testing.T) {
 		},
 	)
 
+	runLookerCallTools(t)
+}
+
+func runLookerCallTools(t *testing.T, options ...lookerExecOption) {
+	t.Helper()
+	cfg := resolveLookerExecConfig(options...)
 	randstr := rand.Text()[0:8]
 
 	wantResult := "{\"connections\":[],\"label\":\"System Activity\",\"name\":\"system__activity\",\"project_name\":\"system__activity\"}"
-	tests.RunToolInvokeSimpleTest(t, "get_models", wantResult)
+	runLookerToolContains(t, "get_models", nil, wantResult, options...)
 
 	wantResult = "{\"description\":\"Data about Look and dashboard usage, including frequency of views, favoriting, scheduling, embedding, and access via the API. Also includes details about individual Looks and dashboards.\",\"group_label\":\"System Activity\",\"hidden\":false,\"label\":\"Content Usage\",\"name\":\"content_usage\"}"
-	tests.RunToolInvokeParametersTest(t, "get_explores", []byte(`{"model": "system__activity"}`), wantResult)
+	runLookerToolContains(t, "get_explores", map[string]any{"model": "system__activity"}, wantResult, options...)
 
 	wantResult = "\"group_label\":\"System Activity\",\"hidden\":false,\"label\":\"Content Usage\",\"name\":\"content_usage\""
-	tests.RunToolInvokeParametersTest(t, "get_explore", []byte(`{"model": "system__activity", "explore": "content_usage"}`), wantResult)
+	runLookerToolContains(t, "get_explore", map[string]any{"model": "system__activity", "explore": "content_usage"}, wantResult, options...)
 
 	wantResult = "{\"description\":\"\",\"label\":\" Dashboard Linked Looks  ID\",\"label_short\":\" ID\",\"name\":\"_dashboard_linked_looks._id\",\"suggest_dimension\":\"_dashboard_linked_looks._id\",\"suggest_explore\":\"content_usage\",\"suggestable\":true,\"type\":\"string\"}"
-	tests.RunToolInvokeParametersTest(t, "get_dimensions", []byte(`{"model": "system__activity", "explore": "content_usage"}`), wantResult)
+	runLookerToolContains(t, "get_dimensions", map[string]any{"model": "system__activity", "explore": "content_usage"}, wantResult, options...)
 
 	// Verify the suggestions output structure is wrapped in a JSON Object
 	wantResult = `{"suggestions":`
-	tests.RunToolInvokeParametersTest(t, "get_field_value_suggestions", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source"}`), wantResult)
+	runLookerToolContains(t, "get_field_value_suggestions", map[string]any{"model": "system__activity", "explore": "history", "field": "history.source"}, wantResult, options...)
 
 	// Verify that the suggestions list contains the expected values
 	wantSuggestions := []string{"api4", "dashboard", "explore", "regenerator", "sqlrunner", "suggest"}
-	testFieldValueSuggestions(t, "basic", []byte("{\"model\": \"system__activity\", \"explore\": \"history\", \"field\": \"history.source\"}"), wantSuggestions)
+	testFieldValueSuggestions(t, "basic", map[string]any{"model": "system__activity", "explore": "history", "field": "history.source"}, wantSuggestions, options...)
 
 	// Verify that search term filtering works
 	wantResult = "{\"suggestions\":[\"api4\"]}"
-	tests.RunToolInvokeParametersTest(t, "get_field_value_suggestions", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source", "term": "ap"}`), wantResult)
+	runLookerToolContains(t, "get_field_value_suggestions", map[string]any{"model": "system__activity", "explore": "history", "field": "history.source", "term": "ap"}, wantResult, options...)
 
 	// Verify that conditional filtering based on other fields works
-	testFieldValueSuggestions(t, "with_filtering", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source", "filters": {"history.status": "complete"}}`), wantSuggestions)
+	testFieldValueSuggestions(t, "with_filtering", map[string]any{
+		"model":   "system__activity",
+		"explore": "history",
+		"field":   "history.source",
+		"filters": map[string]any{"history.status": "complete"},
+	}, wantSuggestions, options...)
 
 	wantResult = "{\"description\":\"The total number of views via the Looker API\",\"label\":\"Content Usage API Total\",\"label_short\":\"API Total\",\"name\":\"content_usage.api_total\",\"suggestable\":false,\"type\":\"sum\"}"
-	tests.RunToolInvokeParametersTest(t, "get_measures", []byte(`{"model": "system__activity", "explore": "content_usage"}`), wantResult)
+	runLookerToolContains(t, "get_measures", map[string]any{"model": "system__activity", "explore": "content_usage"}, wantResult, options...)
 
 	wantResult = "[]"
-	tests.RunToolInvokeParametersTest(t, "get_filters", []byte(`{"model": "system__activity", "explore": "content_usage"}`), wantResult)
+	runLookerToolContains(t, "get_filters", map[string]any{"model": "system__activity", "explore": "content_usage"}, wantResult, options...)
 
 	wantResult = "[]"
-	tests.RunToolInvokeParametersTest(t, "get_parameters", []byte(`{"model": "system__activity", "explore": "content_usage"}`), wantResult)
+	runLookerToolContains(t, "get_parameters", map[string]any{"model": "system__activity", "explore": "content_usage"}, wantResult, options...)
 
 	wantResult = "{\"look.count\":"
-	tests.RunToolInvokeParametersTest(t, "query", []byte(`{"model": "system__activity", "explore": "look", "fields": ["look.count"]}`), wantResult)
-	testQueryById(t, wantResult)
+	runLookerToolContains(t, "query", map[string]any{"model": "system__activity", "explore": "look", "fields": []string{"look.count"}}, wantResult, options...)
+	testQueryById(t, wantResult, options...)
 
 	wantResult = "SELECT"
-	tests.RunToolInvokeParametersTest(t, "query_sql", []byte(`{"model": "system__activity", "explore": "look", "fields": ["look.count"]}`), wantResult)
+	runLookerToolContains(t, "query_sql", map[string]any{"model": "system__activity", "explore": "look", "fields": []string{"look.count"}}, wantResult, options...)
 
 	wantResult = "system__activity"
-	tests.RunToolInvokeParametersTest(t, "query_url", []byte(`{"model": "system__activity", "explore": "look", "fields": ["look.count"]}`), wantResult)
+	runLookerToolContains(t, "query_url", map[string]any{"model": "system__activity", "explore": "look", "fields": []string{"look.count"}}, wantResult, options...)
 
-	// A system that is just being used for testing has no looks or dashboards
-	wantResult = "null"
-	tests.RunToolInvokeParametersTest(t, "get_looks", []byte(`{"title": "FOO", "desc": "BAR"}`), wantResult)
+	// A system that is just being used for testing has no looks or dashboards.
+	// MCP serializes a nil []any as an empty content list rather than JSON null.
+	emptyResult := "null"
+	if cfg.isMCP {
+		emptyResult = "[]"
+	}
+	wantResult = emptyResult
+	runLookerToolContains(t, "get_looks", map[string]any{"title": "FOO", "desc": "BAR"}, wantResult, options...)
 
-	wantResult = "null"
-	tests.RunToolInvokeParametersTest(t, "get_dashboards", []byte(`{"title": "FOO", "desc": "BAR"}`), wantResult)
+	wantResult = emptyResult
+	runLookerToolContains(t, "get_dashboards", map[string]any{"title": "FOO", "desc": "BAR"}, wantResult, options...)
 
 	wantResult = "the_look"
-	tests.RunToolInvokeSimpleTest(t, "get_projects", wantResult)
+	runLookerToolContains(t, "get_projects", nil, wantResult, options...)
 
 	wantResult = "order_items.view"
-	tests.RunToolInvokeParametersTest(t, "get_project_files", []byte(`{"project_id": "the_look"}`), wantResult)
+	runLookerToolContains(t, "get_project_files", map[string]any{"project_id": "the_look"}, wantResult, options...)
 
 	wantResult = "view"
-	tests.RunToolInvokeParametersTest(t, "get_project_file", []byte(`{"project_id": "the_look", "file_path": "views/order_items.view.lkml"}`), wantResult)
+	runLookerToolContains(t, "get_project_file", map[string]any{"project_id": "the_look", "file_path": "views/order_items.view.lkml"}, wantResult, options...)
 
 	wantResult = "dev"
-	tests.RunToolInvokeParametersTest(t, "dev_mode", []byte(`{"devMode": true}`), wantResult)
+	runLookerToolContains(t, "dev_mode", map[string]any{"devMode": true}, wantResult, options...)
 
 	wantResult = "created"
-	tests.RunToolInvokeParametersTest(t, "create_project_file", []byte(fmt.Sprintf(`{"project_id": "the_look", "file_path": "foo%s.view.lkml", "file_content": "view"}`, randstr)), wantResult)
+	runLookerToolContains(t, "create_project_file", map[string]any{"project_id": "the_look", "file_path": fmt.Sprintf("foo%s.view.lkml", randstr), "file_content": "view"}, wantResult, options...)
 
 	wantResult = "updated"
-	tests.RunToolInvokeParametersTest(t, "update_project_file", []byte(fmt.Sprintf(`{"project_id": "the_look", "file_path": "foo%s.view.lkml", "file_content": "model"}`, randstr)), wantResult)
+	runLookerToolContains(t, "update_project_file", map[string]any{"project_id": "the_look", "file_path": fmt.Sprintf("foo%s.view.lkml", randstr), "file_content": "model"}, wantResult, options...)
 
 	wantResult = "deleted"
-	tests.RunToolInvokeParametersTest(t, "delete_project_file", []byte(fmt.Sprintf(`{"project_id": "the_look", "file_path": "foo%s.view.lkml"}`, randstr)), wantResult)
+	runLookerToolContains(t, "delete_project_file", map[string]any{"project_id": "the_look", "file_path": fmt.Sprintf("foo%s.view.lkml", randstr)}, wantResult, options...)
 
 	wantResult = "Created"
-	tests.RunToolInvokeParametersTest(t, "create_project_directory", []byte(fmt.Sprintf(`{"project_id": "the_look", "directory_path": "views%s"}`, randstr)), wantResult)
+	runLookerToolContains(t, "create_project_directory", map[string]any{"project_id": "the_look", "directory_path": fmt.Sprintf("views%s", randstr)}, wantResult, options...)
 
 	wantResult = fmt.Sprintf("views%s", randstr)
-	tests.RunToolInvokeParametersTest(t, "get_project_directories", []byte(`{"project_id": "the_look"}`), wantResult)
+	runLookerToolContains(t, "get_project_directories", map[string]any{"project_id": "the_look"}, wantResult, options...)
 
 	// Add test back when infrastructure for testing supports it.
 	// wantResult = "{\"status\":  \"success\", \"message\": \"Triggered view generation for project the_look in folder views\"}"
-	// tests.RunToolInvokeParametersTest(t, "create_view_from_table", []byte(`{"project_id": "the_look", "connection": "thelook", "tables": [{"schema": "demo_db", "table_name": "Employees"}]}`), wantResult)
+	// runLookerToolContains(t, "create_view_from_table", map[string]any{"project_id": "the_look", "connection": "thelook", "tables": []map[string]any{{"schema": "demo_db", "table_name": "Employees"}}}, wantResult, options...)
 
 	wantResult = "Deleted"
-	tests.RunToolInvokeParametersTest(t, "delete_project_directory", []byte(fmt.Sprintf(`{"project_id": "the_look", "directory_path": "views%s"}`, randstr)), wantResult)
+	runLookerToolContains(t, "delete_project_directory", map[string]any{"project_id": "the_look", "directory_path": fmt.Sprintf("views%s", randstr)}, wantResult, options...)
 
 	wantResult = "\"errors\":[]"
-	tests.RunToolInvokeParametersTest(t, "validate_project", []byte(`{"project_id": "the_look"}`), wantResult)
+	runLookerToolContains(t, "validate_project", map[string]any{"project_id": "the_look"}, wantResult, options...)
 
 	wantResult = "master"
-	tests.RunToolInvokeParametersTest(t, "list_git_branches", []byte(`{"project_id": "the_look"}`), wantResult)
+	runLookerToolContains(t, "list_git_branches", map[string]any{"project_id": "the_look"}, wantResult, options...)
 
 	wantResult = fmt.Sprintf("test_branch_%s", randstr)
-	tests.RunToolInvokeParametersTest(t, "create_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s"}`, randstr)), wantResult)
+	runLookerToolContains(t, "create_git_branch", map[string]any{"project_id": "the_look", "branch": fmt.Sprintf("test_branch_%s", randstr)}, wantResult, options...)
 
 	time.Sleep(5 * time.Second)
 	wantResult = "d2d4eafdf8932837b2a12b773282c165a43fb0c0"
-	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s", "ref": "d2d4eafdf8932837b2a12b773282c165a43fb0c0"}`, randstr)), wantResult)
+	runLookerToolContains(t, "switch_git_branch", map[string]any{"project_id": "the_look", "branch": fmt.Sprintf("test_branch_%s", randstr), "ref": "d2d4eafdf8932837b2a12b773282c165a43fb0c0"}, wantResult, options...)
 
 	wantResult = fmt.Sprintf("test_branch_%s", randstr)
-	tests.RunToolInvokeParametersTest(t, "get_git_branch", []byte(`{"project_id": "the_look"}`), wantResult)
+	runLookerToolContains(t, "get_git_branch", map[string]any{"project_id": "the_look"}, wantResult, options...)
 
 	wantResult = "dev-mike-deangelo-twqb"
-	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(`{"project_id": "the_look", "branch": "dev-mike-deangelo-twqb"}`), wantResult)
+	runLookerToolContains(t, "switch_git_branch", map[string]any{"project_id": "the_look", "branch": "dev-mike-deangelo-twqb"}, wantResult, options...)
 
 	wantResult = "Deleted"
-	tests.RunToolInvokeParametersTest(t, "delete_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s"}`, randstr)), wantResult)
+	runLookerToolContains(t, "delete_git_branch", map[string]any{"project_id": "the_look", "branch": fmt.Sprintf("test_branch_%s", randstr)}, wantResult, options...)
 
 	wantResult = "[]"
-	tests.RunToolInvokeParametersTest(t, "get_lookml_tests", []byte(`{"project_id": "the_look"}`), wantResult)
+	runLookerToolContains(t, "get_lookml_tests", map[string]any{"project_id": "the_look"}, wantResult, options...)
 
 	wantResult = "[]"
-	tests.RunToolInvokeParametersTest(t, "run_lookml_tests", []byte(`{"project_id": "the_look"}`), wantResult)
+	runLookerToolContains(t, "run_lookml_tests", map[string]any{"project_id": "the_look"}, wantResult, options...)
 
 	wantResult = "production"
-	tests.RunToolInvokeParametersTest(t, "dev_mode", []byte(`{"devMode": false}`), wantResult)
+	runLookerToolContains(t, "dev_mode", map[string]any{"devMode": false}, wantResult, options...)
 
 	wantResult = "thelook"
-	tests.RunToolInvokeSimpleTest(t, "get_connections", wantResult)
+	runLookerToolContains(t, "get_connections", nil, wantResult, options...)
 
 	wantResult = "{\"name\":\"demo_db\",\"is_default\":true}"
-	tests.RunToolInvokeParametersTest(t, "get_connection_schemas", []byte(`{"conn": "thelook"}`), wantResult)
+	runLookerToolContains(t, "get_connection_schemas", map[string]any{"conn": "thelook"}, wantResult, options...)
 
 	wantResult = "[]"
-	tests.RunToolInvokeParametersTest(t, "get_connection_databases", []byte(`{"conn": "thelook"}`), wantResult)
+	runLookerToolContains(t, "get_connection_databases", map[string]any{"conn": "thelook"}, wantResult, options...)
 
 	wantResult = "Employees"
-	tests.RunToolInvokeParametersTest(t, "get_connection_tables", []byte(`{"conn": "thelook", "schema": "demo_db"}`), wantResult)
+	runLookerToolContains(t, "get_connection_tables", map[string]any{"conn": "thelook", "schema": "demo_db"}, wantResult, options...)
 
 	wantResult = "{\"column_name\":\"EmpID\",\"data_type_database\":\"int\",\"data_type_looker\":\"number\",\"sql_escaped_column_name\":\"EmpID\"}"
-	tests.RunToolInvokeParametersTest(t, "get_connection_table_columns", []byte(`{"conn": "thelook", "schema": "demo_db", "tables": "Employees"}`), wantResult)
+	runLookerToolContains(t, "get_connection_table_columns", map[string]any{"conn": "thelook", "schema": "demo_db", "tables": "Employees"}, wantResult, options...)
 
 	wantResult = "/login/embed?t=" // testing for specific substring, since url is dynamic
-	tests.RunToolInvokeParametersTest(t, "generate_embed_url", []byte(`{"type": "dashboards", "id": "1"}`), wantResult)
+	runLookerToolContains(t, "generate_embed_url", map[string]any{"type": "dashboards", "id": "1"}, wantResult, options...)
 
 	wantResult = fmt.Sprintf("agent_%s", randstr)
-	tests.RunToolInvokeParametersTest(t, "create_agent", []byte(fmt.Sprintf(`{"name": "agent_%s", "description": "test description", "instructions": "test instructions", "sources": [{"model": "the_look", "explore": "events"}]}`, randstr)), wantResult)
+	runLookerToolContains(t, "create_agent", map[string]any{
+		"name":         fmt.Sprintf("agent_%s", randstr),
+		"description":  "test description",
+		"instructions": "test instructions",
+		"sources": []map[string]any{
+			{"model": "the_look", "explore": "events"},
+		},
+	}, wantResult, options...)
 
 	agentId, _ := findTestAgentId(t, fmt.Sprintf("agent_%s", randstr))
 
 	wantResult = fmt.Sprintf("agent_%s", randstr)
-	tests.RunToolInvokeParametersTest(t, "list_agents", []byte(`{}`), wantResult)
+	runLookerToolContains(t, "list_agents", map[string]any{}, wantResult, options...)
 
 	wantResult = fmt.Sprintf("agent_%s", randstr)
-	tests.RunToolInvokeParametersTest(t, "get_agent", []byte(fmt.Sprintf(`{"agent_id": "%s"}`, agentId)), wantResult)
+	runLookerToolContains(t, "get_agent", map[string]any{"agent_id": agentId}, wantResult, options...)
 
 	wantResult = fmt.Sprintf("agent_%s", randstr)
-	tests.RunToolInvokeParametersTest(t, "update_agent", []byte(fmt.Sprintf(`{"agent_id": "%s", "sources": [{"model": "system__activity", "explore": "history"}]}`, agentId)), wantResult)
+	runLookerToolContains(t, "update_agent", map[string]any{
+		"agent_id": agentId,
+		"sources": []map[string]any{
+			{"model": "system__activity", "explore": "history"},
+		},
+	}, wantResult, options...)
 
 	wantResult = ""
-	tests.RunToolInvokeParametersTest(t, "delete_agent", []byte(fmt.Sprintf(`{"agent_id": "%s"}`, agentId)), wantResult)
+	runLookerToolContains(t, "delete_agent", map[string]any{"agent_id": agentId}, wantResult, options...)
 
-	runConversationalAnalytics(t, "system__activity", "content_usage")
+	runConversationalAnalytics(t, "system__activity", "content_usage", options...)
 
-	deleteLook := testMakeLook(t, randstr)
+	deleteLook := testMakeLook(t, randstr, options...)
 	defer deleteLook()
 
-	dashboardId, deleteDashboard := testMakeDashboard(t, randstr)
+	dashboardId, deleteDashboard := testMakeDashboard(t, randstr, options...)
 	defer deleteDashboard()
-	testAddDashboardFilter(t, dashboardId)
-	testAddDashboardElement(t, dashboardId)
+	testAddDashboardFilter(t, dashboardId, options...)
+	testAddDashboardElement(t, dashboardId, options...)
 	testAddDashboardSqlElement(t, dashboardId)
-	testRunDashboard(t, dashboardId)
-	testDashboardLifecycle(t, dashboardId)
+	testRunDashboard(t, dashboardId, options...)
+	testDashboardLifecycle(t, dashboardId, options...)
 
-	deleteImportedDashboard := testImportDashboardFromLookml(t, randstr)
+	deleteImportedDashboard := testImportDashboardFromLookml(t, randstr, options...)
 	defer deleteImportedDashboard()
 
-	deleteDataAppExtension := testDataAppExtensionLifecycle(t, randstr)
+	deleteDataAppExtension := testDataAppExtensionLifecycle(t, randstr, options...)
 	defer deleteDataAppExtension()
 
 	wantResult = "\"Connection\":\"thelook\""
-	tests.RunToolInvokeParametersTest(t, "health_pulse", []byte(`{"action": "check_db_connections"}`), wantResult)
+	runLookerToolContains(t, "health_pulse", map[string]any{"action": "check_db_connections"}, wantResult, options...)
 
 	wantResult = "[]"
-	tests.RunToolInvokeParametersTest(t, "health_pulse", []byte(`{"action": "check_schedule_failures"}`), wantResult)
+	runLookerToolContains(t, "health_pulse", map[string]any{"action": "check_schedule_failures"}, wantResult, options...)
 
-	testHealthPulseLegacyFeatures(t)
+	testHealthPulseLegacyFeatures(t, options...)
 
 	wantResult = "\"Project\":\"the_look\""
-	tests.RunToolInvokeParametersTest(t, "health_analyze", []byte(`{"action": "projects"}`), wantResult)
+	runLookerToolContains(t, "health_analyze", map[string]any{"action": "projects"}, wantResult, options...)
 
 	wantResult = "\"Model\":\"the_look\""
-	tests.RunToolInvokeParametersTest(t, "health_analyze", []byte(`{"action": "explores", "project": "the_look", "model": "the_look", "explore": "order_items"}`), wantResult)
+	runLookerToolContains(t, "health_analyze", map[string]any{"action": "explores", "project": "the_look", "model": "the_look", "explore": "order_items"}, wantResult, options...)
 
 	wantResult = "\"Model\":\"the_look\""
-	tests.RunToolInvokeParametersTest(t, "health_vacuum", []byte(`{"action": "models"}`), wantResult)
+	runLookerToolContains(t, "health_vacuum", map[string]any{"action": "models"}, wantResult, options...)
 }
 
 // testHealthPulseLegacyFeatures asserts that health_pulse check_legacy_features
 // returns a valid JSON array of enabled legacy features without an SDK error.
 // Looker upgrades on the live test instance can introduce new default-enabled
 // legacy features over time, so the exact list cannot be pinned to "[]".
-func testHealthPulseLegacyFeatures(t *testing.T) {
+func testHealthPulseLegacyFeatures(t *testing.T, options ...lookerExecOption) {
 	t.Helper()
 	t.Run("invoke health_pulse/check_legacy_features", func(t *testing.T) {
 		t.Helper()
-		url := "http://127.0.0.1:5000/api/tool/health_pulse/invoke"
-		params := []byte(`{"action": "check_legacy_features"}`)
-		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(params), nil)
-
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
-		}
-
-		var respBody map[string]any
-		if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
-			t.Fatalf("error parsing response body: %v", err)
-		}
-
-		result, ok := respBody["result"].(string)
-		if !ok {
-			t.Fatalf("unable to find result in response body: %s", string(bodyBytes))
-		}
+		result := invokeLookerTool(t, "health_pulse", map[string]any{"action": "check_legacy_features"}, options...)
 
 		var features []map[string]string
-		if err := json.Unmarshal([]byte(result), &features); err != nil {
+		if err := json.Unmarshal(result, &features); err != nil {
 			t.Fatalf("error parsing result body: %v", err)
 		}
 		if features == nil {
-			t.Fatalf("expected JSON array for legacy features, got: %s", result)
+			t.Fatalf("expected JSON array for legacy features, got: %s", string(result))
 		}
 
 		for _, f := range features {
@@ -3088,7 +3226,7 @@ func testHealthPulseLegacyFeatures(t *testing.T) {
 				t.Errorf("expected non-empty Feature name in entry: %v", f)
 			}
 			if name == "Unable to pull legacy features due to SDK error" {
-				t.Errorf("unexpected SDK error checking legacy features: %s", result)
+				t.Errorf("unexpected SDK error checking legacy features: %s", string(result))
 			}
 		}
 	})
@@ -3098,31 +3236,16 @@ func testHealthPulseLegacyFeatures(t *testing.T) {
 // least the wanted values. Suggestions are drawn from live System Activity data,
 // which only accumulates — running the LookML tests in this suite, for instance,
 // adds "__lookml_test__" as a history source — so the exact list cannot be pinned.
-func testFieldValueSuggestions(t *testing.T, name string, params []byte, want []string) {
+func testFieldValueSuggestions(t *testing.T, name string, args map[string]any, want []string, options ...lookerExecOption) {
 	t.Helper()
 	t.Run("invoke get_field_value_suggestions/"+name, func(t *testing.T) {
 		t.Helper()
-		url := "http://127.0.0.1:5000/api/tool/get_field_value_suggestions/invoke"
-		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(params), nil)
-
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
-		}
-
-		var respBody map[string]any
-		if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
-			t.Fatalf("error parsing response body: %v", err)
-		}
-
-		result, ok := respBody["result"].(string)
-		if !ok {
-			t.Fatalf("unable to find result in response body: %s", string(bodyBytes))
-		}
+		result := invokeLookerTool(t, "get_field_value_suggestions", args, options...)
 
 		var got struct {
 			Suggestions []string `json:"suggestions"`
 		}
-		if err := json.Unmarshal([]byte(result), &got); err != nil {
+		if err := json.Unmarshal(result, &got); err != nil {
 			t.Fatalf("error parsing result body: %v", err)
 		}
 
@@ -3154,64 +3277,32 @@ func findTestAgentId(t *testing.T, name string) (string, error) {
 	return agentId, err
 }
 
-func runConversationalAnalytics(t *testing.T, modelName, exploreName string) {
-	exploreRefsJSON := fmt.Sprintf(`[{"model":"%s","explore":"%s"}]`, modelName, exploreName)
-
-	var refs []map[string]any
-	if err := json.Unmarshal([]byte(exploreRefsJSON), &refs); err != nil {
-		t.Fatalf("failed to unmarshal explore refs: %v", err)
+func runConversationalAnalytics(t *testing.T, modelName, exploreName string, options ...lookerExecOption) {
+	refs := []map[string]any{
+		{"model": modelName, "explore": exploreName},
 	}
 
 	testCases := []struct {
-		name           string
-		exploreRefs    []map[string]any
-		wantStatusCode int
-		wantInResult   string
-		wantInError    string
+		name         string
+		exploreRefs  []map[string]any
+		wantInResult string
 	}{
 		{
-			name:           "invoke conversational analytics with explore",
-			exploreRefs:    refs,
-			wantStatusCode: http.StatusOK,
-			wantInResult:   `Answer`,
+			name:         "invoke conversational analytics with explore",
+			exploreRefs:  refs,
+			wantInResult: `Answer`,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			requestBodyMap := map[string]any{
+			args := map[string]any{
 				"user_query_with_context": "What is in the explore?",
 				"explore_references":      tc.exploreRefs,
 			}
-			bodyBytes, err := json.Marshal(requestBodyMap)
-			if err != nil {
-				t.Fatalf("failed to marshal request body: %v", err)
-			}
-			url := "http://127.0.0.1:5000/api/tool/conversational_analytics/invoke"
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(bodyBytes), nil)
-
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
-
-			if tc.wantInResult != "" {
-				var respBody map[string]interface{}
-				if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
-					t.Fatalf("error parsing response body: %v", err)
-				}
-				got, ok := respBody["result"].(string)
-				if !ok {
-					t.Fatalf("unable to find result in response body")
-				}
-				if !strings.Contains(got, tc.wantInResult) {
-					t.Errorf("unexpected result: got %q, want to contain %q", got, tc.wantInResult)
-				}
-			}
-
-			if tc.wantInError != "" {
-				if !strings.Contains(string(bodyBytes), tc.wantInError) {
-					t.Errorf("unexpected error message: got %q, want to contain %q", string(bodyBytes), tc.wantInError)
-				}
+			got := string(invokeLookerTool(t, "conversational_analytics", args, options...))
+			if tc.wantInResult != "" && !strings.Contains(got, tc.wantInResult) {
+				t.Errorf("unexpected result: got %q, want to contain %q", got, tc.wantInResult)
 			}
 		})
 	}
@@ -3230,7 +3321,7 @@ func newLookerTestSDK(t *testing.T) *v4.LookerSDK {
 	return v4.NewLookerSDK(rtl.NewAuthSession(cfg))
 }
 
-func testQueryById(t *testing.T, wantResult string) {
+func testQueryById(t *testing.T, wantResult string, options ...lookerExecOption) {
 	t.Helper()
 	sdk := newLookerTestSDK(t)
 	fields := []string{"look.count"}
@@ -3245,38 +3336,34 @@ func testQueryById(t *testing.T, wantResult string) {
 	if savedQuery.Id == nil || *savedQuery.Id == "" {
 		t.Fatalf("expected non-empty saved query Id")
 	}
-	tests.RunToolInvokeParametersTest(t, "query", []byte(fmt.Sprintf(`{"query_id": "%s"}`, *savedQuery.Id)), wantResult)
+	runLookerToolContains(t, "query", map[string]any{"query_id": *savedQuery.Id}, wantResult, options...)
 }
 
-func testMakeLook(t *testing.T, randstr string) func() {
+func testMakeLook(t *testing.T, randstr string, options ...lookerExecOption) func() {
 	var id string
 	t.Run("TestMakeLook", func(t *testing.T) {
-		reqBody := []byte(fmt.Sprintf(`{"model": "system__activity", "explore": "look", "fields": ["look.count"], "title": "TestLook%s"}`, randstr))
+		result := invokeLookerTool(t, "make_look", map[string]any{
+			"model":   "system__activity",
+			"explore": "look",
+			"fields":  []string{"look.count"},
+			"title":   fmt.Sprintf("TestLook%s", randstr),
+		}, options...)
 
-		url := "http://127.0.0.1:5000/api/tool/make_look/invoke"
-		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(reqBody), nil)
-
-		if resp.StatusCode != 200 {
-			t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, 200, string(bodyBytes))
-		}
-
-		var respBody map[string]interface{}
-		if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
-			t.Fatalf("error parsing response body: %v", err)
-		}
-
-		result := respBody["result"].(string)
-		if err := json.Unmarshal([]byte(result), &respBody); err != nil {
+		var respBody map[string]any
+		if err := json.Unmarshal(result, &respBody); err != nil {
 			t.Fatalf("error parsing result body: %v", err)
 		}
 
 		var ok bool
 		if id, ok = respBody["id"].(string); !ok || id == "" {
-			t.Fatalf("didn't get TestLook id, got %s", string(bodyBytes))
+			t.Fatalf("didn't get TestLook id, got %s", string(result))
 		}
 	})
 
 	return func() {
+		if id == "" {
+			return
+		}
 		sdk := newLookerTestSDK(t)
 
 		if _, err := sdk.DeleteLook(id, nil); err != nil {
@@ -3286,33 +3373,32 @@ func testMakeLook(t *testing.T, randstr string) func() {
 	}
 }
 
-func testAddDashboardFilter(t *testing.T, dashboardId string) {
+func testAddDashboardFilter(t *testing.T, dashboardId string, options ...lookerExecOption) {
 	t.Run("TestAddDashboardFilter", func(t *testing.T) {
-		reqBody := []byte(fmt.Sprintf(`{"dashboard_id": "%s", "model": "system__activity", "explore": "look", "dimension": "look.created_year", "name": "test_filter", "title": "TestDashboardFilter"}`, dashboardId))
+		result := invokeLookerTool(t, "add_dashboard_filter", map[string]any{
+			"dashboard_id": dashboardId,
+			"model":        "system__activity",
+			"explore":      "look",
+			"dimension":    "look.created_year",
+			"name":         "test_filter",
+			"title":        "TestDashboardFilter",
+		}, options...)
 
-		url := "http://127.0.0.1:5000/api/tool/add_dashboard_filter/invoke"
-		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(reqBody), nil)
-
-		if resp.StatusCode != 200 {
-			t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, 200, string(bodyBytes))
-		}
-
-		t.Logf("got %s", string(bodyBytes))
+		t.Logf("got %s", string(result))
 	})
 }
 
-func testAddDashboardElement(t *testing.T, dashboardId string) {
+func testAddDashboardElement(t *testing.T, dashboardId string, options ...lookerExecOption) {
 	t.Run("TestAddDashboardElement", func(t *testing.T) {
-		reqBody := []byte(fmt.Sprintf(`{"dashboard_id": "%s", "model": "system__activity", "explore": "look", "fields": ["look.count"], "title": "TestDashboardElement"}`, dashboardId))
+		result := invokeLookerTool(t, "add_dashboard_element", map[string]any{
+			"dashboard_id": dashboardId,
+			"model":        "system__activity",
+			"explore":      "look",
+			"fields":       []string{"look.count"},
+			"title":        "TestDashboardElement",
+		}, options...)
 
-		url := "http://127.0.0.1:5000/api/tool/add_dashboard_element/invoke"
-		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(reqBody), nil)
-
-		if resp.StatusCode != 200 {
-			t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, 200, string(bodyBytes))
-		}
-
-		t.Logf("got %s", string(bodyBytes))
+		t.Logf("got %s", string(result))
 	})
 }
 
@@ -3353,24 +3439,11 @@ func testAddDashboardSqlElement(t *testing.T, dashboardId string) {
 	})
 }
 
-func testRunDashboard(t *testing.T, dashboardId string) {
+func testRunDashboard(t *testing.T, dashboardId string, options ...lookerExecOption) {
 	t.Run("TestRunDashboardSqlRunnerVerification", func(t *testing.T) {
-		reqBody := []byte(fmt.Sprintf(`{"dashboard_id": "%s"}`, dashboardId))
-		url := "http://127.0.0.1:5000/api/tool/run_dashboard/invoke"
-		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(reqBody), nil)
-		if resp.StatusCode != 200 {
-			t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, 200, string(bodyBytes))
-		}
-
-		var respBody map[string]interface{}
-		if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
-			t.Fatalf("error parsing response body: %v", err)
-		}
-
-		gotResult, ok := respBody["result"].(string)
-		if !ok {
-			t.Fatalf("unable to find result in response body")
-		}
+		gotResult := string(invokeLookerTool(t, "run_dashboard", map[string]any{
+			"dashboard_id": dashboardId,
+		}, options...))
 
 		expectedSubstrings := []string{
 			"TestDashboardElement",
@@ -3387,35 +3460,28 @@ func testRunDashboard(t *testing.T, dashboardId string) {
 	})
 }
 
-func testMakeDashboard(t *testing.T, randstr string) (string, func()) {
+func testMakeDashboard(t *testing.T, randstr string, options ...lookerExecOption) (string, func()) {
 	var id string
 	t.Run("TestMakeDashboard", func(t *testing.T) {
-		reqBody := []byte(fmt.Sprintf(`{"title": "TestDashboard%s"}`, randstr))
+		result := invokeLookerTool(t, "make_dashboard", map[string]any{
+			"title": fmt.Sprintf("TestDashboard%s", randstr),
+		}, options...)
 
-		url := "http://127.0.0.1:5000/api/tool/make_dashboard/invoke"
-		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(reqBody), nil)
-
-		if resp.StatusCode != 200 {
-			t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, 200, string(bodyBytes))
-		}
-
-		var respBody map[string]interface{}
-		if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
-			t.Fatalf("error parsing response body: %v", err)
-		}
-
-		result := respBody["result"].(string)
-		if err := json.Unmarshal([]byte(result), &respBody); err != nil {
+		var respBody map[string]any
+		if err := json.Unmarshal(result, &respBody); err != nil {
 			t.Fatalf("error parsing result body: %v", err)
 		}
 
 		var ok bool
 		if id, ok = respBody["id"].(string); !ok || id == "" {
-			t.Fatalf("didn't get TestDashboard id, got %s", string(bodyBytes))
+			t.Fatalf("didn't get TestDashboard id, got %s", string(result))
 		}
 	})
 
 	return id, func() {
+		if id == "" {
+			return
+		}
 		sdk := newLookerTestSDK(t)
 
 		if _, err := sdk.DeleteDashboard(id, nil); err != nil {
@@ -3428,28 +3494,15 @@ func stringPtr(s string) *string {
 	return &s
 }
 
-func testDashboardLifecycle(t *testing.T, dashboardId string) {
+func testDashboardLifecycle(t *testing.T, dashboardId string, options ...lookerExecOption) {
 	t.Run("TestDashboardLifecycle", func(t *testing.T) {
 		// 1. Get Dashboard
-		getDashboardUrl := "http://127.0.0.1:5000/api/tool/get_dashboard/invoke"
-		reqBody := []byte(fmt.Sprintf(`{"dashboard_id": "%s"}`, dashboardId))
-		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, getDashboardUrl, bytes.NewBuffer(reqBody), nil)
-		if resp.StatusCode != 200 {
-			t.Fatalf("get_dashboard failed: %d, body: %s", resp.StatusCode, string(bodyBytes))
-		}
-
-		var respMap map[string]any
-		if err := json.Unmarshal(bodyBytes, &respMap); err != nil {
-			t.Fatalf("failed to unmarshal response: %v", err)
-		}
-		resultStr, ok := respMap["result"].(string)
-		if !ok {
-			t.Fatalf("result field missing or not string")
-		}
+		getArgs := map[string]any{"dashboard_id": dashboardId}
+		resultBytes := invokeLookerTool(t, "get_dashboard", getArgs, options...)
 
 		var dashboard v4.Dashboard
-		if err := json.Unmarshal([]byte(resultStr), &dashboard); err != nil {
-			t.Fatalf("failed to unmarshal dashboard: %v. Result string: %s", err, resultStr)
+		if err := json.Unmarshal(resultBytes, &dashboard); err != nil {
+			t.Fatalf("failed to unmarshal dashboard: %v. Result string: %s", err, string(resultBytes))
 		}
 
 		if dashboard.Id == nil || *dashboard.Id != dashboardId {
@@ -3465,24 +3518,19 @@ func testDashboardLifecycle(t *testing.T, dashboardId string) {
 		t.Logf("Found dashboard element ID: %s", elementId)
 
 		// 2. Update Dashboard Element
-		updateElementUrl := "http://127.0.0.1:5000/api/tool/update_dashboard_element/invoke"
 		newTitle := "Updated Title By Integration Test"
-		updateBody := []byte(fmt.Sprintf(`{"dashboard_id": "%s", "dashboard_element_id": "%s", "title": "%s", "model": "system__activity", "explore": "look", "fields": ["look.count"]}`, dashboardId, elementId, newTitle))
-		resp, bodyBytes = tests.RunRequest(t, http.MethodPost, updateElementUrl, bytes.NewBuffer(updateBody), nil)
-		if resp.StatusCode != 200 {
-			t.Fatalf("update_dashboard_element failed: %d, body: %s", resp.StatusCode, string(bodyBytes))
-		}
+		invokeLookerTool(t, "update_dashboard_element", map[string]any{
+			"dashboard_id":         dashboardId,
+			"dashboard_element_id": elementId,
+			"title":                newTitle,
+			"model":                "system__activity",
+			"explore":              "look",
+			"fields":               []string{"look.count"},
+		}, options...)
 
 		// Verify update via get_dashboard
-		resp, bodyBytes = tests.RunRequest(t, http.MethodPost, getDashboardUrl, bytes.NewBuffer(reqBody), nil)
-		if resp.StatusCode != 200 {
-			t.Fatalf("get_dashboard failed: %d, body: %s", resp.StatusCode, string(bodyBytes))
-		}
-		if err := json.Unmarshal(bodyBytes, &respMap); err != nil {
-			t.Fatalf("failed to unmarshal response: %v", err)
-		}
-		resultStr = respMap["result"].(string)
-		if err := json.Unmarshal([]byte(resultStr), &dashboard); err != nil {
+		resultBytes = invokeLookerTool(t, "get_dashboard", getArgs, options...)
+		if err := json.Unmarshal(resultBytes, &dashboard); err != nil {
 			t.Fatalf("failed to unmarshal dashboard: %v", err)
 		}
 		elements = *dashboard.DashboardElements
@@ -3491,20 +3539,14 @@ func testDashboardLifecycle(t *testing.T, dashboardId string) {
 		}
 
 		// 3. Create Dashboard Layout (Tab)
-		createLayoutUrl := "http://127.0.0.1:5000/api/tool/create_dashboard_layout/invoke"
 		layoutLabel := "Tab 2"
-		createLayoutBody := []byte(fmt.Sprintf(`{"dashboard_id": "%s", "label": "%s"}`, dashboardId, layoutLabel))
-		resp, bodyBytes = tests.RunRequest(t, http.MethodPost, createLayoutUrl, bytes.NewBuffer(createLayoutBody), nil)
-		if resp.StatusCode != 200 {
-			t.Fatalf("create_dashboard_layout failed: %d, body: %s", resp.StatusCode, string(bodyBytes))
-		}
+		resultBytes = invokeLookerTool(t, "create_dashboard_layout", map[string]any{
+			"dashboard_id": dashboardId,
+			"label":        layoutLabel,
+		}, options...)
 
-		if err := json.Unmarshal(bodyBytes, &respMap); err != nil {
-			t.Fatalf("failed to unmarshal response: %v", err)
-		}
-		resultStr = respMap["result"].(string)
 		var createLayoutResult map[string]any
-		if err := json.Unmarshal([]byte(resultStr), &createLayoutResult); err != nil {
+		if err := json.Unmarshal(resultBytes, &createLayoutResult); err != nil {
 			t.Fatalf("failed to unmarshal layout result: %v", err)
 		}
 		newLayoutId, ok := createLayoutResult["id"].(string)
@@ -3514,15 +3556,8 @@ func testDashboardLifecycle(t *testing.T, dashboardId string) {
 		t.Logf("Created new layout ID: %s", newLayoutId)
 
 		// 4. Move Element to new layout
-		resp, bodyBytes = tests.RunRequest(t, http.MethodPost, getDashboardUrl, bytes.NewBuffer(reqBody), nil)
-		if resp.StatusCode != 200 {
-			t.Fatalf("get_dashboard failed: %d, body: %s", resp.StatusCode, string(bodyBytes))
-		}
-		if err := json.Unmarshal(bodyBytes, &respMap); err != nil {
-			t.Fatalf("failed to unmarshal response: %v", err)
-		}
-		resultStr = respMap["result"].(string)
-		if err := json.Unmarshal([]byte(resultStr), &dashboard); err != nil {
+		resultBytes = invokeLookerTool(t, "get_dashboard", getArgs, options...)
+		if err := json.Unmarshal(resultBytes, &dashboard); err != nil {
 			t.Fatalf("failed to unmarshal dashboard: %v", err)
 		}
 
@@ -3551,23 +3586,16 @@ func testDashboardLifecycle(t *testing.T, dashboardId string) {
 		t.Logf("Found layout component ID: %s", componentId)
 
 		// Move it
-		updateComponentUrl := "http://127.0.0.1:5000/api/tool/update_dashboard_layout_component/invoke"
-		updateComponentBody := []byte(fmt.Sprintf(`{"dashboard_layout_component_id": "%s", "dashboard_layout_id": "%s", "row": 0, "column": 0}`, componentId, newLayoutId))
-		resp, bodyBytes = tests.RunRequest(t, http.MethodPost, updateComponentUrl, bytes.NewBuffer(updateComponentBody), nil)
-		if resp.StatusCode != 200 {
-			t.Fatalf("update_dashboard_layout_component failed: %d, body: %s", resp.StatusCode, string(bodyBytes))
-		}
+		invokeLookerTool(t, "update_dashboard_layout_component", map[string]any{
+			"dashboard_layout_component_id": componentId,
+			"dashboard_layout_id":           newLayoutId,
+			"row":                           0,
+			"column":                        0,
+		}, options...)
 
 		// Verify move
-		resp, bodyBytes = tests.RunRequest(t, http.MethodPost, getDashboardUrl, bytes.NewBuffer(reqBody), nil)
-		if resp.StatusCode != 200 {
-			t.Fatalf("get_dashboard failed: %d, body: %s", resp.StatusCode, string(bodyBytes))
-		}
-		if err := json.Unmarshal(bodyBytes, &respMap); err != nil {
-			t.Fatalf("failed to unmarshal response: %v", err)
-		}
-		resultStr = respMap["result"].(string)
-		if err := json.Unmarshal([]byte(resultStr), &dashboard); err != nil {
+		resultBytes = invokeLookerTool(t, "get_dashboard", getArgs, options...)
+		if err := json.Unmarshal(resultBytes, &dashboard); err != nil {
 			t.Fatalf("failed to unmarshal dashboard: %v", err)
 		}
 
@@ -3596,38 +3624,22 @@ func testDashboardLifecycle(t *testing.T, dashboardId string) {
 	})
 }
 
-func testImportDashboardFromLookml(t *testing.T, randstr string) func() {
+func testImportDashboardFromLookml(t *testing.T, randstr string, options ...lookerExecOption) func() {
 	var id string
 	t.Run("TestImportDashboardFromLookml", func(t *testing.T) {
 		lookml := fmt.Sprintf("- dashboard: test_imported_%s\n  title: TestImportedDashboard%s\n  layout: newspaper\n", randstr, randstr)
-		reqMap := map[string]any{
+		result := invokeLookerTool(t, "import_dashboard_from_lookml", map[string]any{
 			"lookml": lookml,
-		}
-		reqBody, err := json.Marshal(reqMap)
-		if err != nil {
-			t.Fatalf("error marshaling request body: %v", err)
-		}
+		}, options...)
 
-		url := "http://127.0.0.1:5000/api/tool/import_dashboard_from_lookml/invoke"
-		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(reqBody), nil)
-
-		if resp.StatusCode != 200 {
-			t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, 200, string(bodyBytes))
-		}
-
-		var respBody map[string]interface{}
-		if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
-			t.Fatalf("error parsing response body: %v", err)
-		}
-
-		result := respBody["result"].(string)
-		if err := json.Unmarshal([]byte(result), &respBody); err != nil {
+		var respBody map[string]any
+		if err := json.Unmarshal(result, &respBody); err != nil {
 			t.Fatalf("error parsing result body: %v", err)
 		}
 
 		var ok bool
 		if id, ok = respBody["id"].(string); !ok || id == "" {
-			t.Fatalf("didn't get imported dashboard id, got %s", string(bodyBytes))
+			t.Fatalf("didn't get imported dashboard id, got %s", string(result))
 		}
 	})
 
@@ -3643,36 +3655,18 @@ func testImportDashboardFromLookml(t *testing.T, randstr string) func() {
 	}
 }
 
-func testDataAppExtensionLifecycle(t *testing.T, randstr string) func() {
+func testDataAppExtensionLifecycle(t *testing.T, randstr string, options ...lookerExecOption) func() {
 	var id string
 	t.Run("TestDataAppExtensionLifecycle", func(t *testing.T) {
-		createReq := map[string]any{
+		createOpts := append(slices.Clone(options), withAllowToolError())
+		resultBytes := invokeLookerTool(t, "create_data_app_extension", map[string]any{
 			"label":       fmt.Sprintf("TestDataApp%s", randstr),
 			"description": "Integration test Data App Extension",
 			"code":        "export default function App() { return null; }",
-		}
-		reqBody, err := json.Marshal(createReq)
-		if err != nil {
-			t.Fatalf("error marshaling create request body: %v", err)
-		}
-
-		createURL := "http://127.0.0.1:5000/api/tool/create_data_app_extension/invoke"
-		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, createURL, bytes.NewBuffer(reqBody), nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("unexpected status code on create: got %d, want %d. Body: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
-		}
-
-		var respMap map[string]any
-		if err := json.Unmarshal(bodyBytes, &respMap); err != nil {
-			t.Fatalf("error parsing create response body: %v", err)
-		}
-		resultStr, ok := respMap["result"].(string)
-		if !ok {
-			t.Fatalf("expected string result in create response, got: %s", string(bodyBytes))
-		}
+		}, createOpts...)
 
 		var created map[string]any
-		if err := json.Unmarshal([]byte(resultStr), &created); err != nil {
+		if err := json.Unmarshal(resultBytes, &created); err != nil {
 			t.Fatalf("error parsing create result JSON: %v", err)
 		}
 		if errStr, hasErr := created["error"].(string); hasErr && errStr != "" {
@@ -3682,41 +3676,23 @@ func testDataAppExtensionLifecycle(t *testing.T, randstr string) func() {
 			t.Fatalf("create_data_app_extension returned error: %s", errStr)
 		}
 
+		var ok bool
 		if id, ok = created["id"].(string); !ok || id == "" {
-			t.Fatalf("didn't get created data app extension id, got: %s", resultStr)
+			t.Fatalf("didn't get created data app extension id, got: %s", string(resultBytes))
 		}
 		if extID, _ := created["extension_id"].(string); extID != "db::"+id {
 			t.Errorf("expected extension_id %q, got %q", "db::"+id, extID)
 		}
 
 		updatedLabel := fmt.Sprintf("UpdatedDataApp%s", randstr)
-		updateReq := map[string]any{
+		resultBytes = invokeLookerTool(t, "update_data_app_extension", map[string]any{
 			"data_app_extension_id": "db::" + id,
 			"label":                 updatedLabel,
 			"code":                  "export default function App() { return 'updated'; }",
-		}
-		updateBody, err := json.Marshal(updateReq)
-		if err != nil {
-			t.Fatalf("error marshaling update request body: %v", err)
-		}
-
-		updateURL := "http://127.0.0.1:5000/api/tool/update_data_app_extension/invoke"
-		resp, bodyBytes = tests.RunRequest(t, http.MethodPost, updateURL, bytes.NewBuffer(updateBody), nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("unexpected status code on update: got %d, want %d. Body: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
-		}
-
-		respMap = nil
-		if err := json.Unmarshal(bodyBytes, &respMap); err != nil {
-			t.Fatalf("error parsing update response body: %v", err)
-		}
-		resultStr, ok = respMap["result"].(string)
-		if !ok {
-			t.Fatalf("expected string result in update response, got: %s", string(bodyBytes))
-		}
+		}, createOpts...)
 
 		var updated map[string]any
-		if err := json.Unmarshal([]byte(resultStr), &updated); err != nil {
+		if err := json.Unmarshal(resultBytes, &updated); err != nil {
 			t.Fatalf("error parsing update result JSON: %v", err)
 		}
 		if errStr, hasErr := updated["error"].(string); hasErr && errStr != "" {
