@@ -17,9 +17,12 @@ package cloudsqlconnect
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 
+	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/option"
@@ -83,7 +86,11 @@ var (
 // Instances.Get(...).Context(ctx).Do().
 func GetComputeService(ctx context.Context, accessToken string) (*compute.Service, error) {
 	if accessToken != "" {
-		ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: accessToken})
+		tokenStr, err := tools.AccessToken(accessToken).ParseBearerToken()
+		if err != nil {
+			return nil, util.NewClientServerError("failed to parse access token", http.StatusUnauthorized, err)
+		}
+		ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: tokenStr})
 		svc, err := compute.NewService(ctx,
 			option.WithTokenSource(ts),
 			option.WithScopes(compute.ComputeReadonlyScope),
