@@ -59,6 +59,14 @@ type compatibleSource interface {
 	Neo4jDatabase() string
 }
 
+// newReadSession opens a Neo4j session configured with read access mode for the source database.
+func newReadSession(ctx context.Context, source compatibleSource) neo4j.Session {
+	return source.Neo4jDriver().NewSession(ctx, neo4j.SessionConfig{
+		DatabaseName: source.Neo4jDatabase(),
+		AccessMode:   neo4j.AccessModeRead,
+	})
+}
+
 // Config holds the configuration settings for the Neo4j schema tool.
 // These settings are typically read from a YAML file.
 type Config struct {
@@ -160,7 +168,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 func (t Tool) checkAPOCProcedures(ctx context.Context, source compatibleSource) (bool, error) {
 	proceduresToCheck := []string{"apoc.meta.schema", "apoc.meta.cypher.types"}
 
-	session := source.Neo4jDriver().NewSession(ctx, neo4j.SessionConfig{DatabaseName: source.Neo4jDatabase()})
+	session := newReadSession(ctx, source)
 	defer session.Close(ctx)
 
 	// This query efficiently counts how many of the specified procedures exist.
@@ -419,7 +427,7 @@ func (t Tool) GetAPOCSchema(ctx context.Context, source compatibleSource) ([]typ
 			fn   func(session neo4j.Session) error
 		}) {
 			defer wg.Done()
-			session := source.Neo4jDriver().NewSession(ctx, neo4j.SessionConfig{DatabaseName: source.Neo4jDatabase()})
+			session := newReadSession(ctx, source)
 			defer session.Close(ctx)
 			if err := task.fn(session); err != nil {
 				handleError(fmt.Errorf("task %s failed: %w", task.name, err))
@@ -482,8 +490,8 @@ func (t Tool) GetSchemaWithoutAPOC(ctx context.Context, source compatibleSource,
 				}
 
 				for _, label := range labelsList {
-					propQuery := fmt.Sprintf(`MATCH (n:%s) WITH n LIMIT $sampleSize UNWIND keys(n) AS key WITH key, n[key] AS value WHERE value IS NOT NULL RETURN key, COLLECT(DISTINCT valueType(value)) AS types`, label)
-					propResult, err := session.Run(ctx, propQuery, map[string]any{"sampleSize": sampleSize})
+					propQuery := `MATCH (n:$($label)) WITH n LIMIT $sampleSize UNWIND keys(n) AS key WITH key, n[key] AS value WHERE value IS NOT NULL RETURN key, COLLECT(DISTINCT valueType(value)) AS types`
+					propResult, err := session.Run(ctx, propQuery, map[string]any{"label": label, "sampleSize": sampleSize})
 					if err != nil {
 						return fmt.Errorf("node properties query for label %s failed: %w", label, err)
 					}
@@ -547,8 +555,8 @@ func (t Tool) GetSchemaWithoutAPOC(ctx context.Context, source compatibleSource,
 				}
 
 				for _, relType := range relTypesList {
-					propQuery := fmt.Sprintf(`MATCH ()-[r:%s]->() WITH r LIMIT $sampleSize WHERE size(keys(r)) > 0 UNWIND keys(r) AS key WITH key, r[key] AS value WHERE value IS NOT NULL RETURN key, COLLECT(DISTINCT valueType(value)) AS types`, relType)
-					propResult, err := session.Run(ctx, propQuery, map[string]any{"sampleSize": sampleSize})
+					propQuery := `MATCH ()-[r:$($relType)]->() WITH r LIMIT $sampleSize WHERE size(keys(r)) > 0 UNWIND keys(r) AS key WITH key, r[key] AS value WHERE value IS NOT NULL RETURN key, COLLECT(DISTINCT valueType(value)) AS types`
+					propResult, err := session.Run(ctx, propQuery, map[string]any{"relType": relType, "sampleSize": sampleSize})
 					if err != nil {
 						return fmt.Errorf("relationship properties query for type %s failed: %w", relType, err)
 					}
@@ -584,7 +592,7 @@ func (t Tool) GetSchemaWithoutAPOC(ctx context.Context, source compatibleSource,
 			fn   func(session neo4j.Session) error
 		}) {
 			defer wg.Done()
-			session := source.Neo4jDriver().NewSession(ctx, neo4j.SessionConfig{DatabaseName: source.Neo4jDatabase()})
+			session := newReadSession(ctx, source)
 			defer session.Close(ctx)
 			if err := task.fn(session); err != nil {
 				handleError(fmt.Errorf("task %s failed: %w", task.name, err))
@@ -603,7 +611,7 @@ func (t Tool) GetSchemaWithoutAPOC(ctx context.Context, source compatibleSource,
 
 // extractDatabaseInfo retrieves general information about the Neo4j database instance.
 func (t Tool) extractDatabaseInfo(ctx context.Context, source compatibleSource) (*types.DatabaseInfo, error) {
-	session := source.Neo4jDriver().NewSession(ctx, neo4j.SessionConfig{DatabaseName: source.Neo4jDatabase()})
+	session := newReadSession(ctx, source)
 	defer session.Close(ctx)
 
 	result, err := session.Run(ctx, "CALL dbms.components() YIELD name, versions, edition", nil)
@@ -625,7 +633,7 @@ func (t Tool) extractDatabaseInfo(ctx context.Context, source compatibleSource) 
 
 // extractConstraints fetches all schema constraints from the database.
 func (t Tool) extractConstraints(ctx context.Context, source compatibleSource) ([]types.Constraint, error) {
-	session := source.Neo4jDriver().NewSession(ctx, neo4j.SessionConfig{DatabaseName: source.Neo4jDatabase()})
+	session := newReadSession(ctx, source)
 	defer session.Close(ctx)
 
 	result, err := session.Run(ctx, "SHOW CONSTRAINTS", nil)
@@ -654,7 +662,7 @@ func (t Tool) extractConstraints(ctx context.Context, source compatibleSource) (
 
 // extractIndexes fetches all schema indexes from the database.
 func (t Tool) extractIndexes(ctx context.Context, source compatibleSource) ([]types.Index, error) {
-	session := source.Neo4jDriver().NewSession(ctx, neo4j.SessionConfig{DatabaseName: source.Neo4jDatabase()})
+	session := newReadSession(ctx, source)
 	defer session.Close(ctx)
 
 	result, err := session.Run(ctx, "SHOW INDEXES", nil)
