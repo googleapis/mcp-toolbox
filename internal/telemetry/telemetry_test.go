@@ -112,7 +112,10 @@ func TestGCPExportersDoNotSelfTrace(t *testing.T) {
 		t.Fatalf("failed to create trace exporter: %v", err)
 	}
 
+	// Pin the sampler so OTEL_TRACES_SAMPLER in the environment cannot drop
+	// the application span or hide spans the exporters create themselves.
 	tp := tracesdk.NewTracerProvider(
+		tracesdk.WithSampler(tracesdk.AlwaysSample()),
 		tracesdk.WithBatcher(traceExporter, tracesdk.WithBatchTimeout(20*time.Millisecond)),
 	)
 	prevTP := otel.GetTracerProvider()
