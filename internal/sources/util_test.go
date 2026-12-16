@@ -16,8 +16,11 @@ package sources
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,6 +31,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/jackc/pgx/v5/pgtype"
+	ybpgtype "github.com/yugabyte/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -66,6 +72,88 @@ func TestNormalizeValue(t *testing.T) {
 	result = NormalizeValue(uuidAnyArray, 2951)
 	if arr, ok := result.([]any); !ok || len(arr) != 2 || arr[0] != expectedUUIDStr || arr[1] != "not-a-uuid" {
 		t.Errorf("Expected []any with normalized UUID, got %v", result)
+	}
+}
+
+func TestNormalizeValueSpecialValues(t *testing.T) {
+	finiteTime := time.Date(2026, 11, 10, 14, 30, 0, 0, time.UTC)
+	finiteNumeric := pgtype.Numeric{Int: big.NewInt(12345), Exp: -2, Valid: true}
+
+	tests := []struct {
+		name string
+		val  any
+		oid  uint32
+		want any
+	}{
+		{name: "float8 NaN", val: math.NaN(), oid: pgOIDFloat8, want: "NaN"},
+		{name: "float8 +Inf", val: math.Inf(1), oid: pgOIDFloat8, want: "Infinity"},
+		{name: "float8 -Inf", val: math.Inf(-1), oid: pgOIDFloat8, want: "-Infinity"},
+		{name: "float8 finite", val: 1.5, oid: pgOIDFloat8, want: 1.5},
+		{name: "float4 NaN", val: float32(math.NaN()), oid: pgOIDFloat4, want: "NaN"},
+		{name: "float4 finite", val: float32(2.5), oid: pgOIDFloat4, want: float32(2.5)},
+		{name: "numeric NaN", val: pgtype.Numeric{NaN: true, Valid: true}, oid: pgOIDNumeric, want: "NaN"},
+		{name: "numeric +Inf", val: pgtype.Numeric{InfinityModifier: pgtype.Infinity, Valid: true}, oid: pgOIDNumeric, want: "Infinity"},
+		{name: "numeric -Inf", val: pgtype.Numeric{InfinityModifier: pgtype.NegativeInfinity, Valid: true}, oid: pgOIDNumeric, want: "-Infinity"},
+		{name: "numeric finite unchanged", val: finiteNumeric, oid: pgOIDNumeric, want: finiteNumeric},
+		{name: "yugabyte numeric +Inf", val: ybpgtype.Numeric{InfinityModifier: ybpgtype.Infinity, Valid: true}, oid: pgOIDNumeric, want: "Infinity"},
+		{name: "yugabyte numeric -Inf", val: ybpgtype.Numeric{InfinityModifier: ybpgtype.NegativeInfinity, Valid: true}, oid: pgOIDNumeric, want: "-Infinity"},
+		{name: "yugabyte date infinity", val: ybpgtype.Infinity, oid: pgOIDDate, want: "infinity"},
+		{name: "date +infinity", val: pgtype.Infinity, oid: pgOIDDate, want: "infinity"},
+		{name: "date -infinity", val: pgtype.NegativeInfinity, oid: pgOIDDate, want: "-infinity"},
+		{name: "timestamp infinity", val: pgtype.Infinity, oid: pgOIDTimestamp, want: "infinity"},
+		{name: "timestamptz -infinity", val: pgtype.NegativeInfinity, oid: pgOIDTimestamptz, want: "-infinity"},
+		{name: "timestamptz finite unchanged", val: finiteTime, oid: pgOIDTimestamptz, want: finiteTime},
+		{name: "nil date", val: nil, oid: pgOIDDate, want: nil},
+		{name: "NaN under unrelated OID unchanged", val: "NaN", oid: 25, want: "NaN"},
+		{
+			name: "float8[] with NaN and Inf",
+			val:  []any{1.0, math.NaN(), math.Inf(-1), nil},
+			oid:  pgOIDFloat8Array,
+			want: []any{1.0, "NaN", "-Infinity", nil},
+		},
+		{
+			name: "numeric[] with infinity",
+			val:  []any{finiteNumeric, pgtype.Numeric{InfinityModifier: pgtype.Infinity, Valid: true}},
+			oid:  pgOIDNumericArray,
+			want: []any{finiteNumeric, "Infinity"},
+		},
+		{
+			name: "date[] with infinity",
+			val:  []any{finiteTime, pgtype.Infinity},
+			oid:  pgOIDDateArray,
+			want: []any{finiteTime, "infinity"},
+		},
+		{
+			name: "timestamp[] with -infinity",
+			val:  []any{pgtype.NegativeInfinity},
+			oid:  pgOIDTimestampArray,
+			want: []any{"-infinity"},
+		},
+		{
+			name: "timestamptz[] with infinity",
+			val:  []any{pgtype.Infinity},
+			oid:  pgOIDTimestamptzArray,
+			want: []any{"infinity"},
+		},
+		{
+			name: "float4[] with Inf",
+			val:  []any{float32(math.Inf(1))},
+			oid:  pgOIDFloat4Array,
+			want: []any{"Infinity"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NormalizeValue(tc.val, tc.oid)
+			if diff := cmp.Diff(tc.want, got, cmp.Comparer(func(a, b *big.Int) bool { return a.Cmp(b) == 0 })); diff != "" {
+				t.Errorf("NormalizeValue() mismatch (-want +got):\n%s", diff)
+			}
+			// The normalized value must always be JSON-marshalable.
+			if _, err := json.Marshal(got); err != nil {
+				t.Errorf("json.Marshal(%v) failed: %v", got, err)
+			}
+		})
 	}
 }
 

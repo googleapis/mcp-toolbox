@@ -17,17 +17,20 @@ package sources
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"reflect"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"cloud.google.com/go/cloudsqlconn"
 	"github.com/google/uuid"
@@ -37,16 +40,52 @@ import (
 	"golang.org/x/oauth2/google"
 )
 
-// NormalizeValue converts specific database types to friendly representations (e.g. UUID to string).
+// PostgreSQL type OIDs handled by NormalizeValue.
+const (
+	pgOIDFloat4           uint32 = 700
+	pgOIDFloat8           uint32 = 701
+	pgOIDFloat4Array      uint32 = 1021
+	pgOIDFloat8Array      uint32 = 1022
+	pgOIDDate             uint32 = 1082
+	pgOIDTimestamp        uint32 = 1114
+	pgOIDTimestampArray   uint32 = 1115
+	pgOIDDateArray        uint32 = 1182
+	pgOIDTimestamptz      uint32 = 1184
+	pgOIDTimestamptzArray uint32 = 1185
+	pgOIDNumericArray     uint32 = 1231
+	pgOIDNumeric          uint32 = 1700
+	pgOIDUUID             uint32 = 2950
+	pgOIDUUIDArray        uint32 = 2951
+)
+
+// pgArrayElemOID maps the array OIDs NormalizeValue handles to their element OIDs.
+var pgArrayElemOID = map[uint32]uint32{
+	pgOIDFloat4Array:      pgOIDFloat4,
+	pgOIDFloat8Array:      pgOIDFloat8,
+	pgOIDDateArray:        pgOIDDate,
+	pgOIDTimestampArray:   pgOIDTimestamp,
+	pgOIDTimestamptzArray: pgOIDTimestamptz,
+	pgOIDNumericArray:     pgOIDNumeric,
+}
+
+// NormalizeValue converts values decoded by pgx into JSON-friendly representations
+// that keep the meaning of the PostgreSQL value:
+//   - UUIDs become their canonical string form.
+//   - Float NaN and ±Infinity become "NaN", "Infinity" and "-Infinity", which
+//     encoding/json cannot marshal as numbers.
+//   - Numeric NaN and ±Infinity become "NaN", "Infinity" and "-Infinity". The
+//     yugabyte pgx fork cannot marshal numeric ±Infinity to valid JSON.
+//   - Infinite dates and timestamps become "infinity" and "-infinity" instead of
+//     the numeric value of pgx's InfinityModifier.
+//
+// Array values of these types are normalized element by element.
 func NormalizeValue(val any, oid uint32) any {
-	// 2950 is the standard OID for UUID in PostgreSQL
-	if oid == 2950 {
+	switch oid {
+	case pgOIDUUID:
 		if b, ok := val.([16]byte); ok {
 			return uuid.UUID(b).String()
 		}
-	}
-	// 2951 is the standard OID for _uuid (UUID array) in PostgreSQL
-	if oid == 2951 {
+	case pgOIDUUIDArray:
 		if arr, ok := val.([][16]byte); ok {
 			strs := make([]string, len(arr))
 			for i, b := range arr {
@@ -55,15 +94,91 @@ func NormalizeValue(val any, oid uint32) any {
 			return strs
 		}
 		if arr, ok := val.([]any); ok {
-			strs := make([]any, len(arr))
-			for i, item := range arr {
-				if b, ok := item.([16]byte); ok {
-					strs[i] = uuid.UUID(b).String()
-				} else {
-					strs[i] = item
-				}
+			return normalizeArray(arr, pgOIDUUID)
+		}
+	case pgOIDFloat4, pgOIDFloat8:
+		return normalizeFloat(val)
+	case pgOIDNumeric:
+		return normalizeNumeric(val)
+	case pgOIDDate, pgOIDTimestamp, pgOIDTimestamptz:
+		return normalizeInfinity(val)
+	default:
+		if elemOID, ok := pgArrayElemOID[oid]; ok {
+			if arr, ok := val.([]any); ok {
+				return normalizeArray(arr, elemOID)
 			}
-			return strs
+		}
+	}
+	return val
+}
+
+func normalizeArray(arr []any, elemOID uint32) []any {
+	out := make([]any, len(arr))
+	for i, item := range arr {
+		out[i] = NormalizeValue(item, elemOID)
+	}
+	return out
+}
+
+// normalizeFloat returns PostgreSQL's text form for float values that have no
+// JSON number representation.
+func normalizeFloat(val any) any {
+	var f float64
+	switch v := val.(type) {
+	case float64:
+		f = v
+	case float32:
+		f = float64(v)
+	default:
+		return val
+	}
+	switch {
+	case math.IsNaN(f):
+		return "NaN"
+	case math.IsInf(f, 1):
+		return "Infinity"
+	case math.IsInf(f, -1):
+		return "-Infinity"
+	}
+	return val
+}
+
+// normalizeNumeric returns PostgreSQL's text form for NaN and ±Infinity numeric
+// values. Finite values are returned unchanged so they still marshal as JSON
+// numbers. It relies on driver.Valuer rather than a concrete pgtype so it works
+// for every pgx fork in use (jackc and yugabyte).
+func normalizeNumeric(val any) any {
+	valuer, ok := val.(driver.Valuer)
+	if !ok {
+		return val
+	}
+	v, err := valuer.Value()
+	if err != nil {
+		return val
+	}
+	if s, ok := v.(string); ok {
+		switch s {
+		case "NaN", "Infinity", "-Infinity":
+			return s
+		}
+	}
+	return val
+}
+
+// normalizeInfinity handles date and timestamp values. pgx decodes finite values
+// as time.Time and infinite ones as an InfinityModifier, whose String method
+// returns "infinity" or "-infinity".
+func normalizeInfinity(val any) any {
+	if val == nil {
+		return val
+	}
+	if _, ok := val.(time.Time); ok {
+		return val
+	}
+	if s, ok := val.(fmt.Stringer); ok {
+		switch str := s.String(); str {
+		case "infinity", "-infinity":
+			return str
 		}
 	}
 	return val
