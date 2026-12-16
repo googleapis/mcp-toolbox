@@ -708,6 +708,17 @@ func NormalizeValue(v any) any {
 		return iv.String()
 	}
 
+	// Handle RANGE. Return BigQuery's range literal (e.g.
+	// "[2024-01-01, UNBOUNDED)") instead of encoding the client's struct as
+	// {"start": ..., "end": ...}, which hides that the end is exclusive and
+	// shows an unbounded side as null.
+	if rv, ok := v.(*bigqueryapi.RangeValue); ok {
+		if rv == nil {
+			return nil
+		}
+		return "[" + rangeBound(rv.Start) + ", " + rangeBound(rv.End) + ")"
+	}
+
 	// FLOAT64 NaN and ±Infinity have no JSON number form, so encoding/json
 	// fails on them. Return the strings BigQuery itself uses for these values
 	// in JSON ("NaN", "Infinity", "-Infinity"). Finite values are unchanged.
@@ -763,6 +774,22 @@ func NormalizeValue(v any) any {
 	}
 
 	return v
+}
+
+// rangeBound formats one side of a RANGE. A missing side is unbounded.
+// TIMESTAMP bounds use RFC 3339, matching how TIMESTAMP columns are returned;
+// DATE and DATETIME bounds use their canonical string form.
+func rangeBound(v bigqueryapi.Value) string {
+	switch b := v.(type) {
+	case nil:
+		return "UNBOUNDED"
+	case time.Time:
+		return b.Format(time.RFC3339Nano)
+	case fmt.Stringer:
+		return b.String()
+	default:
+		return fmt.Sprint(b)
+	}
 }
 
 // NormalizeFieldValue converts a BigQuery value using its schema field, so that

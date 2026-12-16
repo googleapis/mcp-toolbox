@@ -25,8 +25,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	bigqueryapi "cloud.google.com/go/bigquery"
+	"cloud.google.com/go/civil"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/server"
@@ -648,6 +650,55 @@ func TestNormalizeValue(t *testing.T) {
 				&bigqueryapi.IntervalValue{Hours: 2},
 			},
 			expected: []any{"0-0 1 0:0:0", "0-0 0 2:0:0"},
+		},
+		{
+			name: "RANGE<DATE>",
+			input: &bigqueryapi.RangeValue{
+				Start: civil.Date{Year: 2024, Month: 1, Day: 1},
+				End:   civil.Date{Year: 2024, Month: 2, Day: 1},
+			},
+			expected: "[2024-01-01, 2024-02-01)",
+		},
+		{
+			name:     "RANGE<DATE> with unbounded end",
+			input:    &bigqueryapi.RangeValue{Start: civil.Date{Year: 2024, Month: 1, Day: 1}},
+			expected: "[2024-01-01, UNBOUNDED)",
+		},
+		{
+			name: "RANGE<DATETIME> with unbounded start",
+			input: &bigqueryapi.RangeValue{
+				End: civil.DateTime{
+					Date: civil.Date{Year: 2024, Month: 2, Day: 1},
+					Time: civil.Time{Hour: 12, Minute: 30},
+				},
+			},
+			expected: "[UNBOUNDED, 2024-02-01T12:30:00)",
+		},
+		{
+			name: "RANGE<TIMESTAMP>",
+			input: &bigqueryapi.RangeValue{
+				Start: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+				End:   time.Date(2024, 1, 1, 6, 0, 0, 500000000, time.UTC),
+			},
+			expected: "[2024-01-01T00:00:00Z, 2024-01-01T06:00:00.5Z)",
+		},
+		{
+			name:     "RANGE unbounded on both sides",
+			input:    &bigqueryapi.RangeValue{},
+			expected: "[UNBOUNDED, UNBOUNDED)",
+		},
+		{
+			name:     "nil RANGE pointer",
+			input:    (*bigqueryapi.RangeValue)(nil),
+			expected: nil,
+		},
+		{
+			name: "ARRAY of RANGE",
+			input: []bigqueryapi.Value{
+				&bigqueryapi.RangeValue{Start: civil.Date{Year: 2024, Month: 1, Day: 1}},
+				&bigqueryapi.RangeValue{End: civil.Date{Year: 2024, Month: 3, Day: 1}},
+			},
+			expected: []any{"[2024-01-01, UNBOUNDED)", "[UNBOUNDED, 2024-03-01)"},
 		},
 	}
 
