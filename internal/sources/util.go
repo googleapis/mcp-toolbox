@@ -95,10 +95,10 @@ func NormalizeValue(val any, oid uint32) any {
 
 // pgBitsText returns the PostgreSQL text form of a bit or varbit value decoded
 // by pgx (e.g. "1010"). It reports false if val is not a valid pgtype.Bits
-// (e.g. nil for NULL).
+// (e.g. nil for NULL) or if its Len is negative or longer than its Bytes.
 func pgBitsText(val any) (string, bool) {
 	b, ok := val.(pgtype.Bits)
-	if !ok || !b.Valid || int(b.Len) > len(b.Bytes)*8 {
+	if !ok || !b.Valid || b.Len < 0 || int(b.Len) > len(b.Bytes)*8 {
 		return "", false
 	}
 	var sb strings.Builder
