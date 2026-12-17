@@ -111,7 +111,13 @@ func getSQLiteTmplToolStatement() (string, string) {
 	return tmplSelectCombined, tmplSelectFilterCombined
 }
 
-func setupSQLiteTest(t *testing.T) string {
+func TestSQLiteToolEndpoint(t *testing.T) {
+	tableName := setupSQLiteTest(t, "--enable-api")
+	tests.RunToolGetTest(t)
+	runSQLiteCallTests(t, tableName, nil, nil)
+}
+
+func setupSQLiteTest(t *testing.T, args ...string) string {
 	t.Helper()
 
 	db, teardownDb, sqliteDb, err := initSQLiteDb(t, SQLiteDatabase)
@@ -144,7 +150,7 @@ func setupSQLiteTest(t *testing.T) string {
 	tmplSelectCombined, tmplSelectFilterCombined := getSQLiteTmplToolStatement()
 	toolsFile = tests.AddTemplateParamConfig(t, toolsFile, SQLiteToolType, tmplSelectCombined, tmplSelectFilterCombined, "")
 
-	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
@@ -188,7 +194,12 @@ func runSQLiteCallTests(t *testing.T, tableName string, invokeOptions []tests.In
 	})
 }
 
-func setupSQLiteExecuteSQLTest(t *testing.T) string {
+func TestSQLiteExecuteSqlTool(t *testing.T) {
+	tableName := setupSQLiteExecuteSQLTest(t, "--enable-api")
+	runSQLiteExecuteSQLTests(t, tableName)
+}
+
+func setupSQLiteExecuteSQLTest(t *testing.T, args ...string) string {
 	t.Helper()
 
 	db, teardownDb, sqliteDb, err := initSQLiteDb(t, SQLiteDatabase)
@@ -224,7 +235,7 @@ func setupSQLiteExecuteSQLTest(t *testing.T) string {
 		},
 	}
 
-	cmd, cleanup, err := tests.StartCmd(ctx, toolConfig)
+	cmd, cleanup, err := tests.StartCmd(ctx, toolConfig, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
@@ -256,12 +267,15 @@ func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...tests.Tool
 		opt(config)
 	}
 
+	toolName := "my-exec-sql-tool"
+
 	// Table-driven test cases
 	testCases := []struct {
-		name        string
-		arguments   map[string]any
-		wantContent []v20251125.TextContent
-		wantError   string
+		name         string
+		arguments    map[string]any
+		wantContent  []v20251125.TextContent
+		wantError    string
+		contentError bool
 	}{
 		{
 			name:        "select existing row",
@@ -274,9 +288,10 @@ func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...tests.Tool
 			wantContent: []v20251125.TextContent{},
 		},
 		{
-			name:      "invalid SQL",
-			arguments: map[string]any{"sql": "SELEC name FROM not_a_table"},
-			wantError: "error processing request: unable to execute query: SQL logic error",
+			name:         "invalid SQL",
+			arguments:    map[string]any{"sql": "SELEC name FROM not_a_table"},
+			wantError:    "error processing request: unable to execute query: SQL logic error",
+			contentError: true,
 		},
 		{
 			name:      "missing SQL",
@@ -288,11 +303,12 @@ func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...tests.Tool
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			if !config.IsMCP() {
-				args, err := json.Marshal(tc.arguments)
+				argsBytes, err := json.Marshal(tc.arguments)
 				if err != nil {
 					t.Fatal(err)
 				}
-				response, body := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke", bytes.NewReader(args), nil)
+				url := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
+				response, body := tests.RunRequest(t, http.MethodPost, url, bytes.NewReader(argsBytes), nil)
 				wantStatus := http.StatusOK
 				if response.StatusCode != wantStatus {
 					t.Fatalf("unexpected HTTP status: got %d, want %d; body: %s", response.StatusCode, wantStatus, body)
@@ -334,7 +350,7 @@ func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...tests.Tool
 				}
 				return
 			}
-			status, resp, err := tests.InvokeMCPTool(t, "my-exec-sql-tool", tc.arguments, nil)
+			status, resp, err := tests.InvokeMCPTool(t, toolName, tc.arguments, nil)
 			if err != nil {
 				t.Fatalf("unable to invoke tool: %s", err)
 			}
@@ -344,7 +360,9 @@ func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...tests.Tool
 			if resp.Error != nil {
 				t.Fatalf("unexpected JSON-RPC error: %+v", resp.Error)
 			}
-			if got, want := resp.Result.IsError, tc.wantError != ""; got != want {
+			
+			// Validate if the content should be flagged as an error (used when tool executes successfully but returns an error string in content)
+			if got, want := resp.Result.IsError, tc.contentError || tc.wantError != ""; got != want {
 				t.Fatalf("unexpected isError: got %t, want %t; content: %+v", got, want, resp.Result.Content)
 			}
 			if tc.wantError != "" {
