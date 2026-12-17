@@ -214,6 +214,13 @@ func TestServerConfigFlags(t *testing.T) {
 			}),
 		},
 		{
+			desc: "telemetry gcp otlp",
+			args: []string{"--telemetry-gcp-otlp"},
+			want: withDefaults(server.ServerConfig{
+				TelemetryGCPOTLP: true,
+			}),
+		},
+		{
 			desc: "telemetry otlp",
 			args: []string{"--telemetry-otlp", "http://127.0.0.1:4553"},
 			want: withDefaults(server.ServerConfig{
@@ -774,6 +781,11 @@ func TestMutuallyExclusiveFlags(t *testing.T) {
 			desc:      "--config-folder and --configs",
 			args:      []string{"--config-folder", "./", "--configs", "a.yaml,b.yaml"},
 			errString: "if any flags in the group [config configs config-folder tools-file tools-files tools-folder] are set none of the others can be; [config-folder configs] were all set",
+		},
+		{
+			desc:      "--telemetry-gcp and --telemetry-gcp-otlp",
+			args:      []string{"--telemetry-gcp", "--telemetry-gcp-otlp"},
+			errString: "if any flags in the group [telemetry-gcp telemetry-gcp-otlp] are set none of the others can be; [telemetry-gcp telemetry-gcp-otlp] were all set",
 		},
 	}
 
