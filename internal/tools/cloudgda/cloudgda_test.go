@@ -100,6 +100,51 @@ func TestParseFromYaml(t *testing.T) {
 				},
 			},
 		},
+		{
+			desc: "with maxResults",
+			in: `
+			kind: tool
+			name: capped_qd
+			type: cloud-gemini-data-analytics-query
+			source: my-gda
+			location: us-central1
+			description: Capped query
+			maxResults: 25
+			context:
+				datasourceReferences:
+					bigtableReference:
+						databaseReference:
+							projectId: p
+							instanceId: i
+			`,
+			want: map[string]tools.ToolConfig{
+				"capped_qd": cloudgdatool.Config{
+					ConfigBase: tools.ConfigBase{
+						Name:         "capped_qd",
+						Description:  "Capped query",
+						AuthRequired: []string{},
+					},
+					Type:       "cloud-gemini-data-analytics-query",
+					Source:     "my-gda",
+					Location:   "us-central1",
+					MaxResults: 25,
+					Context: &cloudgdatool.QueryDataContext{
+						QueryDataContext: &geminidataanalyticspb.QueryDataContext{
+							DatasourceReferences: &geminidataanalyticspb.DatasourceReferences{
+								References: &geminidataanalyticspb.DatasourceReferences_BigtableReference{
+									BigtableReference: &geminidataanalyticspb.BigtableReference{
+										DatabaseReference: &geminidataanalyticspb.BigtableDatabaseReference{
+											ProjectId:  "p",
+											InstanceId: "i",
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 	for _, tc := range tcs {
 		tc := tc
@@ -109,7 +154,18 @@ func TestParseFromYaml(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unable to unmarshal: %s", err)
 			}
-			if !cmp.Equal(tc.want, got, cmpopts.IgnoreUnexported(geminidataanalyticspb.QueryDataContext{}, geminidataanalyticspb.DatasourceReferences{}, geminidataanalyticspb.SpannerReference{}, geminidataanalyticspb.SpannerDatabaseReference{}, geminidataanalyticspb.AgentContextReference{}, geminidataanalyticspb.GenerationOptions{}, geminidataanalyticspb.DatasourceReferences_SpannerReference{})) {
+			if !cmp.Equal(tc.want, got, cmpopts.IgnoreUnexported(
+				geminidataanalyticspb.QueryDataContext{},
+				geminidataanalyticspb.DatasourceReferences{},
+				geminidataanalyticspb.SpannerReference{},
+				geminidataanalyticspb.SpannerDatabaseReference{},
+				geminidataanalyticspb.BigtableReference{},
+				geminidataanalyticspb.BigtableDatabaseReference{},
+				geminidataanalyticspb.AgentContextReference{},
+				geminidataanalyticspb.GenerationOptions{},
+				geminidataanalyticspb.DatasourceReferences_SpannerReference{},
+				geminidataanalyticspb.DatasourceReferences_BigtableReference{},
+			)) {
 				t.Fatalf("incorrect parse: want %v, got %v", tc.want, got)
 			}
 		})
@@ -150,31 +206,16 @@ func (f *fakeSource) Initialize(ctx context.Context, tracer interface{}) (source
 }
 
 func (f *fakeSource) RunQuery(ctx context.Context, token string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-	if req.Prompt != f.expectedQuery {
+	if f.expectedQuery != "" && req.Prompt != f.expectedQuery {
 		return nil, fmt.Errorf("unexpected query: got %q, want %q", req.Prompt, f.expectedQuery)
 	}
-	if req.Parent != f.expectedParent {
+	if f.expectedParent != "" && req.Parent != f.expectedParent {
 		return nil, fmt.Errorf("unexpected parent: got %q, want %q", req.Parent, f.expectedParent)
 	}
 	// Basic validation of context/options could be added here if needed,
 	// but the test case mainly checks if they are passed correctly via successful invocation.
 
 	return f.response, nil
-}
-
-type capturingSource struct {
-	projectID      string
-	useClientOAuth bool
-	runQueryFn     func(ctx context.Context, token string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error)
-}
-
-func (c *capturingSource) GetProjectID() string           { return c.projectID }
-func (c *capturingSource) UseClientAuthorization() bool   { return c.useClientOAuth }
-func (c *capturingSource) IsReadOnly() bool               { return false }
-func (c *capturingSource) SourceType() string             { return "cloud-gemini-data-analytics" }
-func (c *capturingSource) ToConfig() sources.SourceConfig { return nil }
-func (c *capturingSource) RunQuery(ctx context.Context, token string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-	return c.runQueryFn(ctx, token, req)
 }
 
 func TestInitialize(t *testing.T) {
@@ -300,7 +341,7 @@ func TestInvoke(t *testing.T) {
 func TestMaxResultsTruncation(t *testing.T) {
 	t.Parallel()
 
-	makeResp := func(n int) *geminidataanalyticspb.QueryDataResponse {
+	makeResp := func(n int, totalRowCount int64, partial bool) *geminidataanalyticspb.QueryDataResponse {
 		rows := make([]*geminidataanalyticspb.ExecutedQueryResult_Row, n)
 		for i := range rows {
 			rows[i] = &geminidataanalyticspb.ExecutedQueryResult_Row{
@@ -314,7 +355,8 @@ func TestMaxResultsTruncation(t *testing.T) {
 			QueryResult: &geminidataanalyticspb.ExecutedQueryResult{
 				Columns:       []*geminidataanalyticspb.ExecutedQueryResult_Column{{Name: "id", Type: "STRING"}},
 				Rows:          rows,
-				TotalRowCount: 500,
+				TotalRowCount: totalRowCount,
+				PartialResult: partial,
 			},
 			TokenUsage: &geminidataanalyticspb.TokenUsage{
 				InputTokenCount:  120,
@@ -335,174 +377,117 @@ func TestMaxResultsTruncation(t *testing.T) {
 
 	t.Run("negative maxResults rejected at Initialize", func(t *testing.T) {
 		t.Parallel()
-		cfg := baseCfg(-1)
-		if _, err := cfg.Initialize(context.Background()); err == nil {
+		if _, err := baseCfg(-1).Initialize(context.Background()); err == nil {
 			t.Fatal("expected negative maxResults to fail Initialize")
 		}
 	})
 
-	t.Run("default maxResults 0 returns all rows without truncation", func(t *testing.T) {
-		t.Parallel()
-		orig := makeResp(10)
-		tool, err := baseCfg(0).Initialize(context.Background())
-		if err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
-		src := &capturingSource{
-			projectID: "p",
-			runQueryFn: func(_ context.Context, _ string, _ *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-				return orig, nil
-			},
-		}
-		resAny, invokeErr := tool.Invoke(context.Background(), src, parameters.ParamValues{{Name: "query", Value: "events"}}, "")
-		if invokeErr != nil {
-			t.Fatalf("Invoke: %v", invokeErr)
-		}
-		got := resAny.(*geminidataanalyticspb.QueryDataResponse)
-		if len(got.GetQueryResult().GetRows()) != 10 || got.GetQueryResult().GetPartialResult() {
-			t.Fatalf("unexpected result with maxResults=0: len=%d partial=%v", len(got.GetQueryResult().GetRows()), got.GetQueryResult().GetPartialResult())
-		}
-	})
+	tcs := []struct {
+		name              string
+		maxResults        int
+		resp              *geminidataanalyticspb.QueryDataResponse
+		wantNilResult     bool
+		wantRows          int
+		wantPartial       bool
+		wantTotalRowCount int64
+		checkImmutability bool
+	}{
+		{
+			name:              "default maxResults 0 returns all rows without truncation",
+			maxResults:        0,
+			resp:              makeResp(10, 500, false),
+			wantRows:          10,
+			wantPartial:       false,
+			wantTotalRowCount: 500,
+		},
+		{
+			name:              "positive maxResults clones response, slices rows, sets PartialResult, preserves proto fields",
+			maxResults:        3,
+			resp:              makeResp(10, 500, false),
+			wantRows:          3,
+			wantPartial:       true,
+			wantTotalRowCount: 500,
+			checkImmutability: true,
+		},
+		{
+			name:              "len(Rows) == maxResults returns without truncation",
+			maxResults:        5,
+			resp:              makeResp(5, 500, false),
+			wantRows:          5,
+			wantPartial:       false,
+			wantTotalRowCount: 500,
+		},
+		{
+			name:          "QueryResult nil returns safely",
+			maxResults:    3,
+			resp:          &geminidataanalyticspb.QueryDataResponse{DisambiguationQuestion: []string{"which table?"}},
+			wantNilResult: true,
+		},
+		{
+			name:              "backfills TotalRowCount when backend omitted it before truncation",
+			maxResults:        3,
+			resp:              makeResp(8, 0, false),
+			wantRows:          3,
+			wantPartial:       true,
+			wantTotalRowCount: 8,
+		},
+		{
+			name:              "does not fabricate TotalRowCount when backend already returned PartialResult true",
+			maxResults:        3,
+			resp:              makeResp(8, 0, true),
+			wantRows:          3,
+			wantPartial:       true,
+			wantTotalRowCount: 0,
+		},
+	}
 
-	t.Run("positive maxResults clones response, slices rows, sets PartialResult, preserves proto fields", func(t *testing.T) {
-		t.Parallel()
-		orig := makeResp(10)
-		tool, err := baseCfg(3).Initialize(context.Background())
-		if err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
-		src := &capturingSource{
-			projectID: "p",
-			runQueryFn: func(_ context.Context, _ string, _ *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-				return orig, nil
-			},
-		}
-		resAny, invokeErr := tool.Invoke(context.Background(), src, parameters.ParamValues{{Name: "query", Value: "events"}}, "")
-		if invokeErr != nil {
-			t.Fatalf("Invoke: %v", invokeErr)
-		}
-		got := resAny.(*geminidataanalyticspb.QueryDataResponse)
-		if len(got.GetQueryResult().GetRows()) != 3 {
-			t.Fatalf("got %d rows, want 3", len(got.GetQueryResult().GetRows()))
-		}
-		if !got.GetQueryResult().GetPartialResult() {
-			t.Fatal("expected PartialResult=true after maxResults truncation")
-		}
-		if got.GetQueryResult().GetTotalRowCount() != 500 {
-			t.Fatalf("TotalRowCount = %d, want 500", got.GetQueryResult().GetTotalRowCount())
-		}
-		if got.GetTokenUsage().GetInputTokenCount() != 120 || got.GetTokenUsage().GetOutputTokenCount() != 45 {
-			t.Fatalf("TokenUsage not preserved: %+v", got.GetTokenUsage())
-		}
-		// Ensure original response proto was not mutated in place.
-		if len(orig.GetQueryResult().GetRows()) != 10 || orig.GetQueryResult().GetPartialResult() {
-			t.Fatalf("original QueryDataResponse was mutated in place")
-		}
-	})
+	for _, tc := range tcs {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tool, err := baseCfg(tc.maxResults).Initialize(context.Background())
+			if err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			origRows := len(tc.resp.GetQueryResult().GetRows())
+			origPartial := tc.resp.GetQueryResult().GetPartialResult()
 
-	t.Run("len(Rows) == maxResults returns without truncation", func(t *testing.T) {
-		t.Parallel()
-		orig := makeResp(5)
-		tool, err := baseCfg(5).Initialize(context.Background())
-		if err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
-		src := &capturingSource{
-			projectID: "p",
-			runQueryFn: func(_ context.Context, _ string, _ *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-				return orig, nil
-			},
-		}
-		resAny, invokeErr := tool.Invoke(context.Background(), src, parameters.ParamValues{{Name: "query", Value: "events"}}, "")
-		if invokeErr != nil {
-			t.Fatalf("Invoke: %v", invokeErr)
-		}
-		got := resAny.(*geminidataanalyticspb.QueryDataResponse)
-		if len(got.GetQueryResult().GetRows()) != 5 || got.GetQueryResult().GetPartialResult() {
-			t.Fatalf("expected untrimmed 5 rows with PartialResult=false, got len=%d partial=%v", len(got.GetQueryResult().GetRows()), got.GetQueryResult().GetPartialResult())
-		}
-	})
-
-	t.Run("QueryResult nil returns safely", func(t *testing.T) {
-		t.Parallel()
-		tool, err := baseCfg(3).Initialize(context.Background())
-		if err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
-		src := &capturingSource{
-			projectID: "p",
-			runQueryFn: func(_ context.Context, _ string, _ *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-				return &geminidataanalyticspb.QueryDataResponse{DisambiguationQuestion: []string{"which table?"}}, nil
-			},
-		}
-		resAny, invokeErr := tool.Invoke(context.Background(), src, parameters.ParamValues{{Name: "query", Value: "events"}}, "")
-		if invokeErr != nil {
-			t.Fatalf("Invoke: %v", invokeErr)
-		}
-		got := resAny.(*geminidataanalyticspb.QueryDataResponse)
-		if got.GetQueryResult() != nil || len(got.GetDisambiguationQuestion()) != 1 {
-			t.Fatalf("unexpected response: %+v", got)
-		}
-	})
-
-	t.Run("backfills TotalRowCount when backend omitted it before truncation", func(t *testing.T) {
-		t.Parallel()
-		orig := makeResp(8)
-		orig.QueryResult.TotalRowCount = 0
-		orig.QueryResult.PartialResult = false
-		tool, err := baseCfg(3).Initialize(context.Background())
-		if err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
-		src := &capturingSource{
-			projectID: "p",
-			runQueryFn: func(_ context.Context, _ string, _ *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-				return orig, nil
-			},
-		}
-		resAny, invokeErr := tool.Invoke(context.Background(), src, parameters.ParamValues{{Name: "query", Value: "events"}}, "")
-		if invokeErr != nil {
-			t.Fatalf("Invoke: %v", invokeErr)
-		}
-		got := resAny.(*geminidataanalyticspb.QueryDataResponse)
-		if len(got.GetQueryResult().GetRows()) != 3 || !got.GetQueryResult().GetPartialResult() {
-			t.Fatalf("expected 3 rows with PartialResult=true, got len=%d partial=%v", len(got.GetQueryResult().GetRows()), got.GetQueryResult().GetPartialResult())
-		}
-		if got.GetQueryResult().GetTotalRowCount() != 8 {
-			t.Fatalf("TotalRowCount = %d, want 8", got.GetQueryResult().GetTotalRowCount())
-		}
-	})
-
-	t.Run("parses maxResults from YAML", func(t *testing.T) {
-		t.Parallel()
-		ctx, err := testutils.ContextWithNewLogger()
-		if err != nil {
-			t.Fatalf("ContextWithNewLogger: %v", err)
-		}
-		in := `
-		kind: tool
-		name: capped_qd
-		type: cloud-gemini-data-analytics-query
-		source: my-gda
-		location: us-central1
-		description: Capped query
-		maxResults: 25
-		context:
-			datasourceReferences:
-				bigtableReference:
-					databaseReference:
-						projectId: p
-						instanceId: i
-		`
-		_, _, _, got, _, _, _, _, err := server.UnmarshalPrimitiveConfig(ctx, testutils.FormatYaml(in))
-		if err != nil {
-			t.Fatalf("UnmarshalPrimitiveConfig: %v", err)
-		}
-		cfg := got["capped_qd"].(cloudgdatool.Config)
-		if cfg.MaxResults != 25 {
-			t.Fatalf("MaxResults = %d, want 25", cfg.MaxResults)
-		}
-	})
+			resAny, invokeErr := tool.Invoke(
+				context.Background(),
+				&fakeSource{projectID: "p", response: tc.resp},
+				parameters.ParamValues{{Name: "query", Value: "events"}},
+				"",
+			)
+			if invokeErr != nil {
+				t.Fatalf("Invoke: %v", invokeErr)
+			}
+			got := resAny.(*geminidataanalyticspb.QueryDataResponse)
+			if tc.wantNilResult {
+				if got.GetQueryResult() != nil || len(got.GetDisambiguationQuestion()) != 1 {
+					t.Fatalf("unexpected response: %+v", got)
+				}
+				return
+			}
+			qr := got.GetQueryResult()
+			if len(qr.GetRows()) != tc.wantRows {
+				t.Fatalf("got %d rows, want %d", len(qr.GetRows()), tc.wantRows)
+			}
+			if qr.GetPartialResult() != tc.wantPartial {
+				t.Fatalf("PartialResult = %v, want %v", qr.GetPartialResult(), tc.wantPartial)
+			}
+			if qr.GetTotalRowCount() != tc.wantTotalRowCount {
+				t.Fatalf("TotalRowCount = %d, want %d", qr.GetTotalRowCount(), tc.wantTotalRowCount)
+			}
+			if tc.checkImmutability {
+				if got.GetTokenUsage().GetInputTokenCount() != 120 || got.GetTokenUsage().GetOutputTokenCount() != 45 {
+					t.Fatalf("TokenUsage not preserved: %+v", got.GetTokenUsage())
+				}
+				if len(tc.resp.GetQueryResult().GetRows()) != origRows || tc.resp.GetQueryResult().GetPartialResult() != origPartial {
+					t.Fatalf("original QueryDataResponse was mutated in place")
+				}
+			}
+		})
+	}
 }
 
 func TestStripEmptyAgentContextReference(t *testing.T) {

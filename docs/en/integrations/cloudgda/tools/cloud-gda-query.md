@@ -96,6 +96,7 @@ How many accounts who have region in Prague are eligible for loans? A3 contains 
 | location          |  string  |     true     | The Google Cloud location of the target database resource (e.g., "us-central1"). This is used to construct the parent resource name in the API call.                                                                                                         |
 | context           |  object  |     true     | The database to query, and optional query context. See [Context](#context) below.                                                                                                                                                                            |
 | generationOptions |  object  |    false     | Options for generating the response. See [GenerationOptions](https://github.com/googleapis/googleapis/blob/b32495a713a68dd0dff90cf0b24021debfca048a/google/cloud/geminidataanalytics/v1beta/data_chat_service.proto#L135) for details.                       |
+| maxResults        | integer  |    false     | Maximum number of rows returned in `query_result.rows`. Omit or set to `0` for unlimited rows (unlike `conversational-analytics-ask-data-agent`, which defaults to `50` when omitted, this tool defaults to unlimited for backwards compatibility). When truncated, `query_result.partial_result` is set to `true` and `query_result.total_row_count` preserves the pre-truncation row count when known. Must be `>= 0`. |
 
 ### Context
 
