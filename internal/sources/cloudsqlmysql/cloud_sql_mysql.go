@@ -110,6 +110,10 @@ func (s *Source) MySQLPool() *sql.DB {
 	return s.Pool
 }
 
+// MySQLDialect marks the source as one that runs MySQL statements through
+// RunSQL, which is what the MySQL tools require of a source.
+func (s *Source) MySQLDialect() {}
+
 func (s *Source) MySQLDatabase() string {
 	return s.Database
 }
