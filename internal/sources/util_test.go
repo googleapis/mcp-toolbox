@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -67,6 +68,89 @@ func TestNormalizeValue(t *testing.T) {
 	result = NormalizeValue(uuidAnyArray, 2951)
 	if arr, ok := result.([]any); !ok || len(arr) != 2 || arr[0] != expectedUUIDStr || arr[1] != "not-a-uuid" {
 		t.Errorf("Expected []any with normalized UUID, got %v", result)
+	}
+}
+
+func TestNormalizeValueGeometricAndTID(t *testing.T) {
+	tcs := []struct {
+		name string
+		val  any
+		oid  uint32
+		want any
+	}{
+		{
+			name: "lseg",
+			val:  pgtype.Lseg{P: [2]pgtype.Vec2{{X: 0, Y: 0}, {X: 1, Y: 1}}, Valid: true},
+			oid:  601,
+			want: "[(0,0),(1,1)]",
+		},
+		{
+			name: "closed path",
+			val:  pgtype.Path{P: []pgtype.Vec2{{X: 0, Y: 0}, {X: 1, Y: 0}, {X: 1, Y: 1}}, Closed: true, Valid: true},
+			oid:  602,
+			want: "((0,0),(1,0),(1,1))",
+		},
+		{
+			name: "open path",
+			val:  pgtype.Path{P: []pgtype.Vec2{{X: 0, Y: 0}, {X: 1, Y: 1}}, Valid: true},
+			oid:  602,
+			want: "[(0,0),(1,1)]",
+		},
+		{
+			name: "box",
+			val:  pgtype.Box{P: [2]pgtype.Vec2{{X: 3, Y: 4}, {X: 1, Y: 2}}, Valid: true},
+			oid:  603,
+			want: "(3,4),(1,2)",
+		},
+		{
+			name: "polygon",
+			val:  pgtype.Polygon{P: []pgtype.Vec2{{X: 0, Y: 0}, {X: 1, Y: 0}, {X: 1, Y: 1}}, Valid: true},
+			oid:  604,
+			want: "((0,0),(1,0),(1,1))",
+		},
+		{
+			name: "line",
+			val:  pgtype.Line{A: 1, B: -1, C: 0, Valid: true},
+			oid:  628,
+			want: "{1,-1,0}",
+		},
+		{
+			name: "circle",
+			val:  pgtype.Circle{P: pgtype.Vec2{X: 1, Y: 2}, R: 3.5, Valid: true},
+			oid:  718,
+			want: "<(1,2),3.5>",
+		},
+		{
+			name: "tid",
+			val:  pgtype.TID{BlockNumber: 0, OffsetNumber: 1, Valid: true},
+			oid:  27,
+			want: "(0,1)",
+		},
+		{
+			name: "null box",
+			val:  nil,
+			oid:  603,
+			want: nil,
+		},
+		{
+			name: "int4 unchanged",
+			val:  int32(27),
+			oid:  23,
+			want: int32(27),
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeValue(tc.val, tc.oid); got != tc.want {
+				t.Errorf("NormalizeValue(%v, %d) = %#v, want %#v", tc.val, tc.oid, got, tc.want)
+			}
+		})
+	}
+
+	// _box OID (1020) with []any
+	result := NormalizeValue([]any{pgtype.Box{P: [2]pgtype.Vec2{{X: 1, Y: 1}, {X: 0, Y: 0}}, Valid: true}, nil}, 1020)
+	if arr, ok := result.([]any); !ok || len(arr) != 2 || arr[0] != "(1,1),(0,0)" || arr[1] != nil {
+		t.Errorf("Expected []any with normalized box values, got %v", result)
 	}
 }
 
