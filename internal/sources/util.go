@@ -17,6 +17,7 @@ package sources
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +34,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -66,6 +68,22 @@ func NormalizeValue(val any, oid uint32) any {
 			return strs
 		}
 	}
+	// Geometric types other than point, and tid, are decoded by pgx into
+	// pgtype structs without a MarshalJSON method, which encoding/json would
+	// otherwise return as their Go fields (e.g. {"P":[{"X":1,"Y":2}],"Valid":true}).
+	// Return them in PostgreSQL's text format instead.
+	if textFormatOIDs[oid] {
+		return pgValueToText(val)
+	}
+	if textFormatArrayOIDs[oid] {
+		if arr, ok := val.([]any); ok {
+			strs := make([]any, len(arr))
+			for i, item := range arr {
+				strs[i] = pgValueToText(item)
+			}
+			return strs
+		}
+	}
 	// 18 is the standard OID for "char" in PostgreSQL, the single-byte type used
 	// by catalog columns such as pg_class.relkind and pg_constraint.contype. pgx
 	// decodes it into a rune (int32), which encoding/json would otherwise return
@@ -90,6 +108,28 @@ func NormalizeValue(val any, oid uint32) any {
 		}
 	}
 	return val
+}
+
+// textFormatOIDs are the PostgreSQL types (lseg, path, box, polygon, line,
+// circle and tid) whose pgx values are returned in text format.
+var textFormatOIDs = map[uint32]bool{601: true, 602: true, 603: true, 604: true, 628: true, 718: true, 27: true}
+
+// textFormatArrayOIDs are the array types of textFormatOIDs.
+var textFormatArrayOIDs = map[uint32]bool{1018: true, 1019: true, 1020: true, 1027: true, 629: true, 719: true, 1010: true}
+
+// pgValueToText converts a pgx geometric or tid value to its PostgreSQL text
+// format. Any other value, including nil, is returned unchanged.
+func pgValueToText(val any) any {
+	switch val.(type) {
+	case pgtype.Lseg, pgtype.Path, pgtype.Box, pgtype.Polygon, pgtype.Line, pgtype.Circle, pgtype.TID:
+		text, err := val.(driver.Valuer).Value()
+		if err != nil {
+			return val
+		}
+		return text
+	default:
+		return val
+	}
 }
 
 // qcharToString formats a PostgreSQL "char" value the way the server's own
