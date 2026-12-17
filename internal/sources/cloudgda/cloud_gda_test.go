@@ -229,28 +229,36 @@ func TestInitialize(t *testing.T) {
 				t.Fatalf("expected *cloudgda.Source, got %T", src)
 			}
 
-			if gdaSrc.Client == nil && !tc.wantClientOAuth {
-				t.Fatal("expected non-nil DataChatClient for ADC, got nil")
-			}
-			if gdaSrc.Client != nil && tc.wantClientOAuth {
-				t.Fatal("expected nil eager DataChatClient for client OAuth config, got non-nil")
+			if gdaSrc.Client == nil {
+				t.Fatal("expected non-nil DataChatClient, got nil")
 			}
 			if gdaSrc.UseClientAuthorization() != tc.wantClientOAuth {
 				t.Errorf("UseClientAuthorization mismatch: want %t, got %t", tc.wantClientOAuth, gdaSrc.UseClientAuthorization())
 			}
 
 			if tc.wantClientOAuth {
-				_, err = gdaSrc.RunQuery(ctx, "", &geminidataanalyticspb.QueryDataRequest{})
-				if err == nil || err.Error() != "client-side OAuth is enabled but no access token was provided" {
-					t.Errorf("expected 'client-side OAuth is enabled but no access token was provided' error, got: %v", err)
+				for _, badTok := range []string{"", "   "} {
+					_, err = gdaSrc.RunQuery(ctx, badTok, &geminidataanalyticspb.QueryDataRequest{})
+					if err == nil || err.Error() != "client-side OAuth is enabled but no access token was provided" {
+						t.Errorf("RunQuery(%q): expected missing access token error, got: %v", badTok, err)
+					}
 				}
 			}
-			if gdaSrc.Client != nil {
-				if err := gdaSrc.Client.Close(); err != nil {
-					t.Errorf("Client.Close failed: %v", err)
-				}
+			if err := gdaSrc.Close(); err != nil {
+				t.Errorf("Close failed: %v", err)
 			}
 		})
+	}
+}
+
+func TestUninitializedSource(t *testing.T) {
+	t.Parallel()
+	uninit := &cloudgda.Source{Config: cloudgda.Config{Name: "uninit"}}
+	if _, err := uninit.RunQuery(context.Background(), "", &geminidataanalyticspb.QueryDataRequest{}); err == nil || !strings.Contains(err.Error(), "not initialized") {
+		t.Fatalf("expected not initialized error, got: %v", err)
+	}
+	if err := uninit.Close(); err != nil {
+		t.Fatalf("expected nil Close() error on uninitialized source, got: %v", err)
 	}
 }
 
@@ -288,6 +296,7 @@ func TestEndpointValidation(t *testing.T) {
 				t.Fatalf("expected valid endpoint %q, got err: %v", tc.in, err)
 			}
 			gdaSrc := src.(*cloudgda.Source)
+			defer func() { _ = gdaSrc.Close() }()
 			if got := gdaSrc.GetEndpoint(); got != tc.want {
 				t.Fatalf("GetEndpoint() = %q, want %q", got, tc.want)
 			}
@@ -396,54 +405,58 @@ func startLocalTLSDataChatServer(t *testing.T) (string, *x509.CertPool) {
 	return lis.Addr().String(), pool
 }
 
-func TestADCInitializeForwardsCustomEndpoint(t *testing.T) {
+func TestInitializeForwardsCustomEndpoint(t *testing.T) {
 	addr, certPool := startLocalTLSDataChatServer(t)
 
-	origFactory := cloudgda.NewDataChatClient
-	t.Cleanup(func() {
-		cloudgda.NewDataChatClient = origFactory
-	})
+	for _, useOAuth := range []bool{false, true} {
+		name := "ADC"
+		if useOAuth {
+			name = "ClientOAuth"
+		}
+		t.Run(name, func(t *testing.T) {
+			origFactory := cloudgda.NewDataChatClient
+			t.Cleanup(func() {
+				cloudgda.NewDataChatClient = origFactory
+			})
 
-	var sawEndpointOption bool
-	cloudgda.NewDataChatClient = func(ctx context.Context, opts ...option.ClientOption) (*geminidataanalytics.DataChatClient, error) {
-		for _, o := range opts {
-			if strings.Contains(fmt.Sprintf("%v", o), addr) {
-				sawEndpointOption = true
+			var sawEndpointOption bool
+			cloudgda.NewDataChatClient = func(ctx context.Context, opts ...option.ClientOption) (*geminidataanalytics.DataChatClient, error) {
+				for _, o := range opts {
+					if strings.Contains(fmt.Sprintf("%v", o), addr) {
+						sawEndpointOption = true
+					}
+				}
+				tlsCreds := credentials.NewTLS(&tls.Config{RootCAs: certPool, ServerName: "127.0.0.1"})
+				testOpts := append([]option.ClientOption{}, opts...)
+				if !useOAuth {
+					testOpts = append(testOpts, option.WithoutAuthentication())
+				}
+				testOpts = append(testOpts, option.WithGRPCDialOption(grpc.WithTransportCredentials(tlsCreds)))
+				return origFactory(ctx, testOpts...)
 			}
-		}
-		tlsCreds := credentials.NewTLS(&tls.Config{RootCAs: certPool, ServerName: "127.0.0.1"})
-		testOpts := append([]option.ClientOption{}, opts...)
-		testOpts = append(testOpts,
-			option.WithoutAuthentication(),
-			option.WithGRPCDialOption(grpc.WithTransportCredentials(tlsCreds)),
-		)
-		return origFactory(ctx, testOpts...)
-	}
 
-	initCtx := testutils.ContextWithUserAgent(context.Background(), "test-user-agent")
-	tracer := noop.NewTracerProvider().Tracer("test")
-	srcAny, err := (cloudgda.Config{
-		Name:           "adc-custom-ep",
-		Type:           cloudgda.SourceType,
-		ProjectID:      "test-proj",
-		Endpoint:       "https://" + addr + "/",
-		UseClientOAuth: false,
-	}).Initialize(initCtx, tracer)
-	if err != nil {
-		t.Fatalf("Initialize failed: %v", err)
-	}
-	gdaSrc := srcAny.(*cloudgda.Source)
-	defer func() {
-		if gdaSrc.Client != nil {
-			_ = gdaSrc.Client.Close()
-		}
-	}()
+			initCtx := testutils.ContextWithUserAgent(context.Background(), "test-user-agent")
+			tracer := noop.NewTracerProvider().Tracer("test")
+			srcAny, err := (cloudgda.Config{
+				Name:           "custom-ep-" + name,
+				Type:           cloudgda.SourceType,
+				ProjectID:      "test-proj",
+				Endpoint:       "https://" + addr + "/",
+				UseClientOAuth: useOAuth,
+			}).Initialize(initCtx, tracer)
+			if err != nil {
+				t.Fatalf("Initialize failed: %v", err)
+			}
+			gdaSrc := srcAny.(*cloudgda.Source)
+			defer func() { _ = gdaSrc.Close() }()
 
-	if !sawEndpointOption {
-		t.Fatalf("expected ADC Initialize to forward custom endpoint %q to NewDataChatClient", addr)
-	}
-	if got := gdaSrc.GetEndpoint(); got != addr {
-		t.Fatalf("GetEndpoint() = %q, want %q", got, addr)
+			if !sawEndpointOption {
+				t.Fatalf("expected Initialize to forward custom endpoint %q to NewDataChatClient", addr)
+			}
+			if got := gdaSrc.GetEndpoint(); got != addr {
+				t.Fatalf("GetEndpoint() = %q, want %q", got, addr)
+			}
+		})
 	}
 }
 
