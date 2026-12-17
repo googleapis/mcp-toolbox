@@ -131,7 +131,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 
 	if agentId == "" {
-		return nil, util.NewClientServerError(fmt.Sprintf("%s operation: agent_id must be specified", t.Cfg.Type), http.StatusBadRequest, nil)
+		return nil, util.NewAgentError(fmt.Sprintf("%s operation: agent_id must be specified", t.Cfg.Type), nil)
 	}
 	_, err = sdk.DeleteAgent(agentId, "", source.LookerApiSettings())
 	if err != nil {

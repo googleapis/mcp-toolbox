@@ -168,6 +168,11 @@ func TestInvokeValidation(t *testing.T) {
 			params:  parameters.ParamValues{},
 			wantErr: "agent_id must be specified",
 		},
+		{
+			desc:    "empty agent_id",
+			params:  parameters.ParamValues{{Name: "agent_id", Value: ""}},
+			wantErr: "agent_id must be specified",
+		},
 	}
 
 	for _, tc := range tcs {
@@ -175,6 +180,9 @@ func TestInvokeValidation(t *testing.T) {
 			_, err := tool.Invoke(ctx, src, tc.params, "")
 			if err == nil {
 				t.Fatalf("expect error, got nil")
+			}
+			if err.Category() != util.CategoryAgent {
+				t.Fatalf("expected error category %q, got %q", util.CategoryAgent, err.Category())
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("unexpected error: got %q, want substring %q", err.Error(), tc.wantErr)
