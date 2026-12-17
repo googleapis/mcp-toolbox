@@ -65,7 +65,11 @@ func GetTokenSource(ctx context.Context, source CompatibleSource, accessToken to
 // DoGDARequest builds and executes an HTTP request against the Gemini Data Analytics API,
 // sets standard headers, checks for a 2xx status code, and decodes the JSON response body
 // (treating an empty body such as 204 No Content as {"done": true}).
-func DoGDARequest(ctx context.Context, client *http.Client, method, caURL string, body []byte) (map[string]any, util.ToolboxError) {
+func DoGDARequest(ctx context.Context, client *http.Client, method, caURL string, body []byte, toolName string) (map[string]any, util.ToolboxError) {
+	apiClientHeader, tbErr := util.GDAAPIClientHeader(toolName)
+	if tbErr != nil {
+		return nil, tbErr
+	}
 	var bodyReader io.Reader
 	if len(body) > 0 {
 		bodyReader = bytes.NewReader(body)
@@ -74,7 +78,7 @@ func DoGDARequest(ctx context.Context, client *http.Client, method, caURL string
 	if err != nil {
 		return nil, util.NewClientServerError("failed to create request", http.StatusInternalServerError, err)
 	}
-	req.Header.Set("X-Goog-API-Client", util.GDAClientID)
+	req.Header.Set("X-Goog-API-Client", apiClientHeader)
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
