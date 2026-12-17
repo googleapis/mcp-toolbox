@@ -31,7 +31,7 @@ import (
 )
 
 func TestMCPToolCallPreservesIntegerArguments(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	config := map[string]any{
 		"sources": map[string]any{
@@ -56,12 +56,12 @@ func TestMCPToolCallPreservesIntegerArguments(t *testing.T) {
 	defer cleanup()
 	defer func() {
 		cmd.Stop()
-		cmd.Close()
 		stopCtx, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancelStop()
 		if err := cmd.Wait(stopCtx); err != nil && !errors.Is(err, context.Canceled) {
 			t.Errorf("toolbox shutdown failed: %v", err)
 		}
+		cmd.Close()
 	}()
 	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelWait()

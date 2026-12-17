@@ -129,7 +129,7 @@ func setupSQLiteTest(t *testing.T, args ...string) string {
 
 	sourceConfig := getSQLiteVars(t)
 	sourceConfig["database"] = sqliteDb
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
 
 	// create table name with UUID
@@ -211,7 +211,7 @@ func setupSQLiteExecuteSQLTest(t *testing.T, args ...string) string {
 
 	sourceConfig := getSQLiteVars(t)
 	sourceConfig["database"] = sqliteDb
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
 
 	// Create a table and insert data
