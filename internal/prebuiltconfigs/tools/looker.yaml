@@ -822,9 +822,9 @@ description: |
 
   Output:
   A JSON object containing a link (`url`) to the newly created dashboard and
-  its unique `id`. Note that `dashboard_layout_id` is not returned here; call
-  `get_dashboard` with this `id` if you need `dashboard_layouts[0].id` for
-  `update_dashboard_layout`.
+  its unique `id` (plus `dashboard_layout_id` when available). If
+  `dashboard_layout_id` is not present in the response, call `get_dashboard`
+  with this `id` to read `dashboard_layouts[0].id` for `update_dashboard_layout`.
 ---
 kind: tool
 name: import_dashboard_from_lookml
@@ -1070,7 +1070,7 @@ description: |
   LIFECYCLE / ORDER OF OPERATIONS:
   1. Create the extension entity FIRST using this tool (`create_data_app_extension`), which validates the code and returns `extension_id` (`"db::<uuid>"`).
   2. Create or identify the target dashboard using `make_dashboard` (leave `folder` empty for personal folder, or pass an explicit folder ID like `'1'` for Shared when using a service account) or `get_dashboards`.
-  3. Fetch the dashboard with `get_dashboard` to obtain `dashboard_layouts[0].id` (`dashboard_layout_id`).
+  3. Obtain `dashboard_layout_id` (from `make_dashboard` if returned, or by fetching the dashboard with `get_dashboard` to read `dashboard_layouts[0].id`).
   4. Mount the extension onto the dashboard as a tile by calling `add_dashboard_element` with `type: "extension"`, `extension_id: "db::<uuid>"`, and `title_hidden: true` (omit `model`/`explore`/`fields`).
   5. Configure full-bleed container appearance using `update_dashboard` (`show_dashboard_header: false`, `page_side_margins: 0`, `tile_space_between: 0`, `tile_shadow: false`).
   6. Switch active layout to full bleed using `update_dashboard_layout` with the `dashboard_layout_id` from step 3 and `type: "extension"`, `active: true`.
@@ -1078,7 +1078,7 @@ description: |
 
   Required Parameters:
   - label: The user-friendly display label for the Data App Extension (up to 255 characters).
-  - code: Uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (`<script type="module">`), not CommonJS or an IIFE `bundle.js`. To connect to Looker's extension host (avoiding `"Cannot connect to extension"`), the module MUST complete the Looker Extension SDK handshake and mount into `document.body`: either import `{ DataApp, html }` from the Looker Data Apps runtime (`https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js`, resolving `<version>` from the project's `VERSION` / `@toolkit-version` or `https://dl.google.com/looker-data-apps/latest-version.txt` rather than hardcoding an old version, or falling back to `1.3.0` only when offline without file/HTTP access), extend `DataApp`, and end with `if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;`, or call `connectExtensionHost()` from `@looker/extension-sdk` and append the root element to `document.body`. Inside a `DataApp` subclass, execute Looker queries via `await this.runQuery({ model, explore, fields, filters, sorts, limit })` (returns an array of row objects keyed by dotted LookML fields; do not call `this.query` or `this.sdk`). Rewrite any relative imports (e.g. `/runtime/data-app.js`) to absolute HTTPS CDN URLs.
+  - code: Uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (`<script type="module">`), not CommonJS or an IIFE `bundle.js`. To connect to Looker's extension host (avoiding `"Cannot connect to extension"`), import `{ DataApp, html }` from the Looker Data Apps runtime (`https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js`, resolving `<version>` from the project's `VERSION` / `@toolkit-version` or `https://dl.google.com/looker-data-apps/latest-version.txt` rather than hardcoding an old version, or falling back to `1.3.0` only when offline without file/HTTP access), extend `DataApp`, and end with `if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;`. Inside a `DataApp` subclass, execute Looker queries via `await this.runQuery({ model, explore, fields, filters, sorts, limit })` (returns an array of row objects keyed by dotted LookML fields; do not call `this.query` or `this.sdk`). Rewrite any relative imports (e.g. `/runtime/data-app.js`) to absolute HTTPS URLs hosted on `https://www.gstatic.com` (bare npm specifiers and non-gstatic CDNs are blocked by Looker's iframe CSP).
 
   Optional Parameters:
   - description: Brief description of the Data App Extension.
@@ -1106,7 +1106,7 @@ description: |
 
   Optional Parameters:
   - label: Updated user-friendly display label (up to 255 characters).
-  - code: Updated uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (`<script type="module">`), not CommonJS or an IIFE `bundle.js`. Must complete the Looker Extension SDK handshake (`extends DataApp` from `https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js`—resolving `<version>` from the app's `@toolkit-version`, local `VERSION`, or `https://dl.google.com/looker-data-apps/latest-version.txt`, or falling back to `1.3.0` only when offline without file/HTTP access—with `customElements.define` + `export default`, or `connectExtensionHost()` from `@looker/extension-sdk` mounted into `document.body`). Inside a `DataApp` subclass, execute Looker queries via `await this.runQuery({ model, explore, fields, filters, sorts, limit })` (returns an array of row objects keyed by dotted LookML fields; do not call `this.query` or `this.sdk`). Rewrite any relative imports (e.g. `/runtime/data-app.js`) to absolute HTTPS CDN URLs.
+  - code: Updated uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (`<script type="module">`), not CommonJS or an IIFE `bundle.js`. Must complete the Looker Extension SDK handshake (`extends DataApp` from `https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js`—resolving `<version>` from the app's `@toolkit-version`, local `VERSION`, or `https://dl.google.com/looker-data-apps/latest-version.txt`, or falling back to `1.3.0` only when offline without file/HTTP access—with `customElements.define` + `export default`). Inside a `DataApp` subclass, execute Looker queries via `await this.runQuery({ model, explore, fields, filters, sorts, limit })` (returns an array of row objects keyed by dotted LookML fields; do not call `this.query` or `this.sdk`). Rewrite any relative imports (e.g. `/runtime/data-app.js`) to absolute HTTPS URLs hosted on `https://www.gstatic.com` (bare npm specifiers and non-gstatic CDNs are blocked by Looker's iframe CSP).
   - description: Updated description of the Data App Extension.
   - name: Updated unique system identifier matching `[a-zA-Z0-9-_]+` (normally omitted to avoid unique-index collisions).
   - dashboard_id: ID of the shared dashboard containing this Data App tile. Only needed when updating an extension mounted on a shared dashboard where the user relies on shared-folder contextual permissions.

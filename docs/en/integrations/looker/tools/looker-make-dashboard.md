@@ -18,7 +18,7 @@ Looker personal folder.
 2. the `description`
 3. an optional `folder` id. If not provided, the user's personal folder is used; when using a service account, pass an explicit folder ID such as `'1'` for Shared.
 
-`looker-make-dashboard` returns `url` and `id` (`dashboard_id`); note that `dashboard_layout_id` is not returned by this tool, so call `get_dashboard` to read `dashboard_layouts[0].id` when needed for `update_dashboard_layout`.
+`looker-make-dashboard` returns `url` and `id` (`dashboard_id`); if `dashboard_layout_id` is not present in the response, call `get_dashboard` to read `dashboard_layouts[0].id` when needed for `update_dashboard_layout`.
 
 ## Compatible Sources
 
@@ -51,9 +51,9 @@ description: |
 
   Output:
   A JSON object containing a link (`url`) to the newly created dashboard and
-  its unique `id`. Note that `dashboard_layout_id` is not returned here; call
-  `get_dashboard` with this `id` if you need `dashboard_layouts[0].id` for
-  `update_dashboard_layout`.
+  its unique `id` (plus `dashboard_layout_id` when available). If
+  `dashboard_layout_id` is not present in the response, call `get_dashboard`
+  with this `id` to read `dashboard_layouts[0].id` for `update_dashboard_layout`.
 ```
 
 ## Reference
