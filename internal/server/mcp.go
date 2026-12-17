@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -208,7 +209,7 @@ func (s *stdioSession) Start(ctx context.Context) error {
 // readInputStream reads requests/notifications from MCP clients through stdin
 func (s *stdioSession) readInputStream(ctx context.Context) error {
 	sessionStart := time.Now()
-	ctx = util.WithUserAgent(ctx, s.server.version)
+	ctx = util.WithUserAgent(ctx, s.server.userAgentVersion)
 	ctx = util.WithSQLCommenterEnabled(ctx, s.server.sqlCommenterEnabled)
 
 	// Define attributes for session metrics
@@ -304,9 +305,9 @@ func (s *stdioSession) readLine(ctx context.Context) (string, error) {
 	readChan := make(chan string, 1)
 	errChan := make(chan error, 1)
 	done := make(chan struct{})
+	// readChan and errChan are buffered and never closed: the goroutine below can
+	// still send on them after readLine returns because ctx was cancelled.
 	defer close(done)
-	defer close(readChan)
-	defer close(errChan)
 
 	go func() {
 		select {
@@ -448,20 +449,20 @@ func sseHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 	s.sseManager.add(sessionId, session)
 	defer s.sseManager.remove(sessionId)
 
-	// https scheme formatting if (forwarded) request is a TLS request
-	proto := r.Header.Get("X-Forwarded-Proto")
-	if proto == "" {
-		if r.TLS == nil {
-			proto = "http"
-		} else {
-			proto = "https"
-		}
+	// https scheme formatting if (forwarded) request is a TLS request. Only an
+	// https X-Forwarded-Proto value is honored, so the header cannot inject
+	// arbitrary content into the endpoint URL or downgrade a TLS request.
+	proto := "http"
+	forwardedProto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(forwardedProto), "https") {
+		proto = "https"
 	}
 
 	// send initial endpoint event
 	toolsetURL := ""
 	if groupName != "" {
-		toolsetURL = fmt.Sprintf("/%s", groupName)
+		// Escape the toolset name so it cannot break out of the endpoint event.
+		toolsetURL = "/" + url.PathEscape(groupName)
 	}
 	// attach url query params to message endpoint
 	q := r.URL.Query()
@@ -501,7 +502,7 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	ctx = util.WithLogger(ctx, s.logger)
-	ctx = util.WithUserAgent(ctx, s.version)
+	ctx = util.WithUserAgent(ctx, s.userAgentVersion)
 	ctx = util.WithSQLCommenterEnabled(ctx, s.sqlCommenterEnabled)
 
 	queryParams := r.URL.Query()
