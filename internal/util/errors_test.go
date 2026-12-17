@@ -13,16 +13,23 @@
 package util
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/googleapis/gax-go/v2/apierror"
+	"github.com/googleapis/mcp-toolbox/internal/log"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/protoadapt"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
 func TestProcessGcpErrorNil(t *testing.T) {
@@ -33,8 +40,10 @@ func TestProcessGcpErrorNil(t *testing.T) {
 
 func TestProcessGcpErrorTreatsNonAuthErrorsAsAgentError(t *testing.T) {
 	tcs := []struct {
-		name string
-		err  error
+		name           string
+		err            error
+		expectWrapOrig bool
+		wantSubstr     string
 	}{
 		{
 			name: "http bad request",
@@ -46,6 +55,7 @@ func TestProcessGcpErrorTreatsNonAuthErrorsAsAgentError(t *testing.T) {
 					Message: "No matching signature for operator >=",
 				}},
 			},
+			expectWrapOrig: true,
 		},
 		{
 			name: "http not found",
@@ -53,18 +63,22 @@ func TestProcessGcpErrorTreatsNonAuthErrorsAsAgentError(t *testing.T) {
 				Code:    http.StatusNotFound,
 				Message: "Not Found",
 			},
+			expectWrapOrig: true,
 		},
 		{
-			name: "grpc invalid argument",
-			err:  status.Error(codes.InvalidArgument, "invalid query syntax"),
+			name:       "grpc invalid argument",
+			err:        status.Error(codes.InvalidArgument, "invalid query syntax"),
+			wantSubstr: "(InvalidArgument): invalid query syntax",
 		},
 		{
-			name: "grpc not found",
-			err:  status.Error(codes.NotFound, "table not found"),
+			name:       "grpc not found",
+			err:        status.Error(codes.NotFound, "table not found"),
+			wantSubstr: "(NotFound): table not found",
 		},
 		{
-			name: "wrapped grpc invalid argument",
-			err:  fmt.Errorf("query failed: %w", status.Error(codes.InvalidArgument, "bad filter")),
+			name:       "wrapped grpc invalid argument",
+			err:        fmt.Errorf("query failed: %w", status.Error(codes.InvalidArgument, "bad filter")),
+			wantSubstr: "(InvalidArgument): bad filter",
 		},
 		{
 			name: "apierror wrapping http bad request",
@@ -75,10 +89,12 @@ func TestProcessGcpErrorTreatsNonAuthErrorsAsAgentError(t *testing.T) {
 				})
 				return apiErr
 			}(),
+			expectWrapOrig: true,
 		},
 		{
-			name: "plain error",
-			err:  errors.New("unexpected transport error"),
+			name:           "plain error",
+			err:            errors.New("unexpected transport error"),
+			expectWrapOrig: true,
 		},
 	}
 
@@ -93,8 +109,17 @@ func TestProcessGcpErrorTreatsNonAuthErrorsAsAgentError(t *testing.T) {
 			if got.Category() != CategoryAgent {
 				t.Fatalf("expected category %q, got %q", CategoryAgent, got.Category())
 			}
-			if !errors.Is(got, tc.err) {
-				t.Fatalf("expected AgentError to wrap original error")
+			if tc.expectWrapOrig {
+				if !errors.Is(got, tc.err) {
+					t.Fatalf("expected AgentError to wrap original error")
+				}
+			} else {
+				if got.Unwrap() != nil {
+					t.Fatalf("expected nil unwrapped cause for sanitized gRPC error, got %v", got.Unwrap())
+				}
+				if tc.wantSubstr != "" && !strings.Contains(got.Error(), tc.wantSubstr) {
+					t.Fatalf("expected error containing %q, got %q", tc.wantSubstr, got.Error())
+				}
 			}
 		})
 	}
@@ -206,6 +231,157 @@ func TestProcessGcpErrorPreservesAuthFailuresAsScrubbedServerErrors(t *testing.T
 			}
 			if strings.Contains(got.Error(), "projects/123456789") || strings.Contains(got.Error(), "service-account@") {
 				t.Fatalf("upstream resource details leaked in error string: %q", got.Error())
+			}
+		})
+	}
+}
+
+func TestProcessGcpErrorGRPCSanitizationAndLogging(t *testing.T) {
+	const (
+		leakedStack   = "com.example.backend.InternalStatusException"
+		leakedDetail  = "internal_debug_detail=trace-123 project_number: 1234567890"
+		leakedPSCHost = "psc-internal-10-0-0-42.private.internal:443"
+	)
+
+	wrapWithDebugInfo := func(code codes.Code, msg string) error {
+		t.Helper()
+		mt, err := protoregistry.GlobalTypes.FindMessageByName("google.rpc.DebugInfo")
+		if err != nil {
+			t.Fatalf("FindMessageByName(google.rpc.DebugInfo): %v", err)
+		}
+		dbg := mt.New()
+		desc := dbg.Descriptor()
+		stackList := dbg.Mutable(desc.Fields().ByName("stack_entries")).List()
+		stackList.Append(protoreflect.ValueOfString(leakedStack))
+		stackList.Append(protoreflect.ValueOfString("at org.example.Service.call(Service.java:42)"))
+		dbg.Set(desc.Fields().ByName("detail"), protoreflect.ValueOfString(leakedDetail))
+		st, err := status.New(code, msg).WithDetails(protoadapt.MessageV1Of(dbg.Interface()))
+		if err != nil {
+			t.Fatalf("WithDetails: %v", err)
+		}
+		apiErr, ok := apierror.ParseError(st.Err(), true)
+		if !ok {
+			t.Fatalf("expected apierror.ParseError to parse gRPC status")
+		}
+		if !strings.Contains(apiErr.Error(), leakedStack) || !strings.Contains(apiErr.Error(), leakedDetail) {
+			t.Fatalf("expected raw apiErr.Error() to contain DebugInfo, got: %s", apiErr.Error())
+		}
+		return apiErr
+	}
+
+	tcs := []struct {
+		name         string
+		err          error
+		wantCategory ErrorCategory
+		wantCode     int
+		wantSubstr   []string
+	}{
+		{
+			name:         "ResourceExhausted maps to retryable AgentError without DebugInfo leak",
+			err:          wrapWithDebugInfo(codes.ResourceExhausted, "quota exceeded for project"),
+			wantCategory: CategoryAgent,
+			wantSubstr:   []string{"ResourceExhausted", "quota exceeded for project", "retry"},
+		},
+		{
+			name:         "InvalidArgument maps to AgentError without DebugInfo leak",
+			err:          wrapWithDebugInfo(codes.InvalidArgument, "invalid table reference"),
+			wantCategory: CategoryAgent,
+			wantSubstr:   []string{"InvalidArgument", "invalid table reference"},
+		},
+		{
+			name:         "wrapped NotFound with empty message falls back to code name",
+			err:          fmt.Errorf("outer wrap: %w", status.Error(codes.NotFound, "")),
+			wantCategory: CategoryAgent,
+			wantSubstr:   []string{"NotFound"},
+		},
+		{
+			name:         "DeadlineExceeded maps to 504 without leaking backend details",
+			err:          wrapWithDebugInfo(codes.DeadlineExceeded, "deadline exceeded contacting "+leakedPSCHost),
+			wantCategory: CategoryServer,
+			wantCode:     http.StatusGatewayTimeout,
+			wantSubstr:   []string{"timed out", "DeadlineExceeded"},
+		},
+		{
+			name:         "Unavailable maps to 503 without leaking internal host",
+			err:          wrapWithDebugInfo(codes.Unavailable, "dial tcp "+leakedPSCHost+": connection refused"),
+			wantCategory: CategoryServer,
+			wantCode:     http.StatusServiceUnavailable,
+			wantSubstr:   []string{"unavailable", "Unavailable"},
+		},
+		{
+			name:         "Canceled maps to 503 without leaking backend details",
+			err:          wrapWithDebugInfo(codes.Canceled, "canceled at "+leakedPSCHost),
+			wantCategory: CategoryServer,
+			wantCode:     http.StatusServiceUnavailable,
+			wantSubstr:   []string{"canceled", "Canceled"},
+		},
+		{
+			name:         "Internal maps to 500 without leaking backend message or DebugInfo",
+			err:          wrapWithDebugInfo(codes.Internal, "panic at "+leakedPSCHost),
+			wantCategory: CategoryServer,
+			wantCode:     http.StatusInternalServerError,
+			wantSubstr:   []string{"backend error", "Internal"},
+		},
+		{
+			name:         "context.DeadlineExceeded maps to 504",
+			err:          fmt.Errorf("call aborted: %w", context.DeadlineExceeded),
+			wantCategory: CategoryServer,
+			wantCode:     http.StatusGatewayTimeout,
+			wantSubstr:   []string{"timed out"},
+		},
+		{
+			name:         "context.Canceled maps to 503",
+			err:          fmt.Errorf("call canceled: %w", context.Canceled),
+			wantCategory: CategoryServer,
+			wantCode:     http.StatusServiceUnavailable,
+			wantSubstr:   []string{"canceled"},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			var outBuf, errBuf bytes.Buffer
+			logger, err := log.NewStdLogger(&outBuf, &errBuf, "debug")
+			if err != nil {
+				t.Fatalf("NewStdLogger: %v", err)
+			}
+			ctx := WithLogger(context.Background(), logger)
+
+			got := ProcessGcpErrorWithContext(ctx, tc.err)
+			if got == nil {
+				t.Fatal("expected non-nil ToolboxError")
+			}
+			if got.Category() != tc.wantCategory {
+				t.Fatalf("Category() = %q, want %q (err=%v)", got.Category(), tc.wantCategory, got)
+			}
+			if tc.wantCategory == CategoryServer {
+				var csErr *ClientServerError
+				if !errors.As(got, &csErr) {
+					t.Fatalf("expected *ClientServerError, got %T", got)
+				}
+				if csErr.Code != tc.wantCode {
+					t.Fatalf("Code = %d, want %d (err=%v)", csErr.Code, tc.wantCode, got)
+				}
+			}
+			if got.Unwrap() != nil {
+				t.Fatalf("expected nil unwrapped cause, got %v", got.Unwrap())
+			}
+			errStr := got.Error()
+			for _, sub := range tc.wantSubstr {
+				if !strings.Contains(errStr, sub) {
+					t.Fatalf("expected error %q to contain %q", errStr, sub)
+				}
+			}
+			if strings.Contains(errStr, leakedStack) || strings.Contains(errStr, leakedDetail) || strings.Contains(errStr, leakedPSCHost) || strings.Contains(errStr, "DebugInfo") {
+				t.Fatalf("sanitized error leaked internal detail: %s", errStr)
+			}
+
+			// Verify raw underlying error was preserved in server-side logs.
+			// StdLogger encodes messages with Go quoting (%q), escaping newlines/quotes.
+			logs := outBuf.String() + errBuf.String()
+			wantLog := strings.Trim(strconv.Quote(tc.err.Error()), `"`)
+			if !strings.Contains(logs, wantLog) {
+				t.Fatalf("expected raw error %q in server logs, got %q", wantLog, logs)
 			}
 		})
 	}

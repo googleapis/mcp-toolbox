@@ -13,6 +13,7 @@
 package util
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -87,8 +88,11 @@ func NewClientServerError(msg string, code int, cause error) *ClientServerError 
 	return &ClientServerError{Msg: msg, Code: code, Cause: cause}
 }
 
-// ProcessGcpError catches auth related errors in GCP requests results and return 401/403 error codes
-// Returns AgentError for all other errors
+// ProcessGcpError classifies and sanitizes GCP HTTP and gRPC errors.
+// Auth failures map to scrubbed 401/403 ClientServerErrors, gRPC infrastructure
+// and timeout/cancellation failures map to sanitized 5xx ClientServerErrors, and
+// agent-recoverable gRPC errors strip google.rpc.DebugInfo / stack traces while
+// preserving the gRPC status code and message.
 func ProcessGcpError(err error) ToolboxError {
 	if err == nil {
 		return nil
@@ -109,12 +113,18 @@ func ProcessGcpError(err error) ToolboxError {
 				http.StatusForbidden,
 				nil,
 			)
+		default:
+			return NewAgentError("error processing GCP request", err)
 		}
 	}
 
 	var statusErr interface{ GRPCStatus() *status.Status }
 	if errors.As(err, &statusErr) {
-		if st := statusErr.GRPCStatus(); st != nil {
+		if st := statusErr.GRPCStatus(); st != nil && st.Code() != codes.OK {
+			msg := strings.TrimSpace(st.Message())
+			if msg == "" {
+				msg = st.Code().String()
+			}
 			switch st.Code() {
 			case codes.Unauthenticated:
 				return NewClientServerError(
@@ -128,11 +138,71 @@ func ProcessGcpError(err error) ToolboxError {
 					http.StatusForbidden,
 					nil,
 				)
+			case codes.ResourceExhausted:
+				return NewAgentError(
+					fmt.Sprintf("GCP rate limit or quota exceeded (%s): %s; wait briefly and retry or simplify the request", st.Code(), msg),
+					nil,
+				)
+			case codes.InvalidArgument, codes.NotFound, codes.FailedPrecondition, codes.AlreadyExists, codes.OutOfRange:
+				return NewAgentError(
+					fmt.Sprintf("GCP request error (%s): %s", st.Code(), msg),
+					nil,
+				)
+			case codes.DeadlineExceeded:
+				return NewClientServerError(
+					fmt.Sprintf("GCP request timed out (%s)", st.Code()),
+					http.StatusGatewayTimeout,
+					nil,
+				)
+			case codes.Unavailable:
+				return NewClientServerError(
+					fmt.Sprintf("GCP service unavailable (%s)", st.Code()),
+					http.StatusServiceUnavailable,
+					nil,
+				)
+			case codes.Canceled:
+				return NewClientServerError(
+					fmt.Sprintf("GCP request canceled (%s)", st.Code()),
+					http.StatusServiceUnavailable,
+					nil,
+				)
+			default:
+				return NewClientServerError(
+					fmt.Sprintf("GCP backend error (%s)", st.Code()),
+					http.StatusInternalServerError,
+					nil,
+				)
 			}
 		}
 	}
 
+	if errors.Is(err, context.DeadlineExceeded) {
+		return NewClientServerError("GCP request timed out", http.StatusGatewayTimeout, nil)
+	}
+	if errors.Is(err, context.Canceled) {
+		return NewClientServerError("GCP request canceled", http.StatusServiceUnavailable, nil)
+	}
+
 	return NewAgentError("error processing GCP request", err)
+}
+
+// ProcessGcpErrorWithContext logs the raw underlying error via the context
+// logger (preserving server-side diagnostics such as dial/TLS/DNS failures and
+// DebugInfo) before returning the sanitized ToolboxError from ProcessGcpError.
+func ProcessGcpErrorWithContext(ctx context.Context, err error) ToolboxError {
+	if err == nil {
+		return nil
+	}
+	tbErr := ProcessGcpError(err)
+	if logger, logErr := LoggerFromContext(ctx); logErr == nil {
+		var csErr *ClientServerError
+		if errors.As(tbErr, &csErr) && csErr.Code >= http.StatusInternalServerError {
+			logger.ErrorContext(ctx, fmt.Sprintf("GCP backend error: %v", err))
+		} else {
+			logger.DebugContext(ctx, fmt.Sprintf("GCP request error: %v", err))
+		}
+	}
+	return tbErr
 }
 
 // ProcessGeneralError handles generic errors by inspecting the error string
