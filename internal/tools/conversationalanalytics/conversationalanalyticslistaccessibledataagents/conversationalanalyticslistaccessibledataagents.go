@@ -82,6 +82,10 @@ func (cfg Config) ToolConfigType() string {
 	return resourceType
 }
 
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if cfg.Description == "" {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
@@ -122,10 +126,6 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -296,7 +296,7 @@ func concatJSONArrays(prev, next json.RawMessage) json.RawMessage {
 // drainResult assembles a drained response. `nextPageToken` is omitted once the
 // drain reached the end of the list.
 func drainResult(extras map[string]json.RawMessage, dataAgents []json.RawMessage, pageToken string) map[string]any {
-	result := make(map[string]any, len(extras)+2)
+	result := make(map[string]any, len(extras))
 	for field, value := range extras {
 		result[field] = value
 	}
@@ -363,11 +363,16 @@ func listAccessibleDataAgentsPage(ctx context.Context, client *http.Client, endp
 		caURL += "?" + query.Encode()
 	}
 
+	apiClientHeader, tbErr := util.GDAAPIClientHeader(resourceType)
+	if tbErr != nil {
+		return nil, tbErr
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, caURL, nil)
 	if err != nil {
 		return nil, util.NewClientServerError("failed to create request", http.StatusInternalServerError, err)
 	}
-	req.Header.Set("X-Goog-API-Client", util.GDAClientID)
+	req.Header.Set("X-Goog-API-Client", apiClientHeader)
 
 	resp, err := client.Do(req)
 	if err != nil {

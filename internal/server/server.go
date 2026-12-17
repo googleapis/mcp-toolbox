@@ -57,6 +57,7 @@ import (
 // Server contains info for running an instance of Toolbox. Should be instantiated with NewServer().
 type Server struct {
 	version                 string
+	userAgentVersion        string
 	sqlCommenterEnabled     bool
 	toolboxUrl              string
 	prmURL                  string
@@ -72,6 +73,13 @@ type Server struct {
 	httpMaxRequestBytes     int64
 	enableDraftSpecs        bool
 	disableExtensionCheck   bool
+}
+
+func formatUserAgentVersion(version string, metadata []string) string {
+	if len(metadata) == 0 {
+		return version
+	}
+	return version + "+" + strings.Join(metadata, "+")
 }
 
 func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
@@ -93,11 +101,7 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 		}
 	}
 
-	metadataStr := cfg.Version
-	if len(cfg.UserAgentMetadata) > 0 {
-		metadataStr += "+" + strings.Join(cfg.UserAgentMetadata, "+")
-	}
-	ctx = util.WithUserAgent(ctx, metadataStr)
+	ctx = util.WithUserAgent(ctx, formatUserAgentVersion(cfg.Version, cfg.UserAgentMetadata))
 	instrumentation, err := util.InstrumentationFromContext(ctx)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to get instrumentation from context: %w", err)
@@ -106,6 +110,13 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 	l, err := util.LoggerFromContext(ctx)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to get logger from context: %w", err)
+	}
+
+	// Check source and tool types against TOOLBOX_ALLOWED_SOURCES and
+	// TOOLBOX_DISALLOWED_TOOLS. This runs before any source opens a
+	// connection. When neither is set, nothing is restricted.
+	if err := checkRestrictions(ctx, cfg, l); err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 
 	// initialize and validate the sources from configs
@@ -361,6 +372,11 @@ func InitializeOfflineConfigs(ctx context.Context, cfg ServerConfig) (
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get logger from context: %w", err)
 	}
+
+	if err := checkRestrictions(ctx, cfg, l); err != nil {
+		return nil, nil, err
+	}
+
 	// Automatically skip source validation
 	cfg.SkipSourceValidation = true
 	toolsMap, err := initializeTools(ctx, cfg, map[string]sources.Source{}, instrumentation, l)
@@ -659,6 +675,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 
 	s := &Server{
 		version:                 cfg.Version,
+		userAgentVersion:        formatUserAgentVersion(cfg.Version, cfg.UserAgentMetadata),
 		sqlCommenterEnabled:     cfg.SQLCommenter,
 		srv:                     srv,
 		root:                    r,
@@ -745,6 +762,13 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 
 			prmHandler(s, w, req)
 		})
+	}
+
+	// OAuth discovery/token proxy for sources with client-side OAuth enabled
+	// (see sources.OAuthProxySource). No-op when no configured source needs
+	// it, so this is zero behavior change for the vast majority of setups.
+	if err := mountOAuthProxyRoutes(ctx, r, sourcesMap, cfg.OAuthProxyCACertFile, l); err != nil {
+		return nil, err
 	}
 
 	// control plane
@@ -905,7 +929,13 @@ func (s *Server) ServeStdio(ctx context.Context, stdin io.Reader, stdout io.Writ
 // connections. It uses http.Server.Shutdown() and has the same functionality.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.DebugContext(ctx, "shutting down the server.")
-	return s.srv.Shutdown(ctx)
+	err := s.srv.Shutdown(ctx)
+	for _, svc := range s.PrimitiveMgr.AuthServices() {
+		if closer, ok := svc.(interface{ Close() }); ok {
+			closer.Close()
+		}
+	}
+	return err
 }
 
 func (s *Server) Addr() string {

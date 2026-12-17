@@ -18,13 +18,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"net/http"
 	"reflect"
 	"regexp"
 	"slices"
 	"strings"
-	"text/template"
+	"text/template" // NOLINT: renders statement templates, not YAML
 
 	embeddingmodels "github.com/googleapis/mcp-toolbox/internal/embeddingmodels"
 	"github.com/googleapis/mcp-toolbox/internal/util"
@@ -50,10 +53,44 @@ const (
 // ParamValues is an ordered list of ParamValue
 type ParamValues []ParamValue
 
+// LogValue returns a slog.Value for ParamValues, redacting secure entries.
+func (p ParamValues) LogValue() slog.Value {
+	attrs := make([]slog.Attr, len(p))
+	for i, pv := range p {
+		attrs[i] = slog.Attr{Key: pv.Name, Value: pv.LogValue()}
+	}
+	return slog.GroupValue(attrs...)
+}
+
 // ParamValue represents the parameter's name and value.
 type ParamValue struct {
-	Name  string
-	Value any
+	Name   string
+	Value  any
+	Secure bool
+}
+
+// String formats ParamValue, redacting the value when Secure is true.
+func (p ParamValue) String() string {
+	if p.Secure {
+		return fmt.Sprintf("{%s [REDACTED]}", p.Name)
+	}
+	return fmt.Sprintf("{%s %v}", p.Name, p.Value)
+}
+
+// GoString formats ParamValue for %#v, redacting the value when Secure is true.
+func (p ParamValue) GoString() string {
+	if p.Secure {
+		return fmt.Sprintf("parameters.ParamValue{Name:%q, Value:\"[REDACTED]\", Secure:true}", p.Name)
+	}
+	return fmt.Sprintf("parameters.ParamValue{Name:%q, Value:%#v, Secure:%t}", p.Name, p.Value, p.Secure)
+}
+
+// LogValue returns a slog.Value for ParamValue, redacting the value when Secure is true.
+func (p ParamValue) LogValue() slog.Value {
+	if p.Secure {
+		return slog.GroupValue(slog.String("name", p.Name), slog.String("value", "[REDACTED]"))
+	}
+	return slog.GroupValue(slog.String("name", p.Name), slog.Any("value", p.Value))
 }
 
 // AsSlice returns a slice of the Param's values (in order).
@@ -130,16 +167,25 @@ func CheckParamRequired(required bool, defaultV any) bool {
 // ParseParams is a helper function for parsing Parameters from an arbitraryJSON object.
 func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[string]any) (ParamValues, error) {
 	params := make([]ParamValue, 0, len(ps))
+	// resolved holds each parameter's value before parsing, so valueFromParam
+	// copies the resolved source value instead of the raw client arguments.
+	resolved := make(map[string]any, len(ps))
+	secureByName := make(map[string]bool, len(ps))
 	for _, p := range ps {
 		var v, newV any
 		var err error
 		paramAuthServices := p.GetAuthServices()
 		name := p.GetName()
+		isSecure := p.GetSecure()
+		if isSecure {
+			secureByName[name] = true
+		}
 
 		sourceParamName := p.GetValueFromParam()
 		if sourceParamName != "" {
-			v = data[sourceParamName]
-
+			// Set below, after every source parameter is resolved.
+			params = append(params, ParamValue{Name: name, Secure: isSecure})
+			continue
 		} else if len(paramAuthServices) == 0 {
 			// parse non auth-required parameter
 			var ok bool
@@ -148,6 +194,9 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 				v = p.GetDefault()
 				// if the parameter is required and no value given, throw an error
 				if CheckParamRequired(p.GetRequired(), v) {
+					if isSecure {
+						return nil, &SecureParamError{Name: name, Reason: "value is required"}
+					}
 					return nil, util.NewAgentError(fmt.Sprintf("parameter %q is required", name), nil)
 				}
 			}
@@ -158,13 +207,48 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 				return nil, util.NewClientServerError(fmt.Sprintf("error parsing authenticated parameter %q", name), http.StatusUnauthorized, err)
 			}
 		}
+		resolved[name] = v
 		if v != nil {
 			newV, err = p.Parse(v)
 			if err != nil {
+				if isSecure {
+					return nil, &SecureParamError{Name: name, Reason: redactSecureParseError(p, err)}
+				}
 				return nil, util.NewAgentError(fmt.Sprintf("unable to parse value for %q", name), err)
 			}
 		}
-		params = append(params, ParamValue{Name: name, Value: newV})
+		params = append(params, ParamValue{Name: name, Value: newV, Secure: isSecure})
+	}
+	for i, p := range ps {
+		sourceParamName := p.GetValueFromParam()
+		if sourceParamName == "" {
+			continue
+		}
+		isSecure := p.GetSecure() || secureByName[sourceParamName]
+		params[i].Secure = isSecure
+		v := resolved[sourceParamName]
+		if v == nil {
+			// Nothing to copy: fall back to the parameter's own default and
+			// required settings, as for any other parameter.
+			v = p.GetDefault()
+			if CheckParamRequired(p.GetRequired(), v) {
+				if isSecure {
+					return nil, &SecureParamError{Name: p.GetName(), Reason: "value is required"}
+				}
+				return nil, util.NewAgentError(fmt.Sprintf("parameter %q is required, but its source parameter %q has no value", p.GetName(), sourceParamName), nil)
+			}
+		}
+		if v == nil {
+			continue
+		}
+		newV, err := p.Parse(v)
+		if err != nil {
+			if isSecure {
+				return nil, &SecureParamError{Name: p.GetName(), Reason: redactSecureParseError(p, err)}
+			}
+			return nil, util.NewAgentError(fmt.Sprintf("unable to parse value for %q", p.GetName()), err)
+		}
+		params[i].Value = newV
 	}
 	return params, nil
 }
@@ -271,7 +355,7 @@ func GetParams(params Parameters, paramValuesMap map[string]any) (ParamValues, e
 		if !ok {
 			return nil, fmt.Errorf("missing parameter %s", k)
 		}
-		resultParamValues = append(resultParamValues, ParamValue{Name: k, Value: v})
+		resultParamValues = append(resultParamValues, ParamValue{Name: k, Value: v, Secure: p.GetSecure()})
 	}
 	return resultParamValues, nil
 }
@@ -578,7 +662,9 @@ func (p *CommonParameter) IsExcludedValues(v any) bool {
 		return false
 	}
 	for _, av := range p.ExcludedValues {
-		if MatchStringOrRegex(v, av) {
+		// "." also matches a newline here, so a newline in the value cannot
+		// keep an excluded pattern from matching.
+		if matchStringOrRegex(v, av, true) {
 			return true
 		}
 	}
@@ -595,19 +681,68 @@ func (p *CommonParameter) GetValueFromParam() string {
 	return p.ValueFromParam
 }
 
-// MatchStringOrRegex checks if the input matches the target
+// MatchStringOrRegex checks if the entire input matches the target value or regex pattern.
 func MatchStringOrRegex(input, target any) bool {
+	return matchStringOrRegex(input, target, false)
+}
+
+// matchStringOrRegex is MatchStringOrRegex with a choice of whether "." in a
+// regex pattern also matches a newline. MatchStringOrRegex keeps the regexp
+// default, where it does not, so an allowed pattern such as "users_.*" still
+// rejects multi-line input.
+func matchStringOrRegex(input, target any, dotMatchesNewline bool) bool {
 	targetS, ok := target.(string)
 	if !ok {
+		return input == target || equalNumbers(input, target)
+	}
+	if _, err := regexp.Compile(targetS); err != nil {
+		// if target is not a valid regex, run direct comparison
 		return input == target
 	}
-	re, err := regexp.Compile(targetS)
+	pattern := `\A(?:` + targetS + `)\z`
+	if dotMatchesNewline {
+		pattern = `(?s)` + pattern
+	}
+	re, err := regexp.Compile(pattern)
 	if err != nil {
-		// if target is not regex, run direct comparison
 		return input == target
 	}
 	inputS := fmt.Sprintf("%v", input)
 	return re.MatchString(inputS)
+}
+
+// equalNumbers reports whether a and b are numbers with the same value. The
+// comparison ignores the Go type: a YAML integer decodes to uint64 or int64,
+// while IntParameter and FloatParameter parse to int and float64.
+func equalNumbers(a, b any) bool {
+	x, y := reflect.ValueOf(a), reflect.ValueOf(b)
+	switch {
+	case x.CanInt() && y.CanInt():
+		return x.Int() == y.Int()
+	case x.CanUint() && y.CanUint():
+		return x.Uint() == y.Uint()
+	case x.CanInt() && y.CanUint():
+		return x.Int() >= 0 && uint64(x.Int()) == y.Uint()
+	case x.CanUint() && y.CanInt():
+		return y.Int() >= 0 && uint64(y.Int()) == x.Uint()
+	}
+	// Not two integers: equal only if both are numbers with the same float value.
+	xf, xok := toFloat64(x)
+	yf, yok := toFloat64(y)
+	return xok && yok && xf == yf
+}
+
+// toFloat64 returns v as a float64 when v is an integer or a float.
+func toFloat64(v reflect.Value) (float64, bool) {
+	switch {
+	case v.CanInt():
+		return float64(v.Int()), true
+	case v.CanUint():
+		return float64(v.Uint()), true
+	case v.CanFloat():
+		return v.Float(), true
+	}
+	return 0, false
 }
 
 // McpManifest returns the MCP manifest for the Parameter.
@@ -637,6 +772,98 @@ type ParseTypeError struct {
 
 func (e ParseTypeError) Error() string {
 	return fmt.Sprintf("%q not type %q", e.Value, e.Type)
+}
+
+// SecureParamError is returned when a secure parameter fails validation.
+// It never includes raw parameter values in its error message.
+type SecureParamError struct {
+	Name   string
+	Reason string
+}
+
+func (e *SecureParamError) Error() string {
+	return fmt.Sprintf("invalid secure parameter %q: %s", e.Name, e.Reason)
+}
+
+func redactSecureParseError(p Parameter, err error) string {
+	if err == nil {
+		return "failed validation"
+	}
+	var secErr *SecureParamError
+	if errors.As(err, &secErr) {
+		return secErr.Reason
+	}
+	var parseTypeErr *ParseTypeError
+	if errors.As(err, &parseTypeErr) {
+		if parseTypeErr.Type != "" {
+			return fmt.Sprintf("invalid type, expected %q", parseTypeErr.Type)
+		}
+		if p != nil && p.GetType() != "" {
+			return fmt.Sprintf("invalid type, expected %q", p.GetType())
+		}
+		return "invalid type"
+	}
+	var parseTypeVal ParseTypeError
+	if errors.As(err, &parseTypeVal) {
+		if parseTypeVal.Type != "" {
+			return fmt.Sprintf("invalid type, expected %q", parseTypeVal.Type)
+		}
+		if p != nil && p.GetType() != "" {
+			return fmt.Sprintf("invalid type, expected %q", p.GetType())
+		}
+		return "invalid type"
+	}
+
+	errMsg := err.Error()
+	switch {
+	case strings.HasSuffix(errMsg, "is not an allowed value"):
+		return "is not an allowed value"
+	case strings.HasSuffix(errMsg, "is an excluded value"):
+		return "is an excluded value"
+	case strings.HasSuffix(errMsg, "is under the minimum value"):
+		return "is under the minimum value"
+	case strings.HasSuffix(errMsg, "is above the maximum value"):
+		return "is above the maximum value"
+	case strings.HasPrefix(errMsg, "cannot ") && strings.Contains(errMsg, "value containing "):
+		return errMsg
+	case strings.HasSuffix(errMsg, "is not an allowed escaping delimiter"):
+		return "invalid escaping delimiter"
+	case strings.Contains(errMsg, "failed to parse integer or float values in map:"):
+		return "failed to parse numeric value in map"
+	default:
+		return "failed validation"
+	}
+}
+
+func wrapSecureParseError(p Parameter, err error) error {
+	if err == nil || !p.GetSecure() {
+		return err
+	}
+	return &SecureParamError{
+		Name:   p.GetName(),
+		Reason: redactSecureParseError(p, err),
+	}
+}
+
+func (p *CommonParameter) typeError(expectedType string, v any) error {
+	if p.Secure {
+		typ := p.Type
+		if typ == "" {
+			typ = expectedType
+		}
+		return &SecureParamError{
+			Name:   p.Name,
+			Reason: fmt.Sprintf("invalid type, expected %q", typ),
+		}
+	}
+	return &ParseTypeError{p.Name, p.Type, v}
+}
+
+func (p *CommonParameter) validationError(reason, rawFormat string, rawVal any) error {
+	if p.Secure {
+		return &SecureParamError{Name: p.Name, Reason: reason}
+	}
+	return fmt.Errorf(rawFormat, rawVal)
 }
 
 type ParamAuthService struct {
@@ -698,34 +925,51 @@ func (p *StringParameter) Parse(v any) (any, error) {
 	} else if bytes, err := json.Marshal(v); err == nil && len(bytes) > 0 && (bytes[0] == '{' || bytes[0] == '[') {
 		newV = string(bytes)
 	} else {
-		return nil, &ParseTypeError{p.Name, p.Type, v}
+		return nil, p.typeError(TypeString, v)
 	}
 	if !p.IsAllowedValues(newV) {
-		return nil, fmt.Errorf("%s is not an allowed value", newV)
+		return nil, p.validationError("is not an allowed value", "%s is not an allowed value", newV)
 	}
 	if p.IsExcludedValues(newV) {
-		return nil, fmt.Errorf("%s is an excluded value", newV)
+		return nil, p.validationError("is an excluded value", "%s is an excluded value", newV)
 	}
 	if p.Escape != nil {
-		return applyEscape(*p.Escape, newV)
+		res, err := applyEscape(*p.Escape, newV)
+		if err != nil {
+			return nil, wrapSecureParseError(p, err)
+		}
+		return res, nil
 	}
 	return newV, nil
 }
 
 func applyEscape(escape, v string) (any, error) {
+	if strings.ContainsAny(v, "\\\x00") {
+		return nil, fmt.Errorf("cannot escape value containing backslash or null byte")
+	}
 	switch escape {
 	case escapeBackticks:
-		escaped := strings.ReplaceAll(v, "`", "``")
-		return fmt.Sprintf("`%s`", escaped), nil
+		if strings.ContainsRune(v, '`') {
+			return nil, fmt.Errorf("cannot backtick-escape value containing backtick")
+		}
+		return fmt.Sprintf("`%s`", v), nil
 	case escapeDoubleQuotes:
+		if strings.ContainsRune(v, '"') {
+			return nil, fmt.Errorf("cannot double-quote-escape value containing double quote")
+		}
 		escaped := strings.ReplaceAll(v, `"`, `""`)
 		return fmt.Sprintf(`"%s"`, escaped), nil
 	case escapeSingleQuotes:
+		if strings.ContainsRune(v, '\'') {
+			return nil, fmt.Errorf("cannot single-quote-escape value containing single quote")
+		}
 		escaped := strings.ReplaceAll(v, `'`, `''`)
 		return fmt.Sprintf(`'%s'`, escaped), nil
 	case escapeSquareBrackets:
-		escaped := strings.ReplaceAll(v, "]", "]]")
-		return fmt.Sprintf("[%s]", escaped), nil
+		if strings.ContainsAny(v, "[]") {
+			return nil, fmt.Errorf("cannot square-bracket-escape value containing square bracket")
+		}
+		return fmt.Sprintf("[%s]", v), nil
 	default:
 		return nil, fmt.Errorf("%s is not an allowed escaping delimiter", escape)
 	}
@@ -804,31 +1048,41 @@ func (p *IntParameter) Parse(v any) (any, error) {
 	var out int
 	switch newV := v.(type) {
 	default:
-		return nil, &ParseTypeError{p.Name, p.Type, v}
+		return nil, p.typeError(TypeInt, v)
 	case int:
 		out = int(newV)
 	case int32:
 		out = int(newV)
 	case int64:
 		out = int(newV)
+	case float64:
+		// JWT claims and standard JSON decoding produce float64 for numbers.
+		// float64(math.MinInt) is exact (-2^(N-1)), while float64(math.MaxInt)
+		// rounds up to +2^(N-1) (-minInt) on 64-bit, so valid ints satisfy
+		// [minInt, -minInt).
+		minInt := float64(math.MinInt)
+		if math.Trunc(newV) != newV || newV < minInt || newV >= -minInt {
+			return nil, p.typeError(TypeInt, v)
+		}
+		out = int(newV)
 	case json.Number:
 		newI, err := newV.Int64()
 		if err != nil {
-			return nil, &ParseTypeError{p.Name, p.Type, v}
+			return nil, p.typeError(TypeInt, v)
 		}
 		out = int(newI)
 	}
 	if !p.IsAllowedValues(out) {
-		return nil, fmt.Errorf("%d is not an allowed value", out)
+		return nil, p.validationError("is not an allowed value", "%d is not an allowed value", out)
 	}
 	if p.IsExcludedValues(out) {
-		return nil, fmt.Errorf("%d is an excluded value", out)
+		return nil, p.validationError("is an excluded value", "%d is an excluded value", out)
 	}
 	if p.MinValue != nil && out < *p.MinValue {
-		return nil, fmt.Errorf("%d is under the minimum value", out)
+		return nil, p.validationError("is under the minimum value", "%d is under the minimum value", out)
 	}
 	if p.MaxValue != nil && out > *p.MaxValue {
-		return nil, fmt.Errorf("%d is above the maximum value", out)
+		return nil, p.validationError("is above the maximum value", "%d is above the maximum value", out)
 	}
 	return out, nil
 }
@@ -914,7 +1168,7 @@ func (p *FloatParameter) Parse(v any) (any, error) {
 	var out float64
 	switch newV := v.(type) {
 	default:
-		return nil, &ParseTypeError{p.Name, p.Type, v}
+		return nil, p.typeError(TypeFloat, v)
 	case float32:
 		out = float64(newV)
 	case float64:
@@ -922,21 +1176,21 @@ func (p *FloatParameter) Parse(v any) (any, error) {
 	case json.Number:
 		newI, err := newV.Float64()
 		if err != nil {
-			return nil, &ParseTypeError{p.Name, p.Type, v}
+			return nil, p.typeError(TypeFloat, v)
 		}
 		out = float64(newI)
 	}
 	if !p.IsAllowedValues(out) {
-		return nil, fmt.Errorf("%g is not an allowed value", out)
+		return nil, p.validationError("is not an allowed value", "%g is not an allowed value", out)
 	}
 	if p.IsExcludedValues(out) {
-		return nil, fmt.Errorf("%g is an excluded value", out)
+		return nil, p.validationError("is an excluded value", "%g is an excluded value", out)
 	}
 	if p.MinValue != nil && out < *p.MinValue {
-		return nil, fmt.Errorf("%g is under the minimum value", out)
+		return nil, p.validationError("is under the minimum value", "%g is under the minimum value", out)
 	}
 	if p.MaxValue != nil && out > *p.MaxValue {
-		return nil, fmt.Errorf("%g is above the maximum value", out)
+		return nil, p.validationError("is above the maximum value", "%g is above the maximum value", out)
 	}
 	return out, nil
 }
@@ -1022,13 +1276,13 @@ type BooleanParameter struct {
 func (p *BooleanParameter) Parse(v any) (any, error) {
 	newV, ok := v.(bool)
 	if !ok {
-		return nil, &ParseTypeError{p.Name, p.Type, v}
+		return nil, p.typeError(TypeBool, v)
 	}
 	if !p.IsAllowedValues(newV) {
-		return nil, fmt.Errorf("%t is not an allowed value", newV)
+		return nil, p.validationError("is not an allowed value", "%t is not an allowed value", newV)
 	}
 	if p.IsExcludedValues(newV) {
-		return nil, fmt.Errorf("%t is an excluded value", newV)
+		return nil, p.validationError("is an excluded value", "%t is an excluded value", newV)
 	}
 	return newV, nil
 }
@@ -1155,18 +1409,24 @@ func (p *ArrayParameter) IsExcludedValues(v []any) bool {
 func (p *ArrayParameter) Parse(v any) (any, error) {
 	arrVal, ok := v.([]any)
 	if !ok {
-		return nil, &ParseTypeError{p.Name, p.Type, v}
+		return nil, p.typeError(TypeArray, v)
 	}
 	if !p.IsAllowedValues(arrVal) {
-		return nil, fmt.Errorf("%s is not an allowed value", arrVal)
+		return nil, p.validationError("is not an allowed value", "%s is not an allowed value", arrVal)
 	}
 	if p.IsExcludedValues(arrVal) {
-		return nil, fmt.Errorf("%s is an excluded value", arrVal)
+		return nil, p.validationError("is an excluded value", "%s is an excluded value", arrVal)
 	}
 	rtn := make([]any, 0, len(arrVal))
 	for idx, val := range arrVal {
 		val, err := p.Items.Parse(val)
 		if err != nil {
+			if p.GetSecure() {
+				return nil, &SecureParamError{
+					Name:   p.Name,
+					Reason: fmt.Sprintf("unable to parse element #%d: %s", idx, redactSecureParseError(p.Items, err)),
+				}
+			}
 			return nil, fmt.Errorf("unable to parse element #%d: %w", idx, err)
 		}
 		rtn = append(rtn, val)
@@ -1335,22 +1595,28 @@ func (p *MapParameter) IsExcludedValues(v map[string]any) bool {
 func (p *MapParameter) Parse(v any) (any, error) {
 	m, ok := v.(map[string]any)
 	if !ok {
-		return nil, &ParseTypeError{p.Name, p.Type, v}
+		return nil, p.typeError(TypeMap, v)
 	}
 	if !p.IsAllowedValues(m) {
-		return nil, fmt.Errorf("%s is not an allowed value", m)
+		return nil, p.validationError("is not an allowed value", "%s is not an allowed value", m)
 	}
 	if p.IsExcludedValues(m) {
-		return nil, fmt.Errorf("%s is an excluded value", m)
+		return nil, p.validationError("is an excluded value", "%s is an excluded value", m)
 	}
 	// for generic maps, convert json.Numbers to their corresponding types
 	if p.ValueType == "" {
 		convertedData, err := util.ConvertNumbers(m)
 		if err != nil {
+			if p.GetSecure() {
+				return nil, &SecureParamError{Name: p.Name, Reason: "failed to parse numeric value in map"}
+			}
 			return nil, fmt.Errorf("failed to parse integer or float values in map: %s", err)
 		}
 		convertedMap, ok := convertedData.(map[string]any)
 		if !ok {
+			if p.GetSecure() {
+				return nil, &SecureParamError{Name: p.Name, Reason: "failed validation"}
+			}
 			return nil, fmt.Errorf("internal error: ConvertNumbers should return a map, but got type %T", convertedData)
 		}
 		return convertedMap, nil
@@ -1359,6 +1625,9 @@ func (p *MapParameter) Parse(v any) (any, error) {
 	// Otherwise, get a prototype and parse each value in the map.
 	prototype, err := getPrototypeParameter(p.ValueType)
 	if err != nil {
+		if p.GetSecure() {
+			return nil, &SecureParamError{Name: p.Name, Reason: "unsupported valueType"}
+		}
 		return nil, err
 	}
 
@@ -1366,6 +1635,12 @@ func (p *MapParameter) Parse(v any) (any, error) {
 	for key, val := range m {
 		parsedVal, err := prototype.Parse(val)
 		if err != nil {
+			if p.GetSecure() {
+				return nil, &SecureParamError{
+					Name:   p.Name,
+					Reason: fmt.Sprintf("unable to parse map value: %s", redactSecureParseError(prototype, err)),
+				}
+			}
 			return nil, fmt.Errorf("unable to parse value for key %q: %w", key, err)
 		}
 		rtn[key] = parsedVal
