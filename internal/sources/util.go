@@ -17,6 +17,7 @@ package sources
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,6 +68,22 @@ func NormalizeValue(val any, oid uint32) any {
 			return strs
 		}
 	}
+	// Geometric types other than point, and tid, are decoded by pgx into
+	// pgtype structs without a MarshalJSON method, which encoding/json would
+	// otherwise return as their Go fields (e.g. {"P":[{"X":1,"Y":2}],"Valid":true}).
+	// Return them in PostgreSQL's text format instead.
+	if textFormatOIDs[oid] {
+		return pgValueToText(val)
+	}
+	if textFormatArrayOIDs[oid] {
+		if arr, ok := val.([]any); ok {
+			strs := make([]any, len(arr))
+			for i, item := range arr {
+				strs[i] = pgValueToText(item)
+			}
+			return strs
+		}
+	}
 	// 1560 is the OID for bit and 1562 for varbit in PostgreSQL. pgx decodes
 	// them into pgtype.Bits, which has no JSON encoding of its own, so without
 	// this B'1010' would be returned as {"Bytes":"oA==","Len":4,"Valid":true}.
@@ -91,6 +108,28 @@ func NormalizeValue(val any, oid uint32) any {
 		}
 	}
 	return val
+}
+
+// textFormatOIDs are the PostgreSQL types (lseg, path, box, polygon, line,
+// circle and tid) whose pgx values are returned in text format.
+var textFormatOIDs = map[uint32]bool{601: true, 602: true, 603: true, 604: true, 628: true, 718: true, 27: true}
+
+// textFormatArrayOIDs are the array types of textFormatOIDs.
+var textFormatArrayOIDs = map[uint32]bool{1018: true, 1019: true, 1020: true, 1027: true, 629: true, 719: true, 1010: true}
+
+// pgValueToText converts a pgx geometric or tid value to its PostgreSQL text
+// format. Any other value, including nil, is returned unchanged.
+func pgValueToText(val any) any {
+	switch val.(type) {
+	case pgtype.Lseg, pgtype.Path, pgtype.Box, pgtype.Polygon, pgtype.Line, pgtype.Circle, pgtype.TID:
+		text, err := val.(driver.Valuer).Value()
+		if err != nil {
+			return val
+		}
+		return text
+	default:
+		return val
+	}
 }
 
 // pgBitsText returns the PostgreSQL text form of a bit or varbit value decoded
