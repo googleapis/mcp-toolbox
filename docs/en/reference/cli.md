@@ -272,9 +272,10 @@ loaded as usual.
   and the allowlist are loaded.
 * [`TOOLBOX_DISALLOWED_TOOLS`](#restricting-source-and-tool-types) is checked
   only against the listed tools.
-* Toolbox fails to start if the file is missing or invalid. When the file
-  changes, it is reloaded. If the new file is invalid, the current tools stay
-  loaded.
+* Toolbox fails to start if the file is missing or invalid.
+* The allowlist file is hot-reloaded on change, similar to configuration files.
+  For details on hot reloading (including polling fallback, failure behavior, or
+  how to disable it with `--disable-reload`), see [Hot Reload](#hot-reload).
 * **Kubernetes ConfigMaps and symlink mounts:** Push-based hot reload does not
   currently detect Kubernetes ConfigMap `..data` swaps or symlink target
   updates. If the allowlist file is mounted via a ConfigMap or symlink, set
@@ -293,9 +294,9 @@ loaded as usual.
 
 ### Hot Reload
 
-Toolbox supports two methods for detecting configuration changes: **Push**
-(event-driven) and **Poll** (interval-based). To completely disable all hot
-reloading, use the `--disable-reload` flag.
+Toolbox supports two methods for detecting configuration and allowlist changes:
+**Push** (event-driven) and **Poll** (interval-based). To completely disable all
+hot reloading, use the `--disable-reload` flag.
 
 * **Push (Default):** Toolbox uses a highly efficient push system that listens
   for instant OS-level file events to reload configurations the moment you save.
@@ -305,6 +306,10 @@ reloading, use the `--disable-reload` flag.
   which is a great fallback for network drives, container volumes, or Kubernetes
   ConfigMap and symlink mounts where OS events might get dropped or not fire on
   symlink swaps. Set the interval to `0` to disable the polling system.
+* **Error Handling:** If hot reloading fails (for example, due to a missing,
+  unreadable, or invalid configuration or allowlist file), Toolbox logs a
+  warning and keeps the previous configuration active so the server stays up
+  without interruption.
 
 ### Toolbox UI
 
