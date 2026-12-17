@@ -57,7 +57,16 @@ description: |
   - vis_config (optional): Optional JSON string specifying the visualization configuration (e.g. chart type, legend, colors).
 ```
 
-## UI Asset and Public Origin Precedence
+## Reference
+
+| **field**   | **type** | **required** | **description**                                    |
+|-------------|:--------:|:------------:|----------------------------------------------------|
+| type        |  string  |     true     | Must be "looker-render-visualization"               |
+| source      |  string  |     true     | Name of the source the query should execute on.    |
+| description |  string  |     true     | Description of the tool that is passed to the LLM. |
+| ui          |  object  |    false     | Optional MCP App UI configuration (e.g. resource, visibility). |
+
+### UI Asset and Public Origin Precedence
 
 Because `render_visualization` serves an interactive MCP Apps UI inside a
 sandboxed host iframe, Toolbox resolves browser-facing public HTTPS origins for
@@ -76,12 +85,3 @@ following precedence order:
    public HTTPS origin.
 
 Loopback and non-HTTPS URLs are excluded from public HTTPS origin discovery.
-
-## Reference
-
-| **field**   | **type** | **required** | **description**                                    |
-|-------------|:--------:|:------------:|----------------------------------------------------|
-| type        |  string  |     true     | Must be "looker-render-visualization"               |
-| source      |  string  |     true     | Name of the source the query should execute on.    |
-| description |  string  |     true     | Description of the tool that is passed to the LLM. |
-| ui          |  object  |    false     | Optional MCP App UI configuration (e.g. resource, visibility). |
