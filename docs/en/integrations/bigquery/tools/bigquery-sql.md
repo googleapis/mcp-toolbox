@@ -10,8 +10,10 @@ description: >
 
 A `bigquery-sql` tool executes a pre-defined SQL statement.
 
-The behavior of this tool is influenced by the `readOnly` and `writeMode`
-settings on its `bigquery` source:
+The behavior of this tool is influenced by the `readOnly`, `writeMode`, and
+`allowedDatasets` settings on its `bigquery` source. Before execution, the
+fully rendered statement (including any `templateParameters`) is checked with a
+dry run:
 
 - **Read-Only Mode:** When a source is configured with
   `readOnly: true` (or `writeMode: blocked` / `writeMode: protected`),
@@ -20,10 +22,18 @@ settings on its `bigquery` source:
   protect data integrity and optimize agent context window. To keep a pre-defined
   read-only query active in read-only mode, explicitly annotate the tool with
   `readOnlyHint: true`.
+- **`blocked`:** Only `SELECT` statements are executed. Any other statement
+  type, including multi-statement scripts, is rejected even if the tool is
+  annotated with `readOnlyHint: true`.
 - **`protected`:** This mode enables session-based
   execution. The tool will operate within the same BigQuery session as other
   tools using the same source, allowing it to interact with temporary resources
-  like `TEMP` tables created within that session.
+  like `TEMP` tables created within that session. `SELECT` statements can read
+  any table, while write operations are allowed only in the session's temporary
+  dataset.
+- **`allowedDatasets`:** Statements that access a dataset outside
+  `allowedDatasets`, or whose table access cannot be analyzed statically, are
+  rejected, using the same rules as `bigquery-execute-sql`.
 
 ## Compatible Sources
 
