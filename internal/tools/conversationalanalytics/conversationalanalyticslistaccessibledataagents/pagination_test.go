@@ -31,7 +31,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
-	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
@@ -108,6 +107,12 @@ func (f *fakeDataAgentsAPI) recordedQueries() []url.Values {
 	return append([]url.Values(nil), f.queries...)
 }
 
+func (f *fakeDataAgentsAPI) recordedAPIClients() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.apiClient...)
+}
+
 type decodedResult struct {
 	DataAgents []struct {
 		DisplayName  string `json:"displayName"`
@@ -172,6 +177,14 @@ func TestListAccessibleDataAgentsDrainsEveryPageByDefault(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantQueries, api.recordedQueries()); diff != "" {
 		t.Errorf("unexpected requests: diff %v", diff)
+	}
+	wantAPIClients := []string{
+		"GENAI_TOOLBOX gda-tool/conversational-analytics-list-accessible-data-agents",
+		"GENAI_TOOLBOX gda-tool/conversational-analytics-list-accessible-data-agents",
+		"GENAI_TOOLBOX gda-tool/conversational-analytics-list-accessible-data-agents",
+	}
+	if diff := cmp.Diff(wantAPIClients, api.recordedAPIClients()); diff != "" {
+		t.Errorf("unexpected X-Goog-API-Client headers: diff %v", diff)
 	}
 }
 
@@ -586,8 +599,9 @@ func TestListAccessibleDataAgentsPageBuildsRequest(t *testing.T) {
 			if gotPath != wantPath {
 				t.Errorf("got path %q, want %q", gotPath, wantPath)
 			}
-			if gotClient != util.GDAClientID {
-				t.Errorf("got X-Goog-API-Client %q, want %q", gotClient, util.GDAClientID)
+			wantClient := "GENAI_TOOLBOX gda-tool/conversational-analytics-list-accessible-data-agents"
+			if gotClient != wantClient {
+				t.Errorf("got X-Goog-API-Client %q, want %q", gotClient, wantClient)
 			}
 			if len(tc.wantQuery) == 0 && strings.Contains(gotURI, "?") {
 				t.Errorf("got request URI %q, want no query string", gotURI)
