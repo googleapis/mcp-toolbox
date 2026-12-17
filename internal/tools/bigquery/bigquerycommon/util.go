@@ -398,12 +398,13 @@ func ValidateQueryAgainstAllowedDatasets(
 		addTableRef(tableRef.ProjectId, tableRef.DatasetId, tableRef.TableId)
 	}
 	if dryRunJob.Configuration != nil && dryRunJob.Configuration.Query != nil {
-		if dest := dryRunJob.Configuration.Query.DestinationTable; dest != nil &&
-			!vOpts.isSessionTempTargetTable(projectID, dest) &&
-			!((queryStats.StatementType == "SELECT" || queryStats.StatementType == "EXPORT_DATA") &&
+		if dest := dryRunJob.Configuration.Query.DestinationTable; dest != nil && !vOpts.isSessionTempTargetTable(projectID, dest) {
+			isAnonymousQueryCacheTable := (queryStats.StatementType == "SELECT" || queryStats.StatementType == "EXPORT_DATA") &&
 				(dest.ProjectId == "" || strings.EqualFold(dest.ProjectId, projectID)) &&
-				strings.HasPrefix(dest.DatasetId, "_")) {
-			addTableRef(dest.ProjectId, dest.DatasetId, dest.TableId)
+				strings.HasPrefix(dest.DatasetId, "_")
+			if !isAnonymousQueryCacheTable {
+				addTableRef(dest.ProjectId, dest.DatasetId, dest.TableId)
+			}
 		}
 	}
 	for _, tableRef := range []*bigqueryrestapi.TableReference{

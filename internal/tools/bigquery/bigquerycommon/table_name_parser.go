@@ -1232,7 +1232,7 @@ func parseIdentifierSequence(runes []rune) ([]string, int, error) {
 			consumed = end + 2
 		} else if unicode.IsLetter(runes[totalConsumed]) || runes[totalConsumed] == '_' || (len(parts) > 0 && unicode.IsNumber(runes[totalConsumed])) {
 			end := totalConsumed
-			for end < len(runes) && (unicode.IsLetter(runes[end]) || unicode.IsNumber(runes[end]) || runes[end] == '_' || (runes[end] == '-' && !(end+1 < len(runes) && runes[end+1] == '-'))) {
+			for end < len(runes) && (unicode.IsLetter(runes[end]) || unicode.IsNumber(runes[end]) || runes[end] == '_' || (runes[end] == '-' && (end+1 >= len(runes) || runes[end+1] != '-'))) {
 				end++
 			}
 			part = string(runes[totalConsumed:end])
