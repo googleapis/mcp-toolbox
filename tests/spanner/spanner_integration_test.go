@@ -81,26 +81,10 @@ const spannerTeardownTimeout = 5 * time.Minute
 
 // applySpannerDdlBatch executes createStatements in a single UpdateDatabaseDdl
 // LRO and registers a single reverse-dependency-ordered teardown LRO via
-// t.Cleanup before starting setup so even a timed-out setup LRO is cleaned up
-// without leaking interleaved tables.
+// t.Cleanup right after UpdateDatabaseDdl accepts the batch (before Wait) so
+// even a timed-out setup LRO is cleaned up without leaking interleaved tables.
 func applySpannerDdlBatch(t *testing.T, ctx context.Context, adminClient *database.DatabaseAdminClient, dbString string, createStatements, dropStatements []string) {
 	t.Helper()
-	t.Cleanup(func() {
-		teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), spannerTeardownTimeout)
-		defer cancel()
-		op, err := adminClient.UpdateDatabaseDdl(teardownCtx, &databasepb.UpdateDatabaseDdlRequest{
-			Database:   dbString,
-			Statements: dropStatements,
-		})
-		if err != nil {
-			t.Errorf("unable to start Spanner teardown DDL operation: %s", err)
-			return
-		}
-		if err := op.Wait(teardownCtx); err != nil {
-			t.Errorf("Teardown failed: %s", err)
-		}
-	})
-
 	op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
 		Database:   dbString,
 		Statements: createStatements,
@@ -108,6 +92,21 @@ func applySpannerDdlBatch(t *testing.T, ctx context.Context, adminClient *databa
 	if err != nil {
 		t.Fatalf("unable to start Spanner setup DDL operation: %s", err)
 	}
+	t.Cleanup(func() {
+		teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), spannerTeardownTimeout)
+		defer cancel()
+		dropOp, err := adminClient.UpdateDatabaseDdl(teardownCtx, &databasepb.UpdateDatabaseDdlRequest{
+			Database:   dbString,
+			Statements: dropStatements,
+		})
+		if err != nil {
+			t.Errorf("unable to start Spanner teardown DDL operation: %s", err)
+			return
+		}
+		if err := dropOp.Wait(teardownCtx); err != nil {
+			t.Errorf("Teardown failed: %s", err)
+		}
+	})
 	if err := op.Wait(ctx); err != nil {
 		t.Fatalf("unable to create Spanner test schema: %s", err)
 	}
