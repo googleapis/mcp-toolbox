@@ -130,7 +130,26 @@ func RunToolGetTestByName(t *testing.T, name string, want map[string]any) {
 }
 
 // RunToolInvokeSimpleTest runs the tool invoke endpoint with no parameters
-func RunToolInvokeSimpleTest(t *testing.T, name string, simpleWant string) {
+func RunToolInvokeSimpleTest(t *testing.T, name string, simpleWant string, opts ...ToolExecOption) {
+	config := &ToolExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
+	if config.isMCP {
+		t.Run(fmt.Sprintf("invoke %s", name), func(t *testing.T) {
+			statusCode, got, mcpResp := invokeToolForResult(t, name, map[string]any{}, true)
+			if statusCode != http.StatusOK {
+				t.Fatalf("response status code is not 200, got %d: %s", statusCode, got)
+			}
+			if mcpResp != nil && (mcpResp.Error != nil || mcpResp.Result.IsError) {
+				t.Fatalf("MCP tool %s returned error: %s", name, got)
+			}
+			if !strings.Contains(got, simpleWant) {
+				t.Fatalf("unexpected value: got %q, want %q", got, simpleWant)
+			}
+		})
+		return
+	}
 	// Test tool invoke endpoint
 	invokeTcs := []struct {
 		name          string
@@ -179,7 +198,32 @@ func RunToolInvokeSimpleTest(t *testing.T, name string, simpleWant string) {
 	}
 }
 
-func RunToolInvokeParametersTest(t *testing.T, name string, params []byte, simpleWant string) {
+func RunToolInvokeParametersTest(t *testing.T, name string, params []byte, simpleWant string, opts ...ToolExecOption) {
+	config := &ToolExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
+	if config.isMCP {
+		t.Run(fmt.Sprintf("invoke %s", name), func(t *testing.T) {
+			args := map[string]any{}
+			if len(bytes.TrimSpace(params)) > 0 {
+				if err := json.Unmarshal(params, &args); err != nil {
+					t.Fatalf("error parsing request params: %v", err)
+				}
+			}
+			statusCode, got, mcpResp := invokeToolForResult(t, name, args, true)
+			if statusCode != http.StatusOK {
+				t.Fatalf("response status code is not 200, got %d: %s", statusCode, got)
+			}
+			if mcpResp != nil && (mcpResp.Error != nil || mcpResp.Result.IsError) {
+				t.Fatalf("MCP tool %s returned error: %s", name, got)
+			}
+			if !strings.Contains(got, simpleWant) {
+				t.Fatalf("unexpected value: got %q, want %q", got, simpleWant)
+			}
+		})
+		return
+	}
 	// Test tool invoke endpoint
 	invokeTcs := []struct {
 		name          string
