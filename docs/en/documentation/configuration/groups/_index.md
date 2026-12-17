@@ -63,7 +63,7 @@ cacheScope: private
 
 A single **default (nameless) group** always exists and contains **all** configured primitives (every tool, prompt, resource, and resource template). Connecting to the default MCP endpoint (`/mcp`) returns everything.
 
-When Toolbox runs with [`--allowlist-file`](../../../reference/cli.md#filtering-tools-with-an-allowlist), only the allowlisted tools are loaded, so the default group contains only those tools, and every named group keeps only the allowlisted ones.
+When Toolbox runs with `--prebuilt` and [`--allowlist-file`](../../../reference/cli.md#filtering-tools-with-an-allowlist), only the allowlisted tools are loaded, so the default group contains only those tools, and every named group keeps only the allowlisted ones.
 
 You may declare a `kind: group` document with no `name` to set a `description` for the default group. Because the default group always contains everything, it **cannot** declare `tools`, `prompts`, `resources`, `resourceTemplates`, or any other primitive list:
 

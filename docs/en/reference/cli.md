@@ -11,7 +11,7 @@ description: >
 | Flag (Short) | Flag (Long)                | Description                                                                                                                                                               | Default     |
 |--------------|----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `-a`         | `--address`                | Address of the interface the server will listen on.                                                                                                                       | `127.0.0.1` |
-|              | `--allowlist-file`         | File path listing the tools to load. Tools that are not listed are not loaded, and groups are narrowed to the listed tools. The file is reloaded on change. See [Filtering Tools with an Allowlist](#filtering-tools-with-an-allowlist). |             |
+|              | `--allowlist-file`         | File path listing the tools to load from `--prebuilt` configurations. Tools that are not listed are not loaded, and groups are narrowed to the listed tools. The file is reloaded on change. Requires `--prebuilt` and cannot be used with `--config`, `--configs`, or `--config-folder`. See [Filtering Tools with an Allowlist](#filtering-tools-with-an-allowlist). |             |
 |              | `--disable-ext`            | Specifies MCP extension URIs disabled on this server.                                                                                                                     |             |
 |              | `--disable-extension-check` | Disable client extension capability checks in older MCP protocol versions.                                                                                                | `false`     |
 |              | `--disable-reload`         | Disables dynamic reloading config.                                                                                                                                        |             |
@@ -258,10 +258,12 @@ used at a time.
 
 ### Filtering Tools with an Allowlist
 
-Use `--allowlist-file` to load only some of the tools from your prebuilt and
-custom configurations. The file lists tool names under a single `tools` field.
-The default endpoint (`/mcp`) and named groups serve only the listed tools.
-Prompts, resources, and sources are loaded as usual.
+Use `--allowlist-file` with `--prebuilt` to load only a subset of tools from
+your prebuilt configurations. `--allowlist-file` requires `--prebuilt` and
+cannot be used with `--config`, `--configs`, or `--config-folder`. The file
+lists tool names under a single `tools` field. The default endpoint (`/mcp`) and
+named groups serve only the listed tools. Prompts, resources, and sources are
+loaded as usual.
 
 * A listed name that matches no loaded tool is skipped with a warning.
 * An empty file loads no tools. Named groups are kept even when they end up
@@ -273,8 +275,11 @@ Prompts, resources, and sources are loaded as usual.
 * Toolbox fails to start if the file is missing or invalid. When the file
   changes, it is reloaded. If the new file is invalid, the current tools stay
   loaded.
-* The file must be outside `--config-folder`, since every YAML file in that
-  folder is loaded as a configuration. Toolbox fails to start if it is inside.
+* **Kubernetes ConfigMaps and symlink mounts:** Push-based hot reload does not
+  currently detect Kubernetes ConfigMap `..data` swaps or symlink target
+  updates. If the allowlist file is mounted via a ConfigMap or symlink, set
+  `--poll-interval=<seconds>` (or restart Toolbox) so updates—including revoked
+  tools—are reloaded.
 * Example: to serve only the `list_tables` tool from the SQLite prebuilt
   config, create `allowlist.yaml`:
   ```yaml
@@ -297,9 +302,9 @@ reloading, use the `--disable-reload` flag.
 * **Poll (Fallback):** Alternatively, you can use the
   `--poll-interval=<seconds>` flag to actively check for updates at a set
   cadence. Unlike the push system, polling "pulls" the file status manually,
-  which is a great fallback for network drives or container volumes where OS
-  events might get dropped. Set the interval to `0` to disable the polling
-  system.
+  which is a great fallback for network drives, container volumes, or Kubernetes
+  ConfigMap and symlink mounts where OS events might get dropped or not fire on
+  symlink swaps. Set the interval to `0` to disable the polling system.
 
 ### Toolbox UI
 

@@ -566,15 +566,14 @@ func TestResolveWatcherInputs(t *testing.T) {
 		t.Fatalf("unable to get the working directory: %v", err)
 	}
 	tcs := []struct {
-		description       string
-		toolsFile         string
-		toolsFiles        []string
-		toolsFolder       string
-		allowlistFile     string
-		watchConfigs      bool
-		wantWatchDirs     map[string]bool
-		wantWatchedFiles  map[string]bool
-		wantWatchedFolder string
+		description      string
+		toolsFile        string
+		toolsFiles       []string
+		toolsFolder      string
+		allowlistFile    string
+		watchConfigs     bool
+		wantWatchDirs    map[string]bool
+		wantWatchedFiles map[string]bool
 	}{
 		{
 			description:      "single config",
@@ -642,14 +641,13 @@ func TestResolveWatcherInputs(t *testing.T) {
 			},
 		},
 		{
-			description:       "tools folder",
-			toolsFile:         "",
-			toolsFiles:        []string{},
-			toolsFolder:       "tools_folder",
-			watchConfigs:      true,
-			wantWatchDirs:     map[string]bool{"tools_folder": true},
-			wantWatchedFiles:  map[string]bool{},
-			wantWatchedFolder: "tools_folder",
+			description:      "tools folder",
+			toolsFile:        "",
+			toolsFiles:       []string{},
+			toolsFolder:      "tools_folder",
+			watchConfigs:     true,
+			wantWatchDirs:    map[string]bool{"tools_folder": true},
+			wantWatchedFiles: map[string]bool{},
 		},
 		{
 			description:      "config files take precedence over a folder and a file",
@@ -661,13 +659,12 @@ func TestResolveWatcherInputs(t *testing.T) {
 			wantWatchedFiles: map[string]bool{"tools_folder2/example_tools.yaml": true},
 		},
 		{
-			description:       "folder takes precedence over a file",
-			toolsFile:         "tools_folder/example_tools.yaml",
-			toolsFolder:       "tools_folder2",
-			watchConfigs:      true,
-			wantWatchDirs:     map[string]bool{"tools_folder2": true},
-			wantWatchedFiles:  map[string]bool{},
-			wantWatchedFolder: "tools_folder2",
+			description:      "folder takes precedence over a file",
+			toolsFile:        "tools_folder/example_tools.yaml",
+			toolsFolder:      "tools_folder2",
+			watchConfigs:     true,
+			wantWatchDirs:    map[string]bool{"tools_folder2": true},
+			wantWatchedFiles: map[string]bool{},
 		},
 		{
 			description:      "nothing to watch (prebuilt configs only)",
@@ -683,44 +680,13 @@ func TestResolveWatcherInputs(t *testing.T) {
 			wantWatchedFiles: map[string]bool{"allow/allowlist.yaml": true},
 		},
 		{
-			description:   "no config specified and allowlist file",
-			allowlistFile: "allow/allowlist.yaml",
-			watchConfigs:  true,
-			wantWatchDirs: map[string]bool{".": true, "allow": true},
-			wantWatchedFiles: map[string]bool{
-				"tools.yaml":           true,
-				"allow/allowlist.yaml": true,
-			},
-		},
-		{
-			description:   "single config and allowlist file",
-			toolsFile:     "tools_folder/example_tools.yaml",
-			allowlistFile: "allow/allowlist.yaml",
-			watchConfigs:  true,
-			wantWatchDirs: map[string]bool{"tools_folder": true, "allow": true},
-			wantWatchedFiles: map[string]bool{
-				"tools_folder/example_tools.yaml": true,
-				"allow/allowlist.yaml":            true,
-			},
-		},
-		{
-			description:       "tools folder and allowlist file",
-			toolsFolder:       "tools_folder",
-			allowlistFile:     "allow/allowlist.yaml",
-			watchConfigs:      true,
-			wantWatchDirs:     map[string]bool{"tools_folder": true, "allow": true},
-			wantWatchedFiles:  map[string]bool{"allow/allowlist.yaml": true},
-			wantWatchedFolder: "tools_folder",
-		},
-		{
-			description:   "relative config and absolute allowlist file in the same folder",
-			toolsFile:     "tools.yaml",
-			allowlistFile: filepath.Join(cwd, "allowlist.yaml"),
+			description:   "relative and absolute config files in the same folder",
+			toolsFiles:    []string{"tools.yaml", filepath.Join(cwd, "other.yaml")},
 			watchConfigs:  true,
 			wantWatchDirs: map[string]bool{".": true},
 			wantWatchedFiles: map[string]bool{
-				"tools.yaml":     true,
-				"allowlist.yaml": true,
+				"tools.yaml": true,
+				"other.yaml": true,
 			},
 		},
 	}
@@ -736,7 +702,7 @@ func TestResolveWatcherInputs(t *testing.T) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.description, func(t *testing.T) {
-			gotWatchDirs, gotWatchedFiles, gotWatchedFolder := resolveWatcherInputs(tc.toolsFile, tc.toolsFiles, tc.toolsFolder, tc.allowlistFile, tc.watchConfigs)
+			gotWatchDirs, gotWatchedFiles := resolveWatcherInputs(tc.toolsFile, tc.toolsFiles, tc.toolsFolder, tc.allowlistFile, tc.watchConfigs)
 
 			normalizedGotWatchDirs := normalizeFilepaths(gotWatchDirs)
 			normalizedGotWatchedFiles := normalizeFilepaths(gotWatchedFiles)
@@ -747,14 +713,6 @@ func TestResolveWatcherInputs(t *testing.T) {
 			if diff := cmp.Diff(wantPaths(tc.wantWatchedFiles), normalizedGotWatchedFiles); diff != "" {
 				t.Errorf("incorrect watchedFiles: diff %v", diff)
 			}
-			wantWatchedFolder := ""
-			if tc.wantWatchedFolder != "" {
-				wantWatchedFolder = wantPath(tc.wantWatchedFolder)
-			}
-			if got := filepath.ToSlash(gotWatchedFolder); got != wantWatchedFolder {
-				t.Errorf("incorrect watchedFolder: got %q, want %q", got, wantWatchedFolder)
-			}
-
 		})
 	}
 }
@@ -832,7 +790,7 @@ func TestSingleEdit(t *testing.T) {
 	})
 	go func() {
 		defer close(watcherDone)
-		watchChanges(ctx, watchDirs, watchedFiles, "", mockServer, &internal.ToolboxOptions{})
+		watchChanges(ctx, watchDirs, watchedFiles, mockServer, &internal.ToolboxOptions{})
 	}()
 
 	// escape backslash so regex doesn't fail on windows filepaths
@@ -912,98 +870,6 @@ func checkNoReload(ctx context.Context, t *testing.T, buf *threadSafeBuffer, pat
 	}
 }
 
-func TestScanWatchedFiles(t *testing.T) {
-	configFolder := t.TempDir()
-	configFile := filepath.Join(configFolder, "tools.yaml")
-	writeTestFile(t, configFile, "")
-	allowlistFile := filepath.Join(t.TempDir(), "allowlist.yaml")
-	writeTestFile(t, allowlistFile, "")
-	watchedFiles := map[string]bool{allowlistFile: true}
-	lastSeen := make(map[string]time.Time)
-
-	// Files outside the config folder are scanned along with the folder.
-	gotFiles, changed, err := scanWatchedFiles(configFolder, watchedFiles, lastSeen)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !changed {
-		t.Errorf("expected the first scan to report a change")
-	}
-	if _, ok := gotFiles[configFile]; !ok {
-		t.Errorf("expected %s in scanned files", configFile)
-	}
-	if _, ok := gotFiles[allowlistFile]; !ok {
-		t.Errorf("expected %s in scanned files", allowlistFile)
-	}
-	// lastSeen is not mutated until the caller commits after a successful reload,
-	// so a failed reload will be retried on the next poll.
-	if _, changed, err := scanWatchedFiles(configFolder, watchedFiles, lastSeen); err != nil || !changed {
-		t.Errorf("expected uncommitted change to still be reported: changed %v, err %v", changed, err)
-	}
-
-	lastSeen = gotFiles
-	if _, changed, err := scanWatchedFiles(configFolder, watchedFiles, lastSeen); err != nil || changed {
-		t.Errorf("expected no change when no file was modified: changed %v, err %v", changed, err)
-	}
-
-	// Rolling back to an earlier mtime is also detected as a change.
-	earlier := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(allowlistFile, earlier, earlier); err != nil {
-		t.Fatalf("unable to update the modification time: %v", err)
-	}
-	if _, changed, err := scanWatchedFiles(configFolder, watchedFiles, lastSeen); err != nil || !changed {
-		t.Errorf("expected an earlier mtime on the allowlist file to be detected: changed %v, err %v", changed, err)
-	}
-}
-
-func TestWatchFolderAndAllowlistFile(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-
-	buf := new(threadSafeBuffer)
-	logger, err := log.NewStdLogger(buf, buf, "DEBUG")
-	if err != nil {
-		t.Fatalf("failed to setup logger %s", err)
-	}
-	ctx = util.WithLogger(ctx, logger)
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation(versionString)
-	if err != nil {
-		t.Fatalf("failed to setup instrumentation %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
-
-	configFolder := resolvedTempDir(t)
-	allowlistDir := resolvedTempDir(t)
-	allowlistFile := filepath.Join(allowlistDir, "allowlist.yaml")
-	writeTestFile(t, allowlistFile, "tools: []\n")
-
-	watchDirs := map[string]bool{configFolder: true, allowlistDir: true}
-	watchedFiles := map[string]bool{allowlistFile: true}
-	// A missing config makes every reload stop before it reaches the server.
-	opts := &internal.ToolboxOptions{Config: filepath.Join(t.TempDir(), "missing.yaml")}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		watchChanges(ctx, watchDirs, watchedFiles, configFolder, &server.Server{}, opts)
-	}()
-	// Stop the watcher before the temporary directories are removed.
-	defer func() {
-		cancel()
-		<-done
-	}()
-	// The directories are added to the watcher before polling is set up.
-	waitForCount(ctx, t, buf, "NFS polling disabled", 1)
-
-	// A YAML file next to the allowlist file does not trigger a reload.
-	checkNoReload(ctx, t, buf, filepath.Join(allowlistDir, "other.yaml"))
-
-	writeTestFile(t, allowlistFile, "tools: [tool_a]\n")
-	waitForCount(ctx, t, buf, reloadingLog, 1)
-
-	writeTestFile(t, filepath.Join(configFolder, "tools.yaml"), "")
-	waitForCount(ctx, t, buf, reloadingLog, 2)
-}
-
 // startCommand runs the toolbox command with args in the background, on a free
 // port and without the version check. It returns the command's output and a
 // channel that receives its result.
@@ -1049,108 +915,6 @@ func TestAllowlistFileReload(t *testing.T) {
 	if err := <-cmdErr; err != nil && err != context.Canceled {
 		t.Fatalf("unexpected error: %v; output:\n%s", err, buf.String())
 	}
-}
-
-func TestAllowlistFileSymlinkReload(t *testing.T) {
-	t.Setenv("SQLITE_DATABASE", "\":memory:\"")
-
-	t.Run("symlink target swap inside symlinked folder", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-
-		targetDir1 := resolvedTempDir(t)
-		v1File := filepath.Join(targetDir1, "v1.yaml")
-		writeTestFile(t, v1File, "tools: [list_tables, execute_sql]\n")
-
-		targetDir2 := resolvedTempDir(t)
-		v2File := filepath.Join(targetDir2, "v2.yaml")
-		writeTestFile(t, v2File, "tools: [list_tables]\n")
-
-		// Mount linkDir through a symlinked parent directory (like /var/run -> /run).
-		realParent := resolvedTempDir(t)
-		realLinkDir := filepath.Join(realParent, "toolbox")
-		if err := os.Mkdir(realLinkDir, 0755); err != nil {
-			t.Fatalf("unable to create dir: %v", err)
-		}
-		symlinkParent := filepath.Join(resolvedTempDir(t), "parent-link")
-		if err := os.Symlink(realParent, symlinkParent); err != nil {
-			t.Fatalf("unable to create parent symlink: %v", err)
-		}
-		linkFile := filepath.Join(symlinkParent, "toolbox", "allowlist.yaml")
-		if err := os.Symlink(v1File, linkFile); err != nil {
-			t.Fatalf("unable to create allowlist symlink: %v", err)
-		}
-
-		buf, cmdErr := startCommand(ctx, "--prebuilt", "sqlite", "--allowlist-file", linkFile, "--log-level", "debug")
-		waitForCount(ctx, t, buf, "Initialized 2 tools:", 1)
-		waitForCount(ctx, t, buf, "NFS polling disabled", 1)
-
-		// Repoint symlink from v1.yaml to v2.yaml inside the symlinked parent folder.
-		tmpLink := filepath.Join(realLinkDir, "allowlist.yaml.tmp")
-		if err := os.Symlink(v2File, tmpLink); err != nil {
-			t.Fatalf("unable to create temp symlink: %v", err)
-		}
-		if err := os.Rename(tmpLink, filepath.Join(realLinkDir, "allowlist.yaml")); err != nil {
-			t.Fatalf("unable to swap allowlist symlink: %v", err)
-		}
-		waitForCount(ctx, t, buf, "Initialized 1 tools: list_tables", 1)
-
-		// Subsequent edits to the new target (v2.yaml) should also trigger a reload.
-		writeTestFile(t, v2File, "tools: [execute_sql]\n")
-		waitForCount(ctx, t, buf, "Initialized 1 tools: execute_sql", 1)
-
-		cancel()
-		if err := <-cmdErr; err != nil && err != context.Canceled {
-			t.Fatalf("unexpected error: %v; output:\n%s", err, buf.String())
-		}
-	})
-
-	t.Run("nested kubernetes configmap ..data swap", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-
-		mountDir := resolvedTempDir(t)
-		v1Dir := filepath.Join(mountDir, "..2026_01_01_00_00_00")
-		if err := os.MkdirAll(filepath.Join(v1Dir, "policy"), 0755); err != nil {
-			t.Fatalf("unable to create v1 dir: %v", err)
-		}
-		writeTestFile(t, filepath.Join(v1Dir, "policy", "allowlist.yaml"), "tools: [list_tables, execute_sql]\n")
-
-		dataLink := filepath.Join(mountDir, "..data")
-		if err := os.Symlink(filepath.Base(v1Dir), dataLink); err != nil {
-			t.Fatalf("unable to create ..data symlink: %v", err)
-		}
-		policyLink := filepath.Join(mountDir, "policy")
-		if err := os.Symlink(filepath.Join("..data", "policy"), policyLink); err != nil {
-			t.Fatalf("unable to create policy symlink: %v", err)
-		}
-		allowlistPath := filepath.Join(policyLink, "allowlist.yaml")
-
-		buf, cmdErr := startCommand(ctx, "--prebuilt", "sqlite", "--allowlist-file", allowlistPath, "--log-level", "debug")
-		waitForCount(ctx, t, buf, "Initialized 2 tools:", 1)
-		waitForCount(ctx, t, buf, "NFS polling disabled", 1)
-
-		// Simulate a ConfigMap update: write v2 dir and atomically swap ..data.
-		v2Dir := filepath.Join(mountDir, "..2026_01_01_00_01_00")
-		if err := os.MkdirAll(filepath.Join(v2Dir, "policy"), 0755); err != nil {
-			t.Fatalf("unable to create v2 dir: %v", err)
-		}
-		writeTestFile(t, filepath.Join(v2Dir, "policy", "allowlist.yaml"), "tools: [list_tables]\n")
-		dataTmp := filepath.Join(mountDir, "..data_tmp")
-		if err := os.Symlink(filepath.Base(v2Dir), dataTmp); err != nil {
-			t.Fatalf("unable to create ..data_tmp symlink: %v", err)
-		}
-		if err := os.Rename(dataTmp, dataLink); err != nil {
-			t.Fatalf("unable to swap ..data symlink: %v", err)
-		}
-
-		waitForCount(ctx, t, buf, "Initialized 1 tools: list_tables", 1)
-
-		cancel()
-		if err := <-cmdErr; err != nil && err != context.Canceled {
-			t.Fatalf("unexpected error: %v; output:\n%s", err, buf.String())
-		}
-	})
 }
 
 func TestAllowlistFileWithDisallowedTools(t *testing.T) {
@@ -1210,6 +974,61 @@ func TestMutuallyExclusiveFlags(t *testing.T) {
 			desc:      "--config-folder and --configs",
 			args:      []string{"--config-folder", "./", "--configs", "a.yaml,b.yaml"},
 			errString: "if any flags in the group [config configs config-folder tools-file tools-files tools-folder] are set none of the others can be; [config-folder configs] were all set",
+		},
+		{
+			desc:      "--allowlist-file without --prebuilt",
+			args:      []string{"--allowlist-file", "allowlist.yaml"},
+			errString: "--allowlist-file can only be used with --prebuilt",
+		},
+		{
+			desc:      "empty --allowlist-file without --prebuilt",
+			args:      []string{"--allowlist-file", ""},
+			errString: "--allowlist-file can only be used with --prebuilt",
+		},
+		{
+			desc:      "empty --prebuilt with --allowlist-file",
+			args:      []string{"--prebuilt", "", "--allowlist-file", "allowlist.yaml"},
+			errString: "--allowlist-file can only be used with --prebuilt",
+		},
+		{
+			desc:      "empty --allowlist-file with --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", ""},
+			errString: "--allowlist-file cannot be empty",
+		},
+		{
+			desc:      "--allowlist-file with --config and --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", "allowlist.yaml", "--config", "my.yaml"},
+			errString: "if any flags in the group [allowlist-file config] are set none of the others can be; [allowlist-file config] were all set",
+		},
+		{
+			desc:      "--allowlist-file with --configs and --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", "allowlist.yaml", "--configs", "a.yaml,b.yaml"},
+			errString: "if any flags in the group [allowlist-file configs] are set none of the others can be; [allowlist-file configs] were all set",
+		},
+		{
+			desc:      "--allowlist-file with --config-folder and --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", "allowlist.yaml", "--config-folder", "./"},
+			errString: "if any flags in the group [allowlist-file config-folder] are set none of the others can be; [allowlist-file config-folder] were all set",
+		},
+		{
+			desc:      "--allowlist-file with deprecated --tools-file and --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", "allowlist.yaml", "--tools-file", "my.yaml"},
+			errString: "if any flags in the group [allowlist-file tools-file] are set none of the others can be; [allowlist-file tools-file] were all set",
+		},
+		{
+			desc:      "--allowlist-file with deprecated --tools-files and --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", "allowlist.yaml", "--tools-files", "a.yaml,b.yaml"},
+			errString: "if any flags in the group [allowlist-file tools-files] are set none of the others can be; [allowlist-file tools-files] were all set",
+		},
+		{
+			desc:      "--allowlist-file with deprecated --tools-folder and --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", "allowlist.yaml", "--tools-folder", "./"},
+			errString: "if any flags in the group [allowlist-file tools-folder] are set none of the others can be; [allowlist-file tools-folder] were all set",
+		},
+		{
+			desc:      "--allowlist-file with --config without --prebuilt",
+			args:      []string{"--allowlist-file", "allowlist.yaml", "--config", "my.yaml"},
+			errString: "if any flags in the group [allowlist-file config] are set none of the others can be; [allowlist-file config] were all set",
 		},
 	}
 

@@ -78,20 +78,6 @@ func checkAllowlist(buf []byte, allowlist Allowlist) error {
 	return nil
 }
 
-// checkAllowlistOutsideFolder fails if the allowlist file is one of the files
-// in the config folder, since those are all loaded as configurations.
-func checkAllowlistOutsideFolder(allowlistFile, folder string, folderFiles []string) error {
-	if allowlistInfo, err := os.Stat(allowlistFile); err == nil {
-		for _, f := range folderFiles {
-			if info, err := os.Stat(f); err == nil && os.SameFile(allowlistInfo, info) {
-				return fmt.Errorf("allowlist file %q must be outside --config-folder %q, since every YAML file in it is loaded as a configuration", allowlistFile, folder)
-			}
-		}
-	}
-	// A missing allowlist file is reported when it is loaded.
-	return nil
-}
-
 // applyAllowlist keeps only the allowlisted tools in cfg, and removes the rest
 // from every group. Groups are kept even when empty, so their endpoints stay up
 // while the allowlist changes.

@@ -121,7 +121,10 @@ func NewCommand(opts *internal.ToolboxOptions) *cobra.Command {
 	flags.BoolVar(&opts.Cfg.DisableReload, "disable-reload", false, "Disables dynamic reloading of tools file.")
 	flags.BoolVar(&opts.Cfg.IgnoreUnknownTools, "ignore-unknown-tools", false, "Log warnings and skip unknown/unsupported tool types instead of failing to start.")
 	flags.IntVar(&opts.Cfg.PollInterval, "poll-interval", 0, "Specifies the polling frequency (seconds) for configuration file updates.")
-	flags.StringVar(&opts.AllowlistFile, "allowlist-file", "", "File path listing the tools to load. Tools that are not listed are not loaded, and groups are narrowed to the listed tools. The file is reloaded on change.")
+	flags.StringVar(&opts.AllowlistFile, "allowlist-file", "", "File path listing the tools to load from --prebuilt configurations. Tools that are not listed are not loaded, and groups are narrowed to the listed tools. The file is reloaded on change. Requires --prebuilt and cannot be used with --config, --configs, or --config-folder.")
+	for _, flag := range []string{"config", "configs", "config-folder", "tools-file", "tools-files", "tools-folder"} {
+		cmd.MarkFlagsMutuallyExclusive("allowlist-file", flag)
+	}
 	// wrap RunE command so that we have access to original Command object
 	cmd.RunE = func(*cobra.Command, []string) error { return run(cmd, opts) }
 
@@ -181,53 +184,50 @@ func validateReloadEdits(
 	return sourcesMap, authServicesMap, embeddingModelsMap, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groupsMap, nil
 }
 
-// Helper to check if a file's ModTime differs from the last seen snapshot
+// Helper to check if a file has a newer ModTime than stored in the map
 func checkModTime(path string, mTime time.Time, lastSeen map[string]time.Time) bool {
-	prev, ok := lastSeen[path]
-	return !ok || !mTime.Equal(prev)
+	if mTime.After(lastSeen[path]) {
+		lastSeen[path] = mTime
+		return true
+	}
+	return false
 }
 
-// Helper to scan watched files and check whether any modification time changed
-// or any previously seen file was deleted. It does not mutate lastSeen so the
-// caller can commit the new snapshot only after a reload succeeds.
-func scanWatchedFiles(folderToWatch string, watchedFiles map[string]bool, lastSeen map[string]time.Time) (map[string]time.Time, bool, error) {
+// Helper to scan watched files and check their modification times in polling system
+func scanWatchedFiles(watchingFolder bool, folderToWatch string, watchedFiles map[string]bool, lastSeen map[string]time.Time) (map[string]bool, bool, error) {
 	changed := false
-	currentDiskFiles := make(map[string]time.Time)
-	if folderToWatch != "" {
+	currentDiskFiles := make(map[string]bool)
+	if watchingFolder {
 		files, err := os.ReadDir(folderToWatch)
 		if err != nil {
-			return nil, false, fmt.Errorf("error reading config folder %w", err)
+			return nil, changed, fmt.Errorf("error reading config folder %w", err)
 		}
 		for _, f := range files {
 			if !f.IsDir() && (strings.HasSuffix(f.Name(), ".yaml") || strings.HasSuffix(f.Name(), ".yml")) {
 				fullPath := filepath.Join(folderToWatch, f.Name())
+				currentDiskFiles[fullPath] = true
 				if info, err := f.Info(); err == nil {
-					currentDiskFiles[fullPath] = info.ModTime()
 					if checkModTime(fullPath, info.ModTime(), lastSeen) {
 						changed = true
 					}
 				}
 			}
 		}
-	}
-	for f := range watchedFiles {
-		if info, err := os.Stat(f); err == nil {
-			currentDiskFiles[f] = info.ModTime()
-			if checkModTime(f, info.ModTime(), lastSeen) {
-				changed = true
+	} else {
+		for f := range watchedFiles {
+			if info, err := os.Stat(f); err == nil {
+				currentDiskFiles[f] = true
+				if checkModTime(f, info.ModTime(), lastSeen) {
+					changed = true
+				}
 			}
-		}
-	}
-	for path := range lastSeen {
-		if _, ok := currentDiskFiles[path]; !ok {
-			changed = true
 		}
 	}
 	return currentDiskFiles, changed, nil
 }
 
 // watchChanges checks for changes in the provided yaml config(s) or folder.
-func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles map[string]bool, folderToWatch string, s *server.Server, opts *internal.ToolboxOptions) {
+func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles map[string]bool, s *server.Server, opts *internal.ToolboxOptions) {
 	logger, err := util.LoggerFromContext(ctx)
 	if err != nil {
 		panic(err)
@@ -241,28 +241,35 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 
 	defer w.Close()
 
-	watchingFolder := folderToWatch != ""
+	watchingFolder := false
+	var folderToWatch string
 
-	syncWatcherDirs := func(current, next map[string]bool) {
-		for dir := range next {
-			if !current[dir] {
-				if err := w.Add(dir); err != nil {
-					logger.WarnContext(ctx, fmt.Sprintf("Error adding path %s to watcher: %s", dir, err))
-					continue
-				}
-				logger.DebugContext(ctx, fmt.Sprintf("Added directory %s to watcher.", dir))
-			}
+	// if watchedFiles is empty, indicates that user passed entire folder instead
+	if len(watchedFiles) == 0 {
+		watchingFolder = true
+
+		// validate that watchDirs only has single element
+		if len(watchDirs) > 1 {
+			logger.WarnContext(ctx, "error setting watcher, expected single config folder if no file(s) are defined.")
+			return
 		}
-		for dir := range current {
-			if !next[dir] {
-				_ = w.Remove(dir)
-			}
+
+		for onlyKey := range watchDirs {
+			folderToWatch = onlyKey
+			break
 		}
 	}
-	syncWatcherDirs(nil, watchDirs)
+
+	for dir := range watchDirs {
+		err := w.Add(dir)
+		if err != nil {
+			logger.WarnContext(ctx, fmt.Sprintf("Error adding path %s to watcher: %s", dir, err))
+			break
+		}
+		logger.DebugContext(ctx, fmt.Sprintf("Added directory %s to watcher.", dir))
+	}
 
 	lastSeen := make(map[string]time.Time)
-	var pendingLastSeen map[string]time.Time
 	var pollTickerChan <-chan time.Time
 	pollTickerSecond := opts.Cfg.PollInterval
 	if pollTickerSecond > 0 {
@@ -272,10 +279,9 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 		logger.DebugContext(ctx, fmt.Sprintf("NFS polling enabled every %v", pollTickerSecond))
 
 		// Pre-populate lastSeen to avoid an initial spurious reload
-		if initial, _, err := scanWatchedFiles(folderToWatch, watchedFiles, lastSeen); err != nil {
+		_, _, err = scanWatchedFiles(watchingFolder, folderToWatch, watchedFiles, lastSeen)
+		if err != nil {
 			logger.WarnContext(ctx, err.Error())
-		} else {
-			lastSeen = initial
 		}
 	} else {
 		logger.DebugContext(ctx, "NFS polling disabled (interval is 0)")
@@ -293,14 +299,24 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 			return
 		case <-pollTickerChan:
 			// Get files that are currently on disk
-			currentDiskFiles, changed, err := scanWatchedFiles(folderToWatch, watchedFiles, lastSeen)
+			currentDiskFiles, changed, err := scanWatchedFiles(watchingFolder, folderToWatch, watchedFiles, lastSeen)
 			if err != nil {
 				logger.WarnContext(ctx, err.Error())
 				continue
 			}
+
+			// Check for Deletions
+			// If it was in lastSeen but is NOT in currentDiskFiles, it's
+			// deleted; we will need to reload the server.
+			for path := range lastSeen {
+				if !currentDiskFiles[path] {
+					logger.DebugContext(ctx, fmt.Sprintf("File deleted (detected via polling): %s", path))
+					delete(lastSeen, path)
+					changed = true
+				}
+			}
 			if changed {
 				logger.DebugContext(ctx, "File change detected via polling")
-				pendingLastSeen = currentDiskFiles
 				// once this timer runs out, it will trigger debounce.C
 				debounce.Reset(debounceDelay)
 			}
@@ -330,14 +346,9 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 			logger.DebugContext(ctx, fmt.Sprintf("%s event detected in %s", e.Op, cleanedFilename))
 
 			folderChanged := watchingFolder &&
-				filepath.Dir(cleanedFilename) == folderToWatch &&
 				(strings.HasSuffix(cleanedFilename, ".yaml") || strings.HasSuffix(cleanedFilename, ".yml"))
 
-			// Kubernetes updates ConfigMaps by atomically swapping the ..data
-			// symlink in the mount directory without touching the file symlinks.
-			configMapChanged := filepath.Base(cleanedFilename) == "..data" && watchDirs[filepath.Dir(cleanedFilename)]
-
-			if folderChanged || watchedFiles[cleanedFilename] || configMapChanged {
+			if folderChanged || watchedFiles[cleanedFilename] {
 				// indicates the write event is on a relevant file
 				debounce.Reset(debounceDelay)
 			}
@@ -352,8 +363,7 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 			reloadedOpts.Configs = slices.Clone(opts.Configs)
 			reloadedOpts.Cfg.Version = versionString
 
-			isCustomConfigured, err := reloadedOpts.LoadConfig(ctx, &internal.ConfigParser{})
-			if err != nil {
+			if _, err := reloadedOpts.LoadConfig(ctx, &internal.ConfigParser{}); err != nil {
 				logger.WarnContext(ctx, fmt.Sprintf("Error reloading config: %s", err))
 				continue
 			}
@@ -362,90 +372,44 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 				logger.WarnContext(ctx, fmt.Sprintf("Error reloading server: %s", err))
 				continue
 			}
-
-			// Re-resolve watched targets so symlink swaps pick up their new targets.
-			newWatchDirs, newWatchedFiles, newFolderToWatch := resolveWatcherInputs(opts.Config, opts.Configs, opts.ConfigFolder, opts.AllowlistFile, isCustomConfigured)
-			syncWatcherDirs(watchDirs, newWatchDirs)
-			watchDirs = newWatchDirs
-			watchedFiles = newWatchedFiles
-			folderToWatch = newFolderToWatch
-			watchingFolder = folderToWatch != ""
-
-			if pendingLastSeen != nil {
-				lastSeen = pendingLastSeen
-				pendingLastSeen = nil
-			}
 		}
 	}
 }
 
-// resolveWatcherInputs returns the directories, files, and config folder to
-// watch, as absolute paths. Config inputs are included only when watchConfigs
-// is set.
-func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder string, allowlistFile string, watchConfigs bool) (map[string]bool, map[string]bool, string) {
+// resolveWatcherInputs returns the directories and files to watch, as absolute
+// paths. When watchConfigs is true, it returns the custom config inputs;
+// otherwise it returns allowlistFile if set.
+func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder string, allowlistFile string, watchConfigs bool) (map[string]bool, map[string]bool) {
 	var relevantFiles []string
-	var watchedFolder string
 
 	// map for efficiently checking if a file is relevant
 	watchedFiles := make(map[string]bool)
 
 	// dirs that will be added to watcher (fsnotify prefers watching directory then filtering for file)
 	watchDirs := make(map[string]bool)
-	// Watch the parent directory of any symlinked folder along p, so swapping a
-	// symlinked directory or Kubernetes ..data in that parent triggers a reload.
-	watchSymlinkAncestors := func(p string) {
-		for dir := p; ; {
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
-				canonicalParent := canonicalPath(parent)
-				watchDirs[canonicalParent] = true
-				watchedFiles[filepath.Join(canonicalParent, filepath.Base(dir))] = true
-			}
-			dir = parent
-		}
-	}
 
 	if watchConfigs {
 		if len(toolsFiles) > 0 {
 			relevantFiles = toolsFiles
 		} else if toolsFolder != "" {
-			absFolder := absPath(toolsFolder)
-			watchSymlinkAncestors(absFolder)
-			watchedFolder = canonicalPath(absFolder)
-			watchDirs[watchedFolder] = true
+			watchDirs[absPath(toolsFolder)] = true
 		} else if toolsFile != "" {
 			relevantFiles = []string{toolsFile}
 		} else {
 			relevantFiles = []string{"tools.yaml"}
 		}
-	}
-	if allowlistFile != "" {
-		// Copy first, so that toolsFiles is not modified.
-		relevantFiles = append(slices.Clone(relevantFiles), allowlistFile)
+	} else if allowlistFile != "" {
+		relevantFiles = []string{allowlistFile}
 	}
 
 	// extract parent dir for relevant files and dedup
 	for _, f := range relevantFiles {
 		absFile := absPath(f)
 		watchedFiles[absFile] = true
-		parentDir := filepath.Dir(absFile)
-		canonicalParent := canonicalPath(parentDir)
-		watchDirs[canonicalParent] = true
-		watchedFiles[filepath.Join(canonicalParent, filepath.Base(absFile))] = true
-		watchSymlinkAncestors(parentDir)
-
-		// Also watch the resolved symlink target so edits to a symlinked file or
-		// through a symlinked parent directory (e.g. /var/run -> /run) match.
-		if resolved, err := filepath.EvalSymlinks(absFile); err == nil && resolved != absFile {
-			watchedFiles[resolved] = true
-			watchDirs[filepath.Dir(resolved)] = true
-		}
+		watchDirs[filepath.Dir(absFile)] = true
 	}
 
-	return watchDirs, watchedFiles, watchedFolder
+	return watchDirs, watchedFiles
 }
 
 // absPath returns p as an absolute path, so that relative and absolute paths
@@ -457,14 +421,16 @@ func absPath(p string) string {
 	return filepath.Clean(p)
 }
 
-func canonicalPath(p string) string {
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		return resolved
-	}
-	return p
-}
-
 func run(cmd *cobra.Command, opts *internal.ToolboxOptions) error {
+	if cmd.Flags().Changed("allowlist-file") {
+		if len(opts.PrebuiltConfigs) == 0 {
+			return fmt.Errorf("--allowlist-file can only be used with --prebuilt")
+		}
+		if opts.AllowlistFile == "" {
+			return fmt.Errorf("--allowlist-file cannot be empty")
+		}
+	}
+
 	ctx, cancel := context.WithCancel(cmd.Context())
 	defer cancel()
 
@@ -576,10 +542,10 @@ func run(cmd *cobra.Command, opts *internal.ToolboxOptions) error {
 		}()
 	}
 
-	watchDirs, watchedFiles, watchedFolder := resolveWatcherInputs(opts.Config, opts.Configs, opts.ConfigFolder, opts.AllowlistFile, isCustomConfigured)
+	watchDirs, watchedFiles := resolveWatcherInputs(opts.Config, opts.Configs, opts.ConfigFolder, opts.AllowlistFile, isCustomConfigured)
 	if len(watchDirs) > 0 && !opts.Cfg.DisableReload {
 		// start watching the file(s) or folder for changes to trigger dynamic reloading
-		go watchChanges(ctx, watchDirs, watchedFiles, watchedFolder, s, opts)
+		go watchChanges(ctx, watchDirs, watchedFiles, s, opts)
 	}
 
 	// wait for either the server to error out or the command's context to be canceled

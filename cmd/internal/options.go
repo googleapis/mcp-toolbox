@@ -17,6 +17,7 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -206,22 +207,28 @@ func (opts *ToolboxOptions) GetCustomConfigFiles(ctx context.Context) ([]string,
 
 // LoadConfig checks and merge files that should be loaded into the server
 func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser) (bool, error) {
+	logger, err := util.LoggerFromContext(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if opts.AllowlistFile != "" {
+		if len(opts.PrebuiltConfigs) == 0 {
+			err := errors.New("--allowlist-file can only be used with --prebuilt")
+			logger.ErrorContext(ctx, err.Error())
+			return false, err
+		}
+		if opts.Config != "" || len(opts.Configs) > 0 || opts.ConfigFolder != "" {
+			err := errors.New("--allowlist-file cannot be used with --config, --configs, or --config-folder")
+			logger.ErrorContext(ctx, err.Error())
+			return false, err
+		}
+	}
+
 	// get all the file paths for custom config file
 	filesPaths, isCustomConfigured, err := opts.GetCustomConfigFiles(ctx)
 	if err != nil {
 		return isCustomConfigured, err
-	}
-
-	logger, err := util.LoggerFromContext(ctx)
-	if err != nil {
-		return isCustomConfigured, err
-	}
-
-	if opts.ConfigFolder != "" && opts.AllowlistFile != "" {
-		if err := checkAllowlistOutsideFolder(opts.AllowlistFile, opts.ConfigFolder, filesPaths); err != nil {
-			logger.ErrorContext(ctx, err.Error())
-			return isCustomConfigured, err
-		}
 	}
 
 	var allConfigs []Config
@@ -332,8 +339,7 @@ func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser
 		return isCustomConfigured, err
 	}
 
-	// Apply the allowlist after merging, so it filters prebuilt and custom
-	// configs alike.
+	// Apply the allowlist after merging the prebuilt configs.
 	if opts.AllowlistFile != "" {
 		allowlist, err := LoadAllowlist(opts.AllowlistFile)
 		if err != nil {

@@ -337,15 +337,15 @@ description: A custom tool
 `)
 
 	tcs := []struct {
-		desc                    string
-		prebuiltConfigs         []string
-		config                  string
-		configFolder            string
-		allowlistInConfigFolder bool
-		allowlist               string
-		wantTools               []string
-		wantGroupTools          map[string][]string
-		wantErr                 string
+		desc            string
+		prebuiltConfigs []string
+		config          string
+		configs         []string
+		configFolder    string
+		allowlist       string
+		wantTools       []string
+		wantGroupTools  map[string][]string
+		wantErr         string
 	}{
 		{
 			desc:            "prebuilt config",
@@ -353,14 +353,6 @@ description: A custom tool
 			allowlist:       "tools: [list_tables]\n",
 			wantTools:       []string{"list_tables"},
 			wantGroupTools:  map[string][]string{"sqlite_database_tools": {"list_tables"}},
-		},
-		{
-			desc:            "prebuilt and custom configs",
-			prebuiltConfigs: []string{"sqlite"},
-			config:          customFile,
-			allowlist:       "tools: [custom_tool]\n",
-			wantTools:       []string{"custom_tool"},
-			wantGroupTools:  map[string][]string{"sqlite_database_tools": {}},
 		},
 		{
 			desc:            "two prebuilt configs",
@@ -386,30 +378,46 @@ description: A custom tool
 			wantErr:         "unable to parse allowlist file",
 		},
 		{
-			desc:         "config folder",
-			configFolder: dir,
-			allowlist:    "tools: [custom_tool]\n",
-			wantTools:    []string{"custom_tool"},
+			desc:      "without prebuilt",
+			allowlist: "tools: [list_tables]\n",
+			wantErr:   "--allowlist-file can only be used with --prebuilt",
 		},
 		{
-			desc:                    "allowlist file inside the config folder",
-			configFolder:            t.TempDir(),
-			allowlistInConfigFolder: true,
-			allowlist:               "tools: [custom_tool]\n",
-			wantErr:                 "must be outside --config-folder",
+			desc:      "custom config without prebuilt",
+			config:    customFile,
+			allowlist: "tools: [custom_tool]\n",
+			wantErr:   "--allowlist-file can only be used with --prebuilt",
+		},
+		{
+			desc:            "prebuilt and custom config",
+			prebuiltConfigs: []string{"sqlite"},
+			config:          customFile,
+			allowlist:       "tools: [list_tables]\n",
+			wantErr:         "--allowlist-file cannot be used with --config, --configs, or --config-folder",
+		},
+		{
+			desc:            "prebuilt and custom configs",
+			prebuiltConfigs: []string{"sqlite"},
+			configs:         []string{customFile},
+			allowlist:       "tools: [list_tables]\n",
+			wantErr:         "--allowlist-file cannot be used with --config, --configs, or --config-folder",
+		},
+		{
+			desc:            "prebuilt and config folder",
+			prebuiltConfigs: []string{"sqlite"},
+			configFolder:    dir,
+			allowlist:       "tools: [list_tables]\n",
+			wantErr:         "--allowlist-file cannot be used with --config, --configs, or --config-folder",
 		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
-			allowlistDir := t.TempDir()
-			if tc.allowlistInConfigFolder {
-				allowlistDir = tc.configFolder
-			}
 			opts := &ToolboxOptions{
 				PrebuiltConfigs: tc.prebuiltConfigs,
 				Config:          tc.config,
+				Configs:         tc.configs,
 				ConfigFolder:    tc.configFolder,
-				AllowlistFile:   writeTestFile(t, allowlistDir, "allowlist.yaml", tc.allowlist),
+				AllowlistFile:   writeTestFile(t, t.TempDir(), "allowlist.yaml", tc.allowlist),
 			}
 			_, err := opts.LoadConfig(ctx, &ConfigParser{})
 			if tc.wantErr != "" {
