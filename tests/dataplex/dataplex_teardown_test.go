@@ -49,6 +49,15 @@ func assertSleeps(t *testing.T, got []time.Duration, want ...time.Duration) {
 	}
 }
 
+func useFakeDataplexSleep(t *testing.T, sleeper *recordingSleeper) {
+	t.Helper()
+	orig := dataplexSleep
+	dataplexSleep = sleeper.sleep
+	t.Cleanup(func() {
+		dataplexSleep = orig
+	})
+}
+
 type fakeDeleteOpStep struct {
 	err  error
 	done bool
@@ -79,117 +88,11 @@ func (f *fakeDeleteOp) Done() bool {
 	return f.done
 }
 
-func TestIsTransientDataplexQuotaErr(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{
-			name: "resource exhausted",
-			err:  grpcstatus.Error(grpccodes.ResourceExhausted, "Quota exceeded for dataplex.googleapis.com/api_requests"),
-			want: true,
-		},
-		{
-			name: "wrapped resource exhausted",
-			err:  fmt.Errorf("poll failed: %w", grpcstatus.Error(grpccodes.ResourceExhausted, "rate limit")),
-			want: true,
-		},
-		{
-			name: "unavailable",
-			err:  grpcstatus.Error(grpccodes.Unavailable, "service unavailable"),
-			want: true,
-		},
-		{
-			name: "failed precondition",
-			err:  grpcstatus.Error(grpccodes.FailedPrecondition, "Resource has nested resources"),
-			want: false,
-		},
-		{
-			name: "not found",
-			err:  grpcstatus.Error(grpccodes.NotFound, "not found"),
-			want: false,
-		},
-		{
-			name: "permission denied",
-			err:  grpcstatus.Error(grpccodes.PermissionDenied, "denied"),
-			want: false,
-		},
-		{
-			name: "plain error",
-			err:  errors.New("boom"),
-			want: false,
-		},
-		{
-			name: "nil error",
-			err:  nil,
-			want: false,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isTransientDataplexQuotaErr(tc.err); got != tc.want {
-				t.Fatalf("isTransientDataplexQuotaErr(%v) = %v, want %v", tc.err, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestIsDataProductNestedResourcesErr(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{
-			name: "nested resources precondition",
-			err: grpcstatus.Error(
-				grpccodes.FailedPrecondition,
-				`Resource '"projects/p/locations/us/dataProducts/dp1"' has nested resources. If the API supports cascading delete, set 'force' to true to delete it and its nested resources.`,
-			),
-			want: true,
-		},
-		{
-			name: "wrapped nested resources precondition",
-			err:  fmt.Errorf("delete failed: %w", grpcstatus.Error(grpccodes.FailedPrecondition, "Resource has nested resources")),
-			want: true,
-		},
-		{
-			name: "other failed precondition",
-			err:  grpcstatus.Error(grpccodes.FailedPrecondition, "invalid state"),
-			want: false,
-		},
-		{
-			name: "wrong code with nested message",
-			err:  grpcstatus.Error(grpccodes.ResourceExhausted, "has nested resources"),
-			want: false,
-		},
-		{
-			name: "nil error",
-			err:  nil,
-			want: false,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isDataProductNestedResourcesErr(tc.err); got != tc.want {
-				t.Fatalf("isDataProductNestedResourcesErr(%v) = %v, want %v", tc.err, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestWaitSlowlyForDeletionWithConfig(t *testing.T) {
-	newCfg := func(sleeper *recordingSleeper) deletionWaitConfig {
-		cfg := defaultDeletionWaitConfig
-		cfg.sleep = sleeper.sleep
-		return cfg
-	}
-
+func TestWaitSlowlyForDeletion(t *testing.T) {
 	t.Run("polls until done with exponential backoff and cap", func(t *testing.T) {
 		sleeper := &recordingSleeper{}
+		useFakeDataplexSleep(t, sleeper)
+
 		op := &fakeDeleteOp{
 			steps: []fakeDeleteOpStep{
 				{done: false},
@@ -199,7 +102,7 @@ func TestWaitSlowlyForDeletionWithConfig(t *testing.T) {
 				{done: true},
 			},
 		}
-		if err := waitSlowlyForDeletionWithConfig(context.Background(), op, newCfg(sleeper)); err != nil {
+		if err := waitSlowlyForDeletion(context.Background(), op); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if op.calls != 5 {
@@ -210,15 +113,17 @@ func TestWaitSlowlyForDeletionWithConfig(t *testing.T) {
 
 	t.Run("retries transient quota errors while not done and clamps to quotaMinBackoff", func(t *testing.T) {
 		sleeper := &recordingSleeper{}
+		useFakeDataplexSleep(t, sleeper)
+
 		op := &fakeDeleteOp{
 			steps: []fakeDeleteOpStep{
-				{err: grpcstatus.Error(grpccodes.ResourceExhausted, "quota exceeded"), done: false},
+				{err: fmt.Errorf("poll failed: %w", grpcstatus.Error(grpccodes.ResourceExhausted, "quota exceeded")), done: false},
 				{err: grpcstatus.Error(grpccodes.Unavailable, "transient unavailable"), done: false},
 				{done: false},
 				{done: true},
 			},
 		}
-		if err := waitSlowlyForDeletionWithConfig(context.Background(), op, newCfg(sleeper)); err != nil {
+		if err := waitSlowlyForDeletion(context.Background(), op); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if op.calls != 4 {
@@ -229,13 +134,15 @@ func TestWaitSlowlyForDeletionWithConfig(t *testing.T) {
 
 	t.Run("does not retry terminal error when operation is done", func(t *testing.T) {
 		sleeper := &recordingSleeper{}
+		useFakeDataplexSleep(t, sleeper)
+
 		terminalErr := grpcstatus.Error(grpccodes.ResourceExhausted, "terminal operation failure")
 		op := &fakeDeleteOp{
 			steps: []fakeDeleteOpStep{
 				{err: terminalErr, done: true},
 			},
 		}
-		err := waitSlowlyForDeletionWithConfig(context.Background(), op, newCfg(sleeper))
+		err := waitSlowlyForDeletion(context.Background(), op)
 		if !errors.Is(err, terminalErr) {
 			t.Fatalf("got error %v, want %v", err, terminalErr)
 		}
@@ -247,13 +154,15 @@ func TestWaitSlowlyForDeletionWithConfig(t *testing.T) {
 
 	t.Run("does not retry non-quota poll error", func(t *testing.T) {
 		sleeper := &recordingSleeper{}
+		useFakeDataplexSleep(t, sleeper)
+
 		permErr := grpcstatus.Error(grpccodes.PermissionDenied, "forbidden")
 		op := &fakeDeleteOp{
 			steps: []fakeDeleteOpStep{
 				{err: permErr, done: false},
 			},
 		}
-		err := waitSlowlyForDeletionWithConfig(context.Background(), op, newCfg(sleeper))
+		err := waitSlowlyForDeletion(context.Background(), op)
 		if !errors.Is(err, permErr) {
 			t.Fatalf("got error %v, want %v", err, permErr)
 		}
@@ -268,12 +177,14 @@ func TestWaitSlowlyForDeletionWithConfig(t *testing.T) {
 			failOn:  2,
 			failErr: context.DeadlineExceeded,
 		}
+		useFakeDataplexSleep(t, sleeper)
+
 		op := &fakeDeleteOp{
 			steps: []fakeDeleteOpStep{
 				{err: grpcstatus.Error(grpccodes.ResourceExhausted, "quota exceeded"), done: false},
 			},
 		}
-		err := waitSlowlyForDeletionWithConfig(context.Background(), op, newCfg(sleeper))
+		err := waitSlowlyForDeletion(context.Background(), op)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("got error %v, want context.DeadlineExceeded", err)
 		}
@@ -285,35 +196,15 @@ func TestWaitSlowlyForDeletionWithConfig(t *testing.T) {
 		}
 		assertSleeps(t, sleeper.sleeps, 3*time.Second, 15*time.Second)
 	})
-
-	t.Run("defaults to gax.Sleep when sleep is nil", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
-		op := &fakeDeleteOp{
-			steps: []fakeDeleteOpStep{{done: true}},
-		}
-		err := waitSlowlyForDeletionWithConfig(ctx, op, defaultDeletionWaitConfig)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("got error %v, want context.Canceled", err)
-		}
-		if op.calls != 0 {
-			t.Fatalf("got %d polls, want 0", op.calls)
-		}
-	})
 }
 
-func TestRetryDataplexDeleteOpWithConfig(t *testing.T) {
-	newCfg := func(sleeper *recordingSleeper) deleteRetryConfig {
-		cfg := defaultDeleteRetryConfig
-		cfg.sleep = sleeper.sleep
-		return cfg
-	}
-
+func TestRetryDataplexDeleteOp(t *testing.T) {
 	t.Run("retries transient quota errors with quotaMinBackoff and cap", func(t *testing.T) {
 		sleeper := &recordingSleeper{}
+		useFakeDataplexSleep(t, sleeper)
+
 		attempts := 0
-		got, err := retryDataplexDeleteOpWithConfig(context.Background(), false, newCfg(sleeper), func(context.Context) (string, error) {
+		got, err := retryDataplexDeleteOp(context.Background(), false, func(context.Context) (string, error) {
 			attempts++
 			switch attempts {
 			case 1:
@@ -337,11 +228,13 @@ func TestRetryDataplexDeleteOpWithConfig(t *testing.T) {
 
 	t.Run("retries nested resources precondition when enabled without quota clamping", func(t *testing.T) {
 		sleeper := &recordingSleeper{}
+		useFakeDataplexSleep(t, sleeper)
+
 		attempts := 0
-		got, err := retryDataplexDeleteOpWithConfig(context.Background(), true, newCfg(sleeper), func(context.Context) (string, error) {
+		got, err := retryDataplexDeleteOp(context.Background(), true, func(context.Context) (string, error) {
 			attempts++
 			if attempts <= 2 {
-				return "", grpcstatus.Error(grpccodes.FailedPrecondition, "Resource has nested resources")
+				return "", fmt.Errorf("delete failed: %w", grpcstatus.Error(grpccodes.FailedPrecondition, "Resource has nested resources"))
 			}
 			return "op-dp", nil
 		})
@@ -356,9 +249,11 @@ func TestRetryDataplexDeleteOpWithConfig(t *testing.T) {
 
 	t.Run("caps nested resources retries and backoff and returns error", func(t *testing.T) {
 		sleeper := &recordingSleeper{}
+		useFakeDataplexSleep(t, sleeper)
+
 		attempts := 0
 		nestedErr := grpcstatus.Error(grpccodes.FailedPrecondition, "Resource has nested resources")
-		_, err := retryDataplexDeleteOpWithConfig(context.Background(), true, newCfg(sleeper), func(context.Context) (string, error) {
+		_, err := retryDataplexDeleteOp(context.Background(), true, func(context.Context) (string, error) {
 			attempts++
 			return "", nestedErr
 		})
@@ -374,9 +269,11 @@ func TestRetryDataplexDeleteOpWithConfig(t *testing.T) {
 
 	t.Run("does not retry nested resources when disabled", func(t *testing.T) {
 		sleeper := &recordingSleeper{}
+		useFakeDataplexSleep(t, sleeper)
+
 		attempts := 0
 		nestedErr := grpcstatus.Error(grpccodes.FailedPrecondition, "Resource has nested resources")
-		_, err := retryDataplexDeleteOpWithConfig(context.Background(), false, newCfg(sleeper), func(context.Context) (string, error) {
+		_, err := retryDataplexDeleteOp(context.Background(), false, func(context.Context) (string, error) {
 			attempts++
 			return "", nestedErr
 		})
@@ -389,19 +286,25 @@ func TestRetryDataplexDeleteOpWithConfig(t *testing.T) {
 		assertSleeps(t, sleeper.sleeps)
 	})
 
-	t.Run("does not retry not found", func(t *testing.T) {
+	t.Run("does not retry non-nested precondition or not found", func(t *testing.T) {
 		sleeper := &recordingSleeper{}
-		attempts := 0
-		notFoundErr := grpcstatus.Error(grpccodes.NotFound, "missing")
-		_, err := retryDataplexDeleteOpWithConfig(context.Background(), true, newCfg(sleeper), func(context.Context) (string, error) {
-			attempts++
-			return "", notFoundErr
-		})
-		if !errors.Is(err, notFoundErr) {
-			t.Fatalf("got error %v, want %v", err, notFoundErr)
-		}
-		if attempts != 1 {
-			t.Fatalf("got %d attempts, want 1", attempts)
+		useFakeDataplexSleep(t, sleeper)
+
+		for _, nonRetryErr := range []error{
+			grpcstatus.Error(grpccodes.FailedPrecondition, "invalid state"),
+			grpcstatus.Error(grpccodes.NotFound, "missing"),
+		} {
+			attempts := 0
+			_, err := retryDataplexDeleteOp(context.Background(), true, func(context.Context) (string, error) {
+				attempts++
+				return "", nonRetryErr
+			})
+			if !errors.Is(err, nonRetryErr) {
+				t.Fatalf("got error %v, want %v", err, nonRetryErr)
+			}
+			if attempts != 1 {
+				t.Fatalf("got %d attempts, want 1", attempts)
+			}
 		}
 		assertSleeps(t, sleeper.sleeps)
 	})
@@ -411,8 +314,10 @@ func TestRetryDataplexDeleteOpWithConfig(t *testing.T) {
 			failOn:  1,
 			failErr: context.DeadlineExceeded,
 		}
+		useFakeDataplexSleep(t, sleeper)
+
 		attempts := 0
-		_, err := retryDataplexDeleteOpWithConfig(context.Background(), true, newCfg(sleeper), func(context.Context) (string, error) {
+		_, err := retryDataplexDeleteOp(context.Background(), true, func(context.Context) (string, error) {
 			attempts++
 			return "", grpcstatus.Error(grpccodes.ResourceExhausted, "quota exceeded")
 		})
@@ -426,25 +331,5 @@ func TestRetryDataplexDeleteOpWithConfig(t *testing.T) {
 			t.Fatalf("got %d attempts, want 1", attempts)
 		}
 		assertSleeps(t, sleeper.sleeps, 15*time.Second)
-	})
-
-	t.Run("defaults to gax.Sleep when sleep is nil", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
-		attempts := 0
-		_, err := retryDataplexDeleteOpWithConfig(ctx, false, defaultDeleteRetryConfig, func(context.Context) (string, error) {
-			attempts++
-			return "", grpcstatus.Error(grpccodes.ResourceExhausted, "quota exceeded")
-		})
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("got error %v, want context.Canceled", err)
-		}
-		if !strings.Contains(err.Error(), "quota exceeded") {
-			t.Fatalf("expected error to include last delete error context, got: %v", err)
-		}
-		if attempts != 1 {
-			t.Fatalf("got %d attempts, want 1", attempts)
-		}
 	})
 }

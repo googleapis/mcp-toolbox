@@ -125,33 +125,7 @@ type pollableDeleteOperation interface {
 	Done() bool
 }
 
-type deletionWaitConfig struct {
-	initialBackoff  time.Duration
-	quotaMinBackoff time.Duration
-	maxBackoff      time.Duration
-	sleep           func(context.Context, time.Duration) error
-}
-
-var defaultDeletionWaitConfig = deletionWaitConfig{
-	initialBackoff:  3 * time.Second,
-	quotaMinBackoff: 15 * time.Second,
-	maxBackoff:      30 * time.Second,
-}
-
-type deleteRetryConfig struct {
-	initialBackoff     time.Duration
-	quotaMinBackoff    time.Duration
-	maxBackoff         time.Duration
-	maxNonQuotaRetries int
-	sleep              func(context.Context, time.Duration) error
-}
-
-var defaultDeleteRetryConfig = deleteRetryConfig{
-	initialBackoff:     5 * time.Second,
-	quotaMinBackoff:    15 * time.Second,
-	maxBackoff:         30 * time.Second,
-	maxNonQuotaRetries: 5,
-}
+var dataplexSleep = gax.Sleep
 
 func isTransientDataplexQuotaErr(err error) bool {
 	code := grpcstatus.Code(err)
@@ -168,20 +142,13 @@ func retryDataplexDeleteOp[T any](
 	retryNestedResources bool,
 	call func(context.Context) (T, error),
 ) (T, error) {
-	return retryDataplexDeleteOpWithConfig(ctx, retryNestedResources, defaultDeleteRetryConfig, call)
-}
-
-func retryDataplexDeleteOpWithConfig[T any](
-	ctx context.Context,
-	retryNestedResources bool,
-	cfg deleteRetryConfig,
-	call func(context.Context) (T, error),
-) (T, error) {
-	sleep := cfg.sleep
-	if sleep == nil {
-		sleep = gax.Sleep
-	}
-	backoff := cfg.initialBackoff
+	const (
+		initialBackoff     = 5 * time.Second
+		quotaMinBackoff    = 15 * time.Second
+		maxBackoff         = 30 * time.Second
+		maxNonQuotaRetries = 5
+	)
+	backoff := initialBackoff
 	nonQuotaRetries := 0
 
 	for {
@@ -192,36 +159,36 @@ func retryDataplexDeleteOpWithConfig[T any](
 
 		if isTransientDataplexQuotaErr(err) {
 			wait := backoff
-			if wait < cfg.quotaMinBackoff {
-				wait = cfg.quotaMinBackoff
+			if wait < quotaMinBackoff {
+				wait = quotaMinBackoff
 			}
-			if wait > cfg.maxBackoff {
-				wait = cfg.maxBackoff
+			if wait > maxBackoff {
+				wait = maxBackoff
 			}
-			if sleepErr := sleep(ctx, wait); sleepErr != nil {
+			if sleepErr := dataplexSleep(ctx, wait); sleepErr != nil {
 				var zero T
 				return zero, fmt.Errorf("%w (last delete error: %v)", sleepErr, err)
 			}
 			backoff = wait * 2
-			if backoff > cfg.maxBackoff {
-				backoff = cfg.maxBackoff
+			if backoff > maxBackoff {
+				backoff = maxBackoff
 			}
 			continue
 		}
 
-		if retryNestedResources && isDataProductNestedResourcesErr(err) && nonQuotaRetries < cfg.maxNonQuotaRetries {
+		if retryNestedResources && isDataProductNestedResourcesErr(err) && nonQuotaRetries < maxNonQuotaRetries {
 			nonQuotaRetries++
 			wait := backoff
-			if wait > cfg.maxBackoff {
-				wait = cfg.maxBackoff
+			if wait > maxBackoff {
+				wait = maxBackoff
 			}
-			if sleepErr := sleep(ctx, wait); sleepErr != nil {
+			if sleepErr := dataplexSleep(ctx, wait); sleepErr != nil {
 				var zero T
 				return zero, fmt.Errorf("%w (last delete error: %v)", sleepErr, err)
 			}
 			backoff *= 2
-			if backoff > cfg.maxBackoff {
-				backoff = cfg.maxBackoff
+			if backoff > maxBackoff {
+				backoff = maxBackoff
 			}
 			continue
 		}
@@ -240,19 +207,16 @@ func retryDataplexDeleteOpWithConfig[T any](
 // op.Wait(ctx) method polls too quickly (hitting the 60 req/min/region limit)
 // and immediately aborts on ResourceExhausted.
 func waitSlowlyForDeletion(ctx context.Context, op pollableDeleteOperation) error {
-	return waitSlowlyForDeletionWithConfig(ctx, op, defaultDeletionWaitConfig)
-}
-
-func waitSlowlyForDeletionWithConfig(ctx context.Context, op pollableDeleteOperation, cfg deletionWaitConfig) error {
-	sleep := cfg.sleep
-	if sleep == nil {
-		sleep = gax.Sleep
-	}
-	backoff := cfg.initialBackoff
+	const (
+		initialBackoff  = 3 * time.Second
+		quotaMinBackoff = 15 * time.Second
+		maxBackoff      = 30 * time.Second
+	)
+	backoff := initialBackoff
 	var lastErr error
 
 	for {
-		if err := sleep(ctx, backoff); err != nil {
+		if err := dataplexSleep(ctx, backoff); err != nil {
 			if lastErr != nil {
 				return fmt.Errorf("%w (last poll error: %v)", err, lastErr)
 			}
@@ -266,8 +230,8 @@ func waitSlowlyForDeletionWithConfig(ctx context.Context, op pollableDeleteOpera
 				return nil
 			}
 			backoff *= 2
-			if backoff > cfg.maxBackoff {
-				backoff = cfg.maxBackoff
+			if backoff > maxBackoff {
+				backoff = maxBackoff
 			}
 			continue
 		}
@@ -278,11 +242,11 @@ func waitSlowlyForDeletionWithConfig(ctx context.Context, op pollableDeleteOpera
 		if !op.Done() && isTransientDataplexQuotaErr(err) {
 			lastErr = err
 			backoff *= 2
-			if backoff < cfg.quotaMinBackoff {
-				backoff = cfg.quotaMinBackoff
+			if backoff < quotaMinBackoff {
+				backoff = quotaMinBackoff
 			}
-			if backoff > cfg.maxBackoff {
-				backoff = cfg.maxBackoff
+			if backoff > maxBackoff {
+				backoff = maxBackoff
 			}
 			continue
 		}
