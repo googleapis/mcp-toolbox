@@ -212,17 +212,10 @@ func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser
 		return false, err
 	}
 
-	if opts.AllowlistFile != "" {
-		if len(opts.PrebuiltConfigs) == 0 {
-			err := errors.New("--allowlist-file can only be used with --prebuilt")
-			logger.ErrorContext(ctx, err.Error())
-			return false, err
-		}
-		if opts.Config != "" || len(opts.Configs) > 0 || opts.ConfigFolder != "" {
-			err := errors.New("--allowlist-file cannot be used with --config, --configs, or --config-folder")
-			logger.ErrorContext(ctx, err.Error())
-			return false, err
-		}
+	if opts.AllowlistFile != "" && len(opts.PrebuiltConfigs) == 0 {
+		err := errors.New("--allowlist-file can only be used with --prebuilt")
+		logger.ErrorContext(ctx, err.Error())
+		return false, err
 	}
 
 	// get all the file paths for custom config file

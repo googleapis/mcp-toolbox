@@ -320,28 +320,9 @@ func TestLoadConfigWithAllowlist(t *testing.T) {
 		t.Fatalf("unexpected error: %s", err)
 	}
 
-	dir := t.TempDir()
-	customFile := writeTestFile(t, dir, "custom.yaml", `
-kind: source
-name: my-http
-type: http
-baseUrl: http://example.com
----
-kind: tool
-name: custom_tool
-type: http
-source: my-http
-method: GET
-path: /
-description: A custom tool
-`)
-
 	tcs := []struct {
 		desc            string
 		prebuiltConfigs []string
-		config          string
-		configs         []string
-		configFolder    string
 		allowlist       string
 		wantTools       []string
 		wantGroupTools  map[string][]string
@@ -382,41 +363,11 @@ description: A custom tool
 			allowlist: "tools: [list_tables]\n",
 			wantErr:   "--allowlist-file can only be used with --prebuilt",
 		},
-		{
-			desc:      "custom config without prebuilt",
-			config:    customFile,
-			allowlist: "tools: [custom_tool]\n",
-			wantErr:   "--allowlist-file can only be used with --prebuilt",
-		},
-		{
-			desc:            "prebuilt and custom config",
-			prebuiltConfigs: []string{"sqlite"},
-			config:          customFile,
-			allowlist:       "tools: [list_tables]\n",
-			wantErr:         "--allowlist-file cannot be used with --config, --configs, or --config-folder",
-		},
-		{
-			desc:            "prebuilt and custom configs",
-			prebuiltConfigs: []string{"sqlite"},
-			configs:         []string{customFile},
-			allowlist:       "tools: [list_tables]\n",
-			wantErr:         "--allowlist-file cannot be used with --config, --configs, or --config-folder",
-		},
-		{
-			desc:            "prebuilt and config folder",
-			prebuiltConfigs: []string{"sqlite"},
-			configFolder:    dir,
-			allowlist:       "tools: [list_tables]\n",
-			wantErr:         "--allowlist-file cannot be used with --config, --configs, or --config-folder",
-		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
 			opts := &ToolboxOptions{
 				PrebuiltConfigs: tc.prebuiltConfigs,
-				Config:          tc.config,
-				Configs:         tc.configs,
-				ConfigFolder:    tc.configFolder,
 				AllowlistFile:   writeTestFile(t, t.TempDir(), "allowlist.yaml", tc.allowlist),
 			}
 			_, err := opts.LoadConfig(ctx, &ConfigParser{})
