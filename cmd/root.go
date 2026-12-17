@@ -377,9 +377,8 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 }
 
 // resolveWatcherInputs returns the directories and files to watch, as absolute
-// paths. When watchConfigs is true, it returns the custom config inputs;
-// otherwise it returns allowlistFile if set.
-func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder string, allowlistFile string, watchConfigs bool) (map[string]bool, map[string]bool) {
+// paths.
+func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder string, allowlistFile string) (map[string]bool, map[string]bool) {
 	var relevantFiles []string
 
 	// map for efficiently checking if a file is relevant
@@ -388,18 +387,16 @@ func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder str
 	// dirs that will be added to watcher (fsnotify prefers watching directory then filtering for file)
 	watchDirs := make(map[string]bool)
 
-	if watchConfigs {
-		if len(toolsFiles) > 0 {
-			relevantFiles = toolsFiles
-		} else if toolsFolder != "" {
-			watchDirs[absPath(toolsFolder)] = true
-		} else if toolsFile != "" {
-			relevantFiles = []string{toolsFile}
-		} else {
-			relevantFiles = []string{"tools.yaml"}
-		}
+	if len(toolsFiles) > 0 {
+		relevantFiles = toolsFiles
+	} else if toolsFolder != "" {
+		watchDirs[absPath(toolsFolder)] = true
+	} else if toolsFile != "" {
+		relevantFiles = []string{toolsFile}
 	} else if allowlistFile != "" {
 		relevantFiles = []string{allowlistFile}
+	} else {
+		relevantFiles = []string{"tools.yaml"}
 	}
 
 	// extract parent dir for relevant files and dedup
@@ -542,8 +539,9 @@ func run(cmd *cobra.Command, opts *internal.ToolboxOptions) error {
 		}()
 	}
 
-	watchDirs, watchedFiles := resolveWatcherInputs(opts.Config, opts.Configs, opts.ConfigFolder, opts.AllowlistFile, isCustomConfigured)
-	if len(watchDirs) > 0 && !opts.Cfg.DisableReload {
+	if (isCustomConfigured || opts.AllowlistFile != "") && !opts.Cfg.DisableReload {
+		watchDirs, watchedFiles := resolveWatcherInputs(opts.Config, opts.Configs, opts.ConfigFolder, opts.AllowlistFile)
+
 		// start watching the file(s) or folder for changes to trigger dynamic reloading
 		go watchChanges(ctx, watchDirs, watchedFiles, s, opts)
 	}

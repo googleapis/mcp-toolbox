@@ -571,7 +571,6 @@ func TestResolveWatcherInputs(t *testing.T) {
 		toolsFiles       []string
 		toolsFolder      string
 		allowlistFile    string
-		watchConfigs     bool
 		wantWatchDirs    map[string]bool
 		wantWatchedFiles map[string]bool
 	}{
@@ -580,7 +579,6 @@ func TestResolveWatcherInputs(t *testing.T) {
 			toolsFile:        "tools_folder/example_tools.yaml",
 			toolsFiles:       []string{},
 			toolsFolder:      "",
-			watchConfigs:     true,
 			wantWatchDirs:    map[string]bool{"tools_folder": true},
 			wantWatchedFiles: map[string]bool{"tools_folder/example_tools.yaml": true},
 		},
@@ -589,7 +587,6 @@ func TestResolveWatcherInputs(t *testing.T) {
 			toolsFile:        "tools.yaml",
 			toolsFiles:       []string{},
 			toolsFolder:      "",
-			watchConfigs:     true,
 			wantWatchDirs:    map[string]bool{".": true},
 			wantWatchedFiles: map[string]bool{"tools.yaml": true},
 		},
@@ -598,7 +595,6 @@ func TestResolveWatcherInputs(t *testing.T) {
 			toolsFile:        "",
 			toolsFiles:       []string{},
 			toolsFolder:      "",
-			watchConfigs:     true,
 			wantWatchDirs:    map[string]bool{".": true},
 			wantWatchedFiles: map[string]bool{"tools.yaml": true},
 		},
@@ -607,7 +603,6 @@ func TestResolveWatcherInputs(t *testing.T) {
 			toolsFile:     "",
 			toolsFiles:    []string{"tools_folder/example_tools.yaml", "tools_folder2/example_tools.yaml"},
 			toolsFolder:   "",
-			watchConfigs:  true,
 			wantWatchDirs: map[string]bool{"tools_folder": true, "tools_folder2": true},
 			wantWatchedFiles: map[string]bool{
 				"tools_folder/example_tools.yaml":  true,
@@ -619,7 +614,6 @@ func TestResolveWatcherInputs(t *testing.T) {
 			toolsFile:     "",
 			toolsFiles:    []string{"tools_folder/example_tools.yaml", "tools_folder/example_tools2.yaml"},
 			toolsFolder:   "",
-			watchConfigs:  true,
 			wantWatchDirs: map[string]bool{"tools_folder": true},
 			wantWatchedFiles: map[string]bool{
 				"tools_folder/example_tools.yaml":  true,
@@ -633,7 +627,6 @@ func TestResolveWatcherInputs(t *testing.T) {
 				"tools_folder/example_tools.yaml",
 				"tools_folder/special_tools/example_tools2.yaml"},
 			toolsFolder:   "",
-			watchConfigs:  true,
 			wantWatchDirs: map[string]bool{"tools_folder": true, "tools_folder/special_tools": true},
 			wantWatchedFiles: map[string]bool{
 				"tools_folder/example_tools.yaml":                true,
@@ -645,7 +638,6 @@ func TestResolveWatcherInputs(t *testing.T) {
 			toolsFile:        "",
 			toolsFiles:       []string{},
 			toolsFolder:      "tools_folder",
-			watchConfigs:     true,
 			wantWatchDirs:    map[string]bool{"tools_folder": true},
 			wantWatchedFiles: map[string]bool{},
 		},
@@ -654,7 +646,6 @@ func TestResolveWatcherInputs(t *testing.T) {
 			toolsFile:        "tools_folder/example_tools.yaml",
 			toolsFiles:       []string{"tools_folder2/example_tools.yaml"},
 			toolsFolder:      "tools_folder3",
-			watchConfigs:     true,
 			wantWatchDirs:    map[string]bool{"tools_folder2": true},
 			wantWatchedFiles: map[string]bool{"tools_folder2/example_tools.yaml": true},
 		},
@@ -662,27 +653,18 @@ func TestResolveWatcherInputs(t *testing.T) {
 			description:      "folder takes precedence over a file",
 			toolsFile:        "tools_folder/example_tools.yaml",
 			toolsFolder:      "tools_folder2",
-			watchConfigs:     true,
 			wantWatchDirs:    map[string]bool{"tools_folder2": true},
-			wantWatchedFiles: map[string]bool{},
-		},
-		{
-			description:      "nothing to watch (prebuilt configs only)",
-			watchConfigs:     false,
-			wantWatchDirs:    map[string]bool{},
 			wantWatchedFiles: map[string]bool{},
 		},
 		{
 			description:      "allowlist file only (prebuilt configs)",
 			allowlistFile:    "allow/allowlist.yaml",
-			watchConfigs:     false,
 			wantWatchDirs:    map[string]bool{"allow": true},
 			wantWatchedFiles: map[string]bool{"allow/allowlist.yaml": true},
 		},
 		{
 			description:   "relative and absolute config files in the same folder",
 			toolsFiles:    []string{"tools.yaml", filepath.Join(cwd, "other.yaml")},
-			watchConfigs:  true,
 			wantWatchDirs: map[string]bool{".": true},
 			wantWatchedFiles: map[string]bool{
 				"tools.yaml": true,
@@ -702,7 +684,7 @@ func TestResolveWatcherInputs(t *testing.T) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.description, func(t *testing.T) {
-			gotWatchDirs, gotWatchedFiles := resolveWatcherInputs(tc.toolsFile, tc.toolsFiles, tc.toolsFolder, tc.allowlistFile, tc.watchConfigs)
+			gotWatchDirs, gotWatchedFiles := resolveWatcherInputs(tc.toolsFile, tc.toolsFiles, tc.toolsFolder, tc.allowlistFile)
 
 			normalizedGotWatchDirs := normalizeFilepaths(gotWatchDirs)
 			normalizedGotWatchedFiles := normalizeFilepaths(gotWatchedFiles)
