@@ -409,17 +409,12 @@ func withAllowToolError() lookerExecOption {
 	}
 }
 
-func resolveLookerExecConfig(options ...lookerExecOption) lookerExecConfig {
+func invokeLookerTool(t *testing.T, toolName string, args map[string]any, options ...lookerExecOption) []byte {
+	t.Helper()
 	var cfg lookerExecConfig
 	for _, opt := range options {
 		opt(&cfg)
 	}
-	return cfg
-}
-
-func invokeLookerTool(t *testing.T, toolName string, args map[string]any, options ...lookerExecOption) []byte {
-	t.Helper()
-	cfg := resolveLookerExecConfig(options...)
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -500,16 +495,6 @@ func invokeLookerTool(t *testing.T, toolName string, args map[string]any, option
 		t.Fatalf("failed to marshal MCP results for %s: %v", toolName, err)
 	}
 	return marshaled
-}
-
-func runLookerToolContains(t *testing.T, toolName string, args map[string]any, want string, options ...lookerExecOption) {
-	t.Helper()
-	t.Run("invoke "+toolName, func(t *testing.T) {
-		got := invokeLookerTool(t, toolName, args, options...)
-		if !strings.Contains(string(got), want) {
-			t.Fatalf("unexpected value: got %q, want to contain %q", string(got), want)
-		}
-	})
 }
 
 func TestLooker(t *testing.T) {
@@ -2987,24 +2972,31 @@ func TestLooker(t *testing.T) {
 
 func runLookerCallTools(t *testing.T, options ...lookerExecOption) {
 	t.Helper()
-	cfg := resolveLookerExecConfig(options...)
+	var cfg lookerExecConfig
+	for _, opt := range options {
+		opt(&cfg)
+	}
+	var toolOpts []tests.ToolExecOption
+	if cfg.isMCP {
+		toolOpts = append(toolOpts, tests.WithMCPExec())
+	}
 	randstr := rand.Text()[0:8]
 
 	wantResult := "{\"connections\":[],\"label\":\"System Activity\",\"name\":\"system__activity\",\"project_name\":\"system__activity\"}"
-	runLookerToolContains(t, "get_models", nil, wantResult, options...)
+	tests.RunToolInvokeSimpleTest(t, "get_models", wantResult, toolOpts...)
 
 	wantResult = "{\"description\":\"Data about Look and dashboard usage, including frequency of views, favoriting, scheduling, embedding, and access via the API. Also includes details about individual Looks and dashboards.\",\"group_label\":\"System Activity\",\"hidden\":false,\"label\":\"Content Usage\",\"name\":\"content_usage\"}"
-	runLookerToolContains(t, "get_explores", map[string]any{"model": "system__activity"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_explores", []byte(`{"model": "system__activity"}`), wantResult, toolOpts...)
 
 	wantResult = "\"group_label\":\"System Activity\",\"hidden\":false,\"label\":\"Content Usage\",\"name\":\"content_usage\""
-	runLookerToolContains(t, "get_explore", map[string]any{"model": "system__activity", "explore": "content_usage"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_explore", []byte(`{"model": "system__activity", "explore": "content_usage"}`), wantResult, toolOpts...)
 
 	wantResult = "{\"description\":\"\",\"label\":\" Dashboard Linked Looks  ID\",\"label_short\":\" ID\",\"name\":\"_dashboard_linked_looks._id\",\"suggest_dimension\":\"_dashboard_linked_looks._id\",\"suggest_explore\":\"content_usage\",\"suggestable\":true,\"type\":\"string\"}"
-	runLookerToolContains(t, "get_dimensions", map[string]any{"model": "system__activity", "explore": "content_usage"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_dimensions", []byte(`{"model": "system__activity", "explore": "content_usage"}`), wantResult, toolOpts...)
 
 	// Verify the suggestions output structure is wrapped in a JSON Object
 	wantResult = `{"suggestions":`
-	runLookerToolContains(t, "get_field_value_suggestions", map[string]any{"model": "system__activity", "explore": "history", "field": "history.source"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_field_value_suggestions", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source"}`), wantResult, toolOpts...)
 
 	// Verify that the suggestions list contains the expected values
 	wantSuggestions := []string{"api4", "dashboard", "explore", "regenerator", "sqlrunner", "suggest"}
@@ -3012,7 +3004,7 @@ func runLookerCallTools(t *testing.T, options ...lookerExecOption) {
 
 	// Verify that search term filtering works
 	wantResult = "{\"suggestions\":[\"api4\"]}"
-	runLookerToolContains(t, "get_field_value_suggestions", map[string]any{"model": "system__activity", "explore": "history", "field": "history.source", "term": "ap"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_field_value_suggestions", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source", "term": "ap"}`), wantResult, toolOpts...)
 
 	// Verify that conditional filtering based on other fields works
 	testFieldValueSuggestions(t, "with_filtering", map[string]any{
@@ -3023,147 +3015,132 @@ func runLookerCallTools(t *testing.T, options ...lookerExecOption) {
 	}, wantSuggestions, options...)
 
 	wantResult = "{\"description\":\"The total number of views via the Looker API\",\"label\":\"Content Usage API Total\",\"label_short\":\"API Total\",\"name\":\"content_usage.api_total\",\"suggestable\":false,\"type\":\"sum\"}"
-	runLookerToolContains(t, "get_measures", map[string]any{"model": "system__activity", "explore": "content_usage"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_measures", []byte(`{"model": "system__activity", "explore": "content_usage"}`), wantResult, toolOpts...)
 
 	wantResult = "[]"
-	runLookerToolContains(t, "get_filters", map[string]any{"model": "system__activity", "explore": "content_usage"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_filters", []byte(`{"model": "system__activity", "explore": "content_usage"}`), wantResult, toolOpts...)
 
 	wantResult = "[]"
-	runLookerToolContains(t, "get_parameters", map[string]any{"model": "system__activity", "explore": "content_usage"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_parameters", []byte(`{"model": "system__activity", "explore": "content_usage"}`), wantResult, toolOpts...)
 
 	wantResult = "{\"look.count\":"
-	runLookerToolContains(t, "query", map[string]any{"model": "system__activity", "explore": "look", "fields": []string{"look.count"}}, wantResult, options...)
-	testQueryById(t, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "query", []byte(`{"model": "system__activity", "explore": "look", "fields": ["look.count"]}`), wantResult, toolOpts...)
+	testQueryById(t, wantResult, toolOpts...)
 
 	wantResult = "SELECT"
-	runLookerToolContains(t, "query_sql", map[string]any{"model": "system__activity", "explore": "look", "fields": []string{"look.count"}}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "query_sql", []byte(`{"model": "system__activity", "explore": "look", "fields": ["look.count"]}`), wantResult, toolOpts...)
 
 	wantResult = "system__activity"
-	runLookerToolContains(t, "query_url", map[string]any{"model": "system__activity", "explore": "look", "fields": []string{"look.count"}}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "query_url", []byte(`{"model": "system__activity", "explore": "look", "fields": ["look.count"]}`), wantResult, toolOpts...)
 
 	// A system that is just being used for testing has no looks or dashboards.
 	// MCP serializes a nil []any as an empty content list rather than JSON null.
-	emptyResult := "null"
+	wantResult = "null"
 	if cfg.isMCP {
-		emptyResult = "[]"
+		wantResult = "[]"
 	}
-	wantResult = emptyResult
-	runLookerToolContains(t, "get_looks", map[string]any{"title": "FOO", "desc": "BAR"}, wantResult, options...)
-
-	wantResult = emptyResult
-	runLookerToolContains(t, "get_dashboards", map[string]any{"title": "FOO", "desc": "BAR"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_looks", []byte(`{"title": "FOO", "desc": "BAR"}`), wantResult, toolOpts...)
+	tests.RunToolInvokeParametersTest(t, "get_dashboards", []byte(`{"title": "FOO", "desc": "BAR"}`), wantResult, toolOpts...)
 
 	wantResult = "the_look"
-	runLookerToolContains(t, "get_projects", nil, wantResult, options...)
+	tests.RunToolInvokeSimpleTest(t, "get_projects", wantResult, toolOpts...)
 
 	wantResult = "order_items.view"
-	runLookerToolContains(t, "get_project_files", map[string]any{"project_id": "the_look"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_project_files", []byte(`{"project_id": "the_look"}`), wantResult, toolOpts...)
 
 	wantResult = "view"
-	runLookerToolContains(t, "get_project_file", map[string]any{"project_id": "the_look", "file_path": "views/order_items.view.lkml"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_project_file", []byte(`{"project_id": "the_look", "file_path": "views/order_items.view.lkml"}`), wantResult, toolOpts...)
 
 	wantResult = "dev"
-	runLookerToolContains(t, "dev_mode", map[string]any{"devMode": true}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "dev_mode", []byte(`{"devMode": true}`), wantResult, toolOpts...)
 
 	wantResult = "created"
-	runLookerToolContains(t, "create_project_file", map[string]any{"project_id": "the_look", "file_path": fmt.Sprintf("foo%s.view.lkml", randstr), "file_content": "view"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "create_project_file", []byte(fmt.Sprintf(`{"project_id": "the_look", "file_path": "foo%s.view.lkml", "file_content": "view"}`, randstr)), wantResult, toolOpts...)
 
 	wantResult = "updated"
-	runLookerToolContains(t, "update_project_file", map[string]any{"project_id": "the_look", "file_path": fmt.Sprintf("foo%s.view.lkml", randstr), "file_content": "model"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "update_project_file", []byte(fmt.Sprintf(`{"project_id": "the_look", "file_path": "foo%s.view.lkml", "file_content": "model"}`, randstr)), wantResult, toolOpts...)
 
 	wantResult = "deleted"
-	runLookerToolContains(t, "delete_project_file", map[string]any{"project_id": "the_look", "file_path": fmt.Sprintf("foo%s.view.lkml", randstr)}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "delete_project_file", []byte(fmt.Sprintf(`{"project_id": "the_look", "file_path": "foo%s.view.lkml"}`, randstr)), wantResult, toolOpts...)
 
 	wantResult = "Created"
-	runLookerToolContains(t, "create_project_directory", map[string]any{"project_id": "the_look", "directory_path": fmt.Sprintf("views%s", randstr)}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "create_project_directory", []byte(fmt.Sprintf(`{"project_id": "the_look", "directory_path": "views%s"}`, randstr)), wantResult, toolOpts...)
 
 	wantResult = fmt.Sprintf("views%s", randstr)
-	runLookerToolContains(t, "get_project_directories", map[string]any{"project_id": "the_look"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_project_directories", []byte(`{"project_id": "the_look"}`), wantResult, toolOpts...)
 
 	// Add test back when infrastructure for testing supports it.
 	// wantResult = "{\"status\":  \"success\", \"message\": \"Triggered view generation for project the_look in folder views\"}"
-	// runLookerToolContains(t, "create_view_from_table", map[string]any{"project_id": "the_look", "connection": "thelook", "tables": []map[string]any{{"schema": "demo_db", "table_name": "Employees"}}}, wantResult, options...)
+	// tests.RunToolInvokeParametersTest(t, "create_view_from_table", []byte(`{"project_id": "the_look", "connection": "thelook", "tables": [{"schema": "demo_db", "table_name": "Employees"}]}`), wantResult, toolOpts...)
 
 	wantResult = "Deleted"
-	runLookerToolContains(t, "delete_project_directory", map[string]any{"project_id": "the_look", "directory_path": fmt.Sprintf("views%s", randstr)}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "delete_project_directory", []byte(fmt.Sprintf(`{"project_id": "the_look", "directory_path": "views%s"}`, randstr)), wantResult, toolOpts...)
 
 	wantResult = "\"errors\":[]"
-	runLookerToolContains(t, "validate_project", map[string]any{"project_id": "the_look"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "validate_project", []byte(`{"project_id": "the_look"}`), wantResult, toolOpts...)
 
 	wantResult = "master"
-	runLookerToolContains(t, "list_git_branches", map[string]any{"project_id": "the_look"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "list_git_branches", []byte(`{"project_id": "the_look"}`), wantResult, toolOpts...)
 
 	wantResult = fmt.Sprintf("test_branch_%s", randstr)
-	runLookerToolContains(t, "create_git_branch", map[string]any{"project_id": "the_look", "branch": fmt.Sprintf("test_branch_%s", randstr)}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "create_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s"}`, randstr)), wantResult, toolOpts...)
 
 	time.Sleep(5 * time.Second)
 	wantResult = "d2d4eafdf8932837b2a12b773282c165a43fb0c0"
-	runLookerToolContains(t, "switch_git_branch", map[string]any{"project_id": "the_look", "branch": fmt.Sprintf("test_branch_%s", randstr), "ref": "d2d4eafdf8932837b2a12b773282c165a43fb0c0"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s", "ref": "d2d4eafdf8932837b2a12b773282c165a43fb0c0"}`, randstr)), wantResult, toolOpts...)
 
 	wantResult = fmt.Sprintf("test_branch_%s", randstr)
-	runLookerToolContains(t, "get_git_branch", map[string]any{"project_id": "the_look"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_git_branch", []byte(`{"project_id": "the_look"}`), wantResult, toolOpts...)
 
 	wantResult = "dev-mike-deangelo-twqb"
-	runLookerToolContains(t, "switch_git_branch", map[string]any{"project_id": "the_look", "branch": "dev-mike-deangelo-twqb"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(`{"project_id": "the_look", "branch": "dev-mike-deangelo-twqb"}`), wantResult, toolOpts...)
 
 	wantResult = "Deleted"
-	runLookerToolContains(t, "delete_git_branch", map[string]any{"project_id": "the_look", "branch": fmt.Sprintf("test_branch_%s", randstr)}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "delete_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s"}`, randstr)), wantResult, toolOpts...)
 
 	wantResult = "[]"
-	runLookerToolContains(t, "get_lookml_tests", map[string]any{"project_id": "the_look"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_lookml_tests", []byte(`{"project_id": "the_look"}`), wantResult, toolOpts...)
 
 	wantResult = "[]"
-	runLookerToolContains(t, "run_lookml_tests", map[string]any{"project_id": "the_look"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "run_lookml_tests", []byte(`{"project_id": "the_look"}`), wantResult, toolOpts...)
 
 	wantResult = "production"
-	runLookerToolContains(t, "dev_mode", map[string]any{"devMode": false}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "dev_mode", []byte(`{"devMode": false}`), wantResult, toolOpts...)
 
 	wantResult = "thelook"
-	runLookerToolContains(t, "get_connections", nil, wantResult, options...)
+	tests.RunToolInvokeSimpleTest(t, "get_connections", wantResult, toolOpts...)
 
 	wantResult = "{\"name\":\"demo_db\",\"is_default\":true}"
-	runLookerToolContains(t, "get_connection_schemas", map[string]any{"conn": "thelook"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_connection_schemas", []byte(`{"conn": "thelook"}`), wantResult, toolOpts...)
 
 	wantResult = "[]"
-	runLookerToolContains(t, "get_connection_databases", map[string]any{"conn": "thelook"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_connection_databases", []byte(`{"conn": "thelook"}`), wantResult, toolOpts...)
 
 	wantResult = "Employees"
-	runLookerToolContains(t, "get_connection_tables", map[string]any{"conn": "thelook", "schema": "demo_db"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_connection_tables", []byte(`{"conn": "thelook", "schema": "demo_db"}`), wantResult, toolOpts...)
 
 	wantResult = "{\"column_name\":\"EmpID\",\"data_type_database\":\"int\",\"data_type_looker\":\"number\",\"sql_escaped_column_name\":\"EmpID\"}"
-	runLookerToolContains(t, "get_connection_table_columns", map[string]any{"conn": "thelook", "schema": "demo_db", "tables": "Employees"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_connection_table_columns", []byte(`{"conn": "thelook", "schema": "demo_db", "tables": "Employees"}`), wantResult, toolOpts...)
 
 	wantResult = "/login/embed?t=" // testing for specific substring, since url is dynamic
-	runLookerToolContains(t, "generate_embed_url", map[string]any{"type": "dashboards", "id": "1"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "generate_embed_url", []byte(`{"type": "dashboards", "id": "1"}`), wantResult, toolOpts...)
 
 	wantResult = fmt.Sprintf("agent_%s", randstr)
-	runLookerToolContains(t, "create_agent", map[string]any{
-		"name":         fmt.Sprintf("agent_%s", randstr),
-		"description":  "test description",
-		"instructions": "test instructions",
-		"sources": []map[string]any{
-			{"model": "the_look", "explore": "events"},
-		},
-	}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "create_agent", []byte(fmt.Sprintf(`{"name": "agent_%s", "description": "test description", "instructions": "test instructions", "sources": [{"model": "the_look", "explore": "events"}]}`, randstr)), wantResult, toolOpts...)
 
 	agentId, _ := findTestAgentId(t, fmt.Sprintf("agent_%s", randstr))
 
 	wantResult = fmt.Sprintf("agent_%s", randstr)
-	runLookerToolContains(t, "list_agents", map[string]any{}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "list_agents", []byte(`{}`), wantResult, toolOpts...)
 
 	wantResult = fmt.Sprintf("agent_%s", randstr)
-	runLookerToolContains(t, "get_agent", map[string]any{"agent_id": agentId}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "get_agent", []byte(fmt.Sprintf(`{"agent_id": "%s"}`, agentId)), wantResult, toolOpts...)
 
 	wantResult = fmt.Sprintf("agent_%s", randstr)
-	runLookerToolContains(t, "update_agent", map[string]any{
-		"agent_id": agentId,
-		"sources": []map[string]any{
-			{"model": "system__activity", "explore": "history"},
-		},
-	}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "update_agent", []byte(fmt.Sprintf(`{"agent_id": "%s", "sources": [{"model": "system__activity", "explore": "history"}]}`, agentId)), wantResult, toolOpts...)
 
 	wantResult = ""
-	runLookerToolContains(t, "delete_agent", map[string]any{"agent_id": agentId}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "delete_agent", []byte(fmt.Sprintf(`{"agent_id": "%s"}`, agentId)), wantResult, toolOpts...)
 
 	runConversationalAnalytics(t, "system__activity", "content_usage", options...)
 
@@ -3185,21 +3162,21 @@ func runLookerCallTools(t *testing.T, options ...lookerExecOption) {
 	defer deleteDataAppExtension()
 
 	wantResult = "\"Connection\":\"thelook\""
-	runLookerToolContains(t, "health_pulse", map[string]any{"action": "check_db_connections"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "health_pulse", []byte(`{"action": "check_db_connections"}`), wantResult, toolOpts...)
 
 	wantResult = "[]"
-	runLookerToolContains(t, "health_pulse", map[string]any{"action": "check_schedule_failures"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "health_pulse", []byte(`{"action": "check_schedule_failures"}`), wantResult, toolOpts...)
 
 	testHealthPulseLegacyFeatures(t, options...)
 
 	wantResult = "\"Project\":\"the_look\""
-	runLookerToolContains(t, "health_analyze", map[string]any{"action": "projects"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "health_analyze", []byte(`{"action": "projects"}`), wantResult, toolOpts...)
 
 	wantResult = "\"Model\":\"the_look\""
-	runLookerToolContains(t, "health_analyze", map[string]any{"action": "explores", "project": "the_look", "model": "the_look", "explore": "order_items"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "health_analyze", []byte(`{"action": "explores", "project": "the_look", "model": "the_look", "explore": "order_items"}`), wantResult, toolOpts...)
 
 	wantResult = "\"Model\":\"the_look\""
-	runLookerToolContains(t, "health_vacuum", map[string]any{"action": "models"}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "health_vacuum", []byte(`{"action": "models"}`), wantResult, toolOpts...)
 }
 
 // testHealthPulseLegacyFeatures asserts that health_pulse check_legacy_features
@@ -3213,7 +3190,14 @@ func testHealthPulseLegacyFeatures(t *testing.T, options ...lookerExecOption) {
 		result := invokeLookerTool(t, "health_pulse", map[string]any{"action": "check_legacy_features"}, options...)
 
 		var features []map[string]string
-		if err := json.Unmarshal(result, &features); err != nil {
+		trimmed := bytes.TrimSpace(result)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var single map[string]string
+			if err := json.Unmarshal(trimmed, &single); err != nil {
+				t.Fatalf("error parsing result body: %v", err)
+			}
+			features = []map[string]string{single}
+		} else if err := json.Unmarshal(trimmed, &features); err != nil {
 			t.Fatalf("error parsing result body: %v", err)
 		}
 		if features == nil {
@@ -3321,7 +3305,7 @@ func newLookerTestSDK(t *testing.T) *v4.LookerSDK {
 	return v4.NewLookerSDK(rtl.NewAuthSession(cfg))
 }
 
-func testQueryById(t *testing.T, wantResult string, options ...lookerExecOption) {
+func testQueryById(t *testing.T, wantResult string, options ...tests.ToolExecOption) {
 	t.Helper()
 	sdk := newLookerTestSDK(t)
 	fields := []string{"look.count"}
@@ -3336,7 +3320,7 @@ func testQueryById(t *testing.T, wantResult string, options ...lookerExecOption)
 	if savedQuery.Id == nil || *savedQuery.Id == "" {
 		t.Fatalf("expected non-empty saved query Id")
 	}
-	runLookerToolContains(t, "query", map[string]any{"query_id": *savedQuery.Id}, wantResult, options...)
+	tests.RunToolInvokeParametersTest(t, "query", []byte(fmt.Sprintf(`{"query_id": "%s"}`, *savedQuery.Id)), wantResult, options...)
 }
 
 func testMakeLook(t *testing.T, randstr string, options ...lookerExecOption) func() {
