@@ -53,7 +53,7 @@ func TestHttpToolSendsGoogleAccessToken(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			if rejectToken.Load() {
 				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant", "error_description": "provider diagnostic"})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -172,6 +172,8 @@ func TestHttpToolSendsGoogleAccessToken(t *testing.T) {
 					}
 				} else if !strings.Contains(invocationError, "error authenticating HTTP request with Google ADC") {
 					t.Errorf("expected Google ADC invocation error, got %q", invocationError)
+				} else if strings.Contains(invocationError, "provider diagnostic") {
+					t.Error("invocation returned the provider description")
 				}
 			}
 			tokens, requests := tokenRequests.Load()-initialTokens, upstreamRequests.Load()-initialRequests

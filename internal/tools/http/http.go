@@ -375,17 +375,27 @@ func (p *adcTokenProvider) refresh(ctx context.Context, done chan struct{}) (tok
 	return fetchGoogleAccessToken(ctx)
 }
 
+// ADC errors can include local paths or provider response details. Keep the
+// cause for errors.Is and errors.As without including it in client responses.
+type adcError struct {
+	message string
+	cause   error
+}
+
+func (e *adcError) Error() string { return e.message }
+func (e *adcError) Unwrap() error { return e.cause }
+
 func fetchGoogleAccessToken(ctx context.Context) (*oauth2.Token, error) {
 	credentials, err := google.FindDefaultCredentials(ctx, sources.CloudPlatformScope)
 	if err != nil {
-		return nil, fmt.Errorf("unable to initialize Google ADC: %w", err)
+		return nil, &adcError{message: "unable to initialize Google ADC", cause: err}
 	}
 	if credentials.TokenSource == nil {
 		return nil, fmt.Errorf("google ADC did not provide a token source")
 	}
 	token, err := credentials.TokenSource.Token()
 	if err != nil {
-		return nil, fmt.Errorf("unable to get Google access token from ADC: %w", err)
+		return nil, &adcError{message: "unable to get Google access token from ADC", cause: err}
 	}
 	if !token.Valid() {
 		return nil, fmt.Errorf("google ADC returned an invalid or expired access token")

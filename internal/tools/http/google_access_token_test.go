@@ -157,8 +157,12 @@ func TestSetGoogleAccessTokenError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected setGoogleAccessToken to return an error")
 	}
-	if !strings.Contains(err.Error(), "credentials unavailable") {
-		t.Fatalf("unexpected error: %s", err)
+	var providerErr *oauth2.RetrieveError
+	if !errors.As(err, &providerErr) || providerErr.ErrorDescription != "credentials unavailable" {
+		t.Fatal("expected the original OAuth error in the error chain")
+	}
+	if strings.Contains(err.Error(), "credentials unavailable") {
+		t.Error("ADC error exposed the provider description")
 	}
 	if got := req.Header.Get("Authorization"); got != "" {
 		t.Fatalf("Authorization header was set after token retrieval failed: %q", got)
@@ -360,6 +364,7 @@ func TestInvokeGoogleAccessToken(t *testing.T) {
 			if tc.want == "" {
 				if invocationErr == nil ||
 					!strings.Contains(invocationErr.Error(), "unable to initialize Google ADC") ||
+					strings.Contains(invocationErr.Error(), "missing.json") ||
 					source.request != nil {
 					t.Fatalf("failed token acquisition must stop dispatch: error=%v, dispatched=%v", invocationErr, source.request != nil)
 				}
