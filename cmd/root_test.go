@@ -1054,26 +1054,50 @@ func TestAllowlistFileReload(t *testing.T) {
 func TestAllowlistFileSymlinkReload(t *testing.T) {
 	t.Setenv("SQLITE_DATABASE", "\":memory:\"")
 
-	t.Run("symlink target in another directory", func(t *testing.T) {
+	t.Run("symlink target swap inside symlinked folder", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 
-		targetDir := resolvedTempDir(t)
-		targetFile := filepath.Join(targetDir, "real-allowlist.yaml")
-		writeTestFile(t, targetFile, "tools: [list_tables, execute_sql]\n")
+		targetDir1 := resolvedTempDir(t)
+		v1File := filepath.Join(targetDir1, "v1.yaml")
+		writeTestFile(t, v1File, "tools: [list_tables, execute_sql]\n")
 
-		linkDir := resolvedTempDir(t)
-		linkFile := filepath.Join(linkDir, "allowlist.yaml")
-		if err := os.Symlink(targetFile, linkFile); err != nil {
-			t.Fatalf("unable to create symlink: %v", err)
+		targetDir2 := resolvedTempDir(t)
+		v2File := filepath.Join(targetDir2, "v2.yaml")
+		writeTestFile(t, v2File, "tools: [list_tables]\n")
+
+		// Mount linkDir through a symlinked parent directory (like /var/run -> /run).
+		realParent := resolvedTempDir(t)
+		realLinkDir := filepath.Join(realParent, "toolbox")
+		if err := os.Mkdir(realLinkDir, 0755); err != nil {
+			t.Fatalf("unable to create dir: %v", err)
+		}
+		symlinkParent := filepath.Join(resolvedTempDir(t), "parent-link")
+		if err := os.Symlink(realParent, symlinkParent); err != nil {
+			t.Fatalf("unable to create parent symlink: %v", err)
+		}
+		linkFile := filepath.Join(symlinkParent, "toolbox", "allowlist.yaml")
+		if err := os.Symlink(v1File, linkFile); err != nil {
+			t.Fatalf("unable to create allowlist symlink: %v", err)
 		}
 
 		buf, cmdErr := startCommand(ctx, "--prebuilt", "sqlite", "--allowlist-file", linkFile, "--log-level", "debug")
 		waitForCount(ctx, t, buf, "Initialized 2 tools:", 1)
 		waitForCount(ctx, t, buf, "NFS polling disabled", 1)
 
-		writeTestFile(t, targetFile, "tools: [list_tables]\n")
+		// Repoint symlink from v1.yaml to v2.yaml inside the symlinked parent folder.
+		tmpLink := filepath.Join(realLinkDir, "allowlist.yaml.tmp")
+		if err := os.Symlink(v2File, tmpLink); err != nil {
+			t.Fatalf("unable to create temp symlink: %v", err)
+		}
+		if err := os.Rename(tmpLink, filepath.Join(realLinkDir, "allowlist.yaml")); err != nil {
+			t.Fatalf("unable to swap allowlist symlink: %v", err)
+		}
 		waitForCount(ctx, t, buf, "Initialized 1 tools: list_tables", 1)
+
+		// Subsequent edits to the new target (v2.yaml) should also trigger a reload.
+		writeTestFile(t, v2File, "tools: [execute_sql]\n")
+		waitForCount(ctx, t, buf, "Initialized 1 tools: execute_sql", 1)
 
 		cancel()
 		if err := <-cmdErr; err != nil && err != context.Canceled {
@@ -1081,36 +1105,37 @@ func TestAllowlistFileSymlinkReload(t *testing.T) {
 		}
 	})
 
-	t.Run("kubernetes configmap ..data swap", func(t *testing.T) {
+	t.Run("nested kubernetes configmap ..data swap", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 
 		mountDir := resolvedTempDir(t)
 		v1Dir := filepath.Join(mountDir, "..2026_01_01_00_00_00")
-		if err := os.Mkdir(v1Dir, 0755); err != nil {
+		if err := os.MkdirAll(filepath.Join(v1Dir, "policy"), 0755); err != nil {
 			t.Fatalf("unable to create v1 dir: %v", err)
 		}
-		writeTestFile(t, filepath.Join(v1Dir, "allowlist.yaml"), "tools: [list_tables, execute_sql]\n")
+		writeTestFile(t, filepath.Join(v1Dir, "policy", "allowlist.yaml"), "tools: [list_tables, execute_sql]\n")
 
 		dataLink := filepath.Join(mountDir, "..data")
 		if err := os.Symlink(filepath.Base(v1Dir), dataLink); err != nil {
 			t.Fatalf("unable to create ..data symlink: %v", err)
 		}
-		allowlistLink := filepath.Join(mountDir, "allowlist.yaml")
-		if err := os.Symlink(filepath.Join("..data", "allowlist.yaml"), allowlistLink); err != nil {
-			t.Fatalf("unable to create allowlist symlink: %v", err)
+		policyLink := filepath.Join(mountDir, "policy")
+		if err := os.Symlink(filepath.Join("..data", "policy"), policyLink); err != nil {
+			t.Fatalf("unable to create policy symlink: %v", err)
 		}
+		allowlistPath := filepath.Join(policyLink, "allowlist.yaml")
 
-		buf, cmdErr := startCommand(ctx, "--prebuilt", "sqlite", "--allowlist-file", allowlistLink, "--log-level", "debug")
+		buf, cmdErr := startCommand(ctx, "--prebuilt", "sqlite", "--allowlist-file", allowlistPath, "--log-level", "debug")
 		waitForCount(ctx, t, buf, "Initialized 2 tools:", 1)
 		waitForCount(ctx, t, buf, "NFS polling disabled", 1)
 
 		// Simulate a ConfigMap update: write v2 dir and atomically swap ..data.
 		v2Dir := filepath.Join(mountDir, "..2026_01_01_00_01_00")
-		if err := os.Mkdir(v2Dir, 0755); err != nil {
+		if err := os.MkdirAll(filepath.Join(v2Dir, "policy"), 0755); err != nil {
 			t.Fatalf("unable to create v2 dir: %v", err)
 		}
-		writeTestFile(t, filepath.Join(v2Dir, "allowlist.yaml"), "tools: [list_tables]\n")
+		writeTestFile(t, filepath.Join(v2Dir, "policy", "allowlist.yaml"), "tools: [list_tables]\n")
 		dataTmp := filepath.Join(mountDir, "..data_tmp")
 		if err := os.Symlink(filepath.Base(v2Dir), dataTmp); err != nil {
 			t.Fatalf("unable to create ..data_tmp symlink: %v", err)

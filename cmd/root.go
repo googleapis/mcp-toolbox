@@ -243,14 +243,23 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 
 	watchingFolder := folderToWatch != ""
 
-	for dir := range watchDirs {
-		err := w.Add(dir)
-		if err != nil {
-			logger.WarnContext(ctx, fmt.Sprintf("Error adding path %s to watcher: %s", dir, err))
-			break
+	syncWatcherDirs := func(current, next map[string]bool) {
+		for dir := range next {
+			if !current[dir] {
+				if err := w.Add(dir); err != nil {
+					logger.WarnContext(ctx, fmt.Sprintf("Error adding path %s to watcher: %s", dir, err))
+					continue
+				}
+				logger.DebugContext(ctx, fmt.Sprintf("Added directory %s to watcher.", dir))
+			}
 		}
-		logger.DebugContext(ctx, fmt.Sprintf("Added directory %s to watcher.", dir))
+		for dir := range current {
+			if !next[dir] {
+				_ = w.Remove(dir)
+			}
+		}
 	}
+	syncWatcherDirs(nil, watchDirs)
 
 	lastSeen := make(map[string]time.Time)
 	var pendingLastSeen map[string]time.Time
@@ -343,7 +352,8 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 			reloadedOpts.Configs = slices.Clone(opts.Configs)
 			reloadedOpts.Cfg.Version = versionString
 
-			if _, err := reloadedOpts.LoadConfig(ctx, &internal.ConfigParser{}); err != nil {
+			isCustomConfigured, err := reloadedOpts.LoadConfig(ctx, &internal.ConfigParser{})
+			if err != nil {
 				logger.WarnContext(ctx, fmt.Sprintf("Error reloading config: %s", err))
 				continue
 			}
@@ -352,6 +362,14 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 				logger.WarnContext(ctx, fmt.Sprintf("Error reloading server: %s", err))
 				continue
 			}
+
+			// Re-resolve watched targets so symlink swaps pick up their new targets.
+			newWatchDirs, newWatchedFiles, newFolderToWatch := resolveWatcherInputs(opts.Config, opts.Configs, opts.ConfigFolder, opts.AllowlistFile, isCustomConfigured)
+			syncWatcherDirs(watchDirs, newWatchDirs)
+			watchDirs = newWatchDirs
+			watchedFiles = newWatchedFiles
+			folderToWatch = newFolderToWatch
+			watchingFolder = folderToWatch != ""
 
 			if pendingLastSeen != nil {
 				lastSeen = pendingLastSeen
@@ -373,16 +391,31 @@ func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder str
 
 	// dirs that will be added to watcher (fsnotify prefers watching directory then filtering for file)
 	watchDirs := make(map[string]bool)
-	addWatchDir := func(dir string) {
-		watchDirs[canonicalPath(dir)] = true
+	// Watch the parent directory of any symlinked folder along p, so swapping a
+	// symlinked directory or Kubernetes ..data in that parent triggers a reload.
+	watchSymlinkAncestors := func(p string) {
+		for dir := p; ; {
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				canonicalParent := canonicalPath(parent)
+				watchDirs[canonicalParent] = true
+				watchedFiles[filepath.Join(canonicalParent, filepath.Base(dir))] = true
+			}
+			dir = parent
+		}
 	}
 
 	if watchConfigs {
 		if len(toolsFiles) > 0 {
 			relevantFiles = toolsFiles
 		} else if toolsFolder != "" {
-			watchedFolder = canonicalPath(absPath(toolsFolder))
-			addWatchDir(watchedFolder)
+			absFolder := absPath(toolsFolder)
+			watchSymlinkAncestors(absFolder)
+			watchedFolder = canonicalPath(absFolder)
+			watchDirs[watchedFolder] = true
 		} else if toolsFile != "" {
 			relevantFiles = []string{toolsFile}
 		} else {
@@ -398,13 +431,17 @@ func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder str
 	for _, f := range relevantFiles {
 		absFile := absPath(f)
 		watchedFiles[absFile] = true
-		addWatchDir(filepath.Dir(absFile))
+		parentDir := filepath.Dir(absFile)
+		canonicalParent := canonicalPath(parentDir)
+		watchDirs[canonicalParent] = true
+		watchedFiles[filepath.Join(canonicalParent, filepath.Base(absFile))] = true
+		watchSymlinkAncestors(parentDir)
 
 		// Also watch the resolved symlink target so edits to a symlinked file or
 		// through a symlinked parent directory (e.g. /var/run -> /run) match.
 		if resolved, err := filepath.EvalSymlinks(absFile); err == nil && resolved != absFile {
 			watchedFiles[resolved] = true
-			addWatchDir(filepath.Dir(resolved))
+			watchDirs[filepath.Dir(resolved)] = true
 		}
 	}
 
