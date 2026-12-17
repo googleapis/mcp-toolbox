@@ -190,23 +190,43 @@ func checkModTime(path string, mTime time.Time, lastSeen map[string]time.Time) b
 }
 
 // Helper to scan watched files and check their modification times in polling system
-func scanWatchedFiles(watchingFolder bool, folderToWatch string, watchedFiles map[string]bool, lastSeen map[string]time.Time) (map[string]bool, bool, error) {
+func scanWatchedFiles(watchingFolder bool, recursiveFolder bool, folderToWatch string, watchedFiles map[string]bool, lastSeen map[string]time.Time) (map[string]bool, bool, error) {
 	changed := false
 	currentDiskFiles := make(map[string]bool)
+
 	if watchingFolder {
-		files, err := os.ReadDir(folderToWatch)
-		if err != nil {
-			return nil, changed, fmt.Errorf("error reading config folder %w", err)
+		addFile := func(path string, entry os.DirEntry) {
+			if entry.IsDir() {
+				return
+			}
+			ext := strings.ToLower(filepath.Ext(entry.Name()))
+			if ext != ".yaml" && ext != ".yml" {
+				return
+			}
+			currentDiskFiles[path] = true
+			if info, err := entry.Info(); err == nil && checkModTime(path, info.ModTime(), lastSeen) {
+				changed = true
+			}
 		}
-		for _, f := range files {
-			if !f.IsDir() && (strings.HasSuffix(f.Name(), ".yaml") || strings.HasSuffix(f.Name(), ".yml")) {
-				fullPath := filepath.Join(folderToWatch, f.Name())
-				currentDiskFiles[fullPath] = true
-				if info, err := f.Info(); err == nil {
-					if checkModTime(fullPath, info.ModTime(), lastSeen) {
-						changed = true
-					}
+
+		if recursiveFolder {
+			err := filepath.WalkDir(folderToWatch, func(path string, entry os.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
 				}
+				addFile(path, entry)
+				return nil
+			})
+			if err != nil {
+				return nil, changed, fmt.Errorf("error reading config folder %w", err)
+			}
+		} else {
+			files, err := os.ReadDir(folderToWatch)
+			if err != nil {
+				return nil, changed, fmt.Errorf("error reading config folder %w", err)
+			}
+			for _, entry := range files {
+				addFile(filepath.Join(folderToWatch, entry.Name()), entry)
 			}
 		}
 	} else {
@@ -256,13 +276,39 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 		}
 	}
 
-	for dir := range watchDirs {
-		err := w.Add(dir)
-		if err != nil {
+	addWatchDir := func(dir string) {
+		if err := w.Add(dir); err != nil {
 			logger.WarnContext(ctx, fmt.Sprintf("Error adding path %s to watcher: %s", dir, err))
-			break
+			return
 		}
 		logger.DebugContext(ctx, fmt.Sprintf("Added directory %s to watcher.", dir))
+	}
+	addDirectoryTree := func(root string) {
+		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				logger.WarnContext(ctx, fmt.Sprintf("Error accessing config path %s: %s", path, walkErr))
+				return nil
+			}
+			if entry.IsDir() {
+				addWatchDir(path)
+			}
+			return nil
+		})
+		if err != nil {
+			logger.WarnContext(ctx, fmt.Sprintf("Error walking config folder %s: %s", root, err))
+		}
+	}
+
+	if watchingFolder {
+		if opts.RecursiveConfigFolder != "" {
+			addDirectoryTree(folderToWatch)
+		} else {
+			addWatchDir(folderToWatch)
+		}
+	} else {
+		for dir := range watchDirs {
+			addWatchDir(dir)
+		}
 	}
 
 	lastSeen := make(map[string]time.Time)
@@ -275,7 +321,7 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 		logger.DebugContext(ctx, fmt.Sprintf("NFS polling enabled every %v", pollTickerSecond))
 
 		// Pre-populate lastSeen to avoid an initial spurious reload
-		_, _, err = scanWatchedFiles(watchingFolder, folderToWatch, watchedFiles, lastSeen)
+		_, _, err = scanWatchedFiles(watchingFolder, opts.RecursiveConfigFolder != "", folderToWatch, watchedFiles, lastSeen)
 		if err != nil {
 			logger.WarnContext(ctx, err.Error())
 		}
@@ -295,7 +341,7 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 			return
 		case <-pollTickerChan:
 			// Get files that are currently on disk
-			currentDiskFiles, changed, err := scanWatchedFiles(watchingFolder, folderToWatch, watchedFiles, lastSeen)
+			currentDiskFiles, changed, err := scanWatchedFiles(watchingFolder, opts.RecursiveConfigFolder != "", folderToWatch, watchedFiles, lastSeen)
 			if err != nil {
 				logger.WarnContext(ctx, err.Error())
 				continue
@@ -334,15 +380,26 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 
 			// only check for events which indicate user saved a new config
 			// multiple operations checked due to various file update methods across editors
-			if !e.Has(fsnotify.Write | fsnotify.Create | fsnotify.Rename) {
+			if !e.Has(fsnotify.Write) && !e.Has(fsnotify.Create) && !e.Has(fsnotify.Rename) {
 				continue
 			}
 
 			cleanedFilename := filepath.Clean(e.Name)
 			logger.DebugContext(ctx, fmt.Sprintf("%s event detected in %s", e.Op, cleanedFilename))
 
-			folderChanged := watchingFolder &&
-				(strings.HasSuffix(cleanedFilename, ".yaml") || strings.HasSuffix(cleanedFilename, ".yml"))
+			ext := strings.ToLower(filepath.Ext(cleanedFilename))
+			folderChanged := watchingFolder && (ext == ".yaml" || ext == ".yml")
+
+			// fsnotify watches directories non-recursively. Add a newly created
+			// directory tree so config files created below it are observed too.
+			// Reload immediately because a moved directory may already contain YAML
+			// files, which won't emit file events after the new watches are added.
+			if watchingFolder && opts.RecursiveConfigFolder != "" && (e.Has(fsnotify.Create) || e.Has(fsnotify.Rename)) {
+				if info, err := os.Stat(cleanedFilename); err == nil && info.IsDir() {
+					addDirectoryTree(cleanedFilename)
+					folderChanged = true
+				}
+			}
 
 			if folderChanged || watchedFiles[cleanedFilename] {
 				// indicates the write event is on a relevant file
@@ -514,7 +571,11 @@ func run(cmd *cobra.Command, opts *internal.ToolboxOptions) error {
 	}
 
 	if isCustomConfigured && !opts.Cfg.DisableReload {
-		watchDirs, watchedFiles := resolveWatcherInputs(opts.Config, opts.Configs, opts.ConfigFolder)
+		configFolder := opts.ConfigFolder
+		if opts.RecursiveConfigFolder != "" {
+			configFolder = opts.RecursiveConfigFolder
+		}
+		watchDirs, watchedFiles := resolveWatcherInputs(opts.Config, opts.Configs, configFolder)
 
 		// start watching the file(s) or folder for changes to trigger dynamic reloading
 		go watchChanges(ctx, watchDirs, watchedFiles, s, opts)
