@@ -15,11 +15,58 @@
 package http
 
 import (
+	"maps"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
+
+func TestGetHeadersCaseInsensitiveOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		params    map[string]any
+		want      map[string]string
+		wantError bool
+	}{
+		{
+			name:   "provided parameter overrides static header",
+			params: map[string]any{"CONTENT-type": "application/json; charset=UTF-8"},
+			want:   map[string]string{"Content-Type": "application/json; charset=UTF-8"},
+		},
+		{
+			name: "omitted parameter retains static header",
+			want: map[string]string{"Content-Type": "text/plain; charset=UTF-8"},
+		},
+		{
+			name:   "nil parameter retains static header",
+			params: map[string]any{"CONTENT-type": nil},
+			want:   map[string]string{"Content-Type": "text/plain; charset=UTF-8"},
+		},
+		{
+			name:   "empty string parameter retains static header",
+			params: map[string]any{"CONTENT-type": ""},
+			want:   map[string]string{"Content-Type": "text/plain; charset=UTF-8"},
+		},
+		{
+			name:      "non-string parameter returns an error",
+			params:    map[string]any{"CONTENT-type": 1},
+			wantError: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headerParams := parameters.Parameters{parameters.NewStringParameter("CONTENT-type", "content type", parameters.WithStringRequired(false))}
+			got, err := getHeaders(headerParams, map[string]string{"content-type": "text/plain; charset=UTF-8"}, tc.params)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("getHeaders() error = %v, wantError %v", err, tc.wantError)
+			}
+			if !tc.wantError && !maps.Equal(got, tc.want) {
+				t.Fatalf("getHeaders() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestGetURLHostOverride(t *testing.T) {
 	testCases := []struct {
@@ -81,9 +128,11 @@ func TestGetURLPathValidation(t *testing.T) {
 	testCases := []struct {
 		name         string
 		baseURL      string
+		path         string
 		pathParam    string
 		expectError  bool
 		expectedPath string
+		expectedRaw  string
 	}{
 		{
 			name:         "valid subpath stays within base path",
@@ -133,7 +182,8 @@ func TestGetURLPathValidation(t *testing.T) {
 		{
 			name:         "double dots in query parameters are allowed",
 			baseURL:      "https://api.good.com/base/",
-			pathParam:    "v1?date=2023-01-01..2023-01-31",
+			path:         "{{.pathParam}}?date=2023-01-01..2023-01-31",
+			pathParam:    "v1",
 			expectError:  false,
 			expectedPath: "/base/v1",
 		},
@@ -144,13 +194,90 @@ func TestGetURLPathValidation(t *testing.T) {
 			expectError:  false,
 			expectedPath: "/base/file..txt",
 		},
+		{
+			name:        "query string injection in pathParam is rejected",
+			baseURL:     "https://api.good.com/base/",
+			pathParam:   "v1?admin=true",
+			expectError: true,
+		},
+		{
+			name:        "fragment injection in pathParam is rejected",
+			baseURL:     "https://api.good.com/base/",
+			pathParam:   "v1#fragment",
+			expectError: true,
+		},
+		{
+			name:        "query string injection after static prefix is rejected",
+			baseURL:     "https://api.good.com/base/",
+			path:        "users/{{.pathParam}}/profile",
+			pathParam:   "123?admin=true",
+			expectError: true,
+		},
+		{
+			name:        "query injection with existing static query is rejected",
+			baseURL:     "https://api.good.com/base/",
+			path:        "{{.pathParam}}?role=user",
+			pathParam:   "v1?role=admin",
+			expectError: true,
+		},
+		{
+			name:        "fragment injection in query template param is rejected",
+			baseURL:     "https://api.good.com/base/",
+			path:        "search?q={{.pathParam}}",
+			pathParam:   "foo#bar",
+			expectError: true,
+		},
+		{
+			name:         "pathEscape encodes question mark and hash safely",
+			baseURL:      "https://api.good.com/base/",
+			path:         "users/{{pathEscape .pathParam}}/details",
+			pathParam:    "a?b#c/d",
+			expectError:  false,
+			expectedPath: "/base/users/a?b#c/d/details",
+			expectedRaw:  "https://api.good.com/base/users/a%3Fb%23c%2Fd/details",
+		},
+		{
+			name:         "static fragment in path template is allowed",
+			baseURL:      "https://api.good.com/base/",
+			path:         "users/{{.pathParam}}#about",
+			pathParam:    "alice",
+			expectError:  false,
+			expectedPath: "/base/users/alice",
+			expectedRaw:  "https://api.good.com/base/users/alice#about",
+		},
+		{
+			name:        "fragment injection into path with static fragment is rejected",
+			baseURL:     "https://api.good.com/base/",
+			path:        "users/{{.pathParam}}#about",
+			pathParam:   "alice#evil",
+			expectError: true,
+		},
+		{
+			name:         "static fragment in query template is allowed",
+			baseURL:      "https://api.good.com/base/",
+			path:         "search?q={{.pathParam}}#results",
+			pathParam:    "foo",
+			expectError:  false,
+			expectedPath: "/base/search",
+			expectedRaw:  "https://api.good.com/base/search?q=foo#results",
+		},
+		{
+			name:        "fragment injection into query with static fragment is rejected",
+			baseURL:     "https://api.good.com/base/",
+			path:        "search?q={{.pathParam}}#results",
+			pathParam:   "foo#evil",
+			expectError: true,
+		},
 	}
 
-	path := "{{.pathParam}}"
 	pathParams := parameters.Parameters{parameters.NewStringParameter("pathParam", "path")}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			path := tc.path
+			if path == "" {
+				path = "{{.pathParam}}"
+			}
 			paramsMap := map[string]any{"pathParam": tc.pathParam}
 
 			urlString, err := getURL(tc.baseURL, path, pathParams, nil, nil, paramsMap)
@@ -163,6 +290,9 @@ func TestGetURLPathValidation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
+			if tc.expectedRaw != "" && urlString != tc.expectedRaw {
+				t.Fatalf("expected URL %q, got %q", tc.expectedRaw, urlString)
+			}
 
 			parsed, err := url.Parse(urlString)
 			if err != nil {
@@ -171,6 +301,9 @@ func TestGetURLPathValidation(t *testing.T) {
 
 			if parsed.Path != tc.expectedPath {
 				t.Fatalf("expected path to be %q, got %q", tc.expectedPath, parsed.Path)
+			}
+			if strings.Contains(path, "pathEscape") && (parsed.RawQuery != "" || parsed.Fragment != "") {
+				t.Fatalf("expected no raw query or fragment after pathEscape, got query=%q fragment=%q", parsed.RawQuery, parsed.Fragment)
 			}
 		})
 	}
@@ -184,18 +317,37 @@ func TestGetURLCustomFuncs(t *testing.T) {
 		parameters.NewStringParameter("query", "search query"),
 	}
 
-	paramsMap := map[string]any{
-		"name":  "john/doe",
-		"query": "hello world",
-	}
+	t.Run("escapes slashes and spaces", func(t *testing.T) {
+		paramsMap := map[string]any{
+			"name":  "john/doe",
+			"query": "hello world",
+		}
 
-	urlString, err := getURL(baseURL, path, pathParams, nil, nil, paramsMap)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+		urlString, err := getURL(baseURL, path, pathParams, nil, nil, paramsMap)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 
-	expected := "https://api.good.com/v1/users/john%2Fdoe/details?q=hello+world"
-	if urlString != expected {
-		t.Fatalf("expected %q, got %q", expected, urlString)
-	}
+		expected := "https://api.good.com/v1/users/john%2Fdoe/details?q=hello+world"
+		if urlString != expected {
+			t.Fatalf("expected %q, got %q", expected, urlString)
+		}
+	})
+
+	t.Run("escapes question mark and hash inside pathEscape with query", func(t *testing.T) {
+		paramsMap := map[string]any{
+			"name":  "a?b#c/d",
+			"query": "hello world",
+		}
+
+		urlString, err := getURL(baseURL, path, pathParams, nil, nil, paramsMap)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		expected := "https://api.good.com/v1/users/a%3Fb%23c%2Fd/details?q=hello+world"
+		if urlString != expected {
+			t.Fatalf("expected %q, got %q", expected, urlString)
+		}
+	})
 }
