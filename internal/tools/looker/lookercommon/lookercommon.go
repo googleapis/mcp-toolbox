@@ -773,7 +773,7 @@ type ProjectGeneratorColumn struct {
 }
 
 type ProjectGeneratorTable struct {
-	Schema     string                   `json:"schema"`
+	Schema     *string                  `json:"schema,omitempty"`
 	TableName  string                   `json:"table_name"`
 	PrimaryKey *string                  `json:"primary_key,omitempty"`
 	BaseView   *bool                    `json:"base_view,omitempty"`
@@ -788,6 +788,7 @@ type ProjectGeneratorQueryParams struct {
 	Connection          string `json:"connection"`
 	FileTypeForExplores string `json:"file_type_for_explores"`
 	FolderName          string `json:"folder_name,omitempty"`
+	Database            string `json:"database,omitempty"`
 }
 
 func CreateViewsFromTables(ctx context.Context, l *v4.LookerSDK, projectId string, queryParams ProjectGeneratorQueryParams, reqBody ProjectGeneratorRequestBody, options *rtl.ApiSettings) error {
@@ -798,6 +799,9 @@ func CreateViewsFromTables(ctx context.Context, l *v4.LookerSDK, projectId strin
 		"connection":             queryParams.Connection,
 		"file_type_for_explores": queryParams.FileTypeForExplores,
 		"folder_name":            queryParams.FolderName,
+	}
+	if queryParams.Database != "" {
+		query["database"] = queryParams.Database
 	}
 
 	// The API expects a JSON object with a `tables` property containing the array.
@@ -1122,4 +1126,40 @@ func UpdateDataAppExtension(l *v4.LookerSDK, id string, dashboardId string, req 
 		result.ExtensionId = "db::" + result.Id
 	}
 	return &result, nil
+}
+
+// WriteQueryFromSavedQuery copies a saved query into the WriteQuery used to
+// re-run it inline, so a Look or dashboard tile returns what Looker's own UI
+// returns. Every field WriteQuery and Query have in common is copied except
+// three, which are deliberately left unset:
+//
+//   - FilterConfig describes the filter UI, and the API documents that it must
+//     be null when a query is created or modified; any other value can change
+//     how the query filters.
+//   - ClientId must be unique per query, so reusing the saved query's value
+//     would collide with it.
+//   - VisibleUiSections only affects how the explore page is drawn and has no
+//     bearing on the rows returned.
+//
+// The caller may override individual fields afterwards, for example a Limit
+// supplied as a tool parameter.
+func WriteQueryFromSavedQuery(q v4.Query) v4.WriteQuery {
+	return v4.WriteQuery{
+		Model:            q.Model,
+		View:             q.View,
+		Fields:           q.Fields,
+		Pivots:           q.Pivots,
+		FillFields:       q.FillFields,
+		Filters:          q.Filters,
+		FilterExpression: q.FilterExpression,
+		Sorts:            q.Sorts,
+		Limit:            q.Limit,
+		ColumnLimit:      q.ColumnLimit,
+		Total:            q.Total,
+		RowTotal:         q.RowTotal,
+		Subtotals:        q.Subtotals,
+		VisConfig:        q.VisConfig,
+		DynamicFields:    q.DynamicFields,
+		QueryTimezone:    q.QueryTimezone,
+	}
 }
