@@ -176,7 +176,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewClientServerError(fmt.Sprintf("%s operation: name must be specified", t.Cfg.Type), http.StatusBadRequest, nil)
 	}
 	if description == "" {
-		return nil, util.NewClientServerError(fmt.Sprintf("%s operation: description must be specified", t.Cfg.Type), http.StatusBadRequest, nil)
+		return nil, util.NewAgentError(fmt.Sprintf("%s operation: description must be specified", t.Cfg.Type), nil)
 	}
 	body := v4.WriteAgent{
 		Name:        &name,
