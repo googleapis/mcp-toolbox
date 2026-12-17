@@ -156,27 +156,27 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	codeInterpreter, hasCodeInterpreter := mapParams["code_interpreter"].(bool)
 
 	if agentId == "" {
-		return nil, util.NewClientServerError(fmt.Sprintf("%s operation: agent_id must be specified", t.Cfg.Type), http.StatusBadRequest, nil)
+		return nil, util.NewAgentError(fmt.Sprintf("%s operation: agent_id must be specified", t.Cfg.Type), nil)
 	}
 
 	agentSources := make([]v4.Source, 0)
 	if rawSources, ok := mapParams["sources"]; ok && rawSources != nil {
 		sources, ok := rawSources.([]any)
 		if !ok {
-			return nil, util.NewClientServerError(fmt.Sprintf("invalid sources. got %T, expected []any", rawSources), http.StatusBadRequest, nil)
+			return nil, util.NewAgentError("invalid sources: expected a list of source objects with 'model' and 'explore' keys", nil)
 		}
 		for _, s := range sources {
 			srcMap, ok := s.(map[string]any)
 			if !ok {
-				return nil, util.NewClientServerError(fmt.Sprintf("invalid source format: expected map[string]any, got %T", s), http.StatusBadRequest, nil)
+				return nil, util.NewAgentError("invalid source format: expected an object with 'model' and 'explore' keys", nil)
 			}
 			model, ok := srcMap["model"].(string)
 			if !ok {
-				return nil, util.NewClientServerError("invalid source format: expected model of type string", http.StatusBadRequest, nil)
+				return nil, util.NewAgentError("invalid source format: expected model of type string", nil)
 			}
 			explore, ok := srcMap["explore"].(string)
 			if !ok {
-				return nil, util.NewClientServerError("invalid source format: expected explore of type string", http.StatusBadRequest, nil)
+				return nil, util.NewAgentError("invalid source format: expected explore of type string", nil)
 			}
 			agentSources = append(agentSources, v4.Source{
 				Model:   &model,

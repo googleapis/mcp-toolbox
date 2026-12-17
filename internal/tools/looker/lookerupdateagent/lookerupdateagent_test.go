@@ -183,20 +183,30 @@ func TestInvokeValidation(t *testing.T) {
 			wantErr: "invalid source format: expected model of type string",
 		},
 		{
-			desc: "non-array sources",
+			desc: "missing explore in source",
 			params: parameters.ParamValues{
 				{Name: "agent_id", Value: "test"},
-				{Name: "sources", Value: "not-a-slice"},
+				{Name: "sources", Value: []any{
+					map[string]any{"model": "test"},
+				}},
 			},
-			wantErr: "invalid sources",
+			wantErr: "invalid source format: expected explore of type string",
 		},
 		{
 			desc: "non-object source item",
 			params: parameters.ParamValues{
 				{Name: "agent_id", Value: "test"},
-				{Name: "sources", Value: []any{"not-a-map"}},
+				{Name: "sources", Value: []any{"bad"}},
 			},
-			wantErr: "invalid source format: expected map[string]any",
+			wantErr: "invalid source format: expected an object",
+		},
+		{
+			desc: "invalid sources type",
+			params: parameters.ParamValues{
+				{Name: "agent_id", Value: "test"},
+				{Name: "sources", Value: "not-a-list"},
+			},
+			wantErr: "invalid sources: expected a list of source objects",
 		},
 	}
 
@@ -205,6 +215,9 @@ func TestInvokeValidation(t *testing.T) {
 			_, err := tool.Invoke(ctx, src, tc.params, "")
 			if err == nil {
 				t.Fatalf("expect error, got nil")
+			}
+			if err.Category() != util.CategoryAgent {
+				t.Fatalf("expected error category %q, got %q", util.CategoryAgent, err.Category())
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("unexpected error: got %q, want substring %q", err.Error(), tc.wantErr)

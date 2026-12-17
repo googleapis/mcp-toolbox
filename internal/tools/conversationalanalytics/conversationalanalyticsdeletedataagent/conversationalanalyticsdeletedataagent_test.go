@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -200,11 +201,18 @@ func TestInvokeDeleteDataAgent(t *testing.T) {
 	baseTool := tl.(Tool)
 
 	t.Run("success with LRO polling and path verification", func(t *testing.T) {
+		var mu sync.Mutex
 		var gotDeletePath string
+		var gotAPIClients []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			gotAPIClients = append(gotAPIClients, r.Header.Get("X-Goog-API-Client"))
+			mu.Unlock()
 			if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/dataAgents/my-agent") {
+				mu.Lock()
 				gotDeletePath = r.URL.Path
+				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"name": "projects/test-proj/locations/global/operations/op-789",
 					"done": false,
@@ -238,8 +246,17 @@ func TestInvokeDeleteDataAgent(t *testing.T) {
 		if tbErr != nil {
 			t.Fatalf("unexpected error: %v", tbErr)
 		}
-		if gotDeletePath != "/v1/projects/test-proj/locations/global/dataAgents/my-agent" {
-			t.Fatalf("unexpected DELETE path: %q", gotDeletePath)
+		mu.Lock()
+		deletePath := gotDeletePath
+		apiClients := append([]string(nil), gotAPIClients...)
+		mu.Unlock()
+		if deletePath != "/v1/projects/test-proj/locations/global/dataAgents/my-agent" {
+			t.Fatalf("unexpected DELETE path: %q", deletePath)
+		}
+		wantHeader := "GENAI_TOOLBOX gda-tool/conversational-analytics-delete-data-agent"
+		wantHeaders := []string{wantHeader, wantHeader}
+		if diff := cmp.Diff(wantHeaders, apiClients); diff != "" {
+			t.Fatalf("unexpected X-Goog-API-Client headers (-want +got):\n%s", diff)
 		}
 		gotMap, ok := got.(map[string]any)
 		if !ok || gotMap["@type"] != "type.googleapis.com/google.protobuf.Empty" {
