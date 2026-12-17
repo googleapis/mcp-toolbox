@@ -30,6 +30,7 @@ import (
 
 type stubSource struct {
 	projectID  string
+	endpoint   string
 	clientAuth bool
 	tokenSrc   oauth2.TokenSource
 	tokenErr   error
@@ -39,7 +40,59 @@ func (s *stubSource) GoogleCloudTokenSourceWithScope(ctx context.Context, scope 
 	return s.tokenSrc, s.tokenErr
 }
 func (s *stubSource) GetProjectID() string         { return s.projectID }
+func (s *stubSource) GetEndpoint() string          { return s.endpoint }
 func (s *stubSource) UseClientAuthorization() bool { return s.clientAuth }
+
+func TestResolveEndpoint(t *testing.T) {
+	t.Parallel()
+	tcs := []struct {
+		name     string
+		endpoint string
+		want     string
+	}{
+		{
+			name:     "empty falls back to default GDA endpoint",
+			endpoint: "",
+			want:     util.GetGDAEndpoint(),
+		},
+		{
+			name:     "EU regional endpoint strips default 443 port",
+			endpoint: "geminidataanalytics.eu.rep.googleapis.com:443",
+			want:     "https://geminidataanalytics.eu.rep.googleapis.com",
+		},
+		{
+			name:     "US regional endpoint strips default 443 port",
+			endpoint: "geminidataanalytics.us.rep.googleapis.com:443",
+			want:     "https://geminidataanalytics.us.rep.googleapis.com",
+		},
+		{
+			name:     "custom non-443 port preserved",
+			endpoint: "gda.internal.example.com:8443",
+			want:     "https://gda.internal.example.com:8443",
+		},
+		{
+			name:     "IPv6 with default 443 port preserves brackets",
+			endpoint: "[::1]:443",
+			want:     "https://[::1]",
+		},
+		{
+			name:     "existing https scheme trims trailing slash",
+			endpoint: "https://geminidataanalytics.eu.rep.googleapis.com/",
+			want:     "https://geminidataanalytics.eu.rep.googleapis.com",
+		},
+	}
+
+	for _, tc := range tcs {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			src := &stubSource{endpoint: tc.endpoint}
+			if got := ResolveEndpoint(src); got != tc.want {
+				t.Fatalf("ResolveEndpoint(%q) = %q, want %q", tc.endpoint, got, tc.want)
+			}
+		})
+	}
+}
 
 func TestGetTokenSource(t *testing.T) {
 	t.Parallel()
@@ -72,6 +125,16 @@ func TestGetTokenSource(t *testing.T) {
 		t.Parallel()
 		src := &stubSource{clientAuth: true}
 		_, tbErr := GetTokenSource(ctx, src, tools.AccessToken("invalid-header"))
+		var csErr *util.ClientServerError
+		if !errors.As(tbErr, &csErr) || csErr.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 ClientServerError, got %T: %v", tbErr, tbErr)
+		}
+	})
+
+	t.Run("client authorization with empty bearer token", func(t *testing.T) {
+		t.Parallel()
+		src := &stubSource{clientAuth: true}
+		_, tbErr := GetTokenSource(ctx, src, tools.AccessToken("Bearer   "))
 		var csErr *util.ClientServerError
 		if !errors.As(tbErr, &csErr) || csErr.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401 ClientServerError, got %T: %v", tbErr, tbErr)
@@ -208,6 +271,34 @@ func TestDoGDARequest(t *testing.T) {
 		_, tbErr = DoGDARequest(ctx, nullJSONSrv.Client(), http.MethodGet, nullJSONSrv.URL, nil)
 		if !errors.As(tbErr, &csErr) {
 			t.Fatalf("expected ClientServerError on literal null JSON, got %T: %v", tbErr, tbErr)
+		}
+	})
+}
+
+func TestNewGDAClient(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"})
+
+	t.Run("default endpoint", func(t *testing.T) {
+		t.Parallel()
+		client, err := NewGDAClient(ctx, &stubSource{projectID: "p"}, ts)
+		if err != nil {
+			t.Fatalf("NewGDAClient failed: %v", err)
+		}
+		if client == nil {
+			t.Fatal("expected non-nil http.Client")
+		}
+	})
+
+	t.Run("custom regional endpoint", func(t *testing.T) {
+		t.Parallel()
+		client, err := NewGDAClient(ctx, &stubSource{projectID: "p", endpoint: "geminidataanalytics.eu.rep.googleapis.com:443"}, ts)
+		if err != nil {
+			t.Fatalf("NewGDAClient with custom endpoint failed: %v", err)
+		}
+		if client == nil {
+			t.Fatal("expected non-nil http.Client")
 		}
 	})
 }

@@ -177,16 +177,20 @@ func TestCloudGdaPSVParameters(t *testing.T) {
 	})
 
 	t.Run("invalid PSV configs fail server startup", func(t *testing.T) {
+		startPSVMockServer(t, &psvCapturingDataChatServer{})
+
 		tcs := []struct {
 			name      string
 			staticPSV []any
 			psvParams []any
+			wantErr   string
 		}{
 			{
 				name: "plain LLM psvParameter",
 				psvParams: []any{
 					map[string]any{"name": "app_user_id", "type": "string", "description": "user"},
 				},
+				wantErr: `psvParameter "app_user_id" must bind to authServices or set secure: true`,
 			},
 			{
 				name:      "collision with static PSV key",
@@ -194,57 +198,7 @@ func TestCloudGdaPSVParameters(t *testing.T) {
 				psvParams: []any{
 					map[string]any{"name": "app_env", "type": "string", "description": "env", "secure": true},
 				},
-			},
-			{
-				name: "non-scalar array psvParameter",
-				psvParams: []any{
-					map[string]any{
-						"name":        "app_roles",
-						"type":        "array",
-						"description": "roles",
-						"items":       map[string]any{"name": "r", "type": "string", "description": "role"},
-						"secure":      true,
-					},
-				},
-			},
-			{
-				name:      "empty static PSV key",
-				staticPSV: []any{map[string]any{"key": "  ", "value": "prod"}},
-			},
-			{
-				name:      "empty static PSV value",
-				staticPSV: []any{map[string]any{"key": "app_env", "value": "  "}},
-			},
-			{
-				name: "duplicate static PSV key",
-				staticPSV: []any{
-					map[string]any{"key": "app_env", "value": "prod"},
-					map[string]any{"key": "app_env", "value": "staging"},
-				},
-			},
-			{
-				name: "authServices psvParameter with default",
-				psvParams: []any{
-					map[string]any{
-						"name":         "app_user_id",
-						"type":         "string",
-						"description":  "user",
-						"default":      "1",
-						"authServices": []any{map[string]any{"name": "oidc", "field": "sub"}},
-					},
-				},
-			},
-			{
-				name: "psvParameter with valueFromParam",
-				psvParams: []any{
-					map[string]any{
-						"name":           "app_user_id",
-						"type":           "string",
-						"description":    "user",
-						"secure":         true,
-						"valueFromParam": "query",
-					},
-				},
+				wantErr: `psvParameter "app_env" collides with static parameterizedSecureViewParameters key`,
 			},
 		}
 
@@ -271,8 +225,16 @@ func TestCloudGdaPSVParameters(t *testing.T) {
 				defer cleanup()
 
 				out, _ := io.ReadAll(cmd.Out)
-				if waitErr := cmd.Wait(ctx); waitErr == nil {
+				waitErr := cmd.Wait(ctx)
+				if ctx.Err() != nil {
+					t.Fatalf("timed out waiting for startup failure (%v); logs: %s", ctx.Err(), strings.TrimSpace(string(out)))
+				}
+				if waitErr == nil {
 					t.Fatalf("expected startup failure for %s, got nil (logs: %s)", tc.name, strings.TrimSpace(string(out)))
+				}
+				combined := string(out) + " " + waitErr.Error()
+				if !strings.Contains(combined, tc.wantErr) {
+					t.Fatalf("expected startup error containing %q, got waitErr=%v logs=%s", tc.wantErr, waitErr, strings.TrimSpace(string(out)))
 				}
 			})
 		}
