@@ -360,6 +360,83 @@ func TestCloudGdaToolEndpoints(t *testing.T) {
 	}
 }
 
+func TestCloudGdaCustomEndpoint(t *testing.T) {
+	t.Run("valid regional endpoints", func(t *testing.T) {
+		tcs := []struct {
+			name     string
+			endpoint string
+		}{
+			{
+				name:     "https regional endpoint",
+				endpoint: "https://geminidataanalytics.eu.rep.googleapis.com",
+			},
+			{
+				name:     "bare host:port regional endpoint",
+				endpoint: "geminidataanalytics.us.rep.googleapis.com:8443",
+			},
+		}
+
+		for _, tc := range tcs {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+
+				startCloudGdaMockServer(t)
+				cfg := getCloudGdaToolsConfig()
+				cfg["sources"].(map[string]any)["my-gda-source"].(map[string]any)["endpoint"] = tc.endpoint
+
+				tr := cloudGDATransport{isMCP: true}
+				tr.startServer(t, ctx, cfg)
+
+				res := tr.mustInvoke(t, ctx, "cloud-gda-query", map[string]any{"query": "test question"}, nil)
+				if res.status != http.StatusOK || res.toolErr {
+					t.Fatalf("unexpected result (status %d, toolErr %t): %s", res.status, res.toolErr, res.result)
+				}
+				if !strings.Contains(res.result, `"generated_query":"SELECT * FROM table;"`) {
+					t.Errorf("result %q does not contain expected generated_query", res.result)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid endpoints fail server startup", func(t *testing.T) {
+		tcs := []struct {
+			name     string
+			endpoint string
+		}{
+			{name: "plaintext http scheme", endpoint: "http://geminidataanalytics.eu.rep.googleapis.com"},
+			{name: "bare host with path", endpoint: "geminidataanalytics.eu.rep.googleapis.com/v1"},
+			{name: "https URL with path", endpoint: "https://geminidataanalytics.eu.rep.googleapis.com/v1"},
+			{name: "query string", endpoint: "https://geminidataanalytics.eu.rep.googleapis.com?foo=bar"},
+			{name: "userinfo", endpoint: "https://user:pass@geminidataanalytics.eu.rep.googleapis.com"},
+			{name: "invalid port", endpoint: "geminidataanalytics.eu.rep.googleapis.com:99999"},
+			{name: "missing host", endpoint: "https://:443"},
+			{name: "control character", endpoint: "geminidataanalytics.eu.rep.googleapis.com\n"},
+		}
+
+		for _, tc := range tcs {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+
+				cfg := getCloudGdaToolsConfig()
+				cfg["sources"].(map[string]any)["my-gda-source"].(map[string]any)["endpoint"] = tc.endpoint
+
+				cmd, cleanup, err := tests.StartCmd(ctx, cfg)
+				if err != nil {
+					t.Fatalf("StartCmd returned setup error: %v", err)
+				}
+				defer cleanup()
+
+				out, _ := io.ReadAll(cmd.Out)
+				if waitErr := cmd.Wait(ctx); waitErr == nil {
+					t.Fatalf("expected server startup failure for invalid endpoint %q, got nil (logs: %s)", tc.endpoint, string(out))
+				}
+			})
+		}
+	})
+}
+
 // Copied over from bigquery_integration_test.go
 func initBigQueryConnection(project string) (*bigqueryapi.Client, error) {
 	ctx := context.Background()

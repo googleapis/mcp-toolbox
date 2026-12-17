@@ -478,6 +478,127 @@ func TestIsReadOnlyMode(t *testing.T) {
 	}
 }
 
+func TestSourceIsReadOnly(t *testing.T) {
+	t.Run("matches IsReadOnlyMode across mode combinations", func(t *testing.T) {
+		tests := []struct {
+			name            string
+			readOnlyMode    bool
+			enableWriteMode bool
+			want            bool
+		}{
+			{
+				name:            "default readOnlyMode true",
+				readOnlyMode:    true,
+				enableWriteMode: false,
+				want:            true,
+			},
+			{
+				name:            "readOnlyMode false",
+				readOnlyMode:    false,
+				enableWriteMode: false,
+				want:            false,
+			},
+			{
+				name:            "enableWriteMode true overrides readOnlyMode",
+				readOnlyMode:    true,
+				enableWriteMode: true,
+				want:            false,
+			},
+			{
+				name:            "enableWriteMode true with readOnlyMode false",
+				readOnlyMode:    false,
+				enableWriteMode: true,
+				want:            false,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				source := &Source{
+					Config: Config{
+						ReadOnlyMode:    tt.readOnlyMode,
+						EnableWriteMode: tt.enableWriteMode,
+					},
+				}
+
+				if got := source.IsReadOnly(); got != source.IsReadOnlyMode() {
+					t.Errorf("IsReadOnly() = %v, want match IsReadOnlyMode() = %v", got, source.IsReadOnlyMode())
+				}
+				if got := source.IsReadOnly(); got != tt.want {
+					t.Errorf("IsReadOnly() = %v, want %v", got, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("decoded YAML defaults and overrides", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			yamlBody string
+			want     bool
+		}{
+			{
+				name: "default readOnlyMode is true",
+				yamlBody: `
+name: test-crdb
+type: cockroachdb
+host: localhost
+port: "26257"
+user: root
+database: defaultdb
+`,
+				want: true,
+			},
+			{
+				name: "explicit readOnlyMode false",
+				yamlBody: `
+name: test-crdb
+type: cockroachdb
+host: localhost
+port: "26257"
+user: root
+database: defaultdb
+readOnlyMode: false
+`,
+				want: false,
+			},
+			{
+				name: "explicit enableWriteMode true",
+				yamlBody: `
+name: test-crdb
+type: cockroachdb
+host: localhost
+port: "26257"
+user: root
+database: defaultdb
+enableWriteMode: true
+`,
+				want: false,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg, err := newConfig(context.Background(), "test-crdb", yaml.NewDecoder(strings.NewReader(tt.yamlBody)))
+				if err != nil {
+					t.Fatalf("newConfig() error = %v", err)
+				}
+				crdbCfg, ok := cfg.(Config)
+				if !ok {
+					t.Fatalf("expected Config, got %T", cfg)
+				}
+				source := &Source{Config: crdbCfg}
+				if got := source.IsReadOnly(); got != source.IsReadOnlyMode() {
+					t.Errorf("IsReadOnly() = %v, want match IsReadOnlyMode() = %v", got, source.IsReadOnlyMode())
+				}
+				if got := source.IsReadOnly(); got != tt.want {
+					t.Errorf("IsReadOnly() = %v, want %v", got, tt.want)
+				}
+			})
+		}
+	})
+}
+
 // TestStructuredError tests error formatting
 func TestStructuredError(t *testing.T) {
 	err := &StructuredError{

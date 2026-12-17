@@ -91,6 +91,7 @@ func setupCockroachDBMCPServer(t *testing.T, ctx context.Context) string {
 
 	tmplSelectCombined, tmplSelectFilterCombined := tests.GetPostgresSQLTmplToolStatement()
 	toolsFile = tests.AddTemplateParamConfig(t, toolsFile, CockroachDBToolType, tmplSelectCombined, tmplSelectFilterCombined, "")
+	toolsFile = configureReadOnlyCockroachDBTools(t, toolsFile)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
