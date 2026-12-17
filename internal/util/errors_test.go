@@ -40,10 +40,9 @@ func TestProcessGcpErrorNil(t *testing.T) {
 
 func TestProcessGcpErrorTreatsNonAuthErrorsAsAgentError(t *testing.T) {
 	tcs := []struct {
-		name           string
-		err            error
-		expectWrapOrig bool
-		wantSubstr     string
+		name      string
+		err       error
+		wantExact string
 	}{
 		{
 			name: "http bad request",
@@ -55,7 +54,6 @@ func TestProcessGcpErrorTreatsNonAuthErrorsAsAgentError(t *testing.T) {
 					Message: "No matching signature for operator >=",
 				}},
 			},
-			expectWrapOrig: true,
 		},
 		{
 			name: "http not found",
@@ -63,22 +61,19 @@ func TestProcessGcpErrorTreatsNonAuthErrorsAsAgentError(t *testing.T) {
 				Code:    http.StatusNotFound,
 				Message: "Not Found",
 			},
-			expectWrapOrig: true,
 		},
 		{
-			name:       "grpc invalid argument",
-			err:        status.Error(codes.InvalidArgument, "invalid query syntax"),
-			wantSubstr: "(InvalidArgument): invalid query syntax",
+			name: "grpc invalid argument",
+			err:  status.Error(codes.InvalidArgument, "invalid query syntax"),
 		},
 		{
-			name:       "grpc not found",
-			err:        status.Error(codes.NotFound, "table not found"),
-			wantSubstr: "(NotFound): table not found",
+			name: "grpc not found",
+			err:  status.Error(codes.NotFound, "table not found"),
 		},
 		{
-			name:       "wrapped grpc invalid argument",
-			err:        fmt.Errorf("query failed: %w", status.Error(codes.InvalidArgument, "bad filter")),
-			wantSubstr: "(InvalidArgument): bad filter",
+			name:      "wrapped grpc invalid argument preserves tool context",
+			err:       fmt.Errorf("unable to prepare statement: %w", status.Error(codes.InvalidArgument, `Syntax error: Unexpected identifier "SELEC" [at 1:1]`)),
+			wantExact: `error processing GCP request: unable to prepare statement: rpc error: code = InvalidArgument desc = Syntax error: Unexpected identifier "SELEC" [at 1:1]`,
 		},
 		{
 			name: "apierror wrapping http bad request",
@@ -89,12 +84,10 @@ func TestProcessGcpErrorTreatsNonAuthErrorsAsAgentError(t *testing.T) {
 				})
 				return apiErr
 			}(),
-			expectWrapOrig: true,
 		},
 		{
-			name:           "plain error",
-			err:            errors.New("unexpected transport error"),
-			expectWrapOrig: true,
+			name: "plain error",
+			err:  errors.New("unexpected transport error"),
 		},
 	}
 
@@ -109,17 +102,11 @@ func TestProcessGcpErrorTreatsNonAuthErrorsAsAgentError(t *testing.T) {
 			if got.Category() != CategoryAgent {
 				t.Fatalf("expected category %q, got %q", CategoryAgent, got.Category())
 			}
-			if tc.expectWrapOrig {
-				if !errors.Is(got, tc.err) {
-					t.Fatalf("expected AgentError to wrap original error")
-				}
-			} else {
-				if got.Unwrap() != nil {
-					t.Fatalf("expected nil unwrapped cause for sanitized gRPC error, got %v", got.Unwrap())
-				}
-				if tc.wantSubstr != "" && !strings.Contains(got.Error(), tc.wantSubstr) {
-					t.Fatalf("expected error containing %q, got %q", tc.wantSubstr, got.Error())
-				}
+			if !errors.Is(got, tc.err) {
+				t.Fatalf("expected AgentError to wrap original error")
+			}
+			if tc.wantExact != "" && got.Error() != tc.wantExact {
+				t.Fatalf("got %q, want %q", got.Error(), tc.wantExact)
 			}
 		})
 	}
@@ -286,13 +273,19 @@ func TestProcessGcpErrorGRPCSanitizationAndLogging(t *testing.T) {
 			name:         "InvalidArgument maps to AgentError without DebugInfo leak",
 			err:          wrapWithDebugInfo(codes.InvalidArgument, "invalid table reference"),
 			wantCategory: CategoryAgent,
-			wantSubstr:   []string{"InvalidArgument", "invalid table reference"},
+			wantSubstr:   []string{"error processing GCP request: rpc error: code = InvalidArgument desc = invalid table reference"},
 		},
 		{
-			name:         "wrapped NotFound with empty message falls back to code name",
-			err:          fmt.Errorf("outer wrap: %w", status.Error(codes.NotFound, "")),
+			name:         "wrapped NotFound with DebugInfo preserves tool context without leaking DebugInfo",
+			err:          fmt.Errorf("failed to get batch: %w", wrapWithDebugInfo(codes.NotFound, "Not found: Batch projects/p/locations/l/batches/INVALID")),
 			wantCategory: CategoryAgent,
-			wantSubstr:   []string{"NotFound"},
+			wantSubstr:   []string{"error processing GCP request: failed to get batch: rpc error: code = NotFound desc = Not found: Batch projects/p/locations/l/batches/INVALID"},
+		},
+		{
+			name:         "wrapped NotFound with empty message and DebugInfo falls back to code name",
+			err:          fmt.Errorf("outer wrap: %w", wrapWithDebugInfo(codes.NotFound, "")),
+			wantCategory: CategoryAgent,
+			wantSubstr:   []string{"outer wrap: rpc error: code = NotFound desc = NotFound"},
 		},
 		{
 			name:         "DeadlineExceeded maps to 504 without leaking backend details",

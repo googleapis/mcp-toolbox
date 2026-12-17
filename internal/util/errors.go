@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/googleapis/gax-go/v2/apierror"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -144,10 +145,7 @@ func ProcessGcpError(err error) ToolboxError {
 					nil,
 				)
 			case codes.InvalidArgument, codes.NotFound, codes.FailedPrecondition, codes.AlreadyExists, codes.OutOfRange:
-				return NewAgentError(
-					fmt.Sprintf("GCP request error (%s): %s", st.Code(), msg),
-					nil,
-				)
+				return sanitizeAgentGRPCError(err, st, msg)
 			case codes.DeadlineExceeded:
 				return NewClientServerError(
 					fmt.Sprintf("GCP request timed out (%s)", st.Code()),
@@ -183,6 +181,27 @@ func ProcessGcpError(err error) ToolboxError {
 		return NewClientServerError("GCP request canceled", http.StatusServiceUnavailable, nil)
 	}
 
+	return NewAgentError("error processing GCP request", err)
+}
+
+// sanitizeAgentGRPCError preserves tool-provided wrapping context and the gRPC
+// status code/message for agent-recoverable errors while stripping attached
+// error details (such as google.rpc.DebugInfo and stack traces) so they are
+// never leaked in tool responses.
+func sanitizeAgentGRPCError(err error, st *status.Status, msg string) *AgentError {
+	var apiErr *apierror.APIError
+	if errors.As(err, &apiErr) && (apiErr.Details().String() != "" || len(st.Proto().GetDetails()) > 0) {
+		errStr := err.Error()
+		apiStr := apiErr.Error()
+		if strings.Contains(errStr, apiStr) {
+			clean := fmt.Sprintf("rpc error: code = %s desc = %s", st.Code(), msg)
+			return NewAgentError("error processing GCP request: "+strings.Replace(errStr, apiStr, clean, 1), nil)
+		}
+		return NewAgentError("error processing GCP request: "+errStr, nil)
+	}
+	if len(st.Proto().GetDetails()) > 0 {
+		return NewAgentError("error processing GCP request: "+err.Error(), nil)
+	}
 	return NewAgentError("error processing GCP request", err)
 }
 
