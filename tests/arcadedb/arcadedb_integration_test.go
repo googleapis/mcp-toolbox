@@ -443,6 +443,37 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 			},
 		},
 		{
+			name:        "sql: dry_run of a write returns a plan and does not write",
+			api:         "http://127.0.0.1:5000/api/tool/my-execute-sql/invoke",
+			requestBody: bytes.NewBufferString(fmt.Sprintf(`{"sql": "DELETE FROM %s", "dry_run": true}`, integrationTestVertexType)),
+			wantStatus:  http.StatusOK,
+			validateFunc: func(t *testing.T, body string) {
+				if !strings.Contains(body, "executionPlan") && !strings.Contains(body, "executionPlanAsString") {
+					t.Errorf("expected an execution plan in dry_run response, got %s", body)
+				}
+				count := arcadeCountVertices(t, integrationTestVertexType)
+				if count != 2 {
+					t.Errorf("expected fixture count to remain 2 after dry_run DELETE, got %d", count)
+				}
+			},
+		},
+		{
+			name:        "sql: dry_run rejects stacked write",
+			api:         "http://127.0.0.1:5000/api/tool/my-execute-sql/invoke",
+			requestBody: bytes.NewBufferString(fmt.Sprintf(`{"sql": "SELECT * FROM %s; DELETE FROM %s", "dry_run": true}`, integrationTestVertexType, integrationTestVertexType)),
+			wantStatus:  http.StatusOK,
+			validateFunc: func(t *testing.T, body string) {
+				low := strings.ToLower(body)
+				if !strings.Contains(low, "read-only") && !strings.Contains(low, "readonly") && !strings.Contains(low, "idempotent") && !strings.Contains(low, "syntax error") && !strings.Contains(low, "mismatched input") {
+					t.Errorf("expected stacked write to be rejected under dry_run, got %s", body)
+				}
+				count := arcadeCountVertices(t, integrationTestVertexType)
+				if count != 2 {
+					t.Errorf("expected fixture count to remain 2 after rejected stacked dry_run statement, got %d", count)
+				}
+			},
+		},
+		{
 			name:        "sql: readOnly rejects write",
 			api:         "http://127.0.0.1:5000/api/tool/my-readonly-sql/invoke",
 			requestBody: bytes.NewBufferString(fmt.Sprintf(`{"sql": "INSERT INTO %s SET name = 'Mallory'"}`, integrationTestVertexType)),

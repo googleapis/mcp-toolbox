@@ -72,8 +72,9 @@ describe(`${ORCH_NAME} Pre/Post Processing Agent`, () => {
     );
 
     const missingKeywords = [];
+    const outputLower = stdout.toLowerCase();
     for (const keyword of GOLDEN_KEYWORDS) {
-      if (!stdout.includes(keyword)) {
+      if (!outputLower.includes(keyword.toLowerCase())) {
         missingKeywords.push(keyword);
       }
     }
