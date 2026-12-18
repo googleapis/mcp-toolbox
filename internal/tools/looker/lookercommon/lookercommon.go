@@ -301,9 +301,17 @@ func resolveUnquotedParameterNames(ctx context.Context, sdk *v4.LookerSDK, wq *v
 	if wq == nil || wq.Filters == nil || len(*wq.Filters) == 0 || wq.Model == "" || wq.View == "" {
 		return map[string]bool{}, nil
 	}
+	queryFields := make(map[string]bool)
+	if wq.Fields != nil {
+		for _, f := range *wq.Fields {
+			if trimmed := strings.TrimSpace(f); trimmed != "" {
+				queryFields[trimmed] = true
+			}
+		}
+	}
 	hasDotlessKey := false
 	for k := range *wq.Filters {
-		if !strings.Contains(k, ".") && strings.Contains(k, "_") {
+		if !strings.Contains(k, ".") && strings.Contains(k, "_") && !queryFields[k] {
 			hasDotlessKey = true
 			break
 		}
@@ -327,6 +335,9 @@ func resolveUnquotedParameterNames(ctx context.Context, sdk *v4.LookerSDK, wq *v
 	}
 	if hasDotlessKey {
 		var exploreFieldNames []string
+		if wq.Fields != nil {
+			exploreFieldNames = append(exploreFieldNames, *wq.Fields...)
+		}
 		for _, slicePtr := range []*[]v4.LookmlModelExploreField{
 			resp.Fields.Dimensions,
 			resp.Fields.Measures,
@@ -649,12 +660,10 @@ func ProcessQueryArgs(ctx context.Context, params parameters.ParamValues) (*v4.W
 		if !ok {
 			return nil, fmt.Errorf("'limit' must be an integer, got %T", val)
 		}
-		if l < -1 {
+		if l == 0 || l < -1 {
 			return nil, fmt.Errorf("'limit' must be a positive integer or -1, got %d", l)
 		}
-		if l != 0 {
-			limit = fmt.Sprintf("%d", l)
-		}
+		limit = fmt.Sprintf("%d", l)
 	}
 
 	var tz string
@@ -714,55 +723,6 @@ func ProcessQueryArgs(ctx context.Context, params parameters.ParamValues) (*v4.W
 		DynamicFields:    dynamicFieldsPtr,
 	}
 	return &wq, nil
-}
-
-// WriteQueryFromQuery converts a Looker v4.Query into a v4.WriteQuery,
-// deep-cloning mutable map/slice fields and omitting FilterConfig and ClientId so
-// Looker does not allow explore UI filter_config to override Filters.
-func WriteQueryFromQuery(baseQuery v4.Query) v4.WriteQuery {
-	var filtersPtr *map[string]any
-	if baseQuery.Filters != nil {
-		cloned := cloneJSONMap(*baseQuery.Filters)
-		filtersPtr = &cloned
-	}
-	var visConfigPtr *map[string]any
-	if baseQuery.VisConfig != nil {
-		cloned := cloneJSONMap(*baseQuery.VisConfig)
-		visConfigPtr = &cloned
-	}
-	var fieldsPtr *[]string
-	if baseQuery.Fields != nil {
-		cloned := slices.Clone(*baseQuery.Fields)
-		fieldsPtr = &cloned
-	}
-	var pivotsPtr *[]string
-	if baseQuery.Pivots != nil {
-		cloned := slices.Clone(*baseQuery.Pivots)
-		pivotsPtr = &cloned
-	}
-	var sortsPtr *[]string
-	if baseQuery.Sorts != nil {
-		cloned := slices.Clone(*baseQuery.Sorts)
-		sortsPtr = &cloned
-	}
-	return v4.WriteQuery{
-		Model:            baseQuery.Model,
-		View:             baseQuery.View,
-		Fields:           fieldsPtr,
-		Pivots:           pivotsPtr,
-		FillFields:       baseQuery.FillFields,
-		Filters:          filtersPtr,
-		FilterExpression: baseQuery.FilterExpression,
-		Sorts:            sortsPtr,
-		Limit:            baseQuery.Limit,
-		ColumnLimit:      baseQuery.ColumnLimit,
-		Total:            baseQuery.Total,
-		RowTotal:         baseQuery.RowTotal,
-		Subtotals:        baseQuery.Subtotals,
-		VisConfig:        visConfigPtr,
-		DynamicFields:    baseQuery.DynamicFields,
-		QueryTimezone:    baseQuery.QueryTimezone,
-	}
 }
 
 func optionalStringPtr(paramsMap map[string]any, key string) *string {
@@ -1457,23 +1417,41 @@ func UpdateDataAppExtension(l *v4.LookerSDK, id string, dashboardId string, req 
 //     bearing on the rows returned.
 //
 // The caller may override individual fields afterwards, for example a Limit
-// supplied as a tool parameter.
+// supplied as a tool parameter. Mutable slice and map fields are deep-cloned so
+// caller overrides never mutate the source Query.
 func WriteQueryFromSavedQuery(q v4.Query) v4.WriteQuery {
+	cloneStrings := func(in *[]string) *[]string {
+		if in == nil {
+			return nil
+		}
+		cloned := slices.Clone(*in)
+		return &cloned
+	}
+	var filtersPtr *map[string]any
+	if q.Filters != nil {
+		cloned := cloneJSONMap(*q.Filters)
+		filtersPtr = &cloned
+	}
+	var visConfigPtr *map[string]any
+	if q.VisConfig != nil {
+		cloned := cloneJSONMap(*q.VisConfig)
+		visConfigPtr = &cloned
+	}
 	return v4.WriteQuery{
 		Model:            q.Model,
 		View:             q.View,
-		Fields:           q.Fields,
-		Pivots:           q.Pivots,
-		FillFields:       q.FillFields,
-		Filters:          q.Filters,
+		Fields:           cloneStrings(q.Fields),
+		Pivots:           cloneStrings(q.Pivots),
+		FillFields:       cloneStrings(q.FillFields),
+		Filters:          filtersPtr,
 		FilterExpression: q.FilterExpression,
-		Sorts:            q.Sorts,
+		Sorts:            cloneStrings(q.Sorts),
 		Limit:            q.Limit,
 		ColumnLimit:      q.ColumnLimit,
 		Total:            q.Total,
 		RowTotal:         q.RowTotal,
-		Subtotals:        q.Subtotals,
-		VisConfig:        q.VisConfig,
+		Subtotals:        cloneStrings(q.Subtotals),
+		VisConfig:        visConfigPtr,
 		DynamicFields:    q.DynamicFields,
 		QueryTimezone:    q.QueryTimezone,
 	}

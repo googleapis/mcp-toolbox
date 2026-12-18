@@ -22,11 +22,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -180,16 +182,90 @@ func isSameOrLoopbackHost(hostA, hostB string) bool {
 	return isLoopbackHostname(hostA) && isLoopbackHostname(hostB)
 }
 
+func disallowRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func hasControlOrSpace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonHTTPSchemePrefix(raw string) bool {
+	if strings.Contains(raw, "://") || strings.HasPrefix(raw, "[") {
+		return false
+	}
+	colonIdx := strings.IndexByte(raw, ':')
+	if colonIdx <= 0 {
+		return false
+	}
+	if slashIdx := strings.IndexByte(raw, '/'); slashIdx >= 0 && slashIdx < colonIdx {
+		return false
+	}
+	rest := raw[colonIdx+1:]
+	if endIdx := strings.IndexAny(rest, "/?#"); endIdx >= 0 {
+		rest = rest[:endIdx]
+	}
+	if rest == "" {
+		return true
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidURLHost(host string) bool {
+	if host == "" || strings.ContainsAny(host, ";,'\"<>\\?#@%*") || hasControlOrSpace(host) {
+		return false
+	}
+	if strings.Contains(host, ":") {
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			return len(host) > 2
+		}
+		h, port, err := net.SplitHostPort(host)
+		if err != nil || h == "" || port == "" {
+			return false
+		}
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return false
+			}
+		}
+		p, convErr := strconv.Atoi(port)
+		if convErr != nil || p < 1 || p > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
 func parseURLWithDefaultScheme(rawURL string) (*url.URL, bool) {
 	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
+	if trimmed == "" || hasControlOrSpace(trimmed) {
 		return nil, false
 	}
 	if !strings.Contains(trimmed, "://") {
+		if hasNonHTTPSchemePrefix(trimmed) {
+			return nil, false
+		}
 		trimmed = "http://" + trimmed
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Opaque != "" || parsed.User != nil || parsed.Host == "" {
+		return nil, false
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return nil, false
+	}
+	if parsed.Hostname() == "" || !isValidURLHost(parsed.Host) {
 		return nil, false
 	}
 	return parsed, true
@@ -197,7 +273,7 @@ func parseURLWithDefaultScheme(rawURL string) (*url.URL, bool) {
 
 func extractURLOrigin(rawURL string) string {
 	if parsed, ok := parseURLWithDefaultScheme(rawURL); ok {
-		return fmt.Sprintf("%s://%s", parsed.Scheme, parsed.Host)
+		return fmt.Sprintf("%s://%s", parsed.Scheme, strings.ToLower(parsed.Host))
 	}
 	return ""
 }
@@ -376,7 +452,13 @@ func fetchMapApiKey(ctx context.Context, sdk *v4.LookerSDK, settings *rtl.ApiSet
 		}
 	}
 
-	resp, err := authSess.Client.Do(req)
+	// Shallow-copy the SDK HTTP client and disable automatic redirect following
+	// so the AuthSession transport never replays bearer credentials to a
+	// redirected target.
+	client := authSess.Client
+	client.CheckRedirect = disallowRedirects
+
+	resp, err := client.Do(req)
 	if err != nil {
 		debugLog(ctx, "failed to fetch map_api_key for MCP app_state", "error", err)
 		return ""
@@ -480,13 +562,14 @@ func matchesAllowedOrigin(candidate, candidateHost, rawAllowed string) bool {
 	if candidate == allowed || candidateHost == allowed {
 		return true
 	}
+	hostPort := strings.TrimPrefix(candidate, "https://")
 	if strings.HasPrefix(allowed, "https://*.") {
 		suffix := strings.TrimPrefix(allowed, "https://*")
-		return strings.HasSuffix(candidateHost, suffix) && len(candidateHost) > len(suffix)
+		return hostPort == candidateHost && strings.HasSuffix(candidateHost, suffix) && len(candidateHost) > len(suffix)
 	}
 	if strings.HasPrefix(allowed, "*.") {
 		suffix := strings.TrimPrefix(allowed, "*")
-		return strings.HasSuffix(candidateHost, suffix) && len(candidateHost) > len(suffix)
+		return hostPort == candidateHost && strings.HasSuffix(candidateHost, suffix) && len(candidateHost) > len(suffix)
 	}
 	if allowedParsed, pErr := url.Parse(allowed); pErr == nil && allowedParsed.Scheme == "https" && allowedParsed.Host != "" {
 		if candidate == fmt.Sprintf("https://%s", strings.ToLower(allowedParsed.Host)) {
@@ -582,23 +665,20 @@ func DefaultMCPUICSPConfig() *resources.CSPConfig {
 	}
 }
 
-// AddCSPOrigin allows origin in the CSP's resource and connect domains and adds
-// the matching WebSocket origin (ws:// for http, wss:// for https) to the
-// connect domains. Duplicate entries are skipped. The caller must synchronize
-// access to csp.
+// AddCSPOrigin validates and adds an http/https origin to the CSP's resource
+// and connect domains. Invalid origins and duplicate entries are skipped so the
+// resulting CSPConfig remains valid under resources.CSPConfig.Validate(). The
+// caller must synchronize access to csp.
 func AddCSPOrigin(csp *resources.CSPConfig, origin string) {
-	origin = strings.TrimSuffix(strings.TrimSpace(origin), "/")
-	if csp == nil || origin == "" {
+	if csp == nil {
 		return
 	}
-	appendUnique(&csp.ResourceDomains, origin)
-	appendUnique(&csp.ConnectDomains, origin)
-	switch {
-	case strings.HasPrefix(origin, "https://"):
-		appendUnique(&csp.ConnectDomains, "wss://"+strings.TrimPrefix(origin, "https://"))
-	case strings.HasPrefix(origin, "http://"):
-		appendUnique(&csp.ConnectDomains, "ws://"+strings.TrimPrefix(origin, "http://"))
+	normalized := extractURLOrigin(origin)
+	if normalized == "" {
+		return
 	}
+	appendUnique(&csp.ResourceDomains, normalized)
+	appendUnique(&csp.ConnectDomains, normalized)
 }
 
 func appendUnique(list *[]string, value string) {
@@ -660,16 +740,13 @@ func addLookerURLsToCSP(csp *resources.CSPConfig, rawURLs ...string) {
 			hasLocalDev = true
 		}
 	}
-	// In local development environments, permit all local dev ports on browser
-	// loopback hostnames (including 0.0.0.0, which webpack-dev-server's HMR
-	// WebSocket client connects to via ws://0.0.0.0:9999/ws).
+	// In local development environments, permit standard local dev ports on
+	// browser loopback hostnames (including 0.0.0.0 for webpack-dev-server).
 	if hasLocalDev {
 		for _, host := range []string{"localhost", "127.0.0.1", "0.0.0.0"} {
 			for _, port := range []string{"9998", "9999", "19999", "3035"} {
 				AddCSPOrigin(csp, fmt.Sprintf("http://%s:%s", host, port))
 			}
-			appendUnique(&csp.ConnectDomains, fmt.Sprintf("ws://%s:*", host))
-			appendUnique(&csp.ConnectDomains, fmt.Sprintf("wss://%s:*", host))
 		}
 	}
 }
@@ -857,12 +934,16 @@ func (m *LookerUIResourceManager) RenderHTML(rawHTML, publicOrigin string) strin
 	if assetBaseURL == "" {
 		assetBaseURL = extractURLOrigin(os.Getenv("LOOKER_UI_URL"))
 	}
-	if assetBaseURL == "" && m != nil {
-		m.mu.RLock()
-		src := m.src
-		m.mu.RUnlock()
-		if src != nil && src.LookerApiSettings() != nil {
-			assetBaseURL = extractURLOrigin(src.LookerApiSettings().BaseUrl)
+	var sceneName string
+	if m != nil {
+		sceneName = m.sceneName
+		if assetBaseURL == "" {
+			m.mu.RLock()
+			src := m.src
+			m.mu.RUnlock()
+			if src != nil && src.LookerApiSettings() != nil {
+				assetBaseURL = extractURLOrigin(src.LookerApiSettings().BaseUrl)
+			}
 		}
 	}
 	if assetBaseURL == "" {
@@ -873,9 +954,11 @@ func (m *LookerUIResourceManager) RenderHTML(rawHTML, publicOrigin string) strin
 	if assetBaseURL != "" {
 		for _, q := range []string{`"`, `'`} {
 			res = strings.ReplaceAll(res, fmt.Sprintf(`src=%s/webpack/`, q), fmt.Sprintf(`src=%s%s/webpack/`, q, assetBaseURL))
-			res = strings.ReplaceAll(res, fmt.Sprintf(`src=%s/public/mcp/ui/assets/`, q), fmt.Sprintf(`src=%s%s/public/mcp/ui/%s/assets/`, q, assetBaseURL, m.sceneName))
-			res = strings.ReplaceAll(res, fmt.Sprintf(`src=%s/public/mcp/ui/%s/assets/`, q, m.sceneName), fmt.Sprintf(`src=%s%s/public/mcp/ui/%s/assets/`, q, assetBaseURL, m.sceneName))
-			res = strings.ReplaceAll(res, fmt.Sprintf(`src=%s/mcp/ui/assets/`, q), fmt.Sprintf(`src=%s%s/public/mcp/ui/%s/assets/`, q, assetBaseURL, m.sceneName))
+			if sceneName != "" {
+				res = strings.ReplaceAll(res, fmt.Sprintf(`src=%s/public/mcp/ui/assets/`, q), fmt.Sprintf(`src=%s%s/public/mcp/ui/%s/assets/`, q, assetBaseURL, sceneName))
+				res = strings.ReplaceAll(res, fmt.Sprintf(`src=%s/public/mcp/ui/%s/assets/`, q, sceneName), fmt.Sprintf(`src=%s%s/public/mcp/ui/%s/assets/`, q, assetBaseURL, sceneName))
+				res = strings.ReplaceAll(res, fmt.Sprintf(`src=%s/mcp/ui/assets/`, q), fmt.Sprintf(`src=%s%s/public/mcp/ui/%s/assets/`, q, assetBaseURL, sceneName))
+			}
 		}
 		res = strings.ReplaceAll(res, `url('/fonts/`, fmt.Sprintf(`url('%s/fonts/`, assetBaseURL))
 		res = strings.ReplaceAll(res, `url("/fonts/`, fmt.Sprintf(`url("%s/fonts/`, assetBaseURL))
@@ -954,7 +1037,10 @@ func (m *LookerUIResourceManager) resolveRemoteUIURL(apiSettings *rtl.ApiSetting
 }
 
 func newUIHTTPClient(verifySSL bool) (*http.Client, func()) {
-	client := &http.Client{Timeout: mcpUIRequestTimeout}
+	client := &http.Client{
+		Timeout:       mcpUIRequestTimeout,
+		CheckRedirect: disallowRedirects,
+	}
 	if verifySSL {
 		return client, func() {}
 	}
@@ -995,13 +1081,21 @@ func (m *LookerUIResourceManager) FetchRemoteUI(ctx context.Context) (string, er
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
 	val, err, _ := m.fetchGroup.Do(localeCacheKey, func() (any, error) {
 		if m.htmlCache != nil {
 			if html, ok := m.htmlCache.get(localeCacheKey); ok && html != "" {
 				return html, nil
 			}
 		}
-		return m.fetchAndCacheRemoteUI(ctx, apiSettings, requestedLocale, localeCacheKey)
+		// Decouple the singleflight fetch from any single caller's cancellation
+		// so one disconnecting client does not abort coalesced callers.
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mcpUIRequestTimeout)
+		defer cancel()
+		return m.fetchAndCacheRemoteUI(fetchCtx, apiSettings, requestedLocale, localeCacheKey)
 	})
 	if err != nil {
 		return "", err
@@ -1065,10 +1159,7 @@ func (m *LookerUIResourceManager) fetchAndCacheRemoteUI(ctx context.Context, api
 
 	rawHTML := string(bodyBytes)
 	configuredOrigins := m.resolveConfiguredPublicHTTPSOrigins(apiSettings, rawHTML)
-	var allowedOrigins []string
-	if len(configuredOrigins) > 0 {
-		allowedOrigins = slices.Concat(configuredOrigins, DefaultAllowedLookerCDNOrigins)
-	}
+	allowedOrigins := slices.Concat(configuredOrigins, DefaultAllowedLookerCDNOrigins)
 	discoveredOrigin := DiscoverMCPUIPublicOrigin(rawHTML, allowedOrigins...)
 	publicOrigin := discoveredOrigin
 	if len(configuredOrigins) > 0 {

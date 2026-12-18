@@ -255,9 +255,11 @@ func extractHiddenFieldNames(rawVisConfig any, out *[]string) {
 // sanitizeWriteQueryFields removes table_calculation names from wq.Fields (since
 // Looker's CreateQuery and RunInlineQuery reject table calculation names inside
 // fields) while ensuring any underlying LookML or custom SQL fields referenced
-// by wq.DynamicFields expressions (${view.field}) or hidden in visConfig.hidden_fields
-// remain present in wq.Fields.
-func sanitizeWriteQueryFields(wq *v4.WriteQuery, queryDef *v4.Query, visConfig map[string]any) {
+// by table_calculation expressions (${view.field}) or hidden in visConfig.hidden_fields
+// remain present in wq.Fields. Custom dimensions and custom measures evaluate
+// their SQL expressions directly in Looker without requiring referenced fields
+// in wq.Fields (adding them would alter SQL GROUP BY granularity).
+func sanitizeWriteQueryFields(wq *v4.WriteQuery, queryDef *v4.Query, visConfig map[string]any, preserveSavedHiddenFields bool) {
 	if wq == nil || wq.Fields == nil {
 		return
 	}
@@ -282,6 +284,10 @@ func sanitizeWriteQueryFields(wq *v4.WriteQuery, queryDef *v4.Query, visConfig m
 				}
 			}
 			for _, entry := range parsedDyn {
+				tcName, isTableCalc := entry["table_calculation"].(string)
+				if !isTableCalc || strings.TrimSpace(tcName) == "" {
+					continue
+				}
 				if expr, ok := entry["expression"].(string); ok && expr != "" {
 					matches := dynamicFieldExprRefRe.FindAllStringSubmatch(expr, -1)
 					for _, match := range matches {
@@ -298,7 +304,7 @@ func sanitizeWriteQueryFields(wq *v4.WriteQuery, queryDef *v4.Query, visConfig m
 	}
 
 	extractHiddenFieldNames(visConfig, &requiredFields)
-	if queryDef != nil && queryDef.VisConfig != nil {
+	if preserveSavedHiddenFields && queryDef != nil && queryDef.VisConfig != nil {
 		extractHiddenFieldNames(*queryDef.VisConfig, &requiredFields)
 	}
 
@@ -404,9 +410,7 @@ func hasRequestedQueryOverrides(paramMap map[string]any, visConfig map[string]an
 		return true
 	}
 	if rawLimit, ok := paramMap["limit"]; ok && rawLimit != nil {
-		if limitVal, ok := rawLimit.(int); !ok || limitVal != 0 {
-			return true
-		}
+		return true
 	}
 	for _, sliceKey := range []string{"sorts", "fields", "pivots", "dynamic_fields"} {
 		if s, ok := paramMap[sliceKey].([]any); ok && len(s) > 0 {
@@ -440,40 +444,40 @@ func applySavedQueryOverrides(
 	queryDef *v4.Query,
 	paramMap map[string]any,
 	visConfig map[string]any,
-) (*v4.WriteQuery, map[string]any, bool, util.ToolboxError) {
+) (*v4.WriteQuery, map[string]any, bool, bool, util.ToolboxError) {
 	if queryDef == nil || queryDef.Model == "" || queryDef.View == "" {
-		return nil, visConfig, false, nil
+		return nil, visConfig, false, false, nil
 	}
 
-	baseWQ := lookercommon.WriteQueryFromQuery(*queryDef)
+	baseWQ := lookercommon.WriteQueryFromSavedQuery(*queryDef)
 	wq := &baseWQ
 	hasOverrides := false
+	hasFieldOrExploreOverride := false
 
 	if rawLimit, ok := paramMap["limit"]; ok && rawLimit != nil {
 		limitVal, ok := rawLimit.(int)
-		if !ok || limitVal < -1 {
-			return nil, nil, false, util.NewAgentError(fmt.Sprintf("invalid limit parameter: must be a positive integer or -1, got %v", rawLimit), nil)
+		if !ok || limitVal == 0 || limitVal < -1 {
+			return nil, nil, false, false, util.NewAgentError(fmt.Sprintf("invalid limit parameter: must be a positive integer or -1, got %v", rawLimit), nil)
 		}
-		if limitVal > 0 || limitVal == -1 {
-			limitStr := fmt.Sprintf("%d", limitVal)
-			wq.Limit = &limitStr
-			hasOverrides = true
-		}
+		limitStr := fmt.Sprintf("%d", limitVal)
+		wq.Limit = &limitStr
+		hasOverrides = true
 	}
 	if sorts, ok, tbErr := parseStringSliceParam(paramMap, "sorts"); tbErr != nil {
-		return nil, nil, false, tbErr
+		return nil, nil, false, false, tbErr
 	} else if ok {
 		wq.Sorts = &sorts
 		hasOverrides = true
 	}
 	if fields, ok, tbErr := parseStringSliceParam(paramMap, "fields"); tbErr != nil {
-		return nil, nil, false, tbErr
+		return nil, nil, false, false, tbErr
 	} else if ok {
 		wq.Fields = &fields
 		hasOverrides = true
+		hasFieldOrExploreOverride = true
 	}
 	if pivots, ok, tbErr := parseStringSliceParam(paramMap, "pivots"); tbErr != nil {
-		return nil, nil, false, tbErr
+		return nil, nil, false, false, tbErr
 	} else if ok {
 		wq.Pivots = &pivots
 		hasOverrides = true
@@ -485,17 +489,19 @@ func applySavedQueryOverrides(
 		}
 		updatedFields, pivErr := lookercommon.EnsurePivotsInFields(currentFields, *wq.Pivots)
 		if pivErr != nil {
-			return nil, nil, false, util.NewAgentError(pivErr.Error(), pivErr)
+			return nil, nil, false, false, util.NewAgentError(pivErr.Error(), pivErr)
 		}
 		wq.Fields = &updatedFields
 	}
 	if modelVal, _ := paramMap["model"].(string); strings.TrimSpace(modelVal) != "" {
 		wq.Model = strings.TrimSpace(modelVal)
 		hasOverrides = true
+		hasFieldOrExploreOverride = true
 	}
 	if exploreVal, _ := paramMap["explore"].(string); strings.TrimSpace(exploreVal) != "" {
 		wq.View = strings.TrimSpace(exploreVal)
 		hasOverrides = true
+		hasFieldOrExploreOverride = true
 	}
 	if filtersMap, ok := paramMap["filters"].(map[string]any); ok && len(filtersMap) > 0 {
 		var knownFields []string
@@ -531,7 +537,7 @@ func applySavedQueryOverrides(
 	if dfSlice, ok := paramMap["dynamic_fields"].([]any); ok && len(dfSlice) > 0 {
 		jsonBytes, err := json.Marshal(dfSlice)
 		if err != nil {
-			return nil, nil, false, util.NewAgentError(fmt.Sprintf("invalid dynamic_fields parameter: %v", err), err)
+			return nil, nil, false, false, util.NewAgentError(fmt.Sprintf("invalid dynamic_fields parameter: %v", err), err)
 		}
 		jsonStr := string(jsonBytes)
 		wq.DynamicFields = &jsonStr
@@ -542,13 +548,20 @@ func applySavedQueryOverrides(
 		if wq.VisConfig != nil {
 			maps.Copy(mergedVisConfig, *wq.VisConfig)
 		}
+		if hasFieldOrExploreOverride {
+			if _, callerSetHidden := visConfig["hidden_fields"]; !callerSetHidden {
+				delete(mergedVisConfig, "hidden_fields")
+			}
+		}
 		maps.Copy(mergedVisConfig, visConfig)
 		wq.VisConfig = &mergedVisConfig
 		visConfig = mergedVisConfig
 		hasOverrides = true
+	} else if hasFieldOrExploreOverride && wq.VisConfig != nil {
+		delete(*wq.VisConfig, "hidden_fields")
 	}
 
-	return wq, visConfig, hasOverrides, nil
+	return wq, visConfig, hasOverrides, hasFieldOrExploreOverride, nil
 }
 
 func resolveEffectiveVisConfig(visConfig map[string]any, queryDef *v4.Query) map[string]any {
@@ -752,12 +765,12 @@ func (t Tool) invokeSavedQuery(
 	queryDef, qErr := fetchQueryByIDOrSlug(sdk, queryID, opts)
 	if qErr != nil {
 		logger.WarnContext(ctx, "could not fetch query definition by id or slug", "error", qErr)
-		if hasRequestedQueryOverrides(paramMap, visConfig) {
+		if hasRequestedQueryOverrides(paramMap, visConfig) || !isNumericQueryID(queryID) || strings.Contains(qErr.Error(), "status=401") {
 			return nil, lookercommon.ProcessLookerAPIError(qErr)
 		}
 	}
 
-	wq, mergedVisConfig, hasOverrides, tbErr := applySavedQueryOverrides(queryDef, paramMap, visConfig)
+	wq, mergedVisConfig, hasOverrides, hasFieldOrExploreOverride, tbErr := applySavedQueryOverrides(queryDef, paramMap, visConfig)
 	if tbErr != nil {
 		return nil, tbErr
 	}
@@ -774,8 +787,8 @@ func (t Tool) invokeSavedQuery(
 		requestedPivots    *[]string
 	)
 
-	if wq != nil {
-		sanitizeWriteQueryFields(wq, queryDef, mergedVisConfig)
+	if wq != nil && hasOverrides {
+		sanitizeWriteQueryFields(wq, queryDef, mergedVisConfig, !hasFieldOrExploreOverride)
 		if escErr := lookercommon.EscapeUnquotedParameterFilters(ctx, sdk, wq, opts); escErr != nil {
 			logger.WarnContext(ctx, "skipping unquoted-parameter escape, metadata lookup failed", "error", escErr)
 		}
@@ -783,11 +796,14 @@ func (t Tool) invokeSavedQuery(
 		// Execute the modified query inline without calling sdk.CreateQuery so
 		// read-only overrides do not persist new rows in Looker's database.
 		resp, rErr = lookercommon.RunInlineQueryWithDrillLinks(ctx, sdk, wq, "json_detail", &generateDrillLinks, opts)
-		if rErr != nil && !hasOverrides {
-			logger.WarnContext(ctx, "error running inline query from query definition, falling back to saved query", "error", rErr)
-			resp, rErr = lookercommon.RunSavedQuery(ctx, sdk, savedNumericID, "json_detail", &generateDrillLinks, opts)
-		}
 	} else {
+		if wq != nil {
+			requestedPivots = wq.Pivots
+		} else if queryDef != nil {
+			requestedPivots = queryDef.Pivots
+		}
+		// Run unmodified saved queries directly to preserve Looker query cache
+		// and avoid requiring run_inline_query / explore metadata permissions.
 		resp, rErr = lookercommon.RunSavedQuery(ctx, sdk, savedNumericID, "json_detail", &generateDrillLinks, opts)
 	}
 	if rErr != nil {
@@ -818,7 +834,7 @@ func (t Tool) invokeSavedQuery(
 	if wq != nil {
 		populateQueryMetaFromWriteQuery(queryMeta, wq)
 	} else if queryDef != nil {
-		fallbackWQ := lookercommon.WriteQueryFromQuery(*queryDef)
+		fallbackWQ := lookercommon.WriteQueryFromSavedQuery(*queryDef)
 		populateQueryMetaFromWriteQuery(queryMeta, &fallbackWQ)
 	}
 	if strings.TrimSpace(modelVal) != "" {
@@ -827,7 +843,21 @@ func (t Tool) invokeSavedQuery(
 	if strings.TrimSpace(exploreVal) != "" {
 		queryMeta["view"] = strings.TrimSpace(exploreVal)
 	}
-	populateQueryMetaFromQueryDef(queryMeta, queryDef)
+	if hasOverrides {
+		// Omit stale saved-query share/slug identifiers so Explore links do not
+		// point at the unmodified saved query; retain capability flags only.
+		queryMeta["slug"] = ""
+		queryMeta["client_id"] = ""
+		queryMeta["qid"] = ""
+		queryMeta["share_url"] = ""
+		queryMeta["expanded_share_url"] = ""
+		queryMeta["url"] = ""
+		if queryDef != nil && queryDef.Can != nil && len(*queryDef.Can) > 0 {
+			queryMeta["can"] = *queryDef.Can
+		}
+	} else {
+		populateQueryMetaFromQueryDef(queryMeta, queryDef)
+	}
 
 	return buildVisualizationResult(ctx, sdk, opts, title, queryID, effectiveVisConfig, queryResult, queryMeta), nil
 }
@@ -847,9 +877,22 @@ func (t Tool) invokeInlineQuery(
 	if visConfig != nil {
 		wq.VisConfig = &visConfig
 	}
-	sanitizeWriteQueryFields(wq, nil, visConfig)
+	sanitizeWriteQueryFields(wq, nil, visConfig, false)
 	if escErr := lookercommon.EscapeUnquotedParameterFilters(ctx, sdk, wq, opts); escErr != nil {
 		logger.WarnContext(ctx, "skipping unquoted-parameter escape, metadata lookup failed", "error", escErr)
+	}
+
+	// Execute and validate the inline query before calling sdk.CreateQuery so
+	// invalid queries fail fast without persisting orphaned query rows in Looker.
+	generateDrillLinks := false
+	resp, err := lookercommon.RunInlineQueryWithDrillLinks(ctx, sdk, wq, "json_detail", &generateDrillLinks, opts)
+	if err != nil {
+		return nil, lookercommon.ProcessLookerAPIError(err)
+	}
+
+	queryResult, tbErr := parseVisualizationQueryResult(resp, wq.Pivots)
+	if tbErr != nil {
+		return nil, tbErr
 	}
 
 	queryMeta := map[string]any{
@@ -875,17 +918,6 @@ func (t Tool) invokeInlineQuery(
 		queryMeta["id"] = queryID
 	} else {
 		logger.WarnContext(ctx, "could not create query in looker", "error", cErr)
-	}
-
-	generateDrillLinks := false
-	resp, err := lookercommon.RunInlineQueryWithDrillLinks(ctx, sdk, wq, "json_detail", &generateDrillLinks, opts)
-	if err != nil {
-		return nil, lookercommon.ProcessLookerAPIError(err)
-	}
-
-	queryResult, tbErr := parseVisualizationQueryResult(resp, wq.Pivots)
-	if tbErr != nil {
-		return nil, tbErr
 	}
 
 	effectiveVisConfig := resolveEffectiveVisConfig(visConfig, nil)

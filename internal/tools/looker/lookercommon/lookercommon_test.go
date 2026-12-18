@@ -1200,7 +1200,7 @@ func TestProcessQueryArgsEmptyAndInvalidTimezone(t *testing.T) {
 	}
 }
 
-func TestWriteQueryFromQueryPreservesAndClonesFields(t *testing.T) {
+func TestWriteQueryFromSavedQueryDeepClonesFields(t *testing.T) {
 	fields := []string{"orders.status", "orders.count"}
 	pivots := []string{"orders.created_year"}
 	fillFields := []string{"orders.created_year"}
@@ -1233,7 +1233,7 @@ func TestWriteQueryFromQueryPreservesAndClonesFields(t *testing.T) {
 		VisConfig:    &visConfig,
 	}
 
-	wq := lookercommon.WriteQueryFromQuery(q)
+	wq := lookercommon.WriteQueryFromSavedQuery(q)
 	if wq.Total == nil || !*wq.Total {
 		t.Errorf("expected Total=true to be preserved, got %v", wq.Total)
 	}
@@ -1257,6 +1257,8 @@ func TestWriteQueryFromQueryPreservesAndClonesFields(t *testing.T) {
 	(*wq.Filters)["orders.status"] = "cancelled"
 	(*wq.VisConfig)["type"] = "looker_bar"
 	(*wq.Fields)[0] = "orders.id"
+	(*wq.FillFields)[0] = "orders.mutated"
+	(*wq.Subtotals)[0] = "orders.mutated"
 	if (*q.Filters)["orders.status"] != "complete" {
 		t.Errorf("expected q.Filters not to be mutated")
 	}
@@ -1265,6 +1267,12 @@ func TestWriteQueryFromQueryPreservesAndClonesFields(t *testing.T) {
 	}
 	if (*q.Fields)[0] != "orders.status" {
 		t.Errorf("expected q.Fields not to be mutated")
+	}
+	if (*q.FillFields)[0] != "orders.created_year" {
+		t.Errorf("expected q.FillFields not to be mutated")
+	}
+	if (*q.Subtotals)[0] != "orders.status" {
+		t.Errorf("expected q.Subtotals not to be mutated")
 	}
 }
 
@@ -1338,6 +1346,14 @@ func TestProcessQueryArgsValidatesLimitFiltersAndDynamicFields(t *testing.T) {
 	}); err == nil {
 		t.Errorf("expected error for limit=-2")
 	}
+	if _, err := lookercommon.ProcessQueryArgs(ctx, parameters.ParamValues{
+		{Name: "model", Value: "thelook"},
+		{Name: "explore", Value: "orders"},
+		{Name: "fields", Value: []any{"orders.count"}},
+		{Name: "limit", Value: 0},
+	}); err == nil {
+		t.Errorf("expected error for limit=0")
+	}
 
 	// Non-map filters rejected
 	if _, err := lookercommon.ProcessQueryArgs(ctx, parameters.ParamValues{
@@ -1360,7 +1376,7 @@ func TestProcessQueryArgsValidatesLimitFiltersAndDynamicFields(t *testing.T) {
 	}
 }
 
-func TestWriteQueryFromQueryDeepClonesNestedVisConfig(t *testing.T) {
+func TestWriteQueryFromSavedQueryDeepClonesNestedVisConfig(t *testing.T) {
 	hidden := []any{"orders.count"}
 	visConfig := map[string]any{"type": "looker_column", "hidden_fields": hidden}
 	q := v4.Query{
@@ -1368,7 +1384,7 @@ func TestWriteQueryFromQueryDeepClonesNestedVisConfig(t *testing.T) {
 		View:      "orders",
 		VisConfig: &visConfig,
 	}
-	wq := lookercommon.WriteQueryFromQuery(q)
+	wq := lookercommon.WriteQueryFromSavedQuery(q)
 	wqHidden := (*wq.VisConfig)["hidden_fields"].([]any)
 	wqHidden[0] = "mutated"
 	if (*q.VisConfig)["hidden_fields"].([]any)[0] != "orders.count" {
@@ -1405,5 +1421,70 @@ func TestRunSavedQueryDoesNotRetryPostOnGetFailure(t *testing.T) {
 	}
 	if postCalled {
 		t.Errorf("expected RunSavedQuery not to issue a POST retry on GET failure")
+	}
+}
+
+func TestEscapeUnquotedParameterFiltersPreservesDotlessCustomFields(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var requestedExploreFields []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/4.0/lookml_models/thelook/explores/orders" {
+			requestedExploreFields = append(requestedExploreFields, r.URL.Query().Get("fields"))
+			_, _ = w.Write([]byte(`{"fields":{"dimensions":[{"name":"orders.status"}],"parameters":[]}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	settings := &rtl.ApiSettings{BaseUrl: ts.URL}
+	session := rtl.NewAuthSession(*settings)
+	session.Client = *ts.Client()
+	sdk := v4.NewLookerSDK(session)
+
+	// Case 1: Mixed dotless custom field (in wq.Fields) + dotless LookML filter key
+	// preserves my_tier verbatim while normalizing orders_status -> orders.status.
+	fields := []string{"my_tier", "orders.count"}
+	filters := map[string]any{
+		"my_tier":       "high",
+		"orders_status": "complete",
+	}
+	wq := &v4.WriteQuery{
+		Model:   "thelook",
+		View:    "orders",
+		Fields:  &fields,
+		Filters: &filters,
+	}
+	if err := lookercommon.EscapeUnquotedParameterFilters(ctx, sdk, wq, settings); err != nil {
+		t.Fatalf("EscapeUnquotedParameterFilters failed: %v", err)
+	}
+	if (*wq.Filters)["my_tier"] != "high" {
+		t.Errorf("expected dotless custom field my_tier to be preserved verbatim, got %v", *wq.Filters)
+	}
+	if (*wq.Filters)["orders.status"] != "complete" {
+		t.Errorf("expected orders_status to normalize to orders.status, got %v", *wq.Filters)
+	}
+
+	// Case 2: Only dotless custom field present in wq.Fields does not trigger full explore field lookup.
+	onlyCustomFilters := map[string]any{"my_tier": "high"}
+	wq2 := &v4.WriteQuery{
+		Model:   "thelook",
+		View:    "orders",
+		Fields:  &fields,
+		Filters: &onlyCustomFilters,
+	}
+	if err := lookercommon.EscapeUnquotedParameterFilters(ctx, sdk, wq2, settings); err != nil {
+		t.Fatalf("EscapeUnquotedParameterFilters (case 2) failed: %v", err)
+	}
+	if len(requestedExploreFields) != 2 || requestedExploreFields[1] != lookercommon.ParametersFields {
+		t.Errorf("expected case 2 to request only ParametersFields, got %v", requestedExploreFields)
+	}
+	if (*wq2.Filters)["my_tier"] != "high" {
+		t.Errorf("expected my_tier to remain intact in case 2, got %v", *wq2.Filters)
 	}
 }

@@ -52,7 +52,7 @@ description: |
   - filter_expression (optional): A Looker expression filter string (custom filter).
   - dynamic_fields (optional): An optional array of dynamic fields (table calculations, custom measures, custom dimensions).
   - sorts (optional): A list of fields to sort by (e.g. `["users.created_date desc"]`).
-  - limit (optional): Maximum number of rows to return (default: 500).
+  - limit (optional): Maximum number of rows to return (default: 500 for inline queries; preserves the saved query's limit when query_id is provided unless overridden).
   - tz (optional): Timezone for the query.
   - vis_config (optional): Optional JSON string specifying the visualization configuration (e.g. chart type, legend, colors).
 ```
@@ -85,3 +85,8 @@ following precedence order:
    public HTTPS origin.
 
 Loopback and non-HTTPS URLs are excluded from public HTTPS origin discovery.
+For authenticated Google Maps API key lookups (`/public/mcp/ui/map_api_key`),
+`LOOKER_UI_URL` is only queried when it shares the same hostname (or loopback
+host) as the configured Looker API `base_url`; otherwise Toolbox queries the
+configured Looker API `base_url` directly so bearer tokens are never sent to a
+different host.

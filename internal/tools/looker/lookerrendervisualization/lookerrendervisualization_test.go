@@ -474,12 +474,20 @@ func TestInvokeQueryIdOverridesWithoutCreateQuery(t *testing.T) {
 			if canMap, ok := qMeta["can"].(map[string]bool); !ok || !canMap["explore"] {
 				t.Errorf("expected visualizationData.query.can.explore=true to be preserved, got %v", qMeta["can"])
 			}
+			for _, staleKey := range []string{"slug", "client_id", "qid", "share_url", "expanded_share_url", "url"} {
+				if v, _ := qMeta[staleKey].(string); v != "" {
+					t.Errorf("expected stale %q to be cleared when overriding saved query, got %q", staleKey, v)
+				}
+			}
 		} else {
 			t.Errorf("expected visualizationData.query map, got %v", visData["query"])
 		}
 	}
 	if topCan, ok := structured.StructuredContent["can"].(map[string]bool); !ok || !topCan["explore"] {
 		t.Errorf("expected top-level structuredContent.can.explore=true to be preserved, got %v", structured.StructuredContent["can"])
+	}
+	if gotSlug, _ := structured.StructuredContent["slug"].(string); gotSlug != "" {
+		t.Errorf("expected top-level slug to be cleared when overriding saved query, got %q", gotSlug)
 	}
 }
 
@@ -661,19 +669,25 @@ func TestInvokeRejectsInvalidVisConfigJSON(t *testing.T) {
 	}
 }
 
-func TestInvokeSavedQueryPreservesTotalsAndLimitViaParseParams(t *testing.T) {
+func TestInvokeSavedQueryRunsSavedDirectlyAndPreservesOptionsOnOverride(t *testing.T) {
 	ctx, err := testutils.ContextWithNewLogger()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
+	var savedQueryRunCalls int
+	var inlineQueryCalls int
 	var capturedBody map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/queries/88":
-			_, _ = w.Write([]byte(`{"id":"88","client_id":"slug88","model":"thelook","view":"orders","fields":["orders.status","orders.count"],"limit":"25","column_limit":"10","total":true,"row_total":"right","subtotals":["orders.status"],"fill_fields":["orders.status"],"vis_config":{"type":"looker_grid"}}`))
+			_, _ = w.Write([]byte(`{"id":"88","slug":"slug88","client_id":"cid88","share_url":"https://looker.example.com/x/slug88","model":"thelook","view":"orders","fields":["orders.status","orders.count"],"limit":"25","column_limit":"10","total":true,"row_total":"right","subtotals":["orders.status"],"fill_fields":["orders.status"],"vis_config":{"type":"looker_grid"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/queries/88/run/json_detail":
+			savedQueryRunCalls++
+			_, _ = w.Write([]byte(`{"data":[{"orders.status":{"value":"complete"},"orders.count":{"value":10}}],"totals_data":{"orders.count":{"value":10}},"fields":{"dimensions":[{"name":"orders.status"}],"measures":[{"name":"orders.count"}]}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/4.0/queries/run/json_detail":
+			inlineQueryCalls++
 			bodyBytes, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(bodyBytes, &capturedBody)
 			_, _ = w.Write([]byte(`{"data":[{"orders.status":{"value":"complete"},"orders.count":{"value":10}}],"totals_data":{"orders.count":{"value":10}},"fields":{"dimensions":[{"name":"orders.status"}],"measures":[{"name":"orders.count"}]}}`))
@@ -711,17 +725,40 @@ func TestInvokeSavedQueryPreservesTotalsAndLimitViaParseParams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetParameters failed: %v", err)
 	}
-	parsedParams, err := parameters.ParseParams(toolParams, map[string]any{
+
+	// 1. Unmodified saved query executes RunSavedQuery directly and keeps slug/share_url.
+	parsedUnmodified, err := parameters.ParseParams(toolParams, map[string]any{
 		"query_id": "88",
 	}, nil)
 	if err != nil {
 		t.Fatalf("ParseParams failed: %v", err)
 	}
-
-	if _, tbErr := toolInstance.Invoke(ctx, mockVisLookerSource{settings: settings, sdk: sdk}, parsedParams, ""); tbErr != nil {
-		t.Fatalf("Invoke failed: %v", tbErr)
+	unmodifiedRes, tbErr := toolInstance.Invoke(ctx, mockVisLookerSource{settings: settings, sdk: sdk}, parsedUnmodified, "")
+	if tbErr != nil {
+		t.Fatalf("Invoke (unmodified) failed: %v", tbErr)
+	}
+	if savedQueryRunCalls != 1 || inlineQueryCalls != 0 {
+		t.Errorf("expected unmodified saved query to call RunSavedQuery once and RunInlineQuery 0 times, got saved=%d inline=%d", savedQueryRunCalls, inlineQueryCalls)
+	}
+	unmodifiedStructured := unmodifiedRes.(tools.StructuredToolResult)
+	if unmodifiedStructured.StructuredContent["slug"] != "slug88" || unmodifiedStructured.StructuredContent["share_url"] != "https://looker.example.com/x/slug88" {
+		t.Errorf("expected unmodified saved query to preserve slug and share_url, got slug=%v share_url=%v", unmodifiedStructured.StructuredContent["slug"], unmodifiedStructured.StructuredContent["share_url"])
 	}
 
+	// 2. Overridden saved query executes RunInlineQuery while preserving saved limit/totals/column_limit.
+	parsedOverridden, err := parameters.ParseParams(toolParams, map[string]any{
+		"query_id":   "88",
+		"vis_config": `{"type":"looker_column"}`,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ParseParams (overridden) failed: %v", err)
+	}
+	if _, tbErr := toolInstance.Invoke(ctx, mockVisLookerSource{settings: settings, sdk: sdk}, parsedOverridden, ""); tbErr != nil {
+		t.Fatalf("Invoke (overridden) failed: %v", tbErr)
+	}
+	if inlineQueryCalls != 1 {
+		t.Errorf("expected overridden saved query to call RunInlineQuery once, got %d", inlineQueryCalls)
+	}
 	if capturedBody["limit"] != "25" {
 		t.Errorf("expected saved query limit=25 to be preserved when limit param is omitted, got %v", capturedBody["limit"])
 	}
@@ -816,10 +853,12 @@ func TestInvokeNonPivotedFatalDetailErrorAndLargePayloadSummary(t *testing.T) {
 	}
 
 	returnLargePayload := false
+	createQueryCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/4.0/queries":
+			createQueryCalls++
 			_, _ = w.Write([]byte(`{"id":"101","slug":"slug101","client_id":"cid101"}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/4.0/queries/run/json_detail":
 			if !returnLargePayload {
@@ -865,6 +904,9 @@ func TestInvokeNonPivotedFatalDetailErrorAndLargePayloadSummary(t *testing.T) {
 	if tbErr == nil || !strings.Contains(tbErr.Error(), "Field 'orders.nonexistent' does not exist") {
 		t.Fatalf("expected fatal json_detail error on non-pivoted query to return AgentError, got %v", tbErr)
 	}
+	if createQueryCalls != 0 {
+		t.Errorf("expected CreateQuery NOT to be called when inline query returns fatal error, got %d calls", createQueryCalls)
+	}
 
 	returnLargePayload = true
 	res, tbErr := toolInstance.Invoke(ctx, mockVisLookerSource{settings: settings, sdk: sdk}, params, "")
@@ -884,5 +926,168 @@ func TestInvokeNonPivotedFatalDetailErrorAndLargePayloadSummary(t *testing.T) {
 	}
 	if structured.StructuredContent["slug"] != "slug101" || structured.StructuredContent["client_id"] != "cid101" {
 		t.Errorf("expected separate slug=slug101 and client_id=cid101 to be preserved, got slug=%v client_id=%v", structured.StructuredContent["slug"], structured.StructuredContent["client_id"])
+	}
+	if createQueryCalls != 1 {
+		t.Errorf("expected CreateQuery to be called once after successful inline query, got %d", createQueryCalls)
+	}
+}
+
+func TestInvokeCustomDimensionDoesNotCorruptGroupByAndExploreOverrideDropsStaleHiddenFields(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var capturedFields []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/queries/55":
+			_, _ = w.Write([]byte(`{"id":"55","model":"thelook","view":"orders","fields":["orders.status","orders.count"],"vis_config":{"type":"looker_column","hidden_fields":["orders.internal_id"]}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/4.0/queries/run/json_detail":
+			bodyBytes, _ := io.ReadAll(r.Body)
+			var payload struct {
+				Fields []string `json:"fields"`
+			}
+			_ = json.Unmarshal(bodyBytes, &payload)
+			capturedFields = payload.Fields
+			_, _ = w.Write([]byte(`{"data":[{"order_tier":{"value":"high"},"orders.count":{"value":5}}],"fields":{"dimensions":[{"name":"order_tier"}],"measures":[{"name":"orders.count"}]}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/4.0/queries":
+			_, _ = w.Write([]byte(`{"id":"56","slug":"slug56","client_id":"cid56"}`))
+		case r.URL.Path == "/api/4.0/user":
+			_, _ = w.Write([]byte(`{"id":"1","locale":"en"}`))
+		case r.URL.Path == "/api/4.0/color_collections/active":
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	settings := &rtl.ApiSettings{BaseUrl: server.URL}
+	session := rtl.NewAuthSession(*settings)
+	session.Client = *server.Client()
+	sdk := v4.NewLookerSDK(session)
+
+	cfg := lkr.Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "render_visualization",
+			Description: "Render visualization tool",
+		},
+		Type:   "looker-render-visualization",
+		Source: "my-instance",
+	}
+	toolInstance, err := cfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+
+	// 1. Custom dimension referencing ${orders.sale_price} must NOT inject orders.sale_price into wq.Fields.
+	_, tbErr := toolInstance.Invoke(ctx, mockVisLookerSource{settings: settings, sdk: sdk}, parameters.ParamValues{
+		{Name: "model", Value: "thelook"},
+		{Name: "explore", Value: "orders"},
+		{Name: "fields", Value: []any{"order_tier", "orders.count"}},
+		{Name: "dynamic_fields", Value: []any{
+			map[string]any{
+				"dimension":  "order_tier",
+				"label":      "Order Tier",
+				"expression": "if(${orders.sale_price} > 100, \"high\", \"low\")",
+			},
+		}},
+	}, "")
+	if tbErr != nil {
+		t.Fatalf("Invoke with custom dimension failed: %v", tbErr)
+	}
+	if slices.Contains(capturedFields, "orders.sale_price") {
+		t.Errorf("expected custom dimension expression reference orders.sale_price NOT to be added to WriteQuery.Fields, got %v", capturedFields)
+	}
+
+	// 2. Overriding explore/fields on a saved query must NOT re-inject stale hidden_fields from the saved query.
+	capturedFields = nil
+	_, tbErr = toolInstance.Invoke(ctx, mockVisLookerSource{settings: settings, sdk: sdk}, parameters.ParamValues{
+		{Name: "query_id", Value: "55"},
+		{Name: "explore", Value: "users"},
+		{Name: "fields", Value: []any{"users.state", "users.count"}},
+		{Name: "vis_config", Value: `{"type":"looker_bar"}`},
+	}, "")
+	if tbErr != nil {
+		t.Fatalf("Invoke with explore override failed: %v", tbErr)
+	}
+	if slices.Contains(capturedFields, "orders.internal_id") {
+		t.Errorf("expected stale hidden_fields orders.internal_id NOT to be injected after explore/fields override, got %v", capturedFields)
+	}
+}
+
+func TestInvokeSavedQueryFailFastAndRejectsZeroLimit(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var runSavedCalled bool
+	returnStatus := http.StatusUnauthorized
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/4.0/queries/") && strings.HasSuffix(r.URL.Path, "/run/json_detail"):
+			runSavedCalled = true
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/queries/42":
+			_, _ = w.Write([]byte(`{"id":"42","model":"thelook","view":"orders","fields":["orders.count"]}`))
+		default:
+			w.WriteHeader(returnStatus)
+			_, _ = w.Write([]byte(`{"message":"denied or missing"}`))
+		}
+	}))
+	defer server.Close()
+
+	settings := &rtl.ApiSettings{BaseUrl: server.URL}
+	session := rtl.NewAuthSession(*settings)
+	session.Client = *server.Client()
+	sdk := v4.NewLookerSDK(session)
+
+	cfg := lkr.Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "render_visualization",
+			Description: "Render visualization tool",
+		},
+		Type:   "looker-render-visualization",
+		Source: "my-instance",
+	}
+	toolInstance, err := cfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+
+	// 1. 401 on numeric query_id lookup fails fast without calling RunSavedQuery.
+	_, tbErr := toolInstance.Invoke(ctx, mockVisLookerSource{settings: settings, sdk: sdk}, parameters.ParamValues{
+		{Name: "query_id", Value: "999"},
+	}, "")
+	if tbErr == nil {
+		t.Fatalf("expected error on 401 query lookup")
+	}
+	if runSavedCalled {
+		t.Errorf("expected 401 lookup failure not to fall through to RunSavedQuery")
+	}
+
+	// 2. 404 on non-numeric slug fails fast without calling RunSavedQuery.
+	returnStatus = http.StatusNotFound
+	_, tbErr = toolInstance.Invoke(ctx, mockVisLookerSource{settings: settings, sdk: sdk}, parameters.ParamValues{
+		{Name: "query_id", Value: "missingSlug"},
+	}, "")
+	if tbErr == nil {
+		t.Fatalf("expected error on non-numeric slug 404")
+	}
+	if runSavedCalled {
+		t.Errorf("expected non-numeric slug 404 not to fall through to RunSavedQuery")
+	}
+
+	// 3. Explicit limit=0 is rejected on saved query override.
+	_, tbErr = toolInstance.Invoke(ctx, mockVisLookerSource{settings: settings, sdk: sdk}, parameters.ParamValues{
+		{Name: "query_id", Value: "42"},
+		{Name: "limit", Value: 0},
+	}, "")
+	if tbErr == nil || !strings.Contains(tbErr.Error(), "invalid limit") {
+		t.Errorf("expected invalid limit error for limit=0 on query_id override, got %v", tbErr)
 	}
 }

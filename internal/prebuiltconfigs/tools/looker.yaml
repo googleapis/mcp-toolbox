@@ -1137,7 +1137,7 @@ description: |
   - filter_expression (optional): A Looker expression filter string (custom filter).
   - dynamic_fields (optional): An optional array of dynamic fields (table calculations, custom measures, custom dimensions).
   - sorts (optional): A list of fields to sort by (e.g. `["users.created_date desc"]`).
-  - limit (optional): Maximum number of rows to return (default: 500).
+  - limit (optional): Maximum number of rows to return (default: 500 for inline queries; preserves the saved query's limit when `query_id` is provided unless overridden).
   - tz (optional): Timezone for the query.
   - vis_config (optional): Optional JSON string specifying the visualization configuration (e.g. chart type, legend, colors). Note: use `"type": "looker_column"` for vertical column/bar charts and `"type": "looker_bar"` for horizontal bar charts.
 ---

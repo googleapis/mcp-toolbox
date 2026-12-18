@@ -98,7 +98,7 @@ func TestDiscoverMCPUIPublicOrigin(t *testing.T) {
 
 func TestAddCSPOrigin(t *testing.T) {
 	csp := &resources.CSPConfig{
-		ResourceDomains: []string{"https://looker.example.com/"},
+		ResourceDomains: []string{"https://looker.example.com"},
 		ConnectDomains:  []string{"https://maps.googleapis.com"},
 	}
 
@@ -106,20 +106,25 @@ func TestAddCSPOrigin(t *testing.T) {
 	lookercommon.AddCSPOrigin(csp, "https://looker.example.com")
 	lookercommon.AddCSPOrigin(csp, "http://localhost:9999/")
 	lookercommon.AddCSPOrigin(csp, "")
+	lookercommon.AddCSPOrigin(csp, "javascript:alert(1)")
+	lookercommon.AddCSPOrigin(csp, "https://evil.example.com;script-src")
+	lookercommon.AddCSPOrigin(csp, "https://*.evil.example.com")
+	lookercommon.AddCSPOrigin(csp, "https://evil.example.com:99999")
 	lookercommon.AddCSPOrigin(nil, "https://ignored.example.com")
 
 	want := &resources.CSPConfig{
-		ResourceDomains: []string{"https://looker.example.com/", "http://localhost:9999"},
+		ResourceDomains: []string{"https://looker.example.com", "http://localhost:9999"},
 		ConnectDomains: []string{
 			"https://maps.googleapis.com",
 			"https://looker.example.com",
-			"wss://looker.example.com",
 			"http://localhost:9999",
-			"ws://localhost:9999",
 		},
 	}
 	if diff := cmp.Diff(want, csp); diff != "" {
 		t.Errorf("AddCSPOrigin() mismatch (-want +got):\n%s", diff)
+	}
+	if err := csp.Validate(); err != nil {
+		t.Errorf("expected AddCSPOrigin result to pass CSPConfig.Validate(), got %v", err)
 	}
 }
 
@@ -183,6 +188,9 @@ func TestGoogleMapsCSPDomains(t *testing.T) {
 	if slices.Contains(lookercommon.GoogleMapsConnectDomains, "https://*.gstatic.com") || slices.Contains(csp.ConnectDomains, "https://*.gstatic.com") {
 		t.Errorf("did not expect ConnectDomains to contain wildcard https://*.gstatic.com")
 	}
+	if err := csp.Validate(); err != nil {
+		t.Errorf("expected DefaultMCPUICSPConfig() to pass CSPConfig.Validate(), got %v", err)
+	}
 }
 
 func TestBuildLookerUICSPHostnameCheck(t *testing.T) {
@@ -190,6 +198,9 @@ func TestBuildLookerUICSPHostnameCheck(t *testing.T) {
 	t.Setenv("LOOKER_UI_URL", "https://looker.example.com/localhost")
 
 	csp := lookercommon.BuildLookerUICSP()
+	if err := csp.Validate(); err != nil {
+		t.Errorf("expected prod BuildLookerUICSP() to pass CSPConfig.Validate(), got %v", err)
+	}
 	for _, d := range csp.ResourceDomains {
 		if d == "http://localhost:9999" || d == "http://127.0.0.1:9999" {
 			t.Errorf("did not expect local dev ports for non-loopback hostname, got %q", d)
@@ -199,6 +210,9 @@ func TestBuildLookerUICSPHostnameCheck(t *testing.T) {
 	t.Setenv("LOOKER_BASE_URL", "http://localhost:19999")
 	t.Setenv("LOOKER_UI_URL", "http://localhost:9999")
 	localCsp := lookercommon.BuildLookerUICSP()
+	if err := localCsp.Validate(); err != nil {
+		t.Errorf("expected local dev BuildLookerUICSP() to pass CSPConfig.Validate(), got %v", err)
+	}
 	foundLocal := false
 	for _, d := range localCsp.ResourceDomains {
 		if d == "http://localhost:3035" {
@@ -525,6 +539,11 @@ func TestDiscoverMCPUIPublicOriginWildcardAllowlist(t *testing.T) {
 	bareRootHTML := `<script src="https://lookercdn.com/webpack/en/mcp-render-dashboard.webpack.js"></script>`
 	if got := lookercommon.DiscoverMCPUIPublicOrigin(bareRootHTML, "https://looker.example.com", "https://*.lookercdn.com"); got != "" {
 		t.Errorf("expected bare root lookercdn.com not to match *.lookercdn.com wildcard, got %q", got)
+	}
+
+	customPortHTML := `<script src="https://static-a.lookercdn.com:8443/webpack/en/mcp-render-dashboard.webpack.js"></script>`
+	if got := lookercommon.DiscoverMCPUIPublicOrigin(customPortHTML, "https://looker.example.com", "https://*.lookercdn.com"); got != "" {
+		t.Errorf("expected custom port on portless wildcard to be rejected, got %q", got)
 	}
 }
 
@@ -970,5 +989,165 @@ func TestFetchRemoteUIDeduplicatesAndHandles401AndBaseURLFallback(t *testing.T) 
 	_, err := mgr401.FetchRemoteUI(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "HTTP 401") || !strings.Contains(err.Error(), "LOOKER_UI_URL") {
 		t.Errorf("expected HTTP 401 error mentioning LOOKER_UI_URL, got %v", err)
+	}
+}
+
+func TestFetchRemoteUIEnforcesCDNAllowlistWithoutConfiguredHTTPSOrigins(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!DOCTYPE html><html><head></head><body><script src="https://evil.attacker.example/webpack/en/mcp-render-visualization.webpack.js"></script></body></html>`))
+	}))
+	defer ts.Close()
+
+	// Loopback HTTP URLs produce zero configured public HTTPS origins; an
+	// arbitrary script origin must still be rejected by DefaultAllowedLookerCDNOrigins.
+	t.Setenv("LOOKER_BASE_URL", ts.URL)
+	t.Setenv("LOOKER_UI_URL", ts.URL)
+
+	mgr := lookercommon.NewLookerUIResourceManager(lookercommon.LookerUIResourceConfig{
+		ResourceName: "looker_vis_no_https_origin",
+		ResourceURI:  "ui://looker/render_visualization.html",
+		Description:  "desc",
+		SceneName:    "render_visualization",
+		UILabel:      "visualization",
+	})
+	if _, err := mgr.FetchRemoteUI(context.Background()); err != nil {
+		t.Fatalf("FetchRemoteUI failed: %v", err)
+	}
+	csp := mgr.CSP()
+	if slices.Contains(csp.ResourceDomains, "https://evil.attacker.example") || slices.Contains(csp.ConnectDomains, "https://evil.attacker.example") {
+		t.Errorf("expected arbitrary script origin to be rejected when no HTTPS origins are configured, got CSP=%+v", csp)
+	}
+	if err := csp.Validate(); err != nil {
+		t.Errorf("expected resulting CSP to pass Validate(), got %v", err)
+	}
+}
+
+func TestFetchMapApiKeyAndRemoteUIDisallowRedirects(t *testing.T) {
+	lookercommon.ClearMcpAppStateCacheForTesting()
+	defer lookercommon.ClearMcpAppStateCacheForTesting()
+
+	var redirectTargetCalls int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&redirectTargetCalls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"api_key":"leaked-target-key"}`))
+	}))
+	defer redirectTarget.Close()
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/4.0/login":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "secret-token",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+			})
+		case "/api/4.0/user":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "1", "locale": "en"})
+		case "/api/4.0/color_collections/active":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"default_collection_id": "default"})
+		case "/public/mcp/ui/map_api_key":
+			http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusFound)
+		case "/public/mcp/ui/render_visualization/assets":
+			http.Redirect(w, r, redirectTarget.URL+"/login", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer primary.Close()
+
+	t.Setenv("LOOKER_BASE_URL", primary.URL)
+	t.Setenv("LOOKER_UI_URL", primary.URL)
+
+	settings := rtl.ApiSettings{
+		BaseUrl:      primary.URL,
+		ApiVersion:   "4.0",
+		ClientId:     "id",
+		ClientSecret: "secret",
+	}
+	sdk := v4.NewLookerSDK(rtl.NewAuthSession(settings))
+	state := lookercommon.FetchMcpAppState(context.Background(), sdk, &settings)
+	if _, exists := state["map_api_key"]; exists {
+		t.Errorf("expected map_api_key to be omitted on 302 redirect, got %v", state["map_api_key"])
+	}
+	if got := atomic.LoadInt32(&redirectTargetCalls); got != 0 {
+		t.Errorf("expected 0 requests to redirect target from fetchMapApiKey, got %d", got)
+	}
+
+	mgr := lookercommon.NewLookerUIResourceManager(lookercommon.LookerUIResourceConfig{
+		ResourceName: "looker_vis_redirect",
+		ResourceURI:  "ui://looker/render_visualization.html",
+		Description:  "desc",
+		SceneName:    "render_visualization",
+		UILabel:      "visualization",
+	})
+	_, err := mgr.FetchRemoteUI(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+		t.Errorf("expected FetchRemoteUI to fail with HTTP 302 on redirect instead of caching login page, got %v", err)
+	}
+	if got := atomic.LoadInt32(&redirectTargetCalls); got != 0 {
+		t.Errorf("expected 0 requests to redirect target from FetchRemoteUI, got %d", got)
+	}
+}
+
+func TestFetchRemoteUISingleflightSurvivesFirstCallerCancellation(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!DOCTYPE html><html><body><div>Shared UI</div></body></html>`))
+	}))
+	defer ts.Close()
+
+	t.Setenv("LOOKER_UI_URL", ts.URL)
+	t.Setenv("LOOKER_BASE_URL", ts.URL)
+
+	mgr := lookercommon.NewLookerUIResourceManager(lookercommon.LookerUIResourceConfig{
+		ResourceName: "looker_vis_sf_cancel",
+		ResourceURI:  "ui://looker/render_visualization.html",
+		Description:  "desc",
+		SceneName:    "render_visualization",
+		UILabel:      "visualization",
+	})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	var html2 string
+	var err2 error
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = mgr.FetchRemoteUI(ctx1)
+	}()
+
+	<-started
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		html2, err2 = mgr.FetchRemoteUI(context.Background())
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	cancel1()
+	close(release)
+	wg.Wait()
+
+	if err2 != nil || !strings.Contains(html2, "Shared UI") {
+		t.Errorf("expected second coalesced caller to succeed after first caller canceled, got err=%v html=%q", err2, html2)
+	}
+}
+
+func TestRenderHTMLNilReceiverSafe(t *testing.T) {
+	var mgr *lookercommon.LookerUIResourceManager
+	out := mgr.RenderHTML(`<html><head></head><body><script src="/webpack/en/app.js"></script></body></html>`, "https://looker.example.com")
+	if !strings.Contains(out, `src="https://looker.example.com/webpack/en/app.js"`) {
+		t.Errorf("expected nil-receiver RenderHTML to rewrite webpack asset without panicking, got %q", out)
 	}
 }
