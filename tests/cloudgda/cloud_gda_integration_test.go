@@ -25,6 +25,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,7 +63,10 @@ func getCloudGDAProject(t *testing.T) string {
 
 type mockDataChatServer struct {
 	geminidataanalyticspb.UnimplementedDataChatServiceServer
-	t *testing.T
+	t        *testing.T
+	mu       sync.Mutex
+	lastPSVs map[string]string
+	calls    int
 }
 
 func (s *mockDataChatServer) QueryData(ctx context.Context, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
@@ -70,6 +74,14 @@ func (s *mockDataChatServer) QueryData(ctx context.Context, req *geminidataanaly
 		s.t.Errorf("missing prompt")
 		return nil, fmt.Errorf("missing prompt")
 	}
+
+	s.mu.Lock()
+	s.calls++
+	s.lastPSVs = make(map[string]string)
+	for _, p := range req.GetContext().GetParameterizedSecureViewParameters().GetParameters() {
+		s.lastPSVs[p.GetKey()] = p.GetValue()
+	}
+	s.mu.Unlock()
 
 	return &geminidataanalyticspb.QueryDataResponse{
 		GeneratedQuery:        "SELECT * FROM table;",
@@ -116,14 +128,15 @@ const cloudGDACleanupTimeout = 2 * time.Minute
 // startCloudGdaMockServer starts an in-process Data Chat gRPC server and points
 // the source's client at it. The server is stopped and the client override
 // restored on cleanup.
-func startCloudGdaMockServer(t *testing.T) {
+func startCloudGdaMockServer(t *testing.T) *mockDataChatServer {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("failed to listen: %v", err)
 	}
+	mockSrv := &mockDataChatServer{t: t}
 	s := grpc.NewServer()
-	geminidataanalyticspb.RegisterDataChatServiceServer(s, &mockDataChatServer{t: t})
+	geminidataanalyticspb.RegisterDataChatServiceServer(s, mockSrv)
 	go func() {
 		if err := s.Serve(lis); err != nil {
 			// This might happen on strict shutdown, log if unexpected
@@ -148,6 +161,7 @@ func startCloudGdaMockServer(t *testing.T) {
 			option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())))
 		return origFunc(ctx, opts...)
 	}
+	return mockSrv
 }
 
 // cloudGDATransport selects how the tests talk to the toolbox server: the

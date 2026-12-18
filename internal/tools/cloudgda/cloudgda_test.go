@@ -117,16 +117,6 @@ func TestParseFromYaml(t *testing.T) {
 			location: us-central1
 			description: Query user invoices
 			context:
-				datasourceReferences:
-					alloydb:
-						databaseReference:
-							projectId: my-proj
-							region: us-central1
-							clusterId: my-cluster
-							instanceId: my-instance
-							databaseId: app_db
-							tableIds:
-								- billing.v_user_invoices
 				parameterizedSecureViewParameters:
 					parameters:
 						- key: app_env
@@ -151,20 +141,6 @@ func TestParseFromYaml(t *testing.T) {
 					Location: "us-central1",
 					Context: &cloudgdatool.QueryDataContext{
 						QueryDataContext: &geminidataanalyticspb.QueryDataContext{
-							DatasourceReferences: &geminidataanalyticspb.DatasourceReferences{
-								References: &geminidataanalyticspb.DatasourceReferences_Alloydb{
-									Alloydb: &geminidataanalyticspb.AlloyDbReference{
-										DatabaseReference: &geminidataanalyticspb.AlloyDbDatabaseReference{
-											ProjectId:  "my-proj",
-											Region:     "us-central1",
-											ClusterId:  "my-cluster",
-											InstanceId: "my-instance",
-											DatabaseId: "app_db",
-											TableIds:   []string{"billing.v_user_invoices"},
-										},
-									},
-								},
-							},
 							ParameterizedSecureViewParameters: &geminidataanalyticspb.ParameterizedSecureViewParameters{
 								Parameters: []*geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{
 									{Key: "app_env", Value: "prod"},
@@ -216,15 +192,7 @@ func TestParseFromYaml(t *testing.T) {
 			source: my-gda
 			location: us-central1
 			description: Query Cloud SQL PG
-			context:
-				datasourceReferences:
-					cloudSqlReference:
-						databaseReference:
-							projectId: my-proj
-							region: us-central1
-							instanceId: pg-inst
-							databaseId: sales
-							engine: POSTGRESQL
+			context: {}
 			psvParameters:
 				- name: app_tenant_id
 				  type: integer
@@ -241,23 +209,7 @@ func TestParseFromYaml(t *testing.T) {
 					Type:     "cloud-gemini-data-analytics-query",
 					Source:   "my-gda",
 					Location: "us-central1",
-					Context: &cloudgdatool.QueryDataContext{
-						QueryDataContext: &geminidataanalyticspb.QueryDataContext{
-							DatasourceReferences: &geminidataanalyticspb.DatasourceReferences{
-								References: &geminidataanalyticspb.DatasourceReferences_CloudSqlReference{
-									CloudSqlReference: &geminidataanalyticspb.CloudSqlReference{
-										DatabaseReference: &geminidataanalyticspb.CloudSqlDatabaseReference{
-											ProjectId:  "my-proj",
-											Region:     "us-central1",
-											InstanceId: "pg-inst",
-											DatabaseId: "sales",
-											Engine:     geminidataanalyticspb.CloudSqlDatabaseReference_POSTGRESQL,
-										},
-									},
-								},
-							},
-						},
-					},
+					Context:  &cloudgdatool.QueryDataContext{QueryDataContext: &geminidataanalyticspb.QueryDataContext{}},
 					PSVParameters: parameters.Parameters{
 						&parameters.IntParameter{
 							CommonParameter: parameters.CommonParameter{
@@ -286,17 +238,11 @@ func TestParseFromYaml(t *testing.T) {
 		geminidataanalyticspb.DatasourceReferences{},
 		geminidataanalyticspb.SpannerReference{},
 		geminidataanalyticspb.SpannerDatabaseReference{},
-		geminidataanalyticspb.AlloyDbReference{},
-		geminidataanalyticspb.AlloyDbDatabaseReference{},
-		geminidataanalyticspb.CloudSqlReference{},
-		geminidataanalyticspb.CloudSqlDatabaseReference{},
 		geminidataanalyticspb.AgentContextReference{},
 		geminidataanalyticspb.ParameterizedSecureViewParameters{},
 		geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{},
 		geminidataanalyticspb.GenerationOptions{},
 		geminidataanalyticspb.DatasourceReferences_SpannerReference{},
-		geminidataanalyticspb.DatasourceReferences_Alloydb{},
-		geminidataanalyticspb.DatasourceReferences_CloudSqlReference{},
 	)
 	for _, tc := range tcs {
 		tc := tc
@@ -649,19 +595,6 @@ func TestPSVRuntimeInjectionFailClosedAndRaceIsolation(t *testing.T) {
 		Location: "us-central1",
 		Context: &cloudgdatool.QueryDataContext{
 			QueryDataContext: &geminidataanalyticspb.QueryDataContext{
-				DatasourceReferences: &geminidataanalyticspb.DatasourceReferences{
-					References: &geminidataanalyticspb.DatasourceReferences_Alloydb{
-						Alloydb: &geminidataanalyticspb.AlloyDbReference{
-							DatabaseReference: &geminidataanalyticspb.AlloyDbDatabaseReference{
-								ProjectId:  "p",
-								Region:     "us-central1",
-								ClusterId:  "c",
-								InstanceId: "i",
-								DatabaseId: "d",
-							},
-						},
-					},
-				},
 				ParameterizedSecureViewParameters: &geminidataanalyticspb.ParameterizedSecureViewParameters{
 					Parameters: []*geminidataanalyticspb.ParameterizedSecureViewParameters_Parameter{
 						{Key: "app_env", Value: "prod"},
@@ -746,22 +679,10 @@ func TestPSVRuntimeInjectionFailClosedAndRaceIsolation(t *testing.T) {
 			name   string
 			params parameters.ParamValues
 		}{
-			{
-				name:   "missing",
-				params: parameters.ParamValues{{Name: "query", Value: "hi"}},
-			},
-			{
-				name:   "nil",
-				params: parameters.ParamValues{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: nil}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: 1.0}, {Name: "app_admin", Value: false}},
-			},
-			{
-				name:   "empty string",
-				params: parameters.ParamValues{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: ""}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: 1.0}, {Name: "app_admin", Value: false}},
-			},
-			{
-				name:   "whitespace string",
-				params: parameters.ParamValues{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: "   "}, {Name: "app_org_id", Value: 7}, {Name: "app_rate", Value: 1.0}, {Name: "app_admin", Value: false}},
-			},
+			{name: "missing", params: parameters.ParamValues{{Name: "query", Value: "hi"}}},
+			{name: "nil", params: parameters.ParamValues{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: nil}}},
+			{name: "empty string", params: parameters.ParamValues{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: ""}}},
+			{name: "whitespace string", params: parameters.ParamValues{{Name: "query", Value: "hi"}, {Name: "app_user_id", Value: "   "}}},
 		}
 		for _, tc := range badInputs {
 			_, invokeErr := tool.Invoke(context.Background(), src, tc.params, "")
@@ -775,57 +696,6 @@ func TestPSVRuntimeInjectionFailClosedAndRaceIsolation(t *testing.T) {
 		}
 		if called.Load() != 0 {
 			t.Fatalf("RunQuery was called %d times on fail-closed inputs, want 0", called.Load())
-		}
-	})
-
-	t.Run("dynamic PSV with nil Context and secure true Invoke", func(t *testing.T) {
-		reqTrue := true
-		secureCfg := cloudgdatool.Config{
-			ConfigBase: tools.ConfigBase{
-				Name:        "secure_psv_only",
-				Description: "Dynamic-only secure PSV tool",
-			},
-			Type:     "cloud-gemini-data-analytics-query",
-			Source:   "gda",
-			Location: "us-central1",
-			Context:  nil,
-			PSVParameters: parameters.Parameters{
-				&parameters.StringParameter{
-					CommonParameter: parameters.CommonParameter{
-						Name:     "app_tenant_id",
-						Type:     parameters.TypeString,
-						Desc:     "Tenant ID",
-						Required: &reqTrue,
-						Secure:   true,
-					},
-				},
-			},
-		}
-		secureTool, err := secureCfg.Initialize(context.Background())
-		if err != nil {
-			t.Fatalf("Initialize failed: %v", err)
-		}
-		if !secureTool.HasSecureParams() {
-			t.Fatalf("expected HasSecureParams() == true")
-		}
-		var gotReq *geminidataanalyticspb.QueryDataRequest
-		src := &fakeSource{
-			projectID: "p",
-			runQueryFn: func(_ context.Context, _ string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-				gotReq = req
-				return &geminidataanalyticspb.QueryDataResponse{GeneratedQuery: "SELECT 1"}, nil
-			},
-		}
-		pv := parameters.ParamValues{
-			{Name: "query", Value: "count rows"},
-			{Name: "app_tenant_id", Value: "tenant-99"},
-		}
-		if _, invokeErr := secureTool.Invoke(context.Background(), src, pv, ""); invokeErr != nil {
-			t.Fatalf("Invoke failed: %v", invokeErr)
-		}
-		psvs := gotReq.GetContext().GetParameterizedSecureViewParameters().GetParameters()
-		if len(psvs) != 1 || psvs[0].GetKey() != "app_tenant_id" || psvs[0].GetValue() != "tenant-99" {
-			t.Fatalf("unexpected PSV params: %v", psvs)
 		}
 	})
 

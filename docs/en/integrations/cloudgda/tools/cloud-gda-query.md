@@ -96,7 +96,7 @@ How many accounts who have region in Prague are eligible for loans? A3 contains 
 | location          |  string  |     true     | The Google Cloud location of the target database resource (e.g., "us-central1"). This is used to construct the parent resource name in the API call.                                                                                                         |
 | context           |  object        |     true     | The database to query, and optional query context. See [Context](#context) below.                                                                                                                                                                            |
 | generationOptions |  object        |    false     | Options for generating the response. See [GenerationOptions](https://github.com/googleapis/googleapis/blob/b32495a713a68dd0dff90cf0b24021debfca048a/google/cloud/geminidataanalytics/v1beta/data_chat_service.proto#L135) for details.                       |
-| psvParameters     | list of object |    false     | Dynamic Parameterized Secure View (PSV) parameters bound out-of-band at invocation time. Each parameter must use a scalar type (`string`, `integer`, `float`, or `boolean`), be required with no `default`, and specify either `authServices` or `secure: true` (LLM-supplied values are rejected). See [Parameterized Secure Views](#parameterized-secure-views-psv). |
+| psvParameters     | [parameters](../../../documentation/configuration/tools/_index.md#specifying-parameters) | false | Dynamic Parameterized Secure View (PSV) parameters bound out-of-band via `authServices` or `secure: true`. See [Parameterized Secure Views](#parameterized-secure-views-psv). |
 
 ### Context
 

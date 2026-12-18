@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
@@ -132,19 +133,10 @@ func (cfg Config) GetSourceName() string {
 	return cfg.Source
 }
 
-func isScalarPSVType(t string) bool {
-	switch t {
-	case parameters.TypeString, parameters.TypeInt, parameters.TypeFloat, parameters.TypeBool:
-		return true
-	default:
-		return false
-	}
-}
-
 func validatePSVParameters(cfg Config) error {
 	staticPSVKeys := make(map[string]struct{})
-	if cfg.Context != nil && cfg.Context.QueryDataContext != nil {
-		for _, p := range cfg.Context.QueryDataContext.GetParameterizedSecureViewParameters().GetParameters() {
+	if cfg.Context != nil {
+		for _, p := range cfg.Context.GetParameterizedSecureViewParameters().GetParameters() {
 			k := p.GetKey()
 			if strings.TrimSpace(k) == "" {
 				return fmt.Errorf("static parameterizedSecureViewParameters key must not be empty for tool %q", cfg.Name)
@@ -182,10 +174,12 @@ func validatePSVParameters(cfg Config) error {
 				return fmt.Errorf("psvParameter %q has authServices entry with empty name or field for tool %q", name, cfg.Name)
 			}
 		}
-		if p.GetDefault() != nil || !p.GetRequired() {
+		if !parameters.CheckParamRequired(p.GetRequired(), p.GetDefault()) {
 			return fmt.Errorf("psvParameter %q must be required with no default value for tool %q", name, cfg.Name)
 		}
-		if !isScalarPSVType(p.GetType()) {
+		switch p.GetType() {
+		case parameters.TypeString, parameters.TypeInt, parameters.TypeFloat, parameters.TypeBool:
+		default:
 			return fmt.Errorf("psvParameter %q has unsupported type %q; only scalar types (string, integer, float, boolean) are supported for tool %q", name, p.GetType(), cfg.Name)
 		}
 	}
@@ -241,11 +235,10 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 
 	// Define the parameters for the Gemini Data Analytics Query API.
 	// query is the natural language prompt; psvParameters are bound out-of-band.
-	rawParameters := make(parameters.Parameters, 0, 1+len(cfg.PSVParameters))
-	rawParameters = append(rawParameters,
-		parameters.NewStringParameter("query", "A natural language formulation of a database query.", parameters.WithStringRequired(true)),
+	rawParameters := slices.Concat(
+		parameters.Parameters{parameters.NewStringParameter("query", "A natural language formulation of a database query.", parameters.WithStringRequired(true))},
+		cfg.PSVParameters,
 	)
-	rawParameters = append(rawParameters, cfg.PSVParameters...)
 
 	allParameters, paramManifest, err := parameters.ProcessParameters(nil, rawParameters)
 	if err != nil {
@@ -316,9 +309,10 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	if len(t.Cfg.PSVParameters) > 0 {
 		var reqContext *geminidataanalyticspb.QueryDataContext
-		if t.Cfg.Context != nil && t.Cfg.Context.QueryDataContext != nil {
+		if t.Cfg.Context != nil {
 			reqContext = proto.CloneOf(t.Cfg.Context.QueryDataContext)
-		} else {
+		}
+		if reqContext == nil {
 			reqContext = &geminidataanalyticspb.QueryDataContext{}
 		}
 		if reqContext.ParameterizedSecureViewParameters == nil {
