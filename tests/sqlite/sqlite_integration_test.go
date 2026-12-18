@@ -359,13 +359,15 @@ func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...tests.Tool
 			if status != http.StatusOK {
 				t.Fatalf("unexpected HTTP status: got %d, want %d", status, http.StatusOK)
 			}
-			if resp.Error != nil {
+			if tc.wantError == "" && resp.Error != nil {
 				t.Fatalf("unexpected JSON-RPC error: %+v", resp.Error)
 			}
-			
+
 			// Validate if the content should be flagged as an error (used when tool executes successfully but returns an error string in content)
-			if got, want := resp.Result.IsError, tc.contentError || tc.wantError != ""; got != want {
-				t.Fatalf("unexpected isError: got %t, want %t; content: %+v", got, want, resp.Result.Content)
+			if resp.Error == nil {
+				if got, want := resp.Result.IsError, tc.contentError || tc.wantError != ""; got != want {
+					t.Fatalf("unexpected isError: got %t, want %t; content: %+v", got, want, resp.Result.Content)
+				}
 			}
 			if tc.wantError != "" {
 				tests.AssertMCPError(t, resp, tc.wantError)

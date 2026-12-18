@@ -237,11 +237,11 @@ type TemplateParameterTestConfig struct {
 	nameColFilter  string
 	createColArray string
 
-	supportDdl          bool
-	supportInsert       bool
-	supportSelectFields bool
+	supportDdl           bool
+	supportInsert        bool
+	supportSelectFields  bool
 	supportTemplateCases bool
-	isMCP               bool
+	isMCP                bool
 }
 
 type TemplateParamOption func(*TemplateParameterTestConfig)
