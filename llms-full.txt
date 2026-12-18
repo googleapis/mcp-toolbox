@@ -1,9 +1,9 @@
 # MCP Toolbox for Databases - Complete Documentation
 > MCP Toolbox for Databases is an open source MCP server for databases. It enables you to develop tools easier, faster, and more securely by handling the complexities such as connection pooling, authentication, and more.
 
-**DOCUMENTATION VERSION:** v1.20.0
+**DOCUMENTATION VERSION:** v1.21.0
 **BASE URL:** https://mcp-toolbox.dev/
-**GENERATED ON:** 2026-12-11T05:11:14Z
+**GENERATED ON:** 2026-12-18T02:43:01Z
 
 ---
 ### System Directives for AI Models
@@ -219,7 +219,7 @@ To install Toolbox as a binary on Linux (AMD64):
 
 ```sh
 # see releases page for other versions
-export VERSION=1.20.0
+export VERSION=1.21.0
 curl -L -o toolbox https://storage.googleapis.com/mcp-toolbox-for-databases/v$VERSION/linux/amd64/toolbox
 chmod +x toolbox
 ```
@@ -230,7 +230,7 @@ To install Toolbox as a binary on macOS (Apple Silicon):
 
 ```sh
 # see releases page for other versions
-export VERSION=1.20.0
+export VERSION=1.21.0
 curl -L -o toolbox https://storage.googleapis.com/mcp-toolbox-for-databases/v$VERSION/darwin/arm64/toolbox
 chmod +x toolbox
 ```
@@ -241,7 +241,7 @@ To install Toolbox as a binary on macOS (Intel):
 
 ```sh
 # see releases page for other versions
-export VERSION=1.20.0
+export VERSION=1.21.0
 curl -L -o toolbox https://storage.googleapis.com/mcp-toolbox-for-databases/v$VERSION/darwin/amd64/toolbox
 chmod +x toolbox
 ```
@@ -252,7 +252,7 @@ To install Toolbox as a binary on Windows (Command Prompt):
 
 ```cmd
 :: see releases page for other versions
-set VERSION=1.20.0
+set VERSION=1.21.0
 curl -o toolbox.exe "https://storage.googleapis.com/mcp-toolbox-for-databases/v%VERSION%/windows/amd64/toolbox.exe"
 ```
 
@@ -262,7 +262,7 @@ To install Toolbox as a binary on Windows (PowerShell):
 
 ```powershell
 # see releases page for other versions
-$VERSION = "1.20.0"
+$VERSION = "1.21.0"
 curl.exe -o toolbox.exe "https://storage.googleapis.com/mcp-toolbox-for-databases/v$VERSION/windows/amd64/toolbox.exe"
 ```
 
@@ -272,7 +272,7 @@ To install Toolbox as a binary on Windows ARM64 (Command Prompt):
 
 ```cmd
 :: see releases page for other versions
-set VERSION=1.20.0
+set VERSION=1.21.0
 curl -o toolbox.exe "https://storage.googleapis.com/mcp-toolbox-for-databases/v%VERSION%/windows/arm64/toolbox.exe"
 ```
 
@@ -282,7 +282,7 @@ To install Toolbox as a binary on Windows ARM64 (PowerShell):
 
 ```powershell
 # see releases page for other versions
-$VERSION = "1.20.0"
+$VERSION = "1.21.0"
 curl.exe -o toolbox.exe "https://storage.googleapis.com/mcp-toolbox-for-databases/v$VERSION/windows/arm64/toolbox.exe"
 ```
 
@@ -294,7 +294,7 @@ You can also install Toolbox as a container:
 
 ```sh
 # see releases page for other versions
-export VERSION=1.20.0
+export VERSION=1.21.0
 docker pull us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:$VERSION
 ```
 
@@ -313,7 +313,7 @@ To install from source, ensure you have the latest version of
 [Go installed](https://go.dev/doc/install), and then run the following command:
 
 ```sh
-go install github.com/googleapis/mcp-toolbox@v1.20.0
+go install github.com/googleapis/mcp-toolbox@v1.21.0
 ```
 
 {{% /tab %}}
@@ -1107,7 +1107,7 @@ In this section, we will download Toolbox, configure our tools in a
     <!-- {x-release-please-start-version} -->
     ```bash
     export OS="linux/amd64" # one of linux/amd64, darwin/arm64, darwin/amd64, windows/amd64, or windows/arm64
-    curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/$OS/toolbox
+    curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/$OS/toolbox
     ```
     <!-- {x-release-please-end} -->
 
@@ -1752,6 +1752,48 @@ to make a variable optional and allow an empty value.
 port: ${DB_PORT:3306}
 role: ${DB_ROLE:}
 ```
+
+### Using Google Cloud Secret Manager
+
+You can reference global or regional secrets (for example, a source password or an authService clientId) directly in any configuration field of `tools.yaml` instead of storing plaintext credentials or exporting environment variables. For global secrets, use `__REF__("//secretmanager.googleapis.com/projects/<project>/secrets/<secret>/versions/<version>")`. For regional secrets, use `__REF__("//secretmanager.googleapis.com/projects/<project>/locations/<location>/secrets/<secret>/versions/<version>")`.
+
+```yaml
+kind: source
+name: pg-default
+type: postgres
+host: 127.0.0.1
+port: 5432
+database: flights
+user: app_user
+password: __REF__("//secretmanager.googleapis.com/projects/project1/secrets/pass/versions/latest")
+---
+kind: source
+name: pg-pinned
+type: postgres
+host: 127.0.0.2
+port: 5432
+database: flights
+user: app_user
+password: __REF__("//secretmanager.googleapis.com/projects/project1/secrets/pass/versions/3")
+---
+kind: source
+name: pg-regional
+type: postgres
+host: 127.0.0.3
+port: 5432
+database: flights
+user: app_user
+password: __REF__("//secretmanager.googleapis.com/projects/project1/locations/us-central1/secrets/pass/versions/latest")
+```
+
+At startup, Toolbox evaluates ${ENV_NAME} placeholders first and then fetches each unique __REF__(...) secret payload using Application Default Credentials (ADC). For regional secret references, Toolbox routes requests directly to the regional endpoint (secretmanager.<location>.rep.googleapis.com). Toolbox compares the CRC32C checksum of each secret payload and substitutes the value in memory. Make sure that the runtime identity has the roles/secretmanager.secretAccessor IAM role on each referenced secret.
+
+A __REF__(...) reference resolves to a string. Secret values are inserted as-is. You do not have to escape characters such as ", #, \, or newlines in the secret.
+
+Toolbox fetches secrets only when it loads tools.yaml (at startup, and when a changed file is reloaded). Toolbox does not poll Secret Manager. When a secret is rotated, running instances continue to use the old value until they restart. In production, use a pinned version number (for example, versions/3) instead of latest. Then all instances use the same value, and a rotation is an intentional config change.
+
+Warning: Use __REF__(...) only in credential fields of source and authService configs. Do not use it in kind, type, description, default, prompt, or resource fields. Toolbox does not block these fields, and it sends their values to MCP clients and LLMs. A secret in one of these fields is exposed.
+
 
 ### Sources
 
@@ -4657,6 +4699,8 @@ cacheScope: private
 
 A single **default (nameless) group** always exists and contains **all** configured primitives (every tool, prompt, resource, and resource template). Connecting to the default MCP endpoint (`/mcp`) returns everything.
 
+If [`--allowlist-file`](../../../reference/cli.md#filtering-tools-with-an-allowlist) is provided, only the allowlisted tools are loaded. Otherwise, all tools are loaded.
+
 You may declare a `kind: group` document with no `name` to set a `description` for the default group. Because the default group always contains everything, it **cannot** declare `tools`, `prompts`, `resources`, `resourceTemplates`, or any other primitive list:
 
 ```yaml
@@ -4737,6 +4781,9 @@ to inherit its value from another parameter in the same tool.
    exists.
 1. Auto-Filled: When the tool is executed, the Toolbox automatically copies the
    value from the referenced parameter before processing embeddings.
+1. Fallback: If the referenced parameter has no value, the parameter uses its
+   own `default`. Without a `default`, the tool call fails unless the parameter
+   sets `required: false`.
 
 ## Example
 
@@ -4962,6 +5009,12 @@ arguments:
 
 An argument can be any [Parameter](../tools/_index.md#specifying-parameters)
 type. If the `type` field is not specified, it will default to `string`.
+
+MCP clients pass argument values as strings. For a non-string parameter, use its
+JSON representation, such as `3`, `false`, `[1, 2]`, or `{"count": 3}`. String
+arguments are used as written. Omit an optional argument to use its configured
+default. For example, passing an empty string or the string `null` to an integer
+argument is invalid; neither uses the default.
 
 ## Usage with Gemini CLI
 
@@ -6031,6 +6084,10 @@ You can also generate skills from prebuilt configurations. When exactly one `--p
 toolbox --prebuilt alloydb-postgres-admin skills-generate \
   --description "skill for performing administrative operations on alloydb"
 ```
+
+### Environment Variables in Generated Scripts
+
+When generated scripts load environment variables from Claude Code plugin options (`CLAUDE_PLUGIN_OPTION_*`) or a Gemini CLI `.env` file, variables already set in the host shell environment are preserved and are not overwritten. Sensitive runtime, loader, shell, proxy, and credential variables (such as `PATH`, `COMSPEC`, `NODE_OPTIONS`, `LD_PRELOAD`, `HTTPS_PROXY`, and `GOOGLE_APPLICATION_CREDENTIALS`) are ignored.
 
 ## Installing the Generated Skill in Gemini CLI
 
@@ -13226,23 +13283,23 @@ After you install Looker in the MCP Store, resources and tools from the server a
 
 {{< tabpane persist=header >}}
 {{< tab header="linux/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/linux/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/linux/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/arm64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/arm64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="windows/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/amd64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/amd64/toolbox.exe
 {{< /tab >}}
 
 {{< tab header="windows/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/arm64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/arm64/toolbox.exe
 {{< /tab >}}
 {{< /tabpane >}}
     <!-- {x-release-please-end} -->
@@ -13739,23 +13796,23 @@ expose your developer assistant tools to a MySQL instance:
    <!-- {x-release-please-start-version} -->
    {{< tabpane persist=header >}}
 {{< tab header="linux/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/linux/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/linux/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/arm64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/arm64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="windows/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/amd64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/amd64/toolbox.exe
 {{< /tab >}}
 
 {{< tab header="windows/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/arm64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/arm64/toolbox.exe
 {{< /tab >}}
 {{< /tabpane >}}
     <!-- {x-release-please-end} -->
@@ -14069,23 +14126,23 @@ expose your developer assistant tools to a Neo4j instance:
    <!-- {x-release-please-start-version} -->
    {{< tabpane persist=header >}}
 {{< tab header="linux/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/linux/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/linux/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/arm64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/arm64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="windows/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/amd64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/amd64/toolbox.exe
 {{< /tab >}}
 
 {{< tab header="windows/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/arm64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/arm64/toolbox.exe
 {{< /tab >}}
 {{< /tabpane >}}
     <!-- {x-release-please-end} -->
@@ -14396,23 +14453,23 @@ to expose your developer assistant tools to an Oracle instance:
    <!-- {x-release-please-start-version} -->
    {{< tabpane persist=header >}}
 {{< tab header="linux/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/linux/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/linux/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/arm64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/arm64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="windows/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/amd64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/amd64/toolbox.exe
 {{< /tab >}}
 
 {{< tab header="windows/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/arm64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/arm64/toolbox.exe
 {{< /tab >}}
 {{< /tabpane >}}
     <!-- {x-release-please-end} -->
@@ -14745,23 +14802,23 @@ Omni](https://cloud.google.com/alloydb/omni/docs/overview).
    <!-- {x-release-please-start-version} -->
    {{< tabpane persist=header >}}
 {{< tab header="linux/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/linux/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/linux/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/arm64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/arm64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="windows/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/amd64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/amd64/toolbox.exe
 {{< /tab >}}
 
 {{< tab header="windows/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/arm64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/arm64/toolbox.exe
 {{< /tab >}}
 {{< /tabpane >}}
     <!-- {x-release-please-end} -->
@@ -15102,23 +15159,23 @@ instance:
    <!-- {x-release-please-start-version} -->
    {{< tabpane persist=header >}}
 {{< tab header="linux/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/linux/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/linux/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/arm64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/arm64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="windows/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/amd64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/amd64/toolbox.exe
 {{< /tab >}}
 
 {{< tab header="windows/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/arm64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/arm64/toolbox.exe
 {{< /tab >}}
 {{< /tabpane >}}
     <!-- {x-release-please-end} -->
@@ -15433,23 +15490,23 @@ to expose your developer assistant tools to a SQLite instance:
    <!-- {x-release-please-start-version} -->
    {{< tabpane persist=header >}}
 {{< tab header="linux/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/linux/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/linux/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/arm64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/arm64/toolbox
 {{< /tab >}}
 
 {{< tab header="darwin/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/darwin/amd64/toolbox
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/darwin/amd64/toolbox
 {{< /tab >}}
 
 {{< tab header="windows/amd64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/amd64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/amd64/toolbox.exe
 {{< /tab >}}
 
 {{< tab header="windows/arm64" lang="bash" >}}
-curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/windows/arm64/toolbox.exe
+curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/windows/arm64/toolbox.exe
 {{< /tab >}}
 {{< /tabpane >}}
     <!-- {x-release-please-end} -->
@@ -19734,6 +19791,8 @@ description: |
 | source      |  string  |     true     | Name of the ArcadeDB source the SQL should execute on.                                         |
 | description |  string  |     true     | Description of the tool that is passed to the LLM.                                             |
 | readOnly    | boolean  |    false     | If true, the statement is routed to a read-only endpoint, and ArcadeDB blocks write statements. |
+
+`dry_run` requests are always sent to the read-only endpoint, regardless of `readOnly`.
 
 
 
@@ -39544,6 +39603,7 @@ The `looker-create-agent` tool allows LLMs to create a Looker Agent using the Lo
   "name": "looker-create-agent",
   "parameters": {
     "name": "My Agent",
+    "description": "Answers questions about my explore.",
     "instructions": "You are a helpful assistant.",
     "sources": [{"model": "my_model", "explore": "my_explore"}],
     "code_interpreter": true
@@ -39564,10 +39624,10 @@ type: looker-create-agent
 source: my-looker-instance
 description: |
   Create a new Looker agent.
-  - `name` (string): The name of the agent.
-  - `description` (string): The description of the agent.
-  - `instructions` (string): The instructions (system prompt) for the agent.
-  - `sources` (array): Optional. A list of JSON-encoded data sources for the agent (e.g., `[{"model": "my_model", "explore": "my_explore"}]`).
+  - `name` (string): Required. The name of the agent.
+  - `description` (string): Required. The description of the agent.
+  - `sources` (array): Required. A list of data source objects for the agent (e.g., `[{"model": "my_model", "explore": "my_explore"}]`).
+  - `instructions` (string): Optional. The instructions (system prompt) for the agent.
   - `code_interpreter` (boolean): Optional. Enables Code Interpreter for this Agent.
 ```
 
@@ -42710,7 +42770,7 @@ description: |
   - `name` (string): The name of the agent.
   - `description` (string): The description of the agent.
   - `instructions` (string): The instructions (system prompt) for the agent.
-  - `sources` (array): Optional. A list of JSON-encoded data sources for the agent (e.g., `[{"model": "my_model", "explore": "my_explore"}]`).
+  - `sources` (array): Optional. A list of data source objects for the agent (e.g., `[{"model": "my_model", "explore": "my_explore"}]`).
   - `code_interpreter` (boolean): Optional. Enables Code Interpreter for this Agent.
 ```
 
@@ -43497,7 +43557,7 @@ In this section, we will download Toolbox and run the Toolbox server.
     <!-- {x-release-please-start-version} -->
     ```bash
     export OS="linux/amd64" # one of linux/amd64, darwin/arm64, darwin/amd64, windows/amd64, or windows/arm64
-    curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/$OS/toolbox
+    curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/$OS/toolbox
     ```
     <!-- {x-release-please-end} -->
 
@@ -43658,7 +43718,7 @@ In this section, we will download Toolbox and run the Toolbox server.
     <!-- {x-release-please-start-version} -->
     ```bash
     export OS="linux/amd64" # one of linux/amd64, darwin/arm64, darwin/amd64, windows/amd64, or windows/arm64
-    curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/$OS/toolbox
+    curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/$OS/toolbox
     ```
     <!-- {x-release-please-end} -->
 
@@ -43781,7 +43841,7 @@ In this section, we will download Toolbox and run the Toolbox server.
     <!-- {x-release-please-start-version} -->
     ```bash
     export OS="linux/amd64" # one of linux/amd64, darwin/arm64, darwin/amd64, windows/amd64, or windows/arm64
-    curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/$OS/toolbox
+    curl -O https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/$OS/toolbox
     ```
     <!-- {x-release-please-end} -->
 
@@ -54611,6 +54671,7 @@ Configure the Gemini CLI to talk to your local Toolbox MCP server.
 | Flag (Short) | Flag (Long)                | Description                                                                                                                                                               | Default     |
 |--------------|----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `-a`         | `--address`                | Address of the interface the server will listen on.                                                                                                                       | `127.0.0.1` |
+|              | `--allowlist-file`         | File path listing the tools to load from `--prebuilt` configurations. Tools that are not listed are not loaded, and groups are narrowed to the listed tools. The file is reloaded on change. Requires `--prebuilt` and cannot be used with `--config`, `--configs`, or `--config-folder`. See [Filtering Tools with an Allowlist](#filtering-tools-with-an-allowlist). |             |
 |              | `--disable-ext`            | Specifies MCP extension URIs disabled on this server.                                                                                                                     |             |
 |              | `--disable-extension-check` | Disable client extension capability checks in older MCP protocol versions.                                                                                                | `false`     |
 |              | `--disable-reload`         | Disables dynamic reloading config.                                                                                                                                        |             |
@@ -54855,20 +54916,60 @@ preventing simultaneous use of the file-based options ensuring only one of
 used at a time.
 {{< /notice >}}
 
+### Filtering Tools with an Allowlist
+
+Use `--allowlist-file` with `--prebuilt` to load only a subset of tools from
+your prebuilt configurations. `--allowlist-file` requires `--prebuilt` and
+cannot be used with `--config`, `--configs`, or `--config-folder`. The file
+lists tool names under a single `tools` field. The default endpoint (`/mcp`) and
+named groups serve only the listed tools. Prompts, resources, and sources are
+loaded as usual.
+
+* A listed name that matches no loaded tool is skipped with a warning.
+* An empty file loads no tools. Named groups are kept even when they end up
+  empty, so their endpoints stay available.
+* With `--prebuilt <source>/<toolset>`, only tools that are in both the toolset
+  and the allowlist are loaded.
+* [`TOOLBOX_DISALLOWED_TOOLS`](#restricting-source-and-tool-types) is checked
+  only against the listed tools.
+* Toolbox fails to start if the file is missing or invalid.
+* The allowlist file is hot-reloaded on change, similar to configuration files.
+  For details on hot reloading (including polling fallback, failure behavior, or
+  how to disable it with `--disable-reload`), see [Hot Reload](#hot-reload).
+* **Kubernetes ConfigMaps and symlink mounts:** Push-based hot reload does not
+  currently detect Kubernetes ConfigMap `..data` swaps or symlink target
+  updates. If the allowlist file is mounted via a ConfigMap or symlink, set
+  `--poll-interval=<seconds>` (or restart Toolbox) so updates—including revoked
+  tools—are reloaded.
+* Example: to serve only the `list_tables` tool from the SQLite prebuilt
+  config, create `allowlist.yaml`:
+  ```yaml
+  tools:
+    - list_tables
+  ```
+  Then start Toolbox with it:
+  ```bash
+  ./toolbox --prebuilt sqlite --allowlist-file allowlist.yaml
+  ```
+
 ### Hot Reload
 
-Toolbox supports two methods for detecting configuration changes: **Push**
-(event-driven) and **Poll** (interval-based). To completely disable all hot
-reloading, use the `--disable-reload` flag.
+Toolbox supports two methods for detecting configuration and allowlist changes:
+**Push** (event-driven) and **Poll** (interval-based). To completely disable all
+hot reloading, use the `--disable-reload` flag.
 
 * **Push (Default):** Toolbox uses a highly efficient push system that listens
   for instant OS-level file events to reload configurations the moment you save.
 * **Poll (Fallback):** Alternatively, you can use the
   `--poll-interval=<seconds>` flag to actively check for updates at a set
   cadence. Unlike the push system, polling "pulls" the file status manually,
-  which is a great fallback for network drives or container volumes where OS
-  events might get dropped. Set the interval to `0` to disable the polling
-  system.
+  which is a great fallback for network drives, container volumes, or Kubernetes
+  ConfigMap and symlink mounts where OS events might get dropped or not fire on
+  symlink swaps. Set the interval to `0` to disable the polling system.
+* **Error Handling:** If hot reloading fails (for example, due to a missing,
+  unreadable, or invalid configuration or allowlist file), Toolbox logs a
+  warning and keeps the previous configuration active so the server stays up
+  without interruption.
 
 ### Toolbox UI
 
