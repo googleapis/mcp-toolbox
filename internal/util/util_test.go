@@ -23,69 +23,110 @@ import (
 func TestExtractClientIP(t *testing.T) {
 	tests := []struct {
 		name     string
-		headers  map[string]string
+		nilHdr   bool
+		headers  map[string][]string
 		expected string
 	}{
 		{
+			name:     "Nil header",
+			nilHdr:   true,
+			expected: "",
+		},
+		{
 			name:     "No headers",
-			headers:  map[string]string{},
+			headers:  map[string][]string{},
 			expected: "",
 		},
 		{
 			name: "Only X-Real-IP",
-			headers: map[string]string{
-				"X-Real-IP": "1.2.3.4",
+			headers: map[string][]string{
+				"X-Real-IP": {"1.2.3.4"},
 			},
 			expected: "1.2.3.4",
 		},
 		{
 			name: "X-Real-IP with whitespace",
-			headers: map[string]string{
-				"X-Real-IP": "  1.2.3.4  ",
+			headers: map[string][]string{
+				"X-Real-IP": {"  1.2.3.4  "},
 			},
 			expected: "1.2.3.4",
+		},
+		{
+			name: "Multiple X-Real-IP headers selects rightmost",
+			headers: map[string][]string{
+				"X-Real-IP": {"127.0.0.1", "203.0.113.10"},
+			},
+			expected: "203.0.113.10",
 		},
 		{
 			name: "Only X-Forwarded-For single IP",
-			headers: map[string]string{
-				"X-Forwarded-For": "1.2.3.4",
+			headers: map[string][]string{
+				"X-Forwarded-For": {"1.2.3.4"},
 			},
 			expected: "1.2.3.4",
 		},
 		{
-			name: "Only X-Forwarded-For multiple IPs",
-			headers: map[string]string{
-				"X-Forwarded-For": "1.2.3.4, 5.6.7.8, 9.10.11.12",
+			name: "Only X-Forwarded-For multiple IPs selects rightmost",
+			headers: map[string][]string{
+				"X-Forwarded-For": {"1.2.3.4, 5.6.7.8, 9.10.11.12"},
 			},
-			expected: "1.2.3.4",
+			expected: "9.10.11.12",
+		},
+		{
+			name: "X-Forwarded-For spoofed loopback followed by real IP",
+			headers: map[string][]string{
+				"X-Forwarded-For": {"127.0.0.1, 203.0.113.10"},
+			},
+			expected: "203.0.113.10",
+		},
+		{
+			name: "X-Forwarded-For IPv6 addresses selects rightmost",
+			headers: map[string][]string{
+				"X-Forwarded-For": {"::1, 2001:db8::1"},
+			},
+			expected: "2001:db8::1",
+		},
+		{
+			name: "Multiple X-Forwarded-For headers selects rightmost",
+			headers: map[string][]string{
+				"X-Forwarded-For": {"127.0.0.1", "198.51.100.1, 203.0.113.10"},
+			},
+			expected: "203.0.113.10",
+		},
+		{
+			name: "Multiple X-Forwarded-For headers with empty last header falls back to prior header",
+			headers: map[string][]string{
+				"X-Forwarded-For": {"127.0.0.1, 203.0.113.10", " , "},
+			},
+			expected: "203.0.113.10",
 		},
 		{
 			name: "X-Forwarded-For starts with empty and whitespace",
-			headers: map[string]string{
-				"X-Forwarded-For": ", 1.2.3.4",
+			headers: map[string][]string{
+				"X-Forwarded-For": {", 1.2.3.4"},
 			},
 			expected: "1.2.3.4",
 		},
 		{
-			name: "X-Forwarded-For starts with multiple spaces",
-			headers: map[string]string{
-				"X-Forwarded-For": "   ,  , 1.2.3.4",
+			name: "X-Forwarded-For ends with empty and whitespace",
+			headers: map[string][]string{
+				"X-Forwarded-For": {"1.2.3.4,  ,   "},
 			},
 			expected: "1.2.3.4",
 		},
 		{
-			name: "X-Forwarded-For and X-Real-IP preferred X-Forwarded-For",
-			headers: map[string]string{
-				"X-Forwarded-For": "1.2.3.4",
-				"X-Real-IP":       "5.6.7.8",
+			name: "X-Forwarded-For and X-Real-IP prefers rightmost X-Forwarded-For",
+			headers: map[string][]string{
+				"X-Forwarded-For": {"127.0.0.1, 1.2.3.4"},
+				"X-Real-IP":       {"5.6.7.8"},
 			},
 			expected: "1.2.3.4",
 		},
 		{
 			name: "X-Forwarded-For empty and X-Real-IP fallback",
-			headers: map[string]string{
-				"X-Forwarded-For": ", ",
-				"X-Real-IP":       "5.6.7.8",
+			headers: map[string][]string{
+				"X-Forwarded-For": {", "},
+				"X-Real-IP":       {"5.6.7.8"},
 			},
 			expected: "5.6.7.8",
 		},
@@ -93,11 +134,16 @@ func TestExtractClientIP(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req, _ := http.NewRequest("GET", "http://example.com", nil)
-			for k, v := range tt.headers {
-				req.Header.Set(k, v)
+			var hdr http.Header
+			if !tt.nilHdr {
+				hdr = make(http.Header)
+				for k, vals := range tt.headers {
+					for _, v := range vals {
+						hdr.Add(k, v)
+					}
+				}
 			}
-			actual := ExtractClientIP(req.Header)
+			actual := ExtractClientIP(hdr)
 			if actual != tt.expected {
 				t.Errorf("ExtractClientIP() = %q, expected %q", actual, tt.expected)
 			}
@@ -201,5 +247,22 @@ func TestRequestHeaderContext(t *testing.T) {
 	gotAgain := RequestHeaderFromContext(ctx)
 	if gotAgain.Get("Authorization") != "Bearer secret-token" {
 		t.Errorf("got Authorization %q after mutating returned copy, want %q", gotAgain.Get("Authorization"), "Bearer secret-token")
+	}
+}
+
+func TestClientIPContext(t *testing.T) {
+	ctx := context.Background()
+	if got, ok := ClientIPFromContext(ctx); ok || got != "" {
+		t.Fatalf("ClientIPFromContext(empty) = (%q, %v), want (\"\", false)", got, ok)
+	}
+
+	ctx = WithClientIP(ctx, "203.0.113.10")
+	if got, ok := ClientIPFromContext(ctx); !ok || got != "203.0.113.10" {
+		t.Errorf("ClientIPFromContext() = (%q, %v), want (%q, true)", got, ok, "203.0.113.10")
+	}
+
+	emptyCtx := WithClientIP(context.Background(), "")
+	if got, ok := ClientIPFromContext(emptyCtx); !ok || got != "" {
+		t.Errorf("ClientIPFromContext(empty string) = (%q, %v), want (\"\", true)", got, ok)
 	}
 }
