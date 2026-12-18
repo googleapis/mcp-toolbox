@@ -102,16 +102,10 @@ func toolGetHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 	}()
 
 	tool, ok := s.PrimitiveMgr.GetTool(toolName)
-	if !ok {
+	if !ok || tool.HasSecureParams() {
 		err = fmt.Errorf("invalid tool name: tool with name %q does not exist", toolName)
 		s.logger.DebugContext(ctx, err.Error())
 		_ = render.Render(w, r, newErrResponse(err, http.StatusNotFound))
-		return
-	}
-	if tool.HasSecureParams() {
-		err = fmt.Errorf("tool %q has secure parameters and is not supported by the legacy HTTP API", toolName)
-		s.logger.DebugContext(ctx, err.Error())
-		_ = render.Render(w, r, newErrResponse(err, http.StatusForbidden))
 		return
 	}
 	srcName := tool.GetSourceName()
@@ -161,16 +155,10 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 	}()
 
 	tool, ok := s.PrimitiveMgr.GetTool(toolName)
-	if !ok {
+	if !ok || tool.HasSecureParams() {
 		err = fmt.Errorf("invalid tool name: tool with name %q does not exist", toolName)
 		s.logger.DebugContext(ctx, err.Error())
 		_ = render.Render(w, r, newErrResponse(err, http.StatusNotFound))
-		return
-	}
-	if tool.HasSecureParams() {
-		err = fmt.Errorf("tool %q has secure parameters and is not supported by the legacy HTTP API", toolName)
-		s.logger.DebugContext(ctx, err.Error())
-		_ = render.Render(w, r, newErrResponse(err, http.StatusForbidden))
 		return
 	}
 
@@ -291,13 +279,6 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &clientServerErr) && clientServerErr.Code == http.StatusUnauthorized {
 			s.logger.DebugContext(ctx, fmt.Sprintf("auth error: %v", err))
 			_ = render.Render(w, r, newErrResponse(err, http.StatusUnauthorized))
-			return
-		}
-
-		var secErr *parameters.SecureParamError
-		if errors.As(err, &secErr) {
-			s.logger.DebugContext(ctx, fmt.Sprintf("secure parameter validation error: %v", secErr))
-			_ = render.Render(w, r, newErrResponse(secErr, http.StatusBadRequest))
 			return
 		}
 

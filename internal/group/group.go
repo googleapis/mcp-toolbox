@@ -189,6 +189,8 @@ func (g Group) ToolsetManifest(serverVersion string, mgr GroupManager) (tools.To
 		if !ok {
 			return tools.ToolsetManifest{}, fmt.Errorf("tool does not exist: %s", name)
 		}
+		// Omit tools with secure parameters from the legacy ToolsetManifest
+		// (matching MCP versions prior to 2026-07-28).
 		if tool.HasSecureParams() {
 			continue
 		}

@@ -364,7 +364,6 @@ func TestApiRequestBodyLimitOverride(t *testing.T) {
 }
 
 func TestApiRejectsSecureParams(t *testing.T) {
-	reqTrue := true
 	secureTool := testutils.NewMockTool(
 		"secure_tool",
 		"Tool with secure parameter",
@@ -373,11 +372,10 @@ func TestApiRejectsSecureParams(t *testing.T) {
 			parameters.NewStringParameter("query", "user query"),
 			&parameters.StringParameter{
 				CommonParameter: parameters.CommonParameter{
-					Name:     "tenant_id",
-					Type:     parameters.TypeString,
-					Desc:     "secure tenant id",
-					Required: &reqTrue,
-					Secure:   true,
+					Name:   "tenant_id",
+					Type:   parameters.TypeString,
+					Desc:   "secure tenant id",
+					Secure: true,
 				},
 			},
 		},
@@ -402,6 +400,10 @@ func TestApiRejectsSecureParams(t *testing.T) {
 			Name:      "",
 			ToolNames: []string{secureTool.GetName(), normalTool.GetName()},
 		}),
+		"mixed": group.NewGroup(group.GroupConfig{
+			Name:      "mixed",
+			ToolNames: []string{secureTool.GetName(), normalTool.GetName()},
+		}),
 	}
 
 	r, shutdown := setUpServer(t, "api", toolsMap, nil, nil, nil, groups)
@@ -409,40 +411,58 @@ func TestApiRejectsSecureParams(t *testing.T) {
 	ts := runServer(r, false)
 	defer ts.Close()
 
-	// GET /tool/secure_tool must be forbidden.
+	// GET /tool/secure_tool and POST /tool/secure_tool/invoke must return 404
+	// (matching MCP versions prior to 2026-07-28 without leaking tool existence).
 	resp, body, err := runRequest(ts, http.MethodGet, "/tool/secure_tool", nil, nil)
 	if err != nil {
 		t.Fatalf("GET /tool/secure_tool failed: %v", err)
 	}
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("GET /tool/secure_tool status = %d, want 403; body=%s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /tool/secure_tool status = %d, want 404; body=%s", resp.StatusCode, body)
 	}
 
-	// POST /tool/secure_tool/invoke must be forbidden.
 	resp, body, err = runRequest(ts, http.MethodPost, "/tool/secure_tool/invoke", bytes.NewBufferString(`{"query":"hi","tenant_id":"victim"}`), nil)
 	if err != nil {
 		t.Fatalf("POST /tool/secure_tool/invoke failed: %v", err)
 	}
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("POST /tool/secure_tool/invoke status = %d, want 403; body=%s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST /tool/secure_tool/invoke status = %d, want 404; body=%s", resp.StatusCode, body)
 	}
 
-	// GET /toolset must omit secure_tool while still exposing normal_tool.
-	resp, body, err = runRequest(ts, http.MethodGet, "/toolset", nil, nil)
+	// Both default and named toolset endpoints must omit secure_tool while exposing normal_tool.
+	for _, path := range []string{"/toolset", "/toolset/mixed"} {
+		resp, body, err = runRequest(ts, http.MethodGet, path, nil, nil)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", path, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200; body=%s", path, resp.StatusCode, body)
+		}
+		var m tools.ToolsetManifest
+		if err := json.Unmarshal(body, &m); err != nil {
+			t.Fatalf("unmarshal ToolsetManifest for %s: %v", path, err)
+		}
+		if _, found := m.ToolsManifest["secure_tool"]; found {
+			t.Fatalf("%s unexpectedly exposed secure_tool: %+v", path, m.ToolsManifest)
+		}
+		if _, found := m.ToolsManifest["normal_tool"]; !found {
+			t.Fatalf("%s missing normal_tool: %+v", path, m.ToolsManifest)
+		}
+	}
+
+	// Non-secure AgentError continues returning HTTP 200 with error payload.
+	resp, body, err = runRequest(ts, http.MethodPost, "/tool/normal_tool/invoke", bytes.NewBufferString(`{}`), nil)
 	if err != nil {
-		t.Fatalf("GET /toolset failed: %v", err)
+		t.Fatalf("POST /tool/normal_tool/invoke failed: %v", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /toolset status = %d, want 200; body=%s", resp.StatusCode, body)
+		t.Fatalf("POST /tool/normal_tool/invoke status = %d, want 200; body=%s", resp.StatusCode, body)
 	}
-	var m tools.ToolsetManifest
-	if err := json.Unmarshal(body, &m); err != nil {
-		t.Fatalf("unmarshal ToolsetManifest: %v", err)
+	var res resultResponse
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("unmarshal resultResponse: %v", err)
 	}
-	if _, found := m.ToolsManifest["secure_tool"]; found {
-		t.Fatalf("ToolsetManifest unexpectedly exposed secure_tool: %+v", m.ToolsManifest)
-	}
-	if _, found := m.ToolsManifest["normal_tool"]; !found {
-		t.Fatalf("ToolsetManifest missing normal_tool: %+v", m.ToolsManifest)
+	if !strings.Contains(res.Result, `parameter \"query\" is required`) {
+		t.Fatalf("expected missing parameter error in result, got %q", res.Result)
 	}
 }
