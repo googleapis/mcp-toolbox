@@ -15,15 +15,174 @@
 package cloudgda_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/tools/cloudgda"
 	"github.com/googleapis/mcp-toolbox/tests"
 )
+
+func getCloudGdaMCPToolsConfig() map[string]any {
+	cfg := getCloudGdaToolsConfig()
+	toolsMap := cfg["tools"].(map[string]any)
+	toolsMap["cloud-gda-query-psv"] = map[string]any{
+		"type":        cloudGdaToolType,
+		"source":      "my-gda-source",
+		"description": "Test GDA Tool with PSV parameters",
+		"location":    "us-central1",
+		"context": map[string]any{
+			"datasourceReferences": map[string]any{
+				"spannerReference": map[string]any{
+					"databaseReference": map[string]any{
+						"projectId":  "test-project",
+						"instanceId": "test-instance",
+						"databaseId": "test-db",
+						"engine":     "GOOGLE_SQL",
+					},
+				},
+			},
+			"parameterizedSecureViewParameters": map[string]any{
+				"parameters": []any{
+					map[string]any{"key": "app_env", "value": "prod"},
+				},
+			},
+		},
+		"psvParameters": []any{
+			map[string]any{
+				"name":        "app_user_id",
+				"type":        "string",
+				"description": "Verified user ID",
+				"secure":      true,
+			},
+		},
+	}
+	return cfg
+}
+
+func postMCPSecure(t *testing.T, method, toolName string, params map[string]any) (int, []byte) {
+	t.Helper()
+	const mcpVersion = "2026-07-28"
+	p := make(map[string]any, len(params)+1)
+	for k, v := range params {
+		p[k] = v
+	}
+	p["_meta"] = map[string]any{
+		"io.modelcontextprotocol/protocolVersion": mcpVersion,
+		"io.modelcontextprotocol/clientInfo":      map[string]any{"name": "TestClient", "version": "1.0"},
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{
+			"extensions": map[string]any{"com.google.cloud/toolbox.v1": map[string]any{}},
+		},
+	}
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      uuid.New().String(),
+		"method":  method,
+		"params":  p,
+	})
+	if err != nil {
+		t.Fatalf("marshal %s request: %v", method, err)
+	}
+	headers := map[string]string{
+		"Content-Type":         "application/json",
+		"MCP-Protocol-Version": mcpVersion,
+		"Mcp-Method":           method,
+	}
+	if toolName != "" {
+		headers["Mcp-Name"] = toolName
+	}
+	resp, respBody := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(body), headers)
+	return resp.StatusCode, respBody
+}
+
+func runCloudGdaPSVListTools(t *testing.T) {
+	t.Helper()
+	t.Run("psv tool listed with secure extension", func(t *testing.T) {
+		status, respBody := postMCPSecure(t, "tools/list", "", nil)
+		if status != http.StatusOK {
+			t.Fatalf("expected 200 for tools/list, got %d: %s", status, string(respBody))
+		}
+		var parsed struct {
+			Result struct {
+				Tools []map[string]any `json:"tools"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(respBody, &parsed); err != nil {
+			t.Fatalf("unmarshal tools/list response: %v", err)
+		}
+		var psvTool map[string]any
+		for _, tool := range parsed.Result.Tools {
+			if tool["name"] == "cloud-gda-query-psv" {
+				psvTool = tool
+				break
+			}
+		}
+		if psvTool == nil {
+			t.Fatalf("expected cloud-gda-query-psv in tools/list with secure extension, got %+v", parsed.Result.Tools)
+		}
+		inputProps := psvTool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		if _, leaked := inputProps["app_user_id"]; leaked {
+			t.Fatalf("secure psvParameter leaked into LLM inputSchema: %+v", inputProps)
+		}
+		secureSchema, ok := psvTool["secureInputSchema"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected secureInputSchema on cloud-gda-query-psv, got %+v", psvTool)
+		}
+		secureProps := secureSchema["properties"].(map[string]any)
+		if _, found := secureProps["app_user_id"]; !found {
+			t.Fatalf("expected app_user_id in secureInputSchema, got %+v", secureProps)
+		}
+	})
+}
+
+func runCloudGdaPSVParameters(t *testing.T, mockSrv *mockDataChatServer) {
+	t.Helper()
+	invokeSecure := func(t *testing.T, args, secureArgs map[string]any) (int, *tests.MCPCallToolResponse) {
+		t.Helper()
+		status, body := postMCPSecure(t, "tools/call", "cloud-gda-query-psv", map[string]any{
+			"name":            "cloud-gda-query-psv",
+			"arguments":       args,
+			"secureArguments": secureArgs,
+		})
+		var mcpResp tests.MCPCallToolResponse
+		if err := json.Unmarshal(body, &mcpResp); err != nil {
+			t.Fatalf("unmarshal MCP response (status %d, body %q): %v", status, string(body), err)
+		}
+		return status, &mcpResp
+	}
+
+	t.Run("static and dynamic secure PSV parameters merge over MCP", func(t *testing.T) {
+		status, mcpResp := invokeSecure(t, map[string]any{"query": "my invoices"}, map[string]any{"app_user_id": "user-42"})
+		if status != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+			t.Fatalf("unexpected MCP response: status=%d err=%+v result=%+v", status, mcpResp.Error, mcpResp.Result)
+		}
+		mockSrv.mu.Lock()
+		gotEnv := mockSrv.lastPSVs["app_env"]
+		gotUser := mockSrv.lastPSVs["app_user_id"]
+		callsAfterSuccess := mockSrv.calls
+		mockSrv.mu.Unlock()
+		if gotEnv != "prod" || gotUser != "user-42" {
+			t.Fatalf("unexpected PSV params: app_env=%q app_user_id=%q", gotEnv, gotUser)
+		}
+
+		// Whitespace-only PSV value fails closed without calling QueryData.
+		_, badResp := invokeSecure(t, map[string]any{"query": "my invoices"}, map[string]any{"app_user_id": "   "})
+		if badResp.Error == nil && !badResp.Result.IsError {
+			t.Fatalf("expected fail-closed error for whitespace PSV parameter, got %+v", badResp)
+		}
+		mockSrv.mu.Lock()
+		callsAfterBad := mockSrv.calls
+		mockSrv.mu.Unlock()
+		if callsAfterBad != callsAfterSuccess {
+			t.Fatalf("QueryData should not be called on empty PSV value (calls %d -> %d)", callsAfterSuccess, callsAfterBad)
+		}
+	})
+}
 
 func getCloudGdaMCPManifests() []tests.MCPToolManifest {
 	return []tests.MCPToolManifest{
@@ -49,18 +208,19 @@ func TestCloudGdaMCPListTools(t *testing.T) {
 	defer cancel()
 
 	startCloudGdaMockServer(t)
-	cloudGDATransport{isMCP: true}.startServer(t, ctx, getCloudGdaToolsConfig())
+	cloudGDATransport{isMCP: true}.startServer(t, ctx, getCloudGdaMCPToolsConfig())
 
 	tests.RunMCPToolsListMethod(t, getCloudGdaMCPManifests())
+	runCloudGdaPSVListTools(t)
 }
 
 func TestCloudGdaMCPCallTool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	startCloudGdaMockServer(t)
+	mockSrv := startCloudGdaMockServer(t)
 	tr := cloudGDATransport{isMCP: true}
-	tr.startServer(t, ctx, getCloudGdaToolsConfig())
+	tr.startServer(t, ctx, getCloudGdaMCPToolsConfig())
 
 	toolName := "cloud-gda-query"
 	res := tr.mustInvoke(t, ctx, toolName, map[string]any{"query": "test question"}, nil)
@@ -71,6 +231,8 @@ func TestCloudGdaMCPCallTool(t *testing.T) {
 	if !strings.Contains(res.result, want) {
 		t.Errorf("result %q does not contain %q", res.result, want)
 	}
+
+	runCloudGdaPSVParameters(t, mockSrv)
 }
 
 func getConversationalAnalyticsMCPManifests() []tests.MCPToolManifest {
