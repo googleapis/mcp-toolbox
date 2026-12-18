@@ -211,18 +211,31 @@ func TestManifest(t *testing.T) {
 		t.Errorf("manifest description mismatch: got %q, want %q", manifest.Description, cfg.Description)
 	}
 
-	expectedParams := []string{"agent_id"}
-	for _, p := range expectedParams {
+	expectedParams := map[string]bool{
+		"agent_id": true,
+	}
+	for name, wantRequired := range expectedParams {
 		found := false
 		for _, mp := range manifest.Parameters {
-			if mp.Name == p {
+			if mp.Name == name {
 				found = true
+				if mp.Required != wantRequired {
+					t.Errorf("parameter %q required mismatch: got %v, want %v", name, mp.Required, wantRequired)
+				}
 				break
 			}
 		}
 		if !found {
-			t.Errorf("expected parameter %q not found in manifest", p)
+			t.Errorf("expected parameter %q not found in manifest", name)
 		}
+	}
+
+	toolParams, err := tool.GetParameters(nil)
+	if err != nil {
+		t.Fatalf("GetParameters() returned unexpected error: %v", err)
+	}
+	if _, err := parameters.ParseParams(toolParams, map[string]any{}, nil); err == nil {
+		t.Errorf("expected ParseParams to fail when required agent_id is omitted")
 	}
 }
 

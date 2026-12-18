@@ -75,21 +75,21 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
 	}
 
-	agentIdParameter := parameters.NewStringParameter("agent_id", "The ID of the agent.", parameters.WithStringDefault(""))
+	agentIdParameter := parameters.NewStringParameter("agent_id", "The ID of the agent.")
 	nameParameter := parameters.NewStringParameter("name", "The name of the agent.", parameters.WithStringDefault(""))
 	descriptionParameter := parameters.NewStringParameter("description", "The description of the agent.", parameters.WithStringDefault(""))
 	instructionsParameter := parameters.NewStringParameter("instructions", "The instructions (system prompt) for the agent.", parameters.WithStringDefault(""))
 	sourcesParameter := parameters.NewArrayParameter(
 		"sources",
-		"Optional. A list of JSON-encoded data sources for the agent (e.g., [{\"model\": \"my_model\", \"explore\": \"my_explore\"}]).",
+		"Optional. A list of data source objects for the agent (e.g., [{\"model\": \"my_model\", \"explore\": \"my_explore\"}]).",
 		parameters.NewMapParameter(
 			"source",
-			"A JSON-encoded source object with 'model' and 'explore' keys.",
+			"A data source object with 'model' and 'explore' keys.",
 			"string",
 		),
 		parameters.WithArrayRequired(false),
 	)
-	codeInterpreterParameter := parameters.NewBooleanParameter("code_interpreter", "Optional. Enables Code Interpreter for this Agent.", parameters.WithBooleanDefault(false))
+	codeInterpreterParameter := parameters.NewBooleanParameter("code_interpreter", "Optional. Enables or disables Code Interpreter for this Agent. Omit to preserve the current setting.", parameters.WithBooleanRequired(false))
 	allParameters := parameters.Parameters{agentIdParameter, nameParameter, descriptionParameter, instructionsParameter, sourcesParameter, codeInterpreterParameter}
 
 	return Tool{
@@ -160,17 +160,21 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 
 	agentSources := make([]v4.Source, 0)
-	if sources, ok := mapParams["sources"].([]any); ok {
+	if rawSources, ok := mapParams["sources"]; ok && rawSources != nil {
+		sources, ok := rawSources.([]any)
+		if !ok {
+			return nil, util.NewAgentError("invalid sources: expected a list of source objects with 'model' and 'explore' keys", nil)
+		}
 		for _, s := range sources {
-			source, ok := s.(map[string]any)
+			srcMap, ok := s.(map[string]any)
 			if !ok {
 				return nil, util.NewAgentError("invalid source format: expected an object with 'model' and 'explore' keys", nil)
 			}
-			model, ok := source["model"].(string)
+			model, ok := srcMap["model"].(string)
 			if !ok {
 				return nil, util.NewAgentError("invalid source format: expected model of type string", nil)
 			}
-			explore, ok := source["explore"].(string)
+			explore, ok := srcMap["explore"].(string)
 			if !ok {
 				return nil, util.NewAgentError("invalid source format: expected explore of type string", nil)
 			}
@@ -178,10 +182,6 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 				Model:   &model,
 				Explore: &explore,
 			})
-		}
-	} else {
-		if _, ok := mapParams["sources"]; ok {
-			return nil, util.NewAgentError("invalid sources: expected a list of source objects with 'model' and 'explore' keys", nil)
 		}
 	}
 

@@ -75,7 +75,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
 	}
 
-	agentIdParameter := parameters.NewStringParameter("agent_id", "The ID of the agent.", parameters.WithStringDefault(""))
+	agentIdParameter := parameters.NewStringParameter("agent_id", "The ID of the agent.")
 	params := parameters.Parameters{agentIdParameter}
 
 	return Tool{
