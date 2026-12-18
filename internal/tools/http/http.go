@@ -174,14 +174,39 @@ func getURL(baseURL, path string, pathParams, queryParams parameters.Parameters,
 		},
 	}
 
-	templ, err := template.New("url").Funcs(funcMap).Parse(path)
+	pathTemplate, queryTemplate, hasQuery := strings.Cut(path, "?")
+
+	pathTempl, err := template.New("url_path").Funcs(funcMap).Parse(pathTemplate)
 	if err != nil {
 		return "", fmt.Errorf("error parsing URL: %s", err)
 	}
 	var templatedPath bytes.Buffer
-	err = templ.Execute(&templatedPath, pathParamsMap)
-	if err != nil {
+	if err := pathTempl.Execute(&templatedPath, pathParamsMap); err != nil {
 		return "", fmt.Errorf("error replacing pathParams: %s", err)
+	}
+	renderedPath := templatedPath.String()
+	if strings.Contains(renderedPath, "?") {
+		return "", fmt.Errorf("path parameter cannot inject query string (?)")
+	}
+	if strings.Count(renderedPath, "#") > strings.Count(pathTemplate, "#") {
+		return "", fmt.Errorf("path parameter cannot inject fragment (#)")
+	}
+
+	relativePath := renderedPath
+	if hasQuery {
+		queryTempl, err := template.New("url_query").Funcs(funcMap).Parse(queryTemplate)
+		if err != nil {
+			return "", fmt.Errorf("error parsing URL query: %s", err)
+		}
+		var templatedQuery bytes.Buffer
+		if err := queryTempl.Execute(&templatedQuery, pathParamsMap); err != nil {
+			return "", fmt.Errorf("error replacing query pathParams: %s", err)
+		}
+		renderedQuery := templatedQuery.String()
+		if strings.Count(renderedQuery, "#") > strings.Count(queryTemplate, "#") {
+			return "", fmt.Errorf("path parameter cannot inject fragment (#)")
+		}
+		relativePath = renderedPath + "?" + renderedQuery
 	}
 
 	baseParsedURL, err := url.Parse(baseURL)
@@ -192,7 +217,6 @@ func getURL(baseURL, path string, pathParams, queryParams parameters.Parameters,
 		return "", fmt.Errorf("base URL must include scheme and host")
 	}
 
-	relativePath := templatedPath.String()
 	relParsedURL, err := url.Parse(relativePath)
 	if err != nil {
 		return "", fmt.Errorf("error parsing URL path: %s", err)
