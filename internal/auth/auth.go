@@ -17,6 +17,8 @@ package auth
 import (
 	"context"
 	"net/http"
+
+	"github.com/googleapis/mcp-toolbox/internal/util"
 )
 
 // AuthServiceConfig is the interface for configuring authentication services.
@@ -50,4 +52,11 @@ type MCPAuthService interface {
 	GetScopesRequired() []string
 	GetAuthorizationServer() string
 	ValidateMCPAuth(context.Context, http.Header) (map[string]any, error)
+}
+
+// MCPTokenTypeValidator is an optional interface implemented by MCP auth services
+// that can report whether the validated Authorization header contained an OIDC ID
+// token or an OAuth access token.
+type MCPTokenTypeValidator interface {
+	ValidateMCPAuthWithTokenType(context.Context, http.Header) (map[string]any, util.MCPAuthTokenType, error)
 }

@@ -179,3 +179,68 @@ func TestValidateScopes(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateClientAuthHeader(t *testing.T) {
+	tests := []struct {
+		name       string
+		headerName string
+		tokenType  util.MCPAuthTokenType
+		wantErr    bool
+	}{
+		{
+			name:       "rejects OIDC ID token on Authorization header",
+			headerName: "Authorization",
+			tokenType:  util.MCPAuthTokenTypeIDToken,
+			wantErr:    true,
+		},
+		{
+			name:       "rejects OIDC ID token on lowercase authorization header",
+			headerName: "authorization",
+			tokenType:  util.MCPAuthTokenTypeIDToken,
+			wantErr:    true,
+		},
+		{
+			name:       "allows OIDC ID token when client OAuth uses custom header",
+			headerName: "X-Custom-Auth",
+			tokenType:  util.MCPAuthTokenTypeIDToken,
+			wantErr:    false,
+		},
+		{
+			name:       "allows OAuth access token on Authorization header",
+			headerName: "Authorization",
+			tokenType:  util.MCPAuthTokenTypeAccessToken,
+			wantErr:    false,
+		},
+		{
+			name:       "allows unknown token type on Authorization header",
+			headerName: "Authorization",
+			tokenType:  util.MCPAuthTokenTypeUnknown,
+			wantErr:    false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.tokenType != util.MCPAuthTokenTypeUnknown {
+				ctx = util.WithMCPAuthTokenType(ctx, tc.tokenType)
+			}
+
+			err := ValidateClientAuthHeader(ctx, tc.headerName)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				var csErr *util.ClientServerError
+				if !errors.As(err, &csErr) {
+					t.Fatalf("expected *util.ClientServerError, got %T", err)
+				}
+				if csErr.Code != http.StatusUnauthorized {
+					t.Errorf("Code = %d, want %d", csErr.Code, http.StatusUnauthorized)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
