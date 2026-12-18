@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
@@ -133,7 +132,7 @@ type fakeSource struct {
 	expectedParent string
 	response       *geminidataanalyticspb.QueryDataResponse
 	err            error
-	called         *atomic.Int32
+	called         int
 }
 
 func (f *fakeSource) GetProjectID() string {
@@ -161,9 +160,7 @@ func (f *fakeSource) Initialize(ctx context.Context, tracer interface{}) (source
 }
 
 func (f *fakeSource) RunQuery(ctx context.Context, token string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
-	if f.called != nil {
-		f.called.Add(1)
-	}
+	f.called++
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -342,19 +339,17 @@ func TestInvokeErrorHandling(t *testing.T) {
 	t.Run("blank Bearer tokens return 401 ClientServerError without calling RunQuery", func(t *testing.T) {
 		t.Parallel()
 		for _, tok := range []tools.AccessToken{"Bearer ", "Bearer \t", "Bearer   "} {
-			var called atomic.Int32
 			src := &fakeSource{
 				projectID:      "p",
 				useClientOAuth: true,
-				called:         &called,
 			}
 			_, invokeErr := tool.Invoke(context.Background(), src, parameters.ParamValues{{Name: "query", Value: "events"}}, tok)
 			var csErr *util.ClientServerError
 			if !errors.As(invokeErr, &csErr) || csErr.Code != http.StatusUnauthorized {
 				t.Fatalf("token %q: expected 401 ClientServerError, got %T (%v)", tok, invokeErr, invokeErr)
 			}
-			if called.Load() != 0 {
-				t.Fatalf("token %q: RunQuery called %d times", tok, called.Load())
+			if src.called != 0 {
+				t.Fatalf("token %q: RunQuery called %d times", tok, src.called)
 			}
 		}
 	})

@@ -92,8 +92,8 @@ func NewClientServerError(msg string, code int, cause error) *ClientServerError 
 // ProcessGcpError classifies and sanitizes GCP HTTP and gRPC errors.
 // Auth failures map to scrubbed 401/403 ClientServerErrors, gRPC infrastructure
 // and timeout/cancellation failures map to sanitized 5xx ClientServerErrors, and
-// agent-recoverable gRPC errors strip google.rpc.DebugInfo / stack traces while
-// preserving the gRPC status code and message.
+// agent-recoverable gRPC errors strip internal details (DebugInfo, RequestInfo,
+// Unknown) while preserving client-safe details and tool wrapping context.
 func ProcessGcpError(err error) ToolboxError {
 	if err == nil {
 		return nil
@@ -115,6 +115,8 @@ func ProcessGcpError(err error) ToolboxError {
 				nil,
 			)
 		default:
+			// Return early because apierror.FromError(*googleapi.Error) also
+			// implements GRPCStatus() and would otherwise fall into the gRPC branch.
 			return NewAgentError("error processing GCP request", err)
 		}
 	}
@@ -122,10 +124,6 @@ func ProcessGcpError(err error) ToolboxError {
 	var statusErr interface{ GRPCStatus() *status.Status }
 	if errors.As(err, &statusErr) {
 		if st := statusErr.GRPCStatus(); st != nil && st.Code() != codes.OK {
-			msg := strings.TrimSpace(st.Message())
-			if msg == "" {
-				msg = st.Code().String()
-			}
 			switch st.Code() {
 			case codes.Unauthenticated:
 				return NewClientServerError(
@@ -140,30 +138,21 @@ func ProcessGcpError(err error) ToolboxError {
 					nil,
 				)
 			case codes.ResourceExhausted:
-				return NewAgentError(
-					fmt.Sprintf("GCP rate limit or quota exceeded (%s): %s; wait briefly and retry or simplify the request", st.Code(), msg),
-					nil,
-				)
+				if msg := strings.TrimSpace(st.Message()); msg != "" {
+					return NewAgentError(
+						fmt.Sprintf("GCP rate limit or quota exceeded (ResourceExhausted): %s; wait briefly and retry or simplify the request", msg),
+						nil,
+					)
+				}
+				return NewAgentError("GCP rate limit or quota exceeded (ResourceExhausted); wait briefly and retry or simplify the request", nil)
 			case codes.InvalidArgument, codes.NotFound, codes.FailedPrecondition, codes.AlreadyExists, codes.OutOfRange:
-				return sanitizeAgentGRPCError(err, st, msg)
+				return sanitizeAgentGRPCError(err, st)
 			case codes.DeadlineExceeded:
-				return NewClientServerError(
-					fmt.Sprintf("GCP request timed out (%s)", st.Code()),
-					http.StatusGatewayTimeout,
-					nil,
-				)
+				return NewClientServerError("GCP request timed out (DeadlineExceeded)", http.StatusGatewayTimeout, nil)
 			case codes.Unavailable:
-				return NewClientServerError(
-					fmt.Sprintf("GCP service unavailable (%s)", st.Code()),
-					http.StatusServiceUnavailable,
-					nil,
-				)
+				return NewClientServerError("GCP service unavailable (Unavailable)", http.StatusServiceUnavailable, nil)
 			case codes.Canceled:
-				return NewClientServerError(
-					fmt.Sprintf("GCP request canceled (%s)", st.Code()),
-					http.StatusServiceUnavailable,
-					nil,
-				)
+				return NewClientServerError("GCP request canceled (Canceled)", http.StatusServiceUnavailable, nil)
 			default:
 				return NewClientServerError(
 					fmt.Sprintf("GCP backend error (%s)", st.Code()),
@@ -184,25 +173,60 @@ func ProcessGcpError(err error) ToolboxError {
 	return NewAgentError("error processing GCP request", err)
 }
 
-// sanitizeAgentGRPCError preserves tool-provided wrapping context and the gRPC
-// status code/message for agent-recoverable errors while stripping attached
-// error details (such as google.rpc.DebugInfo and stack traces) so they are
-// never leaked in tool responses.
-func sanitizeAgentGRPCError(err error, st *status.Status, msg string) *AgentError {
-	var apiErr *apierror.APIError
-	if errors.As(err, &apiErr) && (apiErr.Details().String() != "" || len(st.Proto().GetDetails()) > 0) {
-		errStr := err.Error()
-		apiStr := apiErr.Error()
-		if strings.Contains(errStr, apiStr) {
-			clean := fmt.Sprintf("rpc error: code = %s desc = %s", st.Code(), msg)
-			return NewAgentError("error processing GCP request: "+strings.Replace(errStr, apiStr, clean, 1), nil)
+// sanitizeAgentGRPCError strips internal error details (DebugInfo, RequestInfo,
+// Unknown) from any wrapped *apierror.APIError while preserving client-safe
+// details (e.g. BadRequest, ErrorInfo) and tool-provided wrapping context.
+func sanitizeAgentGRPCError(err error, st *status.Status) *AgentError {
+	var apiErrs []*apierror.APIError
+	var collect func(error)
+	collect = func(e error) {
+		if e == nil {
+			return
 		}
-		return NewAgentError("error processing GCP request: "+errStr, nil)
+		if ae, ok := e.(*apierror.APIError); ok {
+			apiErrs = append(apiErrs, ae)
+		}
+		switch u := e.(type) {
+		case interface{ Unwrap() error }:
+			collect(u.Unwrap())
+		case interface{ Unwrap() []error }:
+			for _, child := range u.Unwrap() {
+				collect(child)
+			}
+		}
 	}
-	if len(st.Proto().GetDetails()) > 0 {
-		return NewAgentError("error processing GCP request: "+err.Error(), nil)
+	collect(err)
+
+	errStr := err.Error()
+	scrubbed := false
+	for _, ae := range apiErrs {
+		d := ae.Details()
+		if d.DebugInfo == nil && d.RequestInfo == nil && len(d.Unknown) == 0 {
+			continue
+		}
+		scrubbed = true
+		d.DebugInfo = nil
+		d.RequestInfo = nil
+		d.Unknown = nil
+
+		base := st.String()
+		if aeSt := ae.GRPCStatus(); aeSt != nil {
+			base = aeSt.String()
+		}
+		clean := base
+		if safe := strings.TrimSpace(d.String()); safe != "" {
+			clean += "\n" + safe
+		}
+		apiStr := ae.Error()
+		if !strings.Contains(errStr, apiStr) {
+			return NewAgentError("error processing GCP request: "+clean, nil)
+		}
+		errStr = strings.ReplaceAll(errStr, apiStr, clean)
 	}
-	return NewAgentError("error processing GCP request", err)
+	if !scrubbed {
+		return NewAgentError("error processing GCP request", err)
+	}
+	return NewAgentError("error processing GCP request: "+errStr, nil)
 }
 
 // ProcessGcpErrorWithContext logs the raw underlying error via the context
@@ -213,12 +237,13 @@ func ProcessGcpErrorWithContext(ctx context.Context, err error) ToolboxError {
 		return nil
 	}
 	tbErr := ProcessGcpError(err)
-	if logger, logErr := LoggerFromContext(ctx); logErr == nil {
-		var csErr *ClientServerError
-		if errors.As(tbErr, &csErr) && csErr.Code >= http.StatusInternalServerError {
-			logger.ErrorContext(ctx, fmt.Sprintf("GCP backend error: %v", err))
-		} else {
-			logger.DebugContext(ctx, fmt.Sprintf("GCP request error: %v", err))
+	if ctx != nil {
+		if logger, logErr := LoggerFromContext(ctx); logErr == nil {
+			if csErr, ok := tbErr.(*ClientServerError); ok && csErr.Code >= http.StatusInternalServerError {
+				logger.ErrorContext(ctx, fmt.Sprintf("GCP backend error: %v", err))
+			} else {
+				logger.DebugContext(ctx, fmt.Sprintf("GCP request error: %v", err))
+			}
 		}
 	}
 	return tbErr
