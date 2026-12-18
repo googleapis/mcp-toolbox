@@ -3,10 +3,6 @@
 ## [1.21.0](https://github.com/googleapis/mcp-toolbox/compare/v1.20.0...v1.21.0) (2026-12-18)
 
 
-### ⚠ BREAKING CHANGES
-
-* **source/snowflake:** stop defaulting role to ACCOUNTADMIN and escape DSN values ([#4754](https://github.com/googleapis/mcp-toolbox/issues/4754))
-
 ### Features
 
 * Secret Manager integration ([#4518](https://github.com/googleapis/mcp-toolbox/issues/4518)) ([b096f24](https://github.com/googleapis/mcp-toolbox/commit/b096f24697c1379672373404be5037e168694ff1))
@@ -27,7 +23,6 @@
 * **server/web,resources:** Harden MCP App CSP injection, origin validation, and /ui security headers ([#4703](https://github.com/googleapis/mcp-toolbox/issues/4703)) ([f9f6ace](https://github.com/googleapis/mcp-toolbox/commit/f9f6acee31011b1daa90858fe7ac3df42a7ee2f1))
 * **server:** Preserve --user-agent-metadata in MCP request contexts ([#4833](https://github.com/googleapis/mcp-toolbox/issues/4833)) ([64a286b](https://github.com/googleapis/mcp-toolbox/commit/64a286bf17b100b562b3ecb012b1983a2c2cc347))
 * **source/http:** Redact URL credentials and query params in transport errors ([#4836](https://github.com/googleapis/mcp-toolbox/issues/4836)) ([d762bb7](https://github.com/googleapis/mcp-toolbox/commit/d762bb7bac374493fa11960643040acf67dea2a5))
-* **source/snowflake:** Stop defaulting role to ACCOUNTADMIN and escape DSN values ([#4754](https://github.com/googleapis/mcp-toolbox/issues/4754)) ([8461129](https://github.com/googleapis/mcp-toolbox/commit/8461129728839560d19d13b47ce1c5f5e017a47f))
 * **sources/bigquery:** Pad INTERVAL fractional seconds to BigQuery's canonical width ([#4817](https://github.com/googleapis/mcp-toolbox/issues/4817)) ([fb97a89](https://github.com/googleapis/mcp-toolbox/commit/fb97a89b1814ecaed4b8f0ee74c459cc92e56e95))
 * **sources/cloudsqladmin,alloydbadmin:** Parse Bearer prefix before oauth2 token source ([#4675](https://github.com/googleapis/mcp-toolbox/issues/4675)) ([d71b57f](https://github.com/googleapis/mcp-toolbox/commit/d71b57f767d36c2814a882e504e1f65471adb5d0))
 * **tool/arcadedb-execute-sql:** Send dry_run requests to the read-only endpoint ([#4752](https://github.com/googleapis/mcp-toolbox/issues/4752)) ([8630fbb](https://github.com/googleapis/mcp-toolbox/commit/8630fbb86049507b450d5b08f67be596e5dffec7))
