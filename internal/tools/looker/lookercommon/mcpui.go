@@ -26,12 +26,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/googleapis/mcp-toolbox/internal/resources"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
@@ -47,6 +49,7 @@ const (
 	UIHTMLCacheTTL             = 5 * time.Minute
 	ClientUserLocaleCacheTTL   = 5 * time.Minute
 	StaticUserLocaleCacheTTL   = 10 * time.Second
+	negativeAppStateCacheTTL   = 60 * time.Second
 	mcpUIRequestTimeout        = 5 * time.Second
 	mcpUIRequestTimeoutSeconds = int32(5)
 	maxTTLCacheEntries         = 1024
@@ -118,6 +121,7 @@ var (
 	colorCollectionsCache = newTTLCache[map[string]any]()
 	mapApiKeyCache        = newTTLCache[string]()
 	userLocaleCache       = newTTLCache[string]()
+	userLocaleGroup       singleflight.Group
 	strictLookerLocaleRe  = regexp.MustCompile(`^[a-zA-Z]{2,3}(?:[-_][a-zA-Z]{2,4})?$`)
 )
 
@@ -172,7 +176,17 @@ func resolveInstanceCacheKey(settings *rtl.ApiSettings) string {
 
 func isLoopbackHostname(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
-	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+	if h == "" {
+		return false
+	}
+	trimmed := strings.TrimSuffix(h, ".")
+	if trimmed == "localhost" || strings.HasSuffix(trimmed, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 func isSameOrLoopbackHost(hostA, hostB string) bool {
@@ -187,8 +201,8 @@ func disallowRedirects(_ *http.Request, _ []*http.Request) error {
 }
 
 func hasControlOrSpace(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] <= 0x20 || s[i] == 0x7f {
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return true
 		}
 	}
@@ -222,7 +236,7 @@ func hasNonHTTPSchemePrefix(raw string) bool {
 }
 
 func isValidURLHost(host string) bool {
-	if host == "" || strings.ContainsAny(host, ";,'\"<>\\?#@%*") || hasControlOrSpace(host) {
+	if host == "" || strings.ContainsAny(host, ";,'\"<>\\?#@%*()") || hasControlOrSpace(host) {
 		return false
 	}
 	if strings.Contains(host, ":") {
@@ -299,11 +313,14 @@ func resolveMapApiKeyEndpoint(settings *rtl.ApiSettings) string {
 	if rawUI := strings.TrimSpace(os.Getenv("LOOKER_UI_URL")); rawUI != "" {
 		if uiParsed, ok := parseURLWithDefaultScheme(rawUI); ok {
 			// Only send authenticated map_api_key requests to LOOKER_UI_URL when it
-			// targets the same hostname as the configured Looker API BaseUrl (e.g.
-			// looker:9999 vs looker:19999) so bearer tokens are never sent to a
-			// different host. Fail closed when no valid BaseUrl is configured.
+			// targets the same hostname (or both loopback hosts) as the configured
+			// Looker API BaseUrl (e.g. looker:9999 vs looker:19999) and does not
+			// downgrade an HTTPS BaseUrl to plaintext HTTP on a non-loopback host.
+			// Fail closed when no valid BaseUrl is configured.
 			if baseParsed != nil && isSameOrLoopbackHost(uiParsed.Hostname(), baseParsed.Hostname()) {
-				return fmt.Sprintf("%s://%s/public/mcp/ui/map_api_key", uiParsed.Scheme, uiParsed.Host)
+				if baseParsed.Scheme != "https" || uiParsed.Scheme == "https" || isLoopbackHostname(uiParsed.Hostname()) {
+					return fmt.Sprintf("%s://%s/public/mcp/ui/map_api_key", uiParsed.Scheme, uiParsed.Host)
+				}
 			}
 		}
 	}
@@ -369,7 +386,11 @@ func resolveUIUserLocale(ctx context.Context, src LookerUISource, settings *rtl.
 		cacheKey = hashUserLocaleCacheKey(instanceKey, "client:"+accessToken)
 		ttl = ClientUserLocaleCacheTTL
 	} else {
-		cacheKey = hashUserLocaleCacheKey(instanceKey, "static-sdk")
+		clientID := ""
+		if settings != nil {
+			clientID = strings.TrimSpace(settings.ClientId)
+		}
+		cacheKey = hashUserLocaleCacheKey(instanceKey, "static-sdk:"+clientID)
 		ttl = StaticUserLocaleCacheTTL
 	}
 
@@ -377,27 +398,66 @@ func resolveUIUserLocale(ctx context.Context, src LookerUISource, settings *rtl.
 		return loc
 	}
 
-	sdk, err := src.GetLookerSDK(ctx, accessToken)
-	if err != nil || sdk == nil || sdk.AuthSession == nil {
+	val, err, _ := userLocaleGroup.Do(cacheKey, func() (any, error) {
+		if loc, ok := userLocaleCache.get(cacheKey); ok {
+			return loc, nil
+		}
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mcpUIRequestTimeout)
+		defer cancel()
+
+		sdk, err := src.GetLookerSDK(fetchCtx, accessToken)
+		if err != nil || sdk == nil || sdk.AuthSession == nil {
+			return "", err
+		}
+
+		var u map[string]any
+		reqParams := map[string]any{"fields": "locale"}
+		if err := sdk.AuthSession.Do(&u, "GET", "/4.0", "/user", reqParams, nil, withShortSDKTimeout(settings)); err != nil {
+			debugLog(fetchCtx, "failed to fetch Looker user locale for MCP UI resource", "error", err)
+			return "", err
+		}
+
+		rawLocale, _ := u["locale"].(string)
+		validatedLocale := sanitizeLookerLocaleParam(rawLocale)
+		userLocaleCache.set(cacheKey, validatedLocale, ttl)
+		return validatedLocale, nil
+	})
+	if err != nil {
 		return ""
 	}
+	loc, _ := val.(string)
+	return loc
+}
 
-	var u map[string]any
-	reqParams := map[string]any{"fields": "locale"}
-	if err := sdk.AuthSession.Do(&u, "GET", "/4.0", "/user", reqParams, nil, withShortSDKTimeout(settings)); err != nil {
-		debugLog(ctx, "failed to fetch Looker user locale for MCP UI resource", "error", err)
-		return ""
+func isAuthFailureError(err error) bool {
+	if err == nil {
+		return false
 	}
+	errStr := err.Error()
+	return strings.Contains(errStr, "status=401") ||
+		strings.Contains(errStr, "status 401") ||
+		strings.Contains(errStr, "Error 401") ||
+		strings.Contains(errStr, "status=403") ||
+		strings.Contains(errStr, "status 403") ||
+		strings.Contains(errStr, "Error 403")
+}
 
-	rawLocale, _ := u["locale"].(string)
-	validatedLocale := sanitizeLookerLocaleParam(rawLocale)
-	userLocaleCache.set(cacheKey, validatedLocale, ttl)
-	return validatedLocale
+func isNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errStr := err.Error()
+	return strings.Contains(errStr, "status=404") ||
+		strings.Contains(errStr, "status 404") ||
+		strings.Contains(errStr, "Error 404")
 }
 
 func fetchActiveColorCollections(ctx context.Context, sdk *v4.LookerSDK, settings *rtl.ApiSettings) map[string]any {
 	cacheKey := resolveInstanceCacheKey(settings)
-	if data, ok := colorCollectionsCache.get(cacheKey); ok && len(data) > 0 {
+	if data, ok := colorCollectionsCache.get(cacheKey); ok {
+		if len(data) == 0 {
+			return nil
+		}
 		return cloneJSONMap(data)
 	}
 	if ctx.Err() != nil {
@@ -407,9 +467,13 @@ func fetchActiveColorCollections(ctx context.Context, sdk *v4.LookerSDK, setting
 	var ccMap map[string]any
 	if err := sdk.AuthSession.Do(&ccMap, "GET", "/4.0", "/color_collections/active", nil, nil, withShortSDKTimeout(settings)); err != nil {
 		debugLog(ctx, "failed to fetch active color collections for MCP app_state", "error", err)
+		if isNotFoundError(err) {
+			colorCollectionsCache.set(cacheKey, map[string]any{}, negativeAppStateCacheTTL)
+		}
 		return nil
 	}
 	if len(ccMap) == 0 {
+		colorCollectionsCache.set(cacheKey, map[string]any{}, negativeAppStateCacheTTL)
 		return nil
 	}
 
@@ -423,7 +487,7 @@ func fetchMapApiKey(ctx context.Context, sdk *v4.LookerSDK, settings *rtl.ApiSet
 		return ""
 	}
 
-	if apiKey, ok := mapApiKeyCache.get(endpoint); ok && apiKey != "" {
+	if apiKey, ok := mapApiKeyCache.get(endpoint); ok {
 		return apiKey
 	}
 
@@ -467,6 +531,9 @@ func fetchMapApiKey(ctx context.Context, sdk *v4.LookerSDK, settings *rtl.ApiSet
 
 	if resp.StatusCode != http.StatusOK {
 		debugLog(ctx, "non-200 response from map_api_key endpoint for MCP app_state", "status", resp.StatusCode)
+		if resp.StatusCode == http.StatusNotFound {
+			mapApiKeyCache.set(endpoint, "", negativeAppStateCacheTTL)
+		}
 		return ""
 	}
 
@@ -480,6 +547,7 @@ func fetchMapApiKey(ctx context.Context, sdk *v4.LookerSDK, settings *rtl.ApiSet
 
 	apiKey := strings.TrimSpace(payload.ApiKey)
 	if apiKey == "" {
+		mapApiKeyCache.set(endpoint, "", negativeAppStateCacheTTL)
 		return ""
 	}
 
@@ -491,8 +559,10 @@ func fetchMapApiKey(ctx context.Context, sdk *v4.LookerSDK, settings *rtl.ApiSet
 // evaluated abilities alongside the Looker instance's active color collections
 // and Google Maps API key (each cached per instance for 10 minutes).
 // Requests execute sequentially because the Looker Go SDK's AuthSession is not
-// safe for concurrent token initialization or refresh. Errors are logged at
-// debug level and omitted so older Looker instances degrade gracefully.
+// safe for concurrent token initialization or refresh. Auth failures (401/403)
+// abort immediately so unauthorized callers never receive cached instance
+// metadata; other errors are logged at debug level and omitted so older Looker
+// instances degrade gracefully.
 func FetchMcpAppState(ctx context.Context, sdk *v4.LookerSDK, settings *rtl.ApiSettings) map[string]any {
 	if sdk == nil || sdk.AuthSession == nil || ctx.Err() != nil {
 		return nil
@@ -504,12 +574,15 @@ func FetchMcpAppState(ctx context.Context, sdk *v4.LookerSDK, settings *rtl.ApiS
 	reqParams := map[string]any{"fields": mcpUserFields}
 	if err := sdk.AuthSession.Do(&u, "GET", "/4.0", "/user", reqParams, nil, shortSettings); err != nil {
 		debugLog(ctx, "failed to fetch user abilities for MCP app_state", "error", err)
+		if isAuthFailureError(err) {
+			return nil
+		}
 	} else if len(u) > 0 {
 		userMap = u
 	}
 
 	colorsMap := fetchActiveColorCollections(ctx, sdk, shortSettings)
-	mapApiKey := fetchMapApiKey(ctx, sdk, settings)
+	mapApiKey := fetchMapApiKey(ctx, sdk, shortSettings)
 
 	if len(userMap) == 0 && len(colorsMap) == 0 && mapApiKey == "" {
 		return nil
@@ -559,10 +632,10 @@ func matchesAllowedOrigin(candidate, candidateHost, rawAllowed string) bool {
 	if allowed == "" {
 		return false
 	}
-	if candidate == allowed || candidateHost == allowed {
+	hostPort := strings.TrimPrefix(candidate, "https://")
+	if candidate == allowed || (hostPort == candidateHost && candidateHost == allowed) {
 		return true
 	}
-	hostPort := strings.TrimPrefix(candidate, "https://")
 	if strings.HasPrefix(allowed, "https://*.") {
 		suffix := strings.TrimPrefix(allowed, "https://*")
 		return hostPort == candidateHost && strings.HasSuffix(candidateHost, suffix) && len(candidateHost) > len(suffix)
@@ -571,7 +644,7 @@ func matchesAllowedOrigin(candidate, candidateHost, rawAllowed string) bool {
 		suffix := strings.TrimPrefix(allowed, "*")
 		return hostPort == candidateHost && strings.HasSuffix(candidateHost, suffix) && len(candidateHost) > len(suffix)
 	}
-	if allowedParsed, pErr := url.Parse(allowed); pErr == nil && allowedParsed.Scheme == "https" && allowedParsed.Host != "" {
+	if allowedParsed, ok := parseURLWithDefaultScheme(allowed); ok && allowedParsed.Scheme == "https" && strings.Contains(allowed, "://") {
 		if candidate == fmt.Sprintf("https://%s", strings.ToLower(allowedParsed.Host)) {
 			return true
 		}
@@ -597,8 +670,8 @@ func DiscoverMCPUIPublicOrigin(html string, allowedOrigins ...string) string {
 	if len(m) < 2 {
 		return ""
 	}
-	parsed, err := url.Parse(m[1])
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.Hostname() == "" || parsed.User != nil {
+	parsed, ok := parseURLWithDefaultScheme(m[1])
+	if !ok || parsed.Scheme != "https" {
 		return ""
 	}
 	if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
@@ -666,19 +739,21 @@ func DefaultMCPUICSPConfig() *resources.CSPConfig {
 }
 
 // AddCSPOrigin validates and adds an http/https origin to the CSP's resource
-// and connect domains. Invalid origins and duplicate entries are skipped so the
-// resulting CSPConfig remains valid under resources.CSPConfig.Validate(). The
-// caller must synchronize access to csp.
-func AddCSPOrigin(csp *resources.CSPConfig, origin string) {
+// and connect domains, returning true when a valid origin was accepted. Invalid
+// origins and duplicate entries are skipped so the resulting CSPConfig remains
+// valid under resources.CSPConfig.Validate(). The caller must synchronize
+// access to csp.
+func AddCSPOrigin(csp *resources.CSPConfig, origin string) bool {
 	if csp == nil {
-		return
+		return false
 	}
 	normalized := extractURLOrigin(origin)
 	if normalized == "" {
-		return
+		return false
 	}
 	appendUnique(&csp.ResourceDomains, normalized)
 	appendUnique(&csp.ConnectDomains, normalized)
+	return true
 }
 
 func appendUnique(list *[]string, value string) {
@@ -761,14 +836,25 @@ func buildLookerUICSPForBaseURL(baseURL string) *resources.CSPConfig {
 }
 
 // BuildLookerUICSP constructs a CSPConfig initialized with Looker CDN, Google
-// Maps, LOOKER_BASE_URL, LOOKER_UI_URL, and local development origins.
+// Maps, LOOKER_BASE_URL, LOOKER_UI_URL, and local development origins (when
+// targeting a loopback or unspecified local-dev host).
 func BuildLookerUICSP() *resources.CSPConfig {
 	return buildLookerUICSPForBaseURL("")
 }
 
 func isLocalDevURL(rawURL string) bool {
 	parsed, ok := parseURLWithDefaultScheme(rawURL)
-	return ok && isLoopbackHostname(parsed.Hostname())
+	if !ok {
+		return false
+	}
+	h := parsed.Hostname()
+	if isLoopbackHostname(h) {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsUnspecified() {
+		return true
+	}
+	return false
 }
 
 // LookerUISource represents a Looker source capable of providing API settings
@@ -801,6 +887,8 @@ type LookerUIResourceConfig struct {
 type LookerUIResourceManager struct {
 	mu         sync.RWMutex
 	src        LookerUISource
+	srcBaseURL string
+	sourceGen  uint64
 	sceneName  string
 	uiLabel    string
 	csp        *resources.CSPConfig
@@ -833,26 +921,55 @@ func NewLookerUIResourceManager(cfg LookerUIResourceConfig) *LookerUIResourceMan
 	return m
 }
 
+func sameLookerUISource(a, b LookerUISource) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb {
+		return false
+	}
+	if ta.Comparable() {
+		return a == b
+	}
+	return false
+}
+
 // SetSource binds the validated LookerUISource to the resource manager and
 // rebuilds its base CSP using the source's configured BaseUrl (isolating
 // multi-source configs from global LOOKER_BASE_URL while still enabling local
-// dev ports when BaseUrl targets loopback).
+// dev ports when BaseUrl targets loopback). When called repeatedly with the
+// same source and BaseUrl (for example, on every MCP tools/call via
+// Tool.ValidateSource), SetSource is a no-op so cached HTML and dynamically
+// discovered CSP origins are preserved.
 func (m *LookerUIResourceManager) SetSource(src LookerUISource) {
 	if m == nil {
 		return
 	}
-	m.mu.Lock()
-	m.src = src
-	if src != nil && m.csp != nil {
-		if settings := src.LookerApiSettings(); settings != nil && strings.TrimSpace(settings.BaseUrl) != "" {
-			nextCSP := buildLookerUICSPForBaseURL(settings.BaseUrl)
-			m.csp = nextCSP
-			if dynRes, ok := m.uiResource.(*resources.DynamicUIResource); ok {
-				dynRes.SetCSP(nextCSP)
-			}
+	var nextBaseURL string
+	if src != nil {
+		if settings := src.LookerApiSettings(); settings != nil {
+			nextBaseURL = strings.TrimSpace(settings.BaseUrl)
 		}
 	}
-	m.mu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if sameLookerUISource(m.src, src) && m.srcBaseURL == nextBaseURL {
+		return
+	}
+	m.src = src
+	m.srcBaseURL = nextBaseURL
+	m.sourceGen++
+	if m.csp != nil {
+		nextCSP := buildLookerUICSPForBaseURL(nextBaseURL)
+		m.csp = nextCSP
+		if dynRes, ok := m.uiResource.(*resources.DynamicUIResource); ok {
+			dynRes.SetCSP(nextCSP)
+		}
+	}
 	if m.htmlCache != nil {
 		m.htmlCache.clear()
 	}
@@ -878,14 +995,18 @@ func (m *LookerUIResourceManager) CSP() *resources.CSPConfig {
 
 func parsePublicHTTPSOrigin(rawURL string) string {
 	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
+	if trimmed == "" || !strings.Contains(trimmed, "://") {
 		return ""
 	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.Hostname() == "" || parsed.User != nil {
+	parsed, ok := parseURLWithDefaultScheme(trimmed)
+	if !ok || parsed.Scheme != "https" {
 		return ""
 	}
-	if isLoopbackHostname(parsed.Hostname()) {
+	h := parsed.Hostname()
+	if isLoopbackHostname(h) {
+		return ""
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsUnspecified() {
 		return ""
 	}
 	return fmt.Sprintf("https://%s", strings.ToLower(parsed.Host))
@@ -895,7 +1016,7 @@ func parsePublicHTTPSOrigin(rawURL string) string {
 // public HTTPS origins configured for this source:
 //  1. LOOKER_UI_URL
 //  2. apiSettings.BaseUrl (falling back to LOOKER_BASE_URL only when the source
-//     does not declare a public HTTPS BaseUrl)
+//     does not declare a BaseUrl)
 //  3. window.__LOOKER_BASE_URL__ from the Looker HTML shell when no configured
 //     URL provides a public HTTPS origin
 func (m *LookerUIResourceManager) resolveConfiguredPublicHTTPSOrigins(apiSettings *rtl.ApiSettings, rawHTML string) []string {
@@ -909,11 +1030,10 @@ func (m *LookerUIResourceManager) resolveConfiguredPublicHTTPSOrigins(apiSetting
 	}
 
 	addIfValid(os.Getenv("LOOKER_UI_URL"))
-	hasSourceHTTPSBase := false
-	if apiSettings != nil && strings.TrimSpace(apiSettings.BaseUrl) != "" {
-		hasSourceHTTPSBase = addIfValid(apiSettings.BaseUrl)
-	}
-	if !hasSourceHTTPSBase {
+	hasSourceBase := apiSettings != nil && strings.TrimSpace(apiSettings.BaseUrl) != ""
+	if hasSourceBase {
+		addIfValid(apiSettings.BaseUrl)
+	} else {
 		addIfValid(os.Getenv("LOOKER_BASE_URL"))
 	}
 
@@ -927,10 +1047,11 @@ func (m *LookerUIResourceManager) resolveConfiguredPublicHTTPSOrigins(apiSetting
 
 // RenderHTML makes the fetched UI HTML loadable inside the MCP host's sandbox.
 // publicOrigin is the browser-facing Looker origin resolved from configuration
-// or DiscoverMCPUIPublicOrigin. If it is empty, relative asset URLs are resolved
-// against LOOKER_UI_URL, then the source BaseUrl, then LOOKER_BASE_URL.
+// or DiscoverMCPUIPublicOrigin. If it is empty or invalid, relative asset URLs
+// are resolved against LOOKER_UI_URL, then the source BaseUrl, then
+// LOOKER_BASE_URL.
 func (m *LookerUIResourceManager) RenderHTML(rawHTML, publicOrigin string) string {
-	assetBaseURL := publicOrigin
+	assetBaseURL := extractURLOrigin(publicOrigin)
 	if assetBaseURL == "" {
 		assetBaseURL = extractURLOrigin(os.Getenv("LOOKER_UI_URL"))
 	}
@@ -1063,6 +1184,7 @@ func (m *LookerUIResourceManager) FetchRemoteUI(ctx context.Context) (string, er
 
 	m.mu.RLock()
 	src := m.src
+	gen := m.sourceGen
 	var apiSettings *rtl.ApiSettings
 	if src != nil {
 		apiSettings = src.LookerApiSettings()
@@ -1085,7 +1207,8 @@ func (m *LookerUIResourceManager) FetchRemoteUI(ctx context.Context) (string, er
 		return "", err
 	}
 
-	val, err, _ := m.fetchGroup.Do(localeCacheKey, func() (any, error) {
+	sfKey := fmt.Sprintf("%d:%s", gen, localeCacheKey)
+	val, err, _ := m.fetchGroup.Do(sfKey, func() (any, error) {
 		if m.htmlCache != nil {
 			if html, ok := m.htmlCache.get(localeCacheKey); ok && html != "" {
 				return html, nil
@@ -1095,7 +1218,7 @@ func (m *LookerUIResourceManager) FetchRemoteUI(ctx context.Context) (string, er
 		// so one disconnecting client does not abort coalesced callers.
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mcpUIRequestTimeout)
 		defer cancel()
-		return m.fetchAndCacheRemoteUI(fetchCtx, apiSettings, requestedLocale, localeCacheKey)
+		return m.fetchAndCacheRemoteUI(fetchCtx, apiSettings, requestedLocale, localeCacheKey, gen)
 	})
 	if err != nil {
 		return "", err
@@ -1104,7 +1227,7 @@ func (m *LookerUIResourceManager) FetchRemoteUI(ctx context.Context) (string, er
 	return html, nil
 }
 
-func (m *LookerUIResourceManager) fetchAndCacheRemoteUI(ctx context.Context, apiSettings *rtl.ApiSettings, requestedLocale, localeCacheKey string) (string, error) {
+func (m *LookerUIResourceManager) fetchAndCacheRemoteUI(ctx context.Context, apiSettings *rtl.ApiSettings, requestedLocale, localeCacheKey string, gen uint64) (string, error) {
 	remoteURL := m.resolveRemoteUIURL(apiSettings)
 	if remoteURL == "" {
 		return "", fmt.Errorf("no Looker instance URL configured to fetch %s UI", m.uiLabel)
@@ -1168,12 +1291,13 @@ func (m *LookerUIResourceManager) fetchAndCacheRemoteUI(ctx context.Context, api
 	html := m.RenderHTML(rawHTML, publicOrigin)
 
 	m.mu.Lock()
-	m.allowUIOrigin(remoteURL, publicOrigin, discoveredOrigin)
-	m.mu.Unlock()
-
-	if m.htmlCache != nil {
-		m.htmlCache.set(localeCacheKey, html, UIHTMLCacheTTL)
+	if m.sourceGen == gen {
+		m.allowUIOrigin(remoteURL, publicOrigin, discoveredOrigin)
+		if m.htmlCache != nil {
+			m.htmlCache.set(localeCacheKey, html, UIHTMLCacheTTL)
+		}
 	}
+	m.mu.Unlock()
 
 	return html, nil
 }
@@ -1189,12 +1313,10 @@ func (m *LookerUIResourceManager) allowUIOrigin(remoteURL, publicOrigin, discove
 	}
 	nextCSP := m.csp.Clone()
 	addedAny := false
-	if publicOrigin != "" {
-		AddCSPOrigin(nextCSP, publicOrigin)
+	if publicOrigin != "" && AddCSPOrigin(nextCSP, publicOrigin) {
 		addedAny = true
 	}
-	if discoveredOrigin != "" && discoveredOrigin != publicOrigin {
-		AddCSPOrigin(nextCSP, discoveredOrigin)
+	if discoveredOrigin != "" && discoveredOrigin != publicOrigin && AddCSPOrigin(nextCSP, discoveredOrigin) {
 		addedAny = true
 	}
 	if !addedAny {

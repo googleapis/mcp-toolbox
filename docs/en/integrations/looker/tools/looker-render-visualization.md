@@ -43,18 +43,18 @@ description: |
   This tool executes a query against a LookML model or fetches a saved query by ID/slug and returns an interactive UI visualization response adhering to the MCP Apps specification.
 
   Parameters:
-  - query_id (optional): Looker query ID (integer) or slug string to fetch and render a saved query visualization directly. If provided, model, explore, and fields are not required.
+  - query_id (optional): Looker query ID (numeric ID string or slug string) to fetch and render a saved query visualization directly. If provided, model, explore, and fields are not required.
   - model (optional): The name of the LookML model (required if query_id is not provided).
   - explore (optional): The name of the explore (required if query_id is not provided).
-  - fields (optional): A list of field names (dimensions, measures, filters, or parameters) to include in the query.
-  - pivots (optional): A list of fields to pivot the results by.
+  - fields (optional): A list of field names (dimensions, measures, filters, or parameters) to include in the query. For charts comparing a metric across categories or time, include both grouping dimension(s) and measure(s) in a single call.
+  - pivots (optional): A list of fields to pivot the results by. Any pivot field omitted from fields is automatically appended to fields.
   - filters (optional): A map of filter expressions, e.g., `{"view_name.field_name": "value"}`.
   - filter_expression (optional): A Looker expression filter string (custom filter).
   - dynamic_fields (optional): An optional array of dynamic fields (table calculations, custom measures, custom dimensions).
   - sorts (optional): A list of fields to sort by (e.g. `["users.created_date desc"]`).
   - limit (optional): Maximum number of rows to return (default: 500 for inline queries; preserves the saved query's limit when query_id is provided unless overridden).
   - tz (optional): Timezone for the query.
-  - vis_config (optional): Optional JSON string specifying the visualization configuration (e.g. chart type, legend, colors).
+  - vis_config (optional): Optional JSON string specifying the visualization configuration (e.g. chart type, legend, colors). Use `"type": "looker_column"` for vertical column charts and `"type": "looker_bar"` for horizontal bar charts.
 ```
 
 ## Reference
@@ -78,15 +78,16 @@ following precedence order:
    (for example, when Toolbox connects to Looker over an internal or loopback
    API address behind a reverse proxy).
 2. The Looker source's `base_url` (`apiSettings.BaseUrl`): Used when it declares
-   a public HTTPS origin. If the source does not declare a public HTTPS
-   `base_url`, Toolbox falls back to the `LOOKER_BASE_URL` environment variable.
+   a public HTTPS origin. If the source does not declare a `base_url` at all,
+   Toolbox falls back to the `LOOKER_BASE_URL` environment variable.
 3. `window.__LOOKER_BASE_URL__` from the Looker HTML shell: Used as a fallback
    only when neither `LOOKER_UI_URL` nor the configured base URL provides a
    public HTTPS origin.
 
 Loopback and non-HTTPS URLs are excluded from public HTTPS origin discovery.
 For authenticated Google Maps API key lookups (`/public/mcp/ui/map_api_key`),
-`LOOKER_UI_URL` is only queried when it shares the same hostname (or loopback
-host) as the configured Looker API `base_url`; otherwise Toolbox queries the
-configured Looker API `base_url` directly so bearer tokens are never sent to a
-different host.
+`LOOKER_UI_URL` is only queried when it shares the same hostname (or both are
+loopback hosts) as the configured Looker API `base_url` and does not downgrade
+an HTTPS API `base_url` to plain HTTP on a non-loopback host; otherwise Toolbox
+queries the configured Looker API `base_url` directly so bearer tokens are never
+sent to a different host or downgraded over plaintext HTTP.

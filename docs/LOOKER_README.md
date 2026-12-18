@@ -75,6 +75,7 @@ The MCP server is configured using environment variables.
 
 ```bash
 export LOOKER_BASE_URL="<your-looker-instance-url>"  # e.g. `https://looker.example.com`. You may need to add the port, i.e. `:19999`.
+export LOOKER_UI_URL="<optional-looker-ui-url>"  # Optional: browser-facing Looker UI origin for MCP Apps when different from LOOKER_BASE_URL
 export LOOKER_CLIENT_ID="<your-looker-client-id>"
 export LOOKER_CLIENT_SECRET="<your-looker-client-secret>"
 export LOOKER_VERIFY_SSL="true" # Optional, defaults to true

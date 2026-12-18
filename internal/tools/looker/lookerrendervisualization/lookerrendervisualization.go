@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -113,7 +114,7 @@ func getVisualizationParameters() parameters.Parameters {
 			))
 		case "limit":
 			// Omit WithIntDefault(500) so saved query_id calls preserve the saved query's own limit unless explicitly overridden.
-			allParams = append(allParams, parameters.NewIntParameter("limit", "The row limit.", parameters.WithIntRequired(false)))
+			allParams = append(allParams, parameters.NewIntParameter("limit", "The row limit (default: 500 for inline queries; preserves the saved query's limit when query_id is provided unless overridden).", parameters.WithIntRequired(false)))
 		default:
 			allParams = append(allParams, p)
 		}
@@ -135,9 +136,13 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	lookercommon.EnsureDefaultToolUIMetadata(&cfg.UI, defaultResourceName)
 
 	allParameters := getVisualizationParameters()
+	resourceURI := defaultResourceURI
+	if cfg.UI.Resource != defaultResourceName {
+		resourceURI = fmt.Sprintf("ui://looker/%s.html", url.PathEscape(cfg.UI.Resource))
+	}
 	uiMgr := lookercommon.NewLookerUIResourceManager(lookercommon.LookerUIResourceConfig{
 		ResourceName: cfg.UI.Resource,
-		ResourceURI:  defaultResourceURI,
+		ResourceURI:  resourceURI,
 		Description:  "Looker visualization rendering interface",
 		SceneName:    "render_visualization",
 		UILabel:      "visualization",
@@ -192,7 +197,7 @@ func (t Tool) ValidateSource(source sources.Source) error {
 	return nil
 }
 
-var dynamicFieldExprRefRe = regexp.MustCompile(`\$\{\s*([a-zA-Z0-9_.]+)\s*\}`)
+var dynamicFieldExprRefRe = regexp.MustCompile(`\$\{\s*([a-zA-Z0-9_.]+)(?::[a-zA-Z0-9_]+)?\s*\}`)
 
 func parseDynamicFieldsForMeta(raw *string) []any {
 	if raw == nil || strings.TrimSpace(*raw) == "" {
@@ -269,9 +274,15 @@ func sanitizeWriteQueryFields(wq *v4.WriteQuery, queryDef *v4.Query, visConfig m
 	var requiredFields []string
 
 	if wq.DynamicFields != nil && strings.TrimSpace(*wq.DynamicFields) != "" {
-		var parsedDyn []map[string]any
-		if err := json.Unmarshal([]byte(*wq.DynamicFields), &parsedDyn); err == nil {
-			for _, entry := range parsedDyn {
+		var rawEntries []any
+		if err := json.Unmarshal([]byte(*wq.DynamicFields), &rawEntries); err == nil {
+			parsedDyn := make([]map[string]any, 0, len(rawEntries))
+			for _, raw := range rawEntries {
+				entry, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				parsedDyn = append(parsedDyn, entry)
 				if tcName, ok := entry["table_calculation"].(string); ok && strings.TrimSpace(tcName) != "" {
 					tableCalcNames[strings.TrimSpace(tcName)] = true
 					continue
@@ -303,9 +314,15 @@ func sanitizeWriteQueryFields(wq *v4.WriteQuery, queryDef *v4.Query, visConfig m
 		}
 	}
 
-	extractHiddenFieldNames(visConfig, &requiredFields)
+	var hiddenFields []string
+	extractHiddenFieldNames(visConfig, &hiddenFields)
 	if preserveSavedHiddenFields && queryDef != nil && queryDef.VisConfig != nil {
-		extractHiddenFieldNames(*queryDef.VisConfig, &requiredFields)
+		extractHiddenFieldNames(*queryDef.VisConfig, &hiddenFields)
+	}
+	for _, hf := range hiddenFields {
+		if hf != "" && !tableCalcNames[hf] && (strings.Contains(hf, ".") || customSQLFieldNames[hf]) {
+			requiredFields = append(requiredFields, hf)
+		}
 	}
 
 	seen := make(map[string]bool)
@@ -446,6 +463,9 @@ func applySavedQueryOverrides(
 	visConfig map[string]any,
 ) (*v4.WriteQuery, map[string]any, bool, bool, util.ToolboxError) {
 	if queryDef == nil || queryDef.Model == "" || queryDef.View == "" {
+		if hasRequestedQueryOverrides(paramMap, visConfig) {
+			return nil, nil, false, false, util.NewAgentError("cannot apply query overrides because the saved query definition is missing model or explore metadata", nil)
+		}
 		return nil, visConfig, false, false, nil
 	}
 
@@ -453,6 +473,38 @@ func applySavedQueryOverrides(
 	wq := &baseWQ
 	hasOverrides := false
 	hasFieldOrExploreOverride := false
+
+	modelChanged := false
+	if modelVal, _ := paramMap["model"].(string); strings.TrimSpace(modelVal) != "" {
+		trimmedModel := strings.TrimSpace(modelVal)
+		if trimmedModel != wq.Model {
+			modelChanged = true
+		}
+		wq.Model = trimmedModel
+		hasOverrides = true
+		hasFieldOrExploreOverride = true
+	}
+	exploreChanged := false
+	if exploreVal, _ := paramMap["explore"].(string); strings.TrimSpace(exploreVal) != "" {
+		trimmedExplore := strings.TrimSpace(exploreVal)
+		if trimmedExplore != wq.View {
+			exploreChanged = true
+		}
+		wq.View = trimmedExplore
+		hasOverrides = true
+		hasFieldOrExploreOverride = true
+	}
+	// When switching model or explore on a saved query, drop stale clauses from
+	// the original explore so they do not fail validation or leak into fields.
+	if modelChanged || exploreChanged {
+		wq.Pivots = nil
+		wq.Sorts = nil
+		wq.Filters = nil
+		wq.FilterExpression = nil
+		wq.DynamicFields = nil
+		wq.FillFields = nil
+		wq.Subtotals = nil
+	}
 
 	if rawLimit, ok := paramMap["limit"]; ok && rawLimit != nil {
 		limitVal, ok := rawLimit.(int)
@@ -493,20 +545,25 @@ func applySavedQueryOverrides(
 		}
 		wq.Fields = &updatedFields
 	}
-	if modelVal, _ := paramMap["model"].(string); strings.TrimSpace(modelVal) != "" {
-		wq.Model = strings.TrimSpace(modelVal)
+	if dfSlice, ok := paramMap["dynamic_fields"].([]any); ok && len(dfSlice) > 0 {
+		jsonBytes, err := json.Marshal(dfSlice)
+		if err != nil {
+			return nil, nil, false, false, util.NewAgentError(fmt.Sprintf("invalid dynamic_fields parameter: %v", err), err)
+		}
+		jsonStr := string(jsonBytes)
+		wq.DynamicFields = &jsonStr
 		hasOverrides = true
-		hasFieldOrExploreOverride = true
-	}
-	if exploreVal, _ := paramMap["explore"].(string); strings.TrimSpace(exploreVal) != "" {
-		wq.View = strings.TrimSpace(exploreVal)
-		hasOverrides = true
-		hasFieldOrExploreOverride = true
 	}
 	if filtersMap, ok := paramMap["filters"].(map[string]any); ok && len(filtersMap) > 0 {
 		var knownFields []string
 		if wq.Fields != nil {
-			knownFields = *wq.Fields
+			knownFields = append(knownFields, *wq.Fields...)
+		}
+		knownFields = append(knownFields, lookercommon.ExtractDynamicFieldNames(wq.DynamicFields)...)
+		if wq.Filters != nil {
+			for fk := range *wq.Filters {
+				knownFields = append(knownFields, fk)
+			}
 		}
 		hints := []string{wq.View}
 		if wq.Pivots != nil {
@@ -534,16 +591,7 @@ func applySavedQueryOverrides(
 		wq.FilterExpression = &trimmedFE
 		hasOverrides = true
 	}
-	if dfSlice, ok := paramMap["dynamic_fields"].([]any); ok && len(dfSlice) > 0 {
-		jsonBytes, err := json.Marshal(dfSlice)
-		if err != nil {
-			return nil, nil, false, false, util.NewAgentError(fmt.Sprintf("invalid dynamic_fields parameter: %v", err), err)
-		}
-		jsonStr := string(jsonBytes)
-		wq.DynamicFields = &jsonStr
-		hasOverrides = true
-	}
-	if visConfig != nil {
+	if len(visConfig) > 0 {
 		mergedVisConfig := make(map[string]any)
 		if wq.VisConfig != nil {
 			maps.Copy(mergedVisConfig, *wq.VisConfig)
@@ -559,17 +607,24 @@ func applySavedQueryOverrides(
 		hasOverrides = true
 	} else if hasFieldOrExploreOverride && wq.VisConfig != nil {
 		delete(*wq.VisConfig, "hidden_fields")
+		visConfig = *wq.VisConfig
 	}
 
 	return wq, visConfig, hasOverrides, hasFieldOrExploreOverride, nil
 }
 
-func resolveEffectiveVisConfig(visConfig map[string]any, queryDef *v4.Query) map[string]any {
+func resolveEffectiveVisConfig(visConfig map[string]any, queryDef *v4.Query, hasFieldOrExploreOverride bool) map[string]any {
 	if len(visConfig) > 0 {
 		return visConfig
 	}
 	if queryDef != nil && queryDef.VisConfig != nil && len(*queryDef.VisConfig) > 0 {
-		return maps.Clone(*queryDef.VisConfig)
+		cloned := maps.Clone(*queryDef.VisConfig)
+		if hasFieldOrExploreOverride {
+			delete(cloned, "hidden_fields")
+		}
+		if len(cloned) > 0 {
+			return cloned
+		}
 	}
 	return map[string]any{"type": "table", "show_row_numbers": true}
 }
@@ -597,12 +652,9 @@ func parseVisualizationQueryResult(rawResp string, requestedPivots *[]string) (m
 				return nil, util.NewAgentError(pivErr.Error(), pivErr)
 			}
 		}
-		dataRows, _ := parsed["data"].([]any)
-		if len(dataRows) == 0 {
-			if msg := lookercommon.ExtractFatalDetailErrorMessage(parsed); msg != "" {
-				err := fmt.Errorf("error running query: %s", msg)
-				return nil, util.NewAgentError(err.Error(), err)
-			}
+		if msg := lookercommon.ExtractFatalDetailErrorMessage(parsed); msg != "" {
+			err := fmt.Errorf("error running query: %s", msg)
+			return nil, util.NewAgentError(err.Error(), err)
 		}
 		lookercommon.StripDrillLinks(parsed)
 		dataVal = parsed["data"]
@@ -815,7 +867,7 @@ func (t Tool) invokeSavedQuery(
 		return nil, tbErr
 	}
 
-	effectiveVisConfig := resolveEffectiveVisConfig(mergedVisConfig, queryDef)
+	effectiveVisConfig := resolveEffectiveVisConfig(mergedVisConfig, queryDef, hasFieldOrExploreOverride)
 
 	modelVal, _ := paramMap["model"].(string)
 	exploreVal, _ := paramMap["explore"].(string)
@@ -874,7 +926,7 @@ func (t Tool) invokeInlineQuery(
 	if err != nil {
 		return nil, util.NewAgentError("error building WriteQuery request", err)
 	}
-	if visConfig != nil {
+	if len(visConfig) > 0 {
 		wq.VisConfig = &visConfig
 	}
 	sanitizeWriteQueryFields(wq, nil, visConfig, false)
@@ -920,7 +972,7 @@ func (t Tool) invokeInlineQuery(
 		logger.WarnContext(ctx, "could not create query in looker", "error", cErr)
 	}
 
-	effectiveVisConfig := resolveEffectiveVisConfig(visConfig, nil)
+	effectiveVisConfig := resolveEffectiveVisConfig(visConfig, nil, false)
 	populateQueryMetaFromWriteQuery(queryMeta, wq)
 
 	return buildVisualizationResult(ctx, sdk, opts, wq.View, queryID, effectiveVisConfig, queryResult, queryMeta), nil
@@ -961,6 +1013,10 @@ func applyVisualizationPayloadLimit(resultPayload, visualizationData map[string]
 			delete(qrMap, "row_totals")
 			delete(qrMap, "subtotals_data")
 			delete(qrMap, "pivots")
+			if _, stillTooLarge := lookercommon.ExceedsMCPPayloadLimit(resultPayload, lookercommon.MaxMCPPayloadBytes); stillTooLarge {
+				delete(qrMap, "fields")
+				delete(qrMap, "errors")
+			}
 		}
 		visualizationData["response_too_large"] = true
 		visualizationData["error"] = errMsg

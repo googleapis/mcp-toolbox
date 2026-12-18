@@ -1057,6 +1057,12 @@ func TestExceedsMCPPayloadLimit(t *testing.T) {
 	if _, exceeded := lookercommon.ExceedsMCPPayloadLimit(small, 5); !exceeded {
 		t.Errorf("expected small payload to exceed 5 bytes")
 	}
+	if _, exceeded := lookercommon.ExceedsMCPPayloadLimit(small, 0); exceeded {
+		t.Errorf("expected maxBytes=0 to default to MaxMCPPayloadBytes (small payload should not exceed)")
+	}
+	if _, exceeded := lookercommon.ExceedsMCPPayloadLimit(func() {}, 1024); !exceeded {
+		t.Errorf("expected unmarshalable payload to fail closed (exceeded=true)")
+	}
 }
 
 func TestNormalizeFilterKeys(t *testing.T) {
@@ -1168,6 +1174,30 @@ func TestEnsurePivotsInFieldsAndValidateDetailResponse(t *testing.T) {
 	if err := lookercommon.ValidatePivotsInDetailResponse([]string{"order_items.status"}, droppedDetail); err == nil {
 		t.Errorf("expected error when Looker drops invalid pivot and returns empty fields.pivots")
 	}
+
+	// Non-fatal warning lacking "fatal" with non-empty data should NOT fail validation.
+	warnWithData := map[string]any{
+		"data":   []any{map[string]any{"orders.status": map[string]any{"value": "ok"}}},
+		"errors": []any{map[string]any{"message": "Row limit reached"}},
+		"fields": map[string]any{
+			"pivots": []any{map[string]any{"name": "orders.status"}},
+		},
+	}
+	if err := lookercommon.ValidatePivotsInDetailResponse([]string{"orders.status"}, warnWithData); err != nil {
+		t.Errorf("expected non-fatal warning with non-empty data to pass, got %v", err)
+	}
+
+	// Explicit fatal:true with non-empty data MUST fail validation.
+	fatalWithData := map[string]any{
+		"data":   []any{map[string]any{"orders.status": map[string]any{"value": "ok"}}},
+		"errors": []any{map[string]any{"message": "Fatal pivot error", "fatal": true}},
+		"fields": map[string]any{
+			"pivots": []any{map[string]any{"name": "orders.status"}},
+		},
+	}
+	if err := lookercommon.ValidatePivotsInDetailResponse([]string{"orders.status"}, fatalWithData); err == nil {
+		t.Errorf("expected explicit fatal:true error to fail even when data is non-empty")
+	}
 }
 
 func TestProcessQueryArgsEmptyAndInvalidTimezone(t *testing.T) {
@@ -1257,6 +1287,8 @@ func TestWriteQueryFromSavedQueryDeepClonesFields(t *testing.T) {
 	(*wq.Filters)["orders.status"] = "cancelled"
 	(*wq.VisConfig)["type"] = "looker_bar"
 	(*wq.Fields)[0] = "orders.id"
+	(*wq.Pivots)[0] = "orders.mutated_pivot"
+	(*wq.Sorts)[0] = "orders.mutated_sort"
 	(*wq.FillFields)[0] = "orders.mutated"
 	(*wq.Subtotals)[0] = "orders.mutated"
 	if (*q.Filters)["orders.status"] != "complete" {
@@ -1267,6 +1299,12 @@ func TestWriteQueryFromSavedQueryDeepClonesFields(t *testing.T) {
 	}
 	if (*q.Fields)[0] != "orders.status" {
 		t.Errorf("expected q.Fields not to be mutated")
+	}
+	if (*q.Pivots)[0] != "orders.created_year" {
+		t.Errorf("expected q.Pivots not to be mutated")
+	}
+	if (*q.Sorts)[0] != "orders.count desc 0" {
+		t.Errorf("expected q.Sorts not to be mutated")
 	}
 	if (*q.FillFields)[0] != "orders.created_year" {
 		t.Errorf("expected q.FillFields not to be mutated")
@@ -1281,11 +1319,19 @@ func TestProcessLookerAPIError(t *testing.T) {
 		t.Errorf("expected nil for ProcessLookerAPIError(nil), got %v", got)
 	}
 
-	unauthErr := lookercommon.ProcessLookerAPIError(lookerTestError("response error. status=401 Unauthorized"))
-	var csErr *util.ClientServerError
-	if cs, ok := unauthErr.(*util.ClientServerError); !ok || cs.Code != http.StatusUnauthorized {
-		csErr = cs
-		t.Errorf("expected 401 ClientServerError, got %T (%v)", unauthErr, csErr)
+	unauthErr := lookercommon.ProcessLookerAPIError(lookerTestError(`response error. status=401 Unauthorized. error={"message":"Invalid credentials"}`))
+	if cs, ok := unauthErr.(*util.ClientServerError); !ok || cs.Code != http.StatusUnauthorized || !strings.Contains(cs.Error(), "Invalid credentials") {
+		t.Errorf("expected 401 ClientServerError with clean message, got %T (%v)", unauthErr, unauthErr)
+	}
+
+	forbiddenErr := lookercommon.ProcessLookerAPIError(lookerTestError(`response error. status=403 Forbidden. error={"message":"Permission denied"}`))
+	if cs, ok := forbiddenErr.(*util.ClientServerError); !ok || cs.Code != http.StatusForbidden || !strings.Contains(cs.Error(), "Permission denied") {
+		t.Errorf("expected 403 ClientServerError with clean message, got %T (%v)", forbiddenErr, forbiddenErr)
+	}
+
+	rateLimitErr := lookercommon.ProcessLookerAPIError(lookerTestError(`response error. status=429 Too Many Requests. error={"message":"Rate limit exceeded"}`))
+	if cs, ok := rateLimitErr.(*util.ClientServerError); !ok || cs.Code != http.StatusTooManyRequests || !strings.Contains(cs.Error(), "Rate limit exceeded") {
+		t.Errorf("expected 429 ClientServerError with clean message, got %T (%v)", rateLimitErr, rateLimitErr)
 	}
 
 	badReqErr := lookercommon.ProcessLookerAPIError(lookerTestError(`context={foo} response error. status=400 Bad Request. error={"message":"Validation Failed","errors":[{"message":"Unknown field orders.bad"}]}`))
@@ -1486,5 +1532,91 @@ func TestEscapeUnquotedParameterFiltersPreservesDotlessCustomFields(t *testing.T
 	}
 	if (*wq2.Filters)["my_tier"] != "high" {
 		t.Errorf("expected my_tier to remain intact in case 2, got %v", *wq2.Filters)
+	}
+}
+
+func TestProcessQueryArgsAndExploreFilterNormalization(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Filter-only custom dimension + dotless joined-view key on explore "order":
+	// ProcessQueryArgs must preserve both verbatim so EscapeUnquotedParameterFilters
+	// can resolve order_items_status -> order_items.status via explore metadata
+	// without corrupting filter_only_tier.
+	wq, err := lookercommon.ProcessQueryArgs(ctx, parameters.ParamValues{
+		{Name: "model", Value: "thelook"},
+		{Name: "explore", Value: "order"},
+		{Name: "fields", Value: []any{"order.count"}},
+		{Name: "dynamic_fields", Value: []any{
+			map[string]any{"dimension": "filter_only_tier", "label": "Tier", "expression": "1"},
+		}},
+		{Name: "filters", Value: map[string]any{
+			"filter_only_tier":   "high",
+			"order_items_status": "complete",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ProcessQueryArgs failed: %v", err)
+	}
+	if (*wq.Filters)["filter_only_tier"] != "high" {
+		t.Errorf("expected ProcessQueryArgs to preserve filter_only_tier, got %v", *wq.Filters)
+	}
+	if (*wq.Filters)["order_items_status"] != "complete" {
+		t.Errorf("expected ProcessQueryArgs not to prematurely mangle order_items_status into order.items_status, got %v", *wq.Filters)
+	}
+
+	exploreShouldFail := false
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if exploreShouldFail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"fields":{"dimensions":[{"name":"order_items.status"}],"parameters":[]}}`))
+	}))
+	defer ts.Close()
+
+	settings := &rtl.ApiSettings{BaseUrl: ts.URL}
+	session := rtl.NewAuthSession(*settings)
+	session.Client = *ts.Client()
+	sdk := v4.NewLookerSDK(session)
+
+	if err := lookercommon.EscapeUnquotedParameterFilters(ctx, sdk, wq, settings); err != nil {
+		t.Fatalf("EscapeUnquotedParameterFilters failed: %v", err)
+	}
+	if (*wq.Filters)["filter_only_tier"] != "high" {
+		t.Errorf("expected filter_only_tier to remain verbatim after explore normalization, got %v", *wq.Filters)
+	}
+	if (*wq.Filters)["order_items.status"] != "complete" {
+		t.Errorf("expected order_items_status to resolve to order_items.status via explore metadata, got %v", *wq.Filters)
+	}
+
+	// When LookmlModelExplore fails, heuristic fallback still rewrites simple keys
+	// while keeping dynamic fields intact.
+	exploreShouldFail = true
+	wqFallback, err := lookercommon.ProcessQueryArgs(ctx, parameters.ParamValues{
+		{Name: "model", Value: "thelook"},
+		{Name: "explore", Value: "orders"},
+		{Name: "fields", Value: []any{"orders.count"}},
+		{Name: "dynamic_fields", Value: []any{
+			map[string]any{"dimension": "filter_only_tier", "label": "Tier", "expression": "1"},
+		}},
+		{Name: "filters", Value: map[string]any{
+			"filter_only_tier": "high",
+			"orders_status":    "complete",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ProcessQueryArgs fallback setup failed: %v", err)
+	}
+	// EscapeUnquotedParameterFilters still returns the explore lookup error so
+	// callers can log it, while applying the heuristic fallback to wqFallback.Filters.
+	if err := lookercommon.EscapeUnquotedParameterFilters(ctx, sdk, wqFallback, settings); err == nil {
+		t.Fatalf("expected EscapeUnquotedParameterFilters to return explore lookup error")
+	}
+	if (*wqFallback.Filters)["filter_only_tier"] != "high" || (*wqFallback.Filters)["orders.status"] != "complete" {
+		t.Errorf("expected fallback normalization to preserve filter_only_tier and normalize orders_status, got %v", *wqFallback.Filters)
 	}
 }

@@ -291,23 +291,57 @@ func EscapeFiltersForUnquotedParameters(wq *v4.WriteQuery, unquotedNames map[str
 	}
 }
 
+// ExtractDynamicFieldNames extracts trimmed custom dimension, custom measure,
+// and table calculation names from a serialized Looker dynamic_fields JSON
+// array, skipping malformed or non-object entries.
+func ExtractDynamicFieldNames(dynamicFieldsJSON *string) []string {
+	if dynamicFieldsJSON == nil || strings.TrimSpace(*dynamicFieldsJSON) == "" {
+		return nil
+	}
+	var parsed []any
+	if err := json.Unmarshal([]byte(*dynamicFieldsJSON), &parsed); err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(parsed))
+	for _, raw := range parsed {
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, key := range []string{"table_calculation", "dimension", "measure"} {
+			if name, ok := entry[key].(string); ok && strings.TrimSpace(name) != "" {
+				names = append(names, strings.TrimSpace(name))
+			}
+		}
+	}
+	return names
+}
+
 // resolveUnquotedParameterNames fetches the parameter metadata for the explore
 // targeted by wq and returns the set of fully-qualified parameter names whose
-// LookML type is `unquoted`. When wq.Filters contains keys without a dot (`.`),
-// it also requests dimension/measure/filter names as a temporary workaround to
-// resolve underscored keys until the upstream issue causing dot replacement in
-// filter names (e.g., in Vertex OpenAPI tool calling) is fixed.
+// LookML type is `unquoted`. When wq.Filters contains keys without a dot (`.`)
+// that include an underscore (`_`) and do not match an already-known query or
+// dynamic field name, it also requests dimension/measure/filter names as a
+// temporary workaround to resolve underscored keys until the upstream issue
+// causing dot replacement in filter names (e.g., in Vertex OpenAPI tool
+// calling) is fixed.
 func resolveUnquotedParameterNames(ctx context.Context, sdk *v4.LookerSDK, wq *v4.WriteQuery, opts *rtl.ApiSettings) (map[string]bool, error) {
 	if wq == nil || wq.Filters == nil || len(*wq.Filters) == 0 || wq.Model == "" || wq.View == "" {
 		return map[string]bool{}, nil
 	}
 	queryFields := make(map[string]bool)
+	var knownFields []string
 	if wq.Fields != nil {
 		for _, f := range *wq.Fields {
 			if trimmed := strings.TrimSpace(f); trimmed != "" {
 				queryFields[trimmed] = true
+				knownFields = append(knownFields, trimmed)
 			}
 		}
+	}
+	for _, dynName := range ExtractDynamicFieldNames(wq.DynamicFields) {
+		queryFields[dynName] = true
+		knownFields = append(knownFields, dynName)
 	}
 	hasDotlessKey := false
 	for k := range *wq.Filters {
@@ -327,6 +361,19 @@ func resolveUnquotedParameterNames(ctx context.Context, sdk *v4.LookerSDK, wq *v
 	}
 	resp, err := sdk.LookmlModelExplore(req, opts)
 	if err != nil {
+		// When explore metadata lookup fails (for example, caller lacks explore
+		// read permission), still apply heuristic dotless-key normalization so
+		// Vertex OpenAPI dot-replacement workarounds continue to function.
+		if hasDotlessKey {
+			hints := []string{wq.View}
+			if wq.Pivots != nil {
+				hints = append(hints, *wq.Pivots...)
+			}
+			if wq.Sorts != nil {
+				hints = append(hints, *wq.Sorts...)
+			}
+			*wq.Filters = NormalizeFilterKeys(*wq.Filters, knownFields, hints...)
+		}
 		return nil, err
 	}
 	out := map[string]bool{}
@@ -334,10 +381,7 @@ func resolveUnquotedParameterNames(ctx context.Context, sdk *v4.LookerSDK, wq *v
 		return out, nil
 	}
 	if hasDotlessKey {
-		var exploreFieldNames []string
-		if wq.Fields != nil {
-			exploreFieldNames = append(exploreFieldNames, *wq.Fields...)
-		}
+		exploreFieldNames := append([]string(nil), knownFields...)
 		for _, slicePtr := range []*[]v4.LookmlModelExploreField{
 			resp.Fields.Dimensions,
 			resp.Fields.Measures,
@@ -385,6 +429,12 @@ func EscapeUnquotedParameterFilters(ctx context.Context, sdk *v4.LookerSDK, wq *
 	return nil
 }
 
+// stripWrappingQuotesAndBrackets iteratively removes matching outer single or
+// double quotes (and, for filter keys where stripBrackets is true, matching
+// outer square brackets). Stripping quotes prevents extra quotes from breaking
+// LookML `type: unquoted` parameters substituted bare via `{% parameter %}`;
+// brackets are only stripped on keys so bracketed filter expressions stay
+// intact in values.
 func stripWrappingQuotesAndBrackets(s string, stripBrackets bool) string {
 	for len(s) >= 2 {
 		if (s[0] == '\'' || s[0] == '"') && s[0] == s[len(s)-1] {
@@ -413,6 +463,10 @@ func stripWrappingQuotesAndBrackets(s string, stripBrackets bool) string {
 // "order_items_created_date" -> "order_items.created_date" or
 // "users_state" -> "users.state") until that dot-replacement issue is fixed.
 func NormalizeFilterKeys(filters map[string]any, fields []string, hints ...string) map[string]any {
+	return normalizeFilterKeys(filters, fields, hints, true)
+}
+
+func normalizeFilterKeys(filters map[string]any, fields []string, hints []string, allowHeuristic bool) map[string]any {
 	if filters == nil {
 		return nil
 	}
@@ -470,18 +524,20 @@ func NormalizeFilterKeys(filters map[string]any, fields []string, hints ...strin
 					break
 				}
 			}
-			if !matched {
-				for _, vp := range viewPrefixes {
-					prefix := vp + "_"
-					if strings.HasPrefix(newKey, prefix) && len(newKey) > len(prefix) {
-						newKey = vp + "." + newKey[len(prefix):]
-						matched = true
-						break
+			if allowHeuristic {
+				if !matched {
+					for _, vp := range viewPrefixes {
+						prefix := vp + "_"
+						if strings.HasPrefix(newKey, prefix) && len(newKey) > len(prefix) {
+							newKey = vp + "." + newKey[len(prefix):]
+							matched = true
+							break
+						}
 					}
 				}
-			}
-			if !matched && strings.Count(newKey, "_") == 1 {
-				newKey = strings.Replace(newKey, "_", ".", 1)
+				if !matched && strings.Count(newKey, "_") == 1 {
+					newKey = strings.Replace(newKey, "_", ".", 1)
+				}
 			}
 		}
 
@@ -501,8 +557,10 @@ func NormalizeFilterKeys(filters map[string]any, fields []string, hints ...strin
 	return processed
 }
 
-// EnsurePivotsInFields validates that every pivot field is formatted as
-// "view.field" and ensures each pivot field is included in fields.
+// EnsurePivotsInFields validates that every pivot field not already present in
+// fields is formatted as "view.field" and ensures each pivot field is included
+// in fields (preserving dotless custom/dynamic field pivots already listed in
+// fields).
 func EnsurePivotsInFields(fields, pivots []string) ([]string, error) {
 	if len(pivots) == 0 {
 		return fields, nil
@@ -529,19 +587,28 @@ func EnsurePivotsInFields(fields, pivots []string) ([]string, error) {
 	return out, nil
 }
 
-// ExtractFatalDetailErrorMessage returns the first fatal error message from a Looker
-// json_detail response's "errors" array, or an empty string if none is present.
+// ExtractFatalDetailErrorMessage returns the first fatal error message from a
+// Looker json_detail response's "errors" array, or an empty string if none is
+// present. When dataRows is non-empty, only entries explicitly marked
+// `"fatal": true` are treated as fatal so non-fatal warnings without a `fatal`
+// flag do not discard valid result rows.
 func ExtractFatalDetailErrorMessage(detailResp map[string]any) string {
 	rawErrs, ok := detailResp["errors"].([]any)
 	if !ok {
 		return ""
 	}
+	dataRows, _ := detailResp["data"].([]any)
+	hasRows := len(dataRows) > 0
 	for _, e := range rawErrs {
 		errMap, ok := e.(map[string]any)
 		if !ok {
 			continue
 		}
-		if fatal, hasFatal := errMap["fatal"].(bool); hasFatal && !fatal {
+		fatal, hasFatal := errMap["fatal"].(bool)
+		if hasFatal && !fatal {
+			continue
+		}
+		if hasRows && !fatal {
 			continue
 		}
 		msg, _ := errMap["message"].(string)
@@ -556,9 +623,10 @@ func ExtractFatalDetailErrorMessage(detailResp map[string]any) string {
 }
 
 // ValidatePivotsInDetailResponse checks a Looker json_detail response when
-// pivots were requested. If Looker silently dropped a pivot field (returning
-// an empty fields.pivots array) or returned query errors in json_detail, an
-// actionable error is returned so the caller/agent can correct the pivot field.
+// pivots were requested. If Looker silently dropped any requested pivot field
+// (omitting it from fields.pivots) or returned a fatal query error in
+// json_detail, an actionable error is returned so the caller/agent can correct
+// the pivot field.
 func ValidatePivotsInDetailResponse(requestedPivots []string, detailResp map[string]any) error {
 	if len(requestedPivots) == 0 || detailResp == nil {
 		return nil
@@ -641,6 +709,22 @@ func ProcessQueryArgs(ctx context.Context, params parameters.ParamValues) (*v4.W
 		sorts = s.([]string)
 	}
 
+	var dynamicFieldsPtr *string
+	if val, ok := paramsMap["dynamic_fields"]; ok && val != nil {
+		sliceVal, ok := val.([]any)
+		if !ok {
+			return nil, fmt.Errorf("'dynamic_fields' must be an array, got %T", val)
+		}
+		if len(sliceVal) > 0 {
+			jsonBytes, err := json.Marshal(sliceVal)
+			if err != nil {
+				return nil, fmt.Errorf("error marshaling dynamic_fields: %w", err)
+			}
+			jsonStr := string(jsonBytes)
+			dynamicFieldsPtr = &jsonStr
+		}
+	}
+
 	rawFilters := map[string]any{}
 	if val, ok := paramsMap["filters"]; ok && val != nil {
 		fMap, ok := val.(map[string]any)
@@ -649,11 +733,16 @@ func ProcessQueryArgs(ctx context.Context, params parameters.ParamValues) (*v4.W
 		}
 		rawFilters = fMap
 	}
+	knownFilterFields := append(slices.Clone(fields), ExtractDynamicFieldNames(dynamicFieldsPtr)...)
 	hints := make([]string, 0, 1+len(pivots)+len(sorts))
 	hints = append(hints, exploreName)
 	hints = append(hints, pivots...)
 	hints = append(hints, sorts...)
-	filters := NormalizeFilterKeys(rawFilters, fields, hints...)
+	// Resolve exact field/dynamic-field matches and strip quotes/brackets here;
+	// defer heuristic dotless-key rewriting until EscapeUnquotedParameterFilters
+	// inspects explore metadata so joined views (e.g. order_items on explore
+	// order) and filter-only custom fields are not prematurely mangled.
+	filters := normalizeFilterKeys(rawFilters, knownFilterFields, hints, false)
 	limit := "500"
 	if val, ok := paramsMap["limit"]; ok && val != nil {
 		l, ok := val.(int)
@@ -691,22 +780,6 @@ func ProcessQueryArgs(ctx context.Context, params parameters.ParamValues) (*v4.W
 		}
 		if trimmed := strings.TrimSpace(strVal); trimmed != "" {
 			filterExpressionPtr = &trimmed
-		}
-	}
-
-	var dynamicFieldsPtr *string
-	if val, ok := paramsMap["dynamic_fields"]; ok && val != nil {
-		sliceVal, ok := val.([]any)
-		if !ok {
-			return nil, fmt.Errorf("'dynamic_fields' must be an array, got %T", val)
-		}
-		if len(sliceVal) > 0 {
-			jsonBytes, err := json.Marshal(sliceVal)
-			if err != nil {
-				return nil, fmt.Errorf("error marshaling dynamic_fields: %w", err)
-			}
-			jsonStr := string(jsonBytes)
-			dynamicFieldsPtr = &jsonStr
 		}
 	}
 
@@ -1517,16 +1590,22 @@ func ExtractLookerErrorMessage(err error) error {
 }
 
 // ProcessLookerAPIError maps a Looker SDK HTTP error to a ToolboxError,
-// returning an HTTP 401 ClientServerError on unauthorized responses and
-// extracting human-readable Looker JSON error messages otherwise.
+// preserving HTTP 401/403/429 ClientServerError classifications from the raw
+// error while extracting human-readable Looker JSON error messages.
 func ProcessLookerAPIError(err error) util.ToolboxError {
 	if err == nil {
 		return nil
 	}
+	extracted := ExtractLookerErrorMessage(err)
 	if strings.Contains(err.Error(), "status=401") {
-		return util.NewClientServerError("unauthorized error", http.StatusUnauthorized, err)
+		return util.NewClientServerError("unauthorized error", http.StatusUnauthorized, extracted)
 	}
-	return util.ProcessGeneralError(ExtractLookerErrorMessage(err))
+	if generalErr := util.ProcessGeneralError(err); generalErr != nil {
+		if csErr, ok := generalErr.(*util.ClientServerError); ok {
+			return util.NewClientServerError(csErr.Msg, csErr.Code, extracted)
+		}
+	}
+	return util.ProcessGeneralError(extracted)
 }
 
 // MaxMCPPayloadBytes is the maximum serialized JSON byte size for an MCP App
@@ -1536,13 +1615,14 @@ const MaxMCPPayloadBytes = 900 * 1024
 
 // ExceedsMCPPayloadLimit checks whether the JSON-serialized form of payload
 // exceeds maxBytes (defaulting to MaxMCPPayloadBytes when maxBytes <= 0).
+// Fails closed (returns true) if payload cannot be marshaled to JSON.
 func ExceedsMCPPayloadLimit(payload any, maxBytes int) (int, bool) {
 	if maxBytes <= 0 {
 		maxBytes = MaxMCPPayloadBytes
 	}
 	rawBytes, err := json.Marshal(payload)
 	if err != nil {
-		return 0, false
+		return 0, true
 	}
 	return len(rawBytes), len(rawBytes) > maxBytes
 }

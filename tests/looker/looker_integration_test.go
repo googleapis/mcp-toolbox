@@ -1089,7 +1089,7 @@ func TestLooker(t *testing.T) {
 					},
 					map[string]any{
 						"authServices": []any{},
-						"description":  "The row limit.",
+						"description":  "The row limit (default: 500 for inline queries; preserves the saved query's limit when query_id is provided unless overridden).",
 						"name":         "limit",
 						"required":     false,
 						"type":         "integer",
@@ -3381,20 +3381,27 @@ func testQueryById(t *testing.T, wantResult string) {
 	tests.RunToolInvokeParametersTest(t, "query", []byte(fmt.Sprintf(`{"query_id": "%s"}`, *savedQuery.Id)), wantResult)
 
 	wantVis := `"visualizationData":`
-	tests.RunToolInvokeParametersTest(t, "render_visualization", []byte(`{"model": "system__activity", "explore": "look", "fields": ["look.count"], "vis_config": "{\"type\": \"looker_column\"}"}`), wantVis)
+	tests.RunToolInvokeParametersTest(t, "render_visualization", []byte(`{"model": "system__activity", "explore": "look", "fields": ["look.title", "look.count"], "vis_config": "{\"type\": \"looker_column\"}"}`), wantVis)
 	tests.RunToolInvokeParametersTest(t, "render_visualization", []byte(fmt.Sprintf(`{"query_id": "%s", "limit": 10, "sorts": ["look.count desc"], "vis_config": "{\"type\": \"looker_bar\"}"}`, *savedQuery.Id)), wantVis)
 	if savedQuery.ClientId != nil && *savedQuery.ClientId != "" {
 		tests.RunToolInvokeParametersTest(t, "render_visualization", []byte(fmt.Sprintf(`{"query_id": "%s"}`, *savedQuery.ClientId)), wantVis)
 	}
 
 	mcpHeaders := map[string]string{
-		"Content-Type":          "application/json",
-		"Accept":                "application/json, text/event-stream",
-		"Mcp-Protocol-Version":  "2025-11-25",
-		"X-Mcp-Capabilities-Ui": "true",
+		"Content-Type":         "application/json",
+		"Accept":               "application/json, text/event-stream",
+		"Mcp-Protocol-Version": "2025-11-25",
+	}
+	listToolsReq := []byte(`{"jsonrpc":"2.0","id":"list-tools","method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}}`)
+	resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(listToolsReq), mcpHeaders)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status code from tools/list: got %d, body: %s", resp.StatusCode, string(bodyBytes))
+	}
+	if !strings.Contains(string(bodyBytes), "ui://looker/render_visualization.html") {
+		t.Fatalf("expected tools/list with UI capability to advertise ui://looker/render_visualization.html, got: %s", string(bodyBytes))
 	}
 	listReq := []byte(`{"jsonrpc":"2.0","id":"list-res","method":"resources/list"}`)
-	resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(listReq), mcpHeaders)
+	resp, bodyBytes = tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(listReq), mcpHeaders)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("unexpected status code from resources/list: got %d, body: %s", resp.StatusCode, string(bodyBytes))
 	}
@@ -3402,6 +3409,28 @@ func testQueryById(t *testing.T, wantResult string) {
 	resp, bodyBytes = tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(readReq), mcpHeaders)
 	switch resp.StatusCode {
 	case http.StatusOK:
+		var rpcResp struct {
+			Result struct {
+				Contents []struct {
+					URI  string `json:"uri"`
+					Text string `json:"text"`
+				} `json:"contents"`
+			} `json:"result"`
+			Error *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(bodyBytes, &rpcResp); err != nil {
+			t.Fatalf("failed to parse resources/read JSON-RPC response: %v (body: %s)", err, string(bodyBytes))
+		}
+		if rpcResp.Error != nil {
+			if !strings.Contains(rpcResp.Error.Message, "disabled by administrator") {
+				t.Fatalf("unexpected JSON-RPC error from resources/read: %+v", rpcResp.Error)
+			}
+		} else if len(rpcResp.Result.Contents) == 0 || !strings.Contains(rpcResp.Result.Contents[0].Text, "<") {
+			t.Fatalf("expected HTML content in resources/read response, got: %s", string(bodyBytes))
+		}
 	case http.StatusInternalServerError:
 		if !strings.Contains(string(bodyBytes), "disabled by administrator") {
 			t.Fatalf("unexpected 500 response from resources/read: %s", string(bodyBytes))

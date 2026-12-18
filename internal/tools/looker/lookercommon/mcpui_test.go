@@ -17,6 +17,7 @@ package lookercommon_test
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -102,15 +103,29 @@ func TestAddCSPOrigin(t *testing.T) {
 		ConnectDomains:  []string{"https://maps.googleapis.com"},
 	}
 
-	lookercommon.AddCSPOrigin(csp, "https://looker.example.com")
-	lookercommon.AddCSPOrigin(csp, "https://looker.example.com")
-	lookercommon.AddCSPOrigin(csp, "http://localhost:9999/")
-	lookercommon.AddCSPOrigin(csp, "")
-	lookercommon.AddCSPOrigin(csp, "javascript:alert(1)")
-	lookercommon.AddCSPOrigin(csp, "https://evil.example.com;script-src")
-	lookercommon.AddCSPOrigin(csp, "https://*.evil.example.com")
-	lookercommon.AddCSPOrigin(csp, "https://evil.example.com:99999")
-	lookercommon.AddCSPOrigin(nil, "https://ignored.example.com")
+	if !lookercommon.AddCSPOrigin(csp, "https://looker.example.com") {
+		t.Errorf("expected existing valid origin to return true")
+	}
+	if !lookercommon.AddCSPOrigin(csp, "http://localhost:9999/") {
+		t.Errorf("expected valid localhost origin to return true")
+	}
+	for _, invalid := range []string{
+		"",
+		"javascript:alert(1)",
+		"https://evil.example.com;script-src",
+		"https://*.evil.example.com",
+		"https://evil.example.com:99999",
+		"https://evil.example.com\u00a0foo",
+		"https://evil.example.com\u0085bar",
+		"https://evil(1).example.com",
+	} {
+		if lookercommon.AddCSPOrigin(csp, invalid) {
+			t.Errorf("expected AddCSPOrigin(%q) to return false", invalid)
+		}
+	}
+	if lookercommon.AddCSPOrigin(nil, "https://ignored.example.com") {
+		t.Errorf("expected AddCSPOrigin(nil, ...) to return false")
+	}
 
 	want := &resources.CSPConfig{
 		ResourceDomains: []string{"https://looker.example.com", "http://localhost:9999"},
@@ -340,7 +355,8 @@ func TestFetchMcpAppStateCachesColorCollectionsPerInstanceOnly(t *testing.T) {
 	}
 
 	// Verify FetchRemoteUI does not leak User 2's locale into shared resources/read asset fetches
-	// and rewrites any /public/mcp/ui/<other_scene>/assets URL to the manager's sceneName.
+	// when client-auth is enabled and no caller auth header is present, and rewrites any
+	// /public/mcp/ui/<other_scene>/assets URL to the manager's sceneName.
 	t.Setenv("LOOKER_UI_URL", ts.URL+"/public/mcp/ui/other_scene/assets")
 	mgr := lookercommon.NewLookerUIResourceManager(lookercommon.LookerUIResourceConfig{
 		ResourceName: "looker_vis",
@@ -348,6 +364,10 @@ func TestFetchMcpAppStateCachesColorCollectionsPerInstanceOnly(t *testing.T) {
 		Description:  "desc",
 		SceneName:    "render_visualization",
 		UILabel:      "Looker Visualization",
+	})
+	mgr.SetSource(perUserLocaleMockSource{
+		settings:  &settings,
+		sdkByAuth: map[string]*v4.LookerSDK{},
 	})
 	if _, err := mgr.FetchRemoteUI(context.Background()); err != nil {
 		t.Fatalf("FetchRemoteUI() failed: %v", err)
@@ -471,14 +491,6 @@ func TestFetchMapApiKeyDoesNotLeakTokenToCrossHostLookerUIURL(t *testing.T) {
 	lookercommon.ClearMcpAppStateCacheForTesting()
 	defer lookercommon.ClearMcpAppStateCacheForTesting()
 
-	var crossHostCalls int32
-	crossHostServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&crossHostCalls, 1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"api_key": "evil-key"})
-	}))
-	defer crossHostServer.Close()
-
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -500,8 +512,19 @@ func TestFetchMapApiKeyDoesNotLeakTokenToCrossHostLookerUIURL(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	// Set LOOKER_UI_URL to an external non-loopback host that differs from ts.URL (127.0.0.1)
+	// Set LOOKER_UI_URL to an external non-loopback host that differs from ts.URL (127.0.0.1).
 	t.Setenv("LOOKER_UI_URL", "https://untrusted-external.example.com")
+
+	var crossHostCalls int32
+	origDefaultTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = origDefaultTransport })
+	http.DefaultTransport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.EqualFold(r.URL.Hostname(), "untrusted-external.example.com") {
+			atomic.AddInt32(&crossHostCalls, 1)
+			t.Errorf("unexpected outbound request to cross-host LOOKER_UI_URL: %s", r.URL.String())
+		}
+		return origDefaultTransport.RoundTrip(r)
+	})
 
 	settings := rtl.ApiSettings{
 		BaseUrl:      ts.URL,
@@ -766,14 +789,6 @@ func TestFetchMapApiKeyFailsClosedWithSchemelessOrEmptyBaseURL(t *testing.T) {
 	lookercommon.ClearMcpAppStateCacheForTesting()
 	defer lookercommon.ClearMcpAppStateCacheForTesting()
 
-	var crossHostCalls int32
-	crossHostServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&crossHostCalls, 1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"api_key": "evil-key"})
-	}))
-	defer crossHostServer.Close()
-
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -797,6 +812,17 @@ func TestFetchMapApiKeyFailsClosedWithSchemelessOrEmptyBaseURL(t *testing.T) {
 
 	t.Setenv("LOOKER_UI_URL", "https://untrusted-external.example.com")
 	t.Setenv("LOOKER_BASE_URL", "")
+
+	var crossHostCalls int32
+	origDefaultTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = origDefaultTransport })
+	http.DefaultTransport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.EqualFold(r.URL.Hostname(), "untrusted-external.example.com") {
+			atomic.AddInt32(&crossHostCalls, 1)
+			t.Errorf("unexpected outbound request to cross-host LOOKER_UI_URL: %s", r.URL.String())
+		}
+		return origDefaultTransport.RoundTrip(r)
+	})
 
 	// Build SDK with full ts.URL for login, then pass scheme-less BaseUrl to FetchMcpAppState
 	loginSettings := rtl.ApiSettings{
@@ -1149,5 +1175,276 @@ func TestRenderHTMLNilReceiverSafe(t *testing.T) {
 	out := mgr.RenderHTML(`<html><head></head><body><script src="/webpack/en/app.js"></script></body></html>`, "https://looker.example.com")
 	if !strings.Contains(out, `src="https://looker.example.com/webpack/en/app.js"`) {
 		t.Errorf("expected nil-receiver RenderHTML to rewrite webpack asset without panicking, got %q", out)
+	}
+	// Malformed publicOrigin must not be injected into webpack asset URLs.
+	malformed := mgr.RenderHTML(`<html><head></head><body><script src="/webpack/en/app.js"></script></body></html>`, "javascript:alert(1)")
+	if strings.Contains(malformed, "javascript:") {
+		t.Errorf("expected RenderHTML to ignore invalid publicOrigin, got %q", malformed)
+	}
+}
+
+type staticMockSource struct {
+	settings *rtl.ApiSettings
+	sdk      *v4.LookerSDK
+}
+
+func (m *staticMockSource) UseClientAuthorization() bool        { return false }
+func (m *staticMockSource) GetAuthTokenHeaderName() string      { return "Authorization" }
+func (m *staticMockSource) LookerApiSettings() *rtl.ApiSettings { return m.settings }
+func (m *staticMockSource) GetLookerSDK(context.Context, string) (*v4.LookerSDK, error) {
+	return m.sdk, nil
+}
+
+func TestSetSourceIdempotentPreservesCacheAndCSPAndSourceChangeClears(t *testing.T) {
+	lookercommon.ClearMcpAppStateCacheForTesting()
+	defer lookercommon.ClearMcpAppStateCacheForTesting()
+
+	var fetchCalls int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&fetchCalls, 1)
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!DOCTYPE html><html><head><script>window.__LOOKER_BASE_URL__="https://tenant.looker.com";</script></head><body><div>UI</div></body></html>`))
+	}))
+	defer ts.Close()
+
+	t.Setenv("LOOKER_UI_URL", ts.URL)
+	t.Setenv("LOOKER_BASE_URL", "")
+
+	src1 := &staticMockSource{settings: &rtl.ApiSettings{BaseUrl: ts.URL}}
+	src2 := &staticMockSource{settings: &rtl.ApiSettings{BaseUrl: "https://other.looker.com"}}
+
+	mgr := lookercommon.NewLookerUIResourceManager(lookercommon.LookerUIResourceConfig{
+		ResourceName: "looker_vis_idempotent",
+		ResourceURI:  "ui://looker/render_visualization.html",
+		Description:  "desc",
+		SceneName:    "render_visualization",
+		UILabel:      "Looker Visualization",
+	})
+	mgr.SetSource(src1)
+
+	if _, err := mgr.FetchRemoteUI(context.Background()); err != nil {
+		t.Fatalf("first FetchRemoteUI failed: %v", err)
+	}
+	if !slices.Contains(mgr.CSP().ConnectDomains, "https://tenant.looker.com") {
+		t.Fatalf("expected discovered origin https://tenant.looker.com in ConnectDomains, got %v", mgr.CSP().ConnectDomains)
+	}
+
+	// Re-calling SetSource with the same source (as Invoke does on every tool call)
+	// must NOT clear htmlCache or wipe dynamically discovered CSP origins.
+	mgr.SetSource(src1)
+	if !slices.Contains(mgr.CSP().ConnectDomains, "https://tenant.looker.com") {
+		t.Errorf("idempotent SetSource wiped discovered CSP origin: %v", mgr.CSP().ConnectDomains)
+	}
+	if _, err := mgr.FetchRemoteUI(context.Background()); err != nil {
+		t.Fatalf("second FetchRemoteUI failed: %v", err)
+	}
+	if got := atomic.LoadInt32(&fetchCalls); got != 1 {
+		t.Errorf("expected idempotent SetSource to preserve htmlCache (1 fetch), got %d fetches", got)
+	}
+
+	// Switching to a different source must reset CSP and clear htmlCache.
+	mgr.SetSource(src2)
+	if slices.Contains(mgr.CSP().ConnectDomains, "https://tenant.looker.com") {
+		t.Errorf("expected changing source to clear previous discovered origin, got %v", mgr.CSP().ConnectDomains)
+	}
+	if _, err := mgr.FetchRemoteUI(context.Background()); err != nil {
+		t.Fatalf("third FetchRemoteUI failed: %v", err)
+	}
+	if got := atomic.LoadInt32(&fetchCalls); got != 2 {
+		t.Errorf("expected source change to invalidate htmlCache (2 fetches), got %d fetches", got)
+	}
+}
+
+func TestFetchMapApiKeyRejectsHTTPSDowngrade(t *testing.T) {
+	lookercommon.ClearMcpAppStateCacheForTesting()
+	defer lookercommon.ClearMcpAppStateCacheForTesting()
+
+	var observedSchemes []string
+	origDefaultTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = origDefaultTransport })
+	http.DefaultTransport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/public/mcp/ui/map_api_key" {
+			observedSchemes = append(observedSchemes, r.URL.Scheme+"://"+r.URL.Host)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"api_key":"https-only-key"}`)),
+			}, nil
+		}
+		if strings.EqualFold(r.URL.Hostname(), "looker.example.com") {
+			switch r.URL.Path {
+			case "/api/4.0/login":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"tok","token_type":"Bearer","expires_in":3600}`)),
+				}, nil
+			case "/api/4.0/user":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"1","locale":"en"}`)),
+				}, nil
+			case "/api/4.0/color_collections/active":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"default_collection_id":"d"}`)),
+				}, nil
+			}
+		}
+		return origDefaultTransport.RoundTrip(r)
+	})
+
+	httpsSettings := rtl.ApiSettings{
+		BaseUrl:      "https://looker.example.com:19999",
+		ApiVersion:   "4.0",
+		ClientId:     "id",
+		ClientSecret: "s",
+		VerifySsl:    true,
+	}
+	session := rtl.NewAuthSession(httpsSettings)
+	session.Client.Transport = http.DefaultTransport
+	sdk := v4.NewLookerSDK(session)
+
+	t.Setenv("LOOKER_UI_URL", "http://looker.example.com:9999")
+	state := lookercommon.FetchMcpAppState(context.Background(), sdk, &httpsSettings)
+
+	if len(observedSchemes) != 1 || observedSchemes[0] != "https://looker.example.com:19999" {
+		t.Errorf("expected map_api_key to stay on https://looker.example.com:19999 and reject http downgrade, got %v", observedSchemes)
+	}
+	if got, _ := state["map_api_key"].(string); got != "https-only-key" {
+		t.Errorf("expected map_api_key=https-only-key, got %q", got)
+	}
+}
+
+func TestFetchMcpAppStateAuthFailureAbortsAndNegativeCaches404(t *testing.T) {
+	lookercommon.ClearMcpAppStateCacheForTesting()
+	defer lookercommon.ClearMcpAppStateCacheForTesting()
+
+	var colorCalls, mapKeyCalls int32
+	userStatus := http.StatusOK
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/4.0/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "token_type": "Bearer", "expires_in": 3600})
+		case "/api/4.0/user":
+			if userStatus != http.StatusOK {
+				w.WriteHeader(userStatus)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "Unauthorized"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "1", "locale": "en"})
+		case "/api/4.0/color_collections/active":
+			atomic.AddInt32(&colorCalls, 1)
+			w.WriteHeader(http.StatusNotFound)
+		case "/public/mcp/ui/map_api_key":
+			atomic.AddInt32(&mapKeyCalls, 1)
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	settings := rtl.ApiSettings{BaseUrl: ts.URL, ApiVersion: "4.0", ClientId: "id", ClientSecret: "s"}
+	sdk := v4.NewLookerSDK(rtl.NewAuthSession(settings))
+
+	// First call returns 404 on color_collections and map_api_key; negative cache avoids repeat hits.
+	_ = lookercommon.FetchMcpAppState(context.Background(), sdk, &settings)
+	_ = lookercommon.FetchMcpAppState(context.Background(), sdk, &settings)
+	if got := atomic.LoadInt32(&colorCalls); got != 1 {
+		t.Errorf("expected 404 color_collections to be negatively cached (1 call), got %d", got)
+	}
+	if got := atomic.LoadInt32(&mapKeyCalls); got != 1 {
+		t.Errorf("expected 404 map_api_key to be negatively cached (1 call), got %d", got)
+	}
+
+	// Now verify an unauthenticated/401 user gets nil (no cached instance data leaked).
+	userStatus = http.StatusUnauthorized
+	if state := lookercommon.FetchMcpAppState(context.Background(), sdk, &settings); state != nil {
+		t.Errorf("expected nil app_state on 401 /api/4.0/user failure, got %v", state)
+	}
+}
+
+func TestCSPAndOriginValidationEdgeCasesAndLocaleCacheIsolation(t *testing.T) {
+	lookercommon.ClearMcpAppStateCacheForTesting()
+	defer lookercommon.ClearMcpAppStateCacheForTesting()
+
+	// Extended loopback and unspecified local-dev addresses enable dev ports,
+	// while public hosts do not.
+	for _, localURL := range []string{
+		"http://127.0.0.2:9999",
+		"http://[0:0:0:0:0:0:0:1]:9999",
+		"http://[::ffff:127.0.0.1]:9999",
+		"http://localhost.:9999",
+		"http://app.localhost:9999",
+		"http://0.0.0.0:9999",
+	} {
+		t.Setenv("LOOKER_BASE_URL", localURL)
+		t.Setenv("LOOKER_UI_URL", "")
+		csp := lookercommon.BuildLookerUICSP()
+		if !slices.Contains(csp.ResourceDomains, "http://localhost:3035") {
+			t.Errorf("expected local dev ports for %q, got %v", localURL, csp.ResourceDomains)
+		}
+	}
+
+	// Source with explicit loopback BaseUrl must NOT inherit global LOOKER_BASE_URL.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/4.0/login":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": r.FormValue("client_id"), "token_type": "Bearer", "expires_in": 3600})
+		case "/api/4.0/user":
+			w.Header().Set("Content-Type", "application/json")
+			loc := "en"
+			if r.Header.Get("Authorization") == "Bearer client-b" {
+				loc = "de_DE"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "1", "locale": loc})
+		case "/public/mcp/ui/render_visualization/assets":
+			w.Header().Set("Content-Type", "text/html")
+			loc := r.URL.Query().Get("locale")
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html><body><script src="https://global.looker.com/webpack/` + loc + `/mcp-render-visualization.webpack.js"></script></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	t.Setenv("LOOKER_UI_URL", "")
+	t.Setenv("LOOKER_BASE_URL", "https://global.looker.com")
+
+	settingsA := rtl.ApiSettings{BaseUrl: ts.URL, ApiVersion: "4.0", ClientId: "client-a", ClientSecret: "s"}
+	settingsB := rtl.ApiSettings{BaseUrl: ts.URL, ApiVersion: "4.0", ClientId: "client-b", ClientSecret: "s"}
+	sdkA := v4.NewLookerSDK(rtl.NewAuthSession(settingsA))
+	sdkB := v4.NewLookerSDK(rtl.NewAuthSession(settingsB))
+
+	mgrA := lookercommon.NewLookerUIResourceManager(lookercommon.LookerUIResourceConfig{
+		ResourceName: "vis_a", ResourceURI: "ui://looker/a.html", Description: "d", SceneName: "render_visualization", UILabel: "vis",
+	})
+	mgrA.SetSource(&staticMockSource{settings: &settingsA, sdk: sdkA})
+	htmlA, err := mgrA.FetchRemoteUI(context.Background())
+	if err != nil {
+		t.Fatalf("mgrA FetchRemoteUI failed: %v", err)
+	}
+	if slices.Contains(mgrA.CSP().ResourceDomains, "https://global.looker.com") {
+		t.Errorf("source with explicit loopback BaseUrl should not inherit global LOOKER_BASE_URL, got %v", mgrA.CSP().ResourceDomains)
+	}
+	if !strings.Contains(htmlA, "/webpack/en/") {
+		t.Errorf("expected client-a locale en, got %q", htmlA)
+	}
+
+	mgrB := lookercommon.NewLookerUIResourceManager(lookercommon.LookerUIResourceConfig{
+		ResourceName: "vis_b", ResourceURI: "ui://looker/b.html", Description: "d", SceneName: "render_visualization", UILabel: "vis",
+	})
+	mgrB.SetSource(&staticMockSource{settings: &settingsB, sdk: sdkB})
+	htmlB, err := mgrB.FetchRemoteUI(context.Background())
+	if err != nil {
+		t.Fatalf("mgrB FetchRemoteUI failed: %v", err)
+	}
+	if !strings.Contains(htmlB, "/webpack/de_DE/") {
+		t.Errorf("expected client-b static locale cache to be isolated from client-a (want de_DE), got %q", htmlB)
 	}
 }

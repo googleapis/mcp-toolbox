@@ -29,6 +29,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/tools/looker/lookercommon"
 	lkr "github.com/googleapis/mcp-toolbox/internal/tools/looker/lookerrendervisualization"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/looker-open-source/sdk-codegen/go/rtl"
@@ -390,6 +391,9 @@ func TestRemoteUIFetching(t *testing.T) {
 }
 
 func TestInvokeQueryIdOverridesWithoutCreateQuery(t *testing.T) {
+	lookercommon.ClearMcpAppStateCacheForTesting()
+	defer lookercommon.ClearMcpAppStateCacheForTesting()
+
 	ctx, err := testutils.ContextWithNewLogger()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -411,8 +415,8 @@ func TestInvokeQueryIdOverridesWithoutCreateQuery(t *testing.T) {
 			_, _ = w.Write([]byte(`{"data":[{"orders.status":{"value":"complete"},"orders.count":{"value":10}}],"fields":{"dimensions":[{"name":"orders.status"}],"measures":[{"name":"orders.count"}]}}`))
 		case r.URL.Path == "/api/4.0/user":
 			_, _ = w.Write([]byte(`{"id":"1","locale":"en"}`))
-		case r.URL.Path == "/api/4.0/color_collections":
-			_, _ = w.Write([]byte(`[]`))
+		case r.URL.Path == "/api/4.0/color_collections/active":
+			_, _ = w.Write([]byte(`{}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -555,19 +559,22 @@ func TestInvokeMissingRequiredInlineParams(t *testing.T) {
 }
 
 func TestInvokeStripsTableCalculationsAndRestoresHiddenFields(t *testing.T) {
+	lookercommon.ClearMcpAppStateCacheForTesting()
+	defer lookercommon.ClearMcpAppStateCacheForTesting()
+
 	ctx, err := testutils.ContextWithNewLogger()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
 	var capturedFields []string
-	dynamicFieldsJSON := `[{"table_calculation":"pct_of_total","label":"Pct of Total","expression":"${orders.total_sale_price} / sum(${orders.total_sale_price})"},{"measure":"custom_avg","label":"Custom Avg","based_on":"orders.sale_price","type":"average"}]`
+	dynamicFieldsJSON := `[{"table_calculation":"pct_of_total","label":"Pct of Total","expression":"${orders.total_sale_price:total} / sum(${orders.total_sale_price})"},{"measure":"custom_avg","label":"Custom Avg","based_on":"orders.sale_price","type":"average"},"ignored_non_map_entry"]`
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/queries/77":
-			_, _ = w.Write([]byte(`{"id":"77","client_id":"slug77","model":"thelook","view":"orders","fields":["orders.status","orders.count","orders.total_sale_price","custom_avg"],"dynamic_fields":` + `"` + strings.ReplaceAll(dynamicFieldsJSON, `"`, `\"`) + `"` + `,"vis_config":{"type":"looker_column","hidden_fields":["orders.count","pct_of_total"]},"can":{"explore":true,"run":true}}`))
+			_, _ = w.Write([]byte(`{"id":"77","client_id":"slug77","model":"thelook","view":"orders","fields":["orders.status","orders.count","orders.total_sale_price","custom_avg"],"dynamic_fields":` + `"` + strings.ReplaceAll(dynamicFieldsJSON, `"`, `\"`) + `"` + `,"vis_config":{"type":"looker_column","hidden_fields":["orders.count","pct_of_total","unknown_dotless"]},"can":{"explore":true,"run":true}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/4.0/queries/run/json_detail":
 			bodyBytes, _ := io.ReadAll(r.Body)
 			var payload struct {
@@ -585,8 +592,8 @@ func TestInvokeStripsTableCalculationsAndRestoresHiddenFields(t *testing.T) {
 			_, _ = w.Write([]byte(`{"data":[{"orders.status":{"value":"complete"},"orders.count":{"value":10},"orders.total_sale_price":{"value":250},"custom_avg":{"value":25},"pct_of_total":{"value":1}}],"fields":{"dimensions":[{"name":"orders.status"}],"measures":[{"name":"orders.count"},{"name":"orders.total_sale_price"},{"name":"custom_avg"}],"table_calculations":[{"name":"pct_of_total"}]}}`))
 		case r.URL.Path == "/api/4.0/user":
 			_, _ = w.Write([]byte(`{"id":"1","locale":"en"}`))
-		case r.URL.Path == "/api/4.0/color_collections":
-			_, _ = w.Write([]byte(`[]`))
+		case r.URL.Path == "/api/4.0/color_collections/active":
+			_, _ = w.Write([]byte(`{}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -614,7 +621,7 @@ func TestInvokeStripsTableCalculationsAndRestoresHiddenFields(t *testing.T) {
 	params := parameters.ParamValues{
 		{Name: "query_id", Value: "77"},
 		{Name: "fields", Value: []any{"orders.status", "pct_of_total", "custom_avg"}},
-		{Name: "vis_config", Value: `{"type":"looker_bar","hidden_fields":["orders.count","pct_of_total"]}`},
+		{Name: "vis_config", Value: `{"type":"looker_bar","hidden_fields":["orders.count","pct_of_total","unknown_dotless"]}`},
 	}
 	res, tbErr := toolInstance.Invoke(ctx, mockVisLookerSource{settings: settings, sdk: sdk}, params, "")
 	if tbErr != nil {
@@ -622,6 +629,9 @@ func TestInvokeStripsTableCalculationsAndRestoresHiddenFields(t *testing.T) {
 	}
 	if slices.Contains(capturedFields, "pct_of_total") {
 		t.Errorf("expected table calculation pct_of_total to be stripped from fields, got %v", capturedFields)
+	}
+	if slices.Contains(capturedFields, "unknown_dotless") {
+		t.Errorf("expected unknown dotless hidden_field NOT to be injected into WriteQuery.Fields, got %v", capturedFields)
 	}
 	for _, want := range []string{"orders.status", "custom_avg", "orders.total_sale_price", "orders.count"} {
 		if !slices.Contains(capturedFields, want) {
@@ -634,8 +644,8 @@ func TestInvokeStripsTableCalculationsAndRestoresHiddenFields(t *testing.T) {
 	}
 	visData, _ := structured.StructuredContent["visualizationData"].(map[string]any)
 	queryMeta, _ := visData["query"].(map[string]any)
-	if dynSlice, ok := queryMeta["dynamic_fields"].([]any); !ok || len(dynSlice) != 2 {
-		t.Errorf("expected queryMeta.dynamic_fields to preserve 2 parsed dynamic field entries, got %#v", queryMeta["dynamic_fields"])
+	if dynSlice, ok := queryMeta["dynamic_fields"].([]any); !ok || len(dynSlice) != 3 {
+		t.Errorf("expected queryMeta.dynamic_fields to preserve 3 parsed dynamic field entries, got %#v", queryMeta["dynamic_fields"])
 	}
 }
 
@@ -924,6 +934,16 @@ func TestInvokeNonPivotedFatalDetailErrorAndLargePayloadSummary(t *testing.T) {
 	if _, hasVisDataInSummary := contentMap["visualizationData"]; hasVisDataInSummary {
 		t.Errorf("expected Content summary NOT to include full visualizationData")
 	}
+	if visData, ok := structured.StructuredContent["visualizationData"].(map[string]any); !ok {
+		t.Errorf("expected visualizationData in StructuredContent")
+	} else if qr, ok := visData["queryResult"].(map[string]any); !ok {
+		t.Errorf("expected queryResult in visualizationData")
+	} else if dataSlice, ok := qr["data"].([]any); !ok || len(dataSlice) != 0 {
+		t.Errorf("expected oversized queryResult.data to be pruned to empty slice in StructuredContent, got %#v", qr["data"])
+	}
+	if _, stillTooLarge := lookercommon.ExceedsMCPPayloadLimit(structured.StructuredContent, lookercommon.MaxMCPPayloadBytes); stillTooLarge {
+		t.Errorf("expected pruned StructuredContent to fit within MaxMCPPayloadBytes")
+	}
 	if structured.StructuredContent["slug"] != "slug101" || structured.StructuredContent["client_id"] != "cid101" {
 		t.Errorf("expected separate slug=slug101 and client_id=cid101 to be preserved, got slug=%v client_id=%v", structured.StructuredContent["slug"], structured.StructuredContent["client_id"])
 	}
@@ -1089,5 +1109,148 @@ func TestInvokeSavedQueryFailFastAndRejectsZeroLimit(t *testing.T) {
 	}, "")
 	if tbErr == nil || !strings.Contains(tbErr.Error(), "invalid limit") {
 		t.Errorf("expected invalid limit error for limit=0 on query_id override, got %v", tbErr)
+	}
+}
+
+func TestInvokeConsensusEdgeCases(t *testing.T) {
+	lookercommon.ClearMcpAppStateCacheForTesting()
+	defer lookercommon.ClearMcpAppStateCacheForTesting()
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Custom ui.resource derives a distinct ui://looker/<resource>.html URI.
+	customCfg := lkr.Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "render_vis_custom",
+			Description: "Custom vis",
+			UI:          &tools.ToolUIMetadata{Resource: "custom_vis_ui"},
+		},
+		Type:   "looker-render-visualization",
+		Source: "my-instance",
+	}
+	customTool, err := customCfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("custom Initialize failed: %v", err)
+	}
+	if gotURI := customTool.(resources.ResourceProvider).GetResources()[0].GetURI(); gotURI != "ui://looker/custom_vis_ui.html" {
+		t.Errorf("expected custom resource URI ui://looker/custom_vis_ui.html, got %q", gotURI)
+	}
+
+	var savedRunCalls int
+	var capturedInline map[string]any
+	oversizedFields := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/queries/60":
+			// Saved query with explore-scoped clauses + hidden_fields only vis_config.
+			_, _ = w.Write([]byte(`{"id":"60","slug":"slug60","share_url":"https://looker.example.com/x/slug60","model":"thelook","view":"orders","fields":["orders.status","orders.count"],"pivots":["orders.created_year"],"sorts":["orders.count desc"],"filters":{"orders.status":"complete"},"filter_expression":"1=1","dynamic_fields":"[{\"dimension\":\"tier\",\"expression\":\"1\"}]","fill_fields":["orders.created_year"],"subtotals":["orders.status"],"vis_config":{"hidden_fields":["orders.internal_id"]}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/queries/61":
+			// Saved query missing model/view.
+			_, _ = w.Write([]byte(`{"id":"61","fields":["orders.count"]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/queries/60/run/json_detail":
+			savedRunCalls++
+			_, _ = w.Write([]byte(`{"data":[{"orders.status":{"value":"complete"}}],"fields":{"dimensions":[{"name":"orders.status"}]}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/4.0/queries/run/json_detail":
+			bodyBytes, _ := io.ReadAll(r.Body)
+			capturedInline = nil
+			_ = json.Unmarshal(bodyBytes, &capturedInline)
+			if oversizedFields {
+				bigDesc := strings.Repeat("f", 950*1024)
+				_, _ = w.Write([]byte(`{"data":[{"orders.status":{"value":"ok"}}],"fields":{"dimensions":[{"name":"orders.status","description":"` + bigDesc + `"}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":[{"users.state":{"value":"CA"},"users.count":{"value":3}}],"fields":{"dimensions":[{"name":"users.state"}],"measures":[{"name":"users.count"}]}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/4.0/queries":
+			_, _ = w.Write([]byte(`{"id":"62","slug":"slug62","client_id":"cid62"}`))
+		case r.URL.Path == "/api/4.0/user":
+			_, _ = w.Write([]byte(`{"id":"1","locale":"en"}`))
+		case r.URL.Path == "/api/4.0/color_collections/active":
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	settings := &rtl.ApiSettings{BaseUrl: server.URL}
+	session := rtl.NewAuthSession(*settings)
+	session.Client = *server.Client()
+	sdk := v4.NewLookerSDK(session)
+	src := mockVisLookerSource{settings: settings, sdk: sdk}
+
+	cfg := lkr.Config{
+		ConfigBase: tools.ConfigBase{Name: "render_visualization", Description: "Render"},
+		Type:       "looker-render-visualization",
+		Source:     "my-instance",
+	}
+	toolInstance, err := cfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+
+	// 1. vis_config: "{}" on query_id must NOT trigger override (runs RunSavedQuery & preserves slug).
+	resEmptyVis, tbErr := toolInstance.Invoke(ctx, src, parameters.ParamValues{
+		{Name: "query_id", Value: "60"},
+		{Name: "vis_config", Value: "{}"},
+	}, "")
+	if tbErr != nil {
+		t.Fatalf("Invoke with empty vis_config {} failed: %v", tbErr)
+	}
+	if savedRunCalls != 1 {
+		t.Errorf("expected vis_config={} to run RunSavedQuery directly, got savedRunCalls=%d", savedRunCalls)
+	}
+	if sc := resEmptyVis.(tools.StructuredToolResult).StructuredContent; sc["slug"] != "slug60" {
+		t.Errorf("expected slug60 preserved on vis_config={}, got %v", sc["slug"])
+	}
+
+	// 2. Overriding explore + fields WITHOUT vis_config clears stale explore-scoped clauses
+	// AND strips hidden_fields from visualizationData.visConfig (falling back to table when emptied).
+	resExplore, tbErr := toolInstance.Invoke(ctx, src, parameters.ParamValues{
+		{Name: "query_id", Value: "60"},
+		{Name: "explore", Value: "users"},
+		{Name: "fields", Value: []any{"users.state", "users.count"}},
+	}, "")
+	if tbErr != nil {
+		t.Fatalf("Invoke with explore override failed: %v", tbErr)
+	}
+	for _, cleared := range []string{"pivots", "sorts", "filters", "filter_expression", "dynamic_fields", "fill_fields", "subtotals"} {
+		if capturedInline[cleared] != nil {
+			t.Errorf("expected stale %q to be cleared when explore changes, got %v", cleared, capturedInline[cleared])
+		}
+	}
+	visData := resExplore.(tools.StructuredToolResult).StructuredContent["visualizationData"].(map[string]any)
+	effVis := visData["visConfig"].(map[string]any)
+	if _, hasHidden := effVis["hidden_fields"]; hasHidden {
+		t.Errorf("expected stale hidden_fields to be stripped from visualizationData.visConfig, got %v", effVis)
+	}
+	if effVis["type"] != "table" {
+		t.Errorf("expected fallback visConfig type=table when hidden_fields was only key, got %v", effVis)
+	}
+
+	// 3. Saved query missing Model/View with requested override returns AgentError.
+	if _, tbErr := toolInstance.Invoke(ctx, src, parameters.ParamValues{
+		{Name: "query_id", Value: "61"},
+		{Name: "limit", Value: 10},
+	}, ""); tbErr == nil || !strings.Contains(tbErr.Error(), "missing model or explore") {
+		t.Errorf("expected missing model/explore error when overriding incomplete saved query, got %v", tbErr)
+	}
+
+	// 4. Secondary payload pruning drops oversized queryResult.fields so StructuredContent stays within budget.
+	oversizedFields = true
+	resBigFields, tbErr := toolInstance.Invoke(ctx, src, parameters.ParamValues{
+		{Name: "model", Value: "thelook"},
+		{Name: "explore", Value: "orders"},
+		{Name: "fields", Value: []any{"orders.status"}},
+	}, "")
+	if tbErr != nil {
+		t.Fatalf("Invoke with oversized fields failed: %v", tbErr)
+	}
+	bigStructured := resBigFields.(tools.StructuredToolResult)
+	if _, stillTooLarge := lookercommon.ExceedsMCPPayloadLimit(bigStructured.StructuredContent, lookercommon.MaxMCPPayloadBytes); stillTooLarge {
+		t.Errorf("expected secondary fields pruning to bring StructuredContent within MaxMCPPayloadBytes")
 	}
 }
