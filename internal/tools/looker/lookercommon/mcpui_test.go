@@ -638,6 +638,63 @@ func TestFetchRemoteUIOriginValidationAndConcurrentCSPSafety(t *testing.T) {
 	}
 }
 
+func TestFetchRemoteUIExtractsJSONEscapedLookerBaseURL(t *testing.T) {
+	// Looker's HTML template serializes window.__LOOKER_BASE_URL__ with
+	// JSON/JS-escaped forward slashes ("https:\/\/host"), which must be
+	// recognized when LOOKER_BASE_URL / LOOKER_UI_URL are internal cluster URLs.
+	const publicOrigin = "https://experiment-mcp-ui-c.auxilia.lookersandbox.com"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!DOCTYPE html><html><head><style>@font-face{src:url('/fonts/test.woff2');}</style><script>window.__LOOKER_BASE_URL__ = "https:\/\/experiment-mcp-ui-c.auxilia.lookersandbox.com";window.__LOOKER_LOCALE__ = "en";</script><script src="https://experiment-mcp-ui-c.auxilia.lookersandbox.com/webpack/en/mcp-render-visualization.webpack.js?v=123"></script></head><body><div id="mcp-vis-app"></div></body></html>`))
+	}))
+	defer ts.Close()
+
+	// Internal HTTP fetch URLs (no public HTTPS origin in env/source settings).
+	t.Setenv("LOOKER_BASE_URL", ts.URL)
+	t.Setenv("LOOKER_UI_URL", ts.URL)
+
+	mgr := lookercommon.NewLookerUIResourceManager(lookercommon.LookerUIResourceConfig{
+		ResourceName: "looker_vis_escaped_test",
+		ResourceURI:  "ui://looker/render_visualization.html",
+		Description:  "desc",
+		SceneName:    "render_visualization",
+		UILabel:      "Looker Visualization",
+	})
+
+	html, err := mgr.FetchRemoteUI(context.Background())
+	if err != nil {
+		t.Fatalf("FetchRemoteUI returned error: %v", err)
+	}
+	if !strings.Contains(html, `var b="`+publicOrigin+`/";`) {
+		t.Errorf("expected srcdoc baseURI shim to use %q, got HTML: %s", publicOrigin, html)
+	}
+	if !strings.Contains(html, `url('`+publicOrigin+`/fonts/test.woff2')`) {
+		t.Errorf("expected relative font URL to be rewritten to %q, got HTML: %s", publicOrigin, html)
+	}
+
+	csp := mgr.CSP()
+	foundResource := false
+	for _, d := range csp.ResourceDomains {
+		if d == publicOrigin {
+			foundResource = true
+			break
+		}
+	}
+	if !foundResource {
+		t.Errorf("expected %q in ResourceDomains, got %v", publicOrigin, csp.ResourceDomains)
+	}
+	foundConnect := false
+	for _, d := range csp.ConnectDomains {
+		if d == publicOrigin {
+			foundConnect = true
+			break
+		}
+	}
+	if !foundConnect {
+		t.Errorf("expected %q in ConnectDomains, got %v", publicOrigin, csp.ConnectDomains)
+	}
+}
+
 type perUserLocaleMockSource struct {
 	settings  *rtl.ApiSettings
 	sdkByAuth map[string]*v4.LookerSDK

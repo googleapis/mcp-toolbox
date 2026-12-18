@@ -609,10 +609,23 @@ var mcpUIEntryScriptRe = regexp.MustCompile(
 )
 
 // lookerBaseURLScriptRe matches window.__LOOKER_BASE_URL__ = "https://..."
-// injected by Looker's Soy template in the HTML head.
+// (including JSON/Soy-escaped forward slashes such as "https:\/\/...")
+// injected by Looker's template in the HTML head.
 var lookerBaseURLScriptRe = regexp.MustCompile(
-	`window\.__LOOKER_BASE_URL__\s*=\s*["'](https://[^/"'\s?#]+)(?:/[^"']*)?["']`,
+	`window\.__LOOKER_BASE_URL__\s*=\s*(?:"(https:(?:\\?/){2}[^"\\]*(?:\\/[^"\\]*)*)"|'(https:(?:\\?/){2}[^'\\]*(?:\\/[^'\\]*)*)')`,
 )
+
+func extractLookerBaseURLOrigin(rawHTML string) string {
+	match := lookerBaseURLScriptRe.FindStringSubmatch(rawHTML)
+	if len(match) < 3 {
+		return ""
+	}
+	raw := match[1]
+	if raw == "" {
+		raw = match[2]
+	}
+	return parsePublicHTTPSOrigin(strings.ReplaceAll(raw, `\/`, `/`))
+}
 
 // DefaultAllowedLookerCDNOrigins lists the trusted Looker CDN origins that may
 // serve MCP Apps webpack bundles when CDN is enabled on a Looker instance.
@@ -1038,8 +1051,8 @@ func (m *LookerUIResourceManager) resolveConfiguredPublicHTTPSOrigins(apiSetting
 	}
 
 	if len(configuredHTTPSOrigins) == 0 {
-		if match := lookerBaseURLScriptRe.FindStringSubmatch(rawHTML); len(match) >= 2 {
-			addIfValid(match[1])
+		if origin := extractLookerBaseURLOrigin(rawHTML); origin != "" {
+			appendUnique(&configuredHTTPSOrigins, origin)
 		}
 	}
 	return configuredHTTPSOrigins
