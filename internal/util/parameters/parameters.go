@@ -164,75 +164,61 @@ func CheckParamRequired(required bool, defaultV any) bool {
 	return required && defaultV == nil
 }
 
-func sensitiveParams(ps Parameters) (sensitive, authSensitive map[string]bool) {
-	sensitive = make(map[string]bool)
-	authSensitive = make(map[string]bool)
-	var sourceOf map[string]string
-	for _, p := range ps {
-		if p == nil {
-			continue
-		}
-		name := p.GetName()
-		if len(p.GetAuthServices()) > 0 {
-			sensitive[name] = true
-			authSensitive[name] = true
-		}
-		if p.GetSecure() {
-			sensitive[name] = true
-		}
-		if src := p.GetValueFromParam(); src != "" {
-			if sourceOf == nil {
-				sourceOf = make(map[string]string)
-			}
-			sourceOf[name] = src
-		}
+func paramSensitivity(ps Parameters, p Parameter) (sensitive, fromAuth bool) {
+	if p == nil {
+		return false, false
 	}
-	// Propagate sensitivity transitively across valueFromParam chains.
-	for i := 0; i < len(sourceOf); i++ {
-		changed := false
-		for dst, src := range sourceOf {
-			if sensitive[src] && !sensitive[dst] {
-				sensitive[dst] = true
-				changed = true
+	cur := p
+	for range len(ps) + 1 {
+		if cur.GetSecure() {
+			sensitive = true
+		}
+		src := cur.GetValueFromParam()
+		if src == "" {
+			if len(cur.GetAuthServices()) > 0 {
+				return true, true
 			}
-			if authSensitive[src] && !authSensitive[dst] {
-				authSensitive[dst] = true
-				changed = true
+			return sensitive, false
+		}
+		var next Parameter
+		for _, cand := range ps {
+			if cand != nil && cand.GetName() == src {
+				next = cand
+				break
 			}
 		}
-		if !changed {
-			break
+		if next == nil {
+			return sensitive, false
 		}
+		cur = next
 	}
-	return sensitive, authSensitive
+	return sensitive, false
 }
 
-// SensitiveParamNames returns the set of parameter names in ps that are
-// sensitive (secure: true, authServices-bound, or transitively derived via
-// valueFromParam from a sensitive parameter).
-func SensitiveParamNames(ps Parameters) map[string]bool {
-	sensitive, _ := sensitiveParams(ps)
+// IsSensitiveParam reports whether p in ps is secure, authServices-bound, or
+// transitively derived from one via valueFromParam.
+func IsSensitiveParam(ps Parameters, p Parameter) bool {
+	sensitive, _ := paramSensitivity(ps, p)
 	return sensitive
 }
 
-func redactSensitiveParseErr(p Parameter, isSensitive, isAuthSensitive bool, err error) error {
+func sensitiveParamError(p Parameter, isSensitive, isAuthSensitive bool, reason string, rawErr error) error {
 	name := p.GetName()
 	if isAuthSensitive && !p.GetSecure() {
 		return util.NewClientServerError(
-			fmt.Sprintf("invalid authenticated parameter %q: %s", name, redactSecureParseError(p, err)),
+			fmt.Sprintf("invalid authenticated parameter %q: %s", name, reason),
 			http.StatusUnauthorized,
 			nil,
 		)
 	}
 	if isSensitive {
-		return &SecureParamError{Name: name, Reason: redactSecureParseError(p, err)}
+		return &SecureParamError{Name: name, Reason: reason}
 	}
-	return util.NewAgentError(fmt.Sprintf("unable to parse value for %q", name), err)
+	return util.NewAgentError(fmt.Sprintf("unable to parse value for %q", name), rawErr)
 }
 
 // ParseParams is a helper function for parsing Parameters from an arbitraryJSON object.
 func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[string]any) (ParamValues, error) {
-	sensitive, authSensitive := sensitiveParams(ps)
 	params := make([]ParamValue, 0, len(ps))
 	// resolved holds each parameter's value before parsing, so valueFromParam
 	// copies the resolved source value instead of the raw client arguments.
@@ -242,7 +228,7 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 		var err error
 		paramAuthServices := p.GetAuthServices()
 		name := p.GetName()
-		isSensitive := sensitive[name]
+		isSensitive, isAuth := paramSensitivity(ps, p)
 
 		sourceParamName := p.GetValueFromParam()
 		if sourceParamName != "" {
@@ -274,29 +260,10 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 		if v != nil {
 			newV, err = p.Parse(v)
 			if err != nil {
-				return nil, redactSensitiveParseErr(p, isSensitive, authSensitive[name], err)
+				return nil, sensitiveParamError(p, isSensitive, isAuth, redactSecureParseError(p, err), err)
 			}
 		}
 		params = append(params, ParamValue{Name: name, Value: newV, Secure: isSensitive})
-	}
-	// Propagate resolved values across valueFromParam chains so multi-hop chains
-	// resolve regardless of declaration order.
-	for range ps {
-		changed := false
-		for _, p := range ps {
-			src := p.GetValueFromParam()
-			if src == "" {
-				continue
-			}
-			name := p.GetName()
-			if resolved[name] == nil && resolved[src] != nil {
-				resolved[name] = resolved[src]
-				changed = true
-			}
-		}
-		if !changed {
-			break
-		}
 	}
 	for i, p := range ps {
 		sourceParamName := p.GetValueFromParam()
@@ -304,7 +271,7 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 			continue
 		}
 		name := p.GetName()
-		isSensitive := sensitive[name]
+		isSensitive, isAuth := paramSensitivity(ps, p)
 		params[i].Secure = isSensitive
 		v := resolved[sourceParamName]
 		if v == nil {
@@ -312,15 +279,8 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 			// required settings, as for any other parameter.
 			v = p.GetDefault()
 			if CheckParamRequired(p.GetRequired(), v) {
-				if authSensitive[name] && !p.GetSecure() {
-					return nil, util.NewClientServerError(
-						fmt.Sprintf("invalid authenticated parameter %q: value is required", name),
-						http.StatusUnauthorized,
-						nil,
-					)
-				}
 				if isSensitive {
-					return nil, &SecureParamError{Name: name, Reason: "value is required"}
+					return nil, sensitiveParamError(p, isSensitive, isAuth, "value is required", nil)
 				}
 				return nil, util.NewAgentError(fmt.Sprintf("parameter %q is required, but its source parameter %q has no value", name, sourceParamName), nil)
 			}
@@ -330,7 +290,7 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 		}
 		newV, err := p.Parse(v)
 		if err != nil {
-			return nil, redactSensitiveParseErr(p, isSensitive, authSensitive[name], err)
+			return nil, sensitiveParamError(p, isSensitive, isAuth, redactSecureParseError(p, err), err)
 		}
 		params[i].Value = newV
 	}
@@ -432,7 +392,6 @@ func ConvertArrayParamToString(param any) (string, error) {
 
 // GetParams return the ParamValues that are associated with the Parameters.
 func GetParams(params Parameters, paramValuesMap map[string]any) (ParamValues, error) {
-	sensitive, _ := sensitiveParams(params)
 	resultParamValues := make(ParamValues, 0, len(params))
 	for _, p := range params {
 		k := p.GetName()
@@ -440,7 +399,7 @@ func GetParams(params Parameters, paramValuesMap map[string]any) (ParamValues, e
 		if !ok {
 			return nil, fmt.Errorf("missing parameter %s", k)
 		}
-		resultParamValues = append(resultParamValues, ParamValue{Name: k, Value: v, Secure: sensitive[k]})
+		resultParamValues = append(resultParamValues, ParamValue{Name: k, Value: v, Secure: IsSensitiveParam(params, p)})
 	}
 	return resultParamValues, nil
 }

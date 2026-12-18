@@ -546,8 +546,13 @@ func TestPopulateUrlParamsSecureRedaction(t *testing.T) {
 				typ:            "integer",
 				valueFromParam: "auth_param",
 			},
+			mockParameter{
+				name:           "leaf_param",
+				typ:            "integer",
+				valueFromParam: "derived_param",
+			},
 		}
-		for _, paramName := range []string{"auth_param", "derived_param"} {
+		for _, paramName := range []string{"auth_param", "derived_param", "leaf_param"} {
 			logger := &mockLogger{}
 			ctx := util.WithLogger(context.Background(), logger)
 			ctx = util.WithUrlParams(ctx, map[string]string{paramName: secret})

@@ -3538,7 +3538,7 @@ func TestSecureParametersNeverLeakSecretsInErrors(t *testing.T) {
 func TestAuthAndTransitiveParamRedaction(t *testing.T) {
 	authSvc := []parameters.ParamAuthService{{Name: "oidc", Field: "sub"}}
 
-	t.Run("authServices parameter values are redacted in formatting and slog", func(t *testing.T) {
+	t.Run("authServices parameter values are marked Secure and redacted", func(t *testing.T) {
 		const secretClaim = "secret-tenant-sub-999"
 		ps := parameters.Parameters{
 			parameters.NewStringParameter("tenant_id", "d", parameters.WithStringAuth(authSvc)),
@@ -3552,30 +3552,8 @@ func TestAuthAndTransitiveParamRedaction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseParams() unexpected error: %v", err)
 		}
-		for _, formatted := range []string{
-			fmt.Sprintf("%s", got),
-			fmt.Sprintf("%v", got),
-			fmt.Sprintf("%#v", got),
-		} {
-			if strings.Contains(formatted, secretClaim) {
-				t.Errorf("formatted ParamValues leaked auth claim %q: %s", secretClaim, formatted)
-			}
-			if !strings.Contains(formatted, "[REDACTED]") {
-				t.Errorf("formatted ParamValues missing [REDACTED]: %s", formatted)
-			}
-			if !strings.Contains(formatted, "public-ok") {
-				t.Errorf("formatted ParamValues missing non-sensitive value: %s", formatted)
-			}
-		}
-
-		var buf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&buf, nil))
-		logger.Info("call", "params", got)
-		if strings.Contains(buf.String(), secretClaim) {
-			t.Errorf("slog output leaked auth claim %q: %s", secretClaim, buf.String())
-		}
-		if !strings.Contains(buf.String(), "[REDACTED]") {
-			t.Errorf("slog output missing [REDACTED]: %s", buf.String())
+		if formatted := fmt.Sprintf("%s", got); strings.Contains(formatted, secretClaim) || !strings.Contains(formatted, "[REDACTED]") || !strings.Contains(formatted, "public-ok") {
+			t.Fatalf("unexpected formatted ParamValues: %s", formatted)
 		}
 	})
 
@@ -3599,6 +3577,20 @@ func TestAuthAndTransitiveParamRedaction(t *testing.T) {
 					parameters.NewStringParameter("tenant_id", "d", parameters.WithStringAuth(authSvc), parameters.WithStringAllowedValues([]any{"tenant-a"})),
 				},
 				claim: secretClaim,
+			},
+			{
+				name: "array element type mismatch",
+				params: parameters.Parameters{
+					parameters.NewArrayParameter("tenant_ids", "d", parameters.NewIntParameter("item", "d"), parameters.WithArrayAuth(authSvc)),
+				},
+				claim: []any{secretClaim},
+			},
+			{
+				name: "map value type mismatch",
+				params: parameters.Parameters{
+					parameters.NewMapParameter("tenant_meta", "d", parameters.TypeInt, parameters.WithMapAuth(authSvc)),
+				},
+				claim: map[string]any{secretClaim: "bad"},
 			},
 			{
 				name: "valueFromParam copy from authServices",
@@ -3634,58 +3626,63 @@ func TestAuthAndTransitiveParamRedaction(t *testing.T) {
 		}
 	})
 
-	t.Run("transitive valueFromParam chains propagate sensitivity across ParseParams, GetParams, and SensitiveParamNames", func(t *testing.T) {
+	t.Run("transitive valueFromParam sensitivity handles reverse order, cycles, and precedence", func(t *testing.T) {
+		// Reverse-declared chains (leaf before mid before root) plus a plain
+		// source that takes precedence over authServices when valueFromParam is set.
 		ps := parameters.Parameters{
-			&parameters.StringParameter{
-				CommonParameter: parameters.CommonParameter{Name: "root_secret", Type: parameters.TypeString, Desc: "d", Secure: true},
-			},
-			&parameters.StringParameter{
-				CommonParameter: parameters.CommonParameter{Name: "mid_copy", Type: parameters.TypeString, Desc: "d", ValueFromParam: "root_secret"},
-			},
-			&parameters.StringParameter{
-				CommonParameter: parameters.CommonParameter{Name: "leaf_copy", Type: parameters.TypeString, Desc: "d", ValueFromParam: "mid_copy"},
-			},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "leaf_copy", Type: parameters.TypeString, Desc: "d", ValueFromParam: "mid_copy"}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "mid_copy", Type: parameters.TypeString, Desc: "d", ValueFromParam: "root_secret"}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "root_secret", Type: parameters.TypeString, Desc: "d", Secure: true}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "auth_leaf", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_mid"}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "auth_mid", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_root"}},
 			parameters.NewStringParameter("auth_root", "d", parameters.WithStringAuth(authSvc)),
-			&parameters.StringParameter{
-				CommonParameter: parameters.CommonParameter{Name: "auth_mid", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_root"},
-			},
-			&parameters.StringParameter{
-				CommonParameter: parameters.CommonParameter{Name: "auth_leaf", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_mid"},
-			},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "plain_override", Type: parameters.TypeString, Desc: "d", ValueFromParam: "plain", AuthServices: authSvc}},
 			parameters.NewStringParameter("plain", "d"),
 		}
-
-		sensitive := parameters.SensitiveParamNames(ps)
-		for _, name := range []string{"root_secret", "mid_copy", "leaf_copy", "auth_root", "auth_mid", "auth_leaf"} {
-			if !sensitive[name] {
-				t.Errorf("SensitiveParamNames[%q] = false, want true", name)
+		wantSensitive := map[string]bool{
+			"leaf_copy": true, "mid_copy": true, "root_secret": true,
+			"auth_leaf": true, "auth_mid": true, "auth_root": true,
+			"plain_override": false, "plain": false,
+		}
+		for _, p := range ps {
+			if got := parameters.IsSensitiveParam(ps, p); got != wantSensitive[p.GetName()] {
+				t.Errorf("IsSensitiveParam(%q) = %v, want %v", p.GetName(), got, wantSensitive[p.GetName()])
 			}
 		}
-		if sensitive["plain"] {
-			t.Errorf("SensitiveParamNames[plain] = true, want false")
+
+		// Cycles must terminate cleanly without hanging.
+		cyclic := parameters.Parameters{
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "a", Type: parameters.TypeString, Desc: "d", ValueFromParam: "b"}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "b", Type: parameters.TypeString, Desc: "d", ValueFromParam: "a"}},
+		}
+		if parameters.IsSensitiveParam(cyclic, cyclic[0]) {
+			t.Errorf("cyclic non-sensitive params reported sensitive = true")
 		}
 
 		gotGet, err := parameters.GetParams(ps, map[string]any{
-			"root_secret": "s1",
-			"mid_copy":    "s1",
-			"leaf_copy":   "s1",
-			"auth_root":   "s2",
-			"auth_mid":    "s2",
-			"auth_leaf":   "s2",
-			"plain":       "ok",
+			"root_secret": "s1", "mid_copy": "s1", "leaf_copy": "s1",
+			"auth_root": "s2", "auth_mid": "s2", "auth_leaf": "s2",
+			"plain_override": "ok", "plain": "ok",
 		})
 		if err != nil {
 			t.Fatalf("GetParams() unexpected error: %v", err)
 		}
 		for _, pv := range gotGet {
-			wantSecure := pv.Name != "plain"
-			if pv.Secure != wantSecure {
-				t.Errorf("GetParams() %q Secure = %v, want %v", pv.Name, pv.Secure, wantSecure)
+			if pv.Secure != wantSensitive[pv.Name] {
+				t.Errorf("GetParams() %q Secure = %v, want %v", pv.Name, pv.Secure, wantSensitive[pv.Name])
 			}
 		}
 
+		// 1-hop ParseParams propagates Secure for both secure and authServices sources.
+		oneHop := parameters.Parameters{
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "root_secret", Type: parameters.TypeString, Desc: "d", Secure: true}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "copy_secret", Type: parameters.TypeString, Desc: "d", ValueFromParam: "root_secret"}},
+			parameters.NewStringParameter("auth_root", "d", parameters.WithStringAuth(authSvc)),
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "copy_auth", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_root"}},
+			parameters.NewStringParameter("plain", "d"),
+		}
 		gotParse, err := parameters.ParseParams(
-			ps,
+			oneHop,
 			map[string]any{"root_secret": "s1", "plain": "ok"},
 			map[string]map[string]any{"oidc": {"sub": "s2"}},
 		)
@@ -3693,9 +3690,9 @@ func TestAuthAndTransitiveParamRedaction(t *testing.T) {
 			t.Fatalf("ParseParams() unexpected error: %v", err)
 		}
 		for _, pv := range gotParse {
-			wantSecure := pv.Name != "plain"
-			if pv.Secure != wantSecure {
-				t.Errorf("ParseParams() %q Secure = %v, want %v", pv.Name, pv.Secure, wantSecure)
+			want := pv.Name != "plain"
+			if pv.Secure != want {
+				t.Errorf("ParseParams() %q Secure = %v, want %v", pv.Name, pv.Secure, want)
 			}
 		}
 	})

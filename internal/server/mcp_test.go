@@ -2362,7 +2362,7 @@ func TestSseEndpointDebugLogRedactsQueryParams(t *testing.T) {
 	ts := runServer(r, false)
 	defer ts.Close()
 
-	resp, err := http.Get(ts.URL + "/sse?tenant_secret=" + secretQueryVal)
+	resp, err := ts.Client().Get(ts.URL + "/sse?tenant_secret=" + secretQueryVal)
 	if err != nil {
 		t.Fatalf("unexpected error requesting /sse: %s", err)
 	}
