@@ -30,7 +30,12 @@ import (
 	v4 "github.com/looker-open-source/sdk-codegen/go/sdk/v4"
 )
 
-const resourceType string = "looker-list-agents"
+const (
+	resourceType           string = "looker-list-agents"
+	defaultListAgentFields string = "id,name,description,sources,code_interpreter,is_lookml,created_by_name,updated_at"
+	defaultListAgentSort   string = "created_at desc"
+	defaultListAgentLimit  int    = 100
+)
 
 func init() {
 	if !tools.Register(resourceType, newConfig) {
@@ -75,7 +80,16 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
 	}
 
-	allParameters := parameters.Parameters{}
+	nameParameter := parameters.NewStringParameter("name", "Optional. Filter agents by name (supports '%' wildcard).", parameters.WithStringDefault(""))
+	descriptionParameter := parameters.NewStringParameter("description", "Optional. Filter agents by description (supports '%' wildcard).", parameters.WithStringDefault(""))
+	limitParameter := parameters.NewIntParameter("limit", "Optional. Maximum number of agents to return. Default 100.", parameters.WithIntDefault(defaultListAgentLimit))
+	offsetParameter := parameters.NewIntParameter("offset", "Optional. Number of agents to skip before returning. Default 0.", parameters.WithIntDefault(0))
+	allParameters := parameters.Parameters{
+		nameParameter,
+		descriptionParameter,
+		limitParameter,
+		offsetParameter,
+	}
 
 	return Tool{
 		BaseTool: tools.NewBaseTool(
@@ -124,7 +138,43 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	mapParams := params.AsMap()
 	logger.DebugContext(ctx, fmt.Sprintf("%s params = ", t.Cfg.Name), mapParams)
 
-	resp, err := sdk.SearchAgents(v4.RequestSearchAgents{}, source.LookerApiSettings())
+	var namePtr, descPtr *string
+	if v, ok := mapParams["name"].(string); ok && v != "" {
+		name := v
+		namePtr = &name
+	}
+	if v, ok := mapParams["description"].(string); ok && v != "" {
+		desc := v
+		descPtr = &desc
+	}
+
+	limit := int64(defaultListAgentLimit)
+	if v, ok := mapParams["limit"].(int); ok {
+		if v <= 0 {
+			return nil, util.NewAgentError("limit must be greater than 0", nil)
+		}
+		limit = int64(v)
+	}
+	offset := int64(0)
+	if v, ok := mapParams["offset"].(int); ok {
+		if v < 0 {
+			return nil, util.NewAgentError("offset must be non-negative", nil)
+		}
+		offset = int64(v)
+	}
+
+	fields := defaultListAgentFields
+	sorts := defaultListAgentSort
+	req := v4.RequestSearchAgents{
+		Name:        namePtr,
+		Description: descPtr,
+		Fields:      &fields,
+		Sorts:       &sorts,
+		Limit:       &limit,
+		Offset:      &offset,
+	}
+
+	resp, err := sdk.SearchAgents(req, source.LookerApiSettings())
 	if err != nil {
 		if strings.Contains(err.Error(), "status=401") {
 			return nil, util.NewClientServerError("unauthorized error", http.StatusUnauthorized, err)
