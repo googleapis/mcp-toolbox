@@ -16,9 +16,14 @@ package elasticsearch_test
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/elastic/elastic-transport-go/v8/elastictransport"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
@@ -247,5 +252,105 @@ func TestTool_esqlToMap(t1 *testing.T) {
 				t1.Errorf("esqlToMap() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// fakeEsTransport is a stub EsClient that returns a canned HTTP response,
+// so RunSQL can be exercised without a live Elasticsearch cluster.
+type fakeEsTransport struct {
+	statusCode int
+	body       string
+}
+
+func (f fakeEsTransport) Perform(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: f.statusCode,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(f.body)),
+	}, nil
+}
+
+func (f fakeEsTransport) InstrumentationEnabled() elastictransport.Instrumentation {
+	return nil
+}
+
+// TestRunSQLError covers the case where Elasticsearch answers a query with a
+// JSON error object and a non-2xx status. RunSQL must report that as an error
+// so the MCP layer marks the tool result with isError, rather than handing the
+// error object back as a successful result.
+func TestRunSQLError(t *testing.T) {
+	tcs := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantErr    []string
+	}{
+		{
+			name:       "unknown index",
+			statusCode: 400,
+			body:       `{"error":{"root_cause":[{"type":"verification_exception","reason":"Unknown index [logs]"}],"type":"verification_exception","reason":"Unknown index [logs]"},"status":400}`,
+			wantErr:    []string{"400 Bad Request", "Unknown index [logs]"},
+		},
+		{
+			name:       "parse failure",
+			statusCode: 400,
+			body:       `{"error":{"type":"parsing_exception","reason":"line 1:1: mismatched input"},"status":400}`,
+			wantErr:    []string{"400 Bad Request", "parsing_exception"},
+		},
+		{
+			name:       "server error",
+			statusCode: 500,
+			body:       `{"error":{"type":"circuit_breaking_exception"},"status":500}`,
+			wantErr:    []string{"500 Internal Server Error", "circuit_breaking_exception"},
+		},
+		{
+			name:       "non-json error body falls back to status only",
+			statusCode: 503,
+			body:       `service unavailable`,
+			wantErr:    []string{"503 Service Unavailable"},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &elasticsearch.Source{
+				Client: fakeEsTransport{statusCode: tc.statusCode, body: tc.body},
+			}
+
+			got, err := s.RunSQL(context.Background(), "json", "FROM logs", nil)
+			if err == nil {
+				t.Fatalf("RunSQL returned no error for status %d, result: %v", tc.statusCode, got)
+			}
+			if got != nil {
+				t.Errorf("RunSQL returned result %v alongside the error, want nil", got)
+			}
+			for _, want := range tc.wantErr {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err.Error(), want)
+				}
+			}
+		})
+	}
+}
+
+// TestRunSQLSuccess guards the success path, so flagging errors does not turn
+// ordinary 2xx responses into failures.
+func TestRunSQLSuccess(t *testing.T) {
+	body := `{"columns":[{"name":"first_name","type":"text"},{"name":"age","type":"integer"}],"values":[["John",30],["Jane",25]]}`
+	s := &elasticsearch.Source{
+		Client: fakeEsTransport{statusCode: 200, body: body},
+	}
+
+	got, err := s.RunSQL(context.Background(), "json", "FROM people", nil)
+	if err != nil {
+		t.Fatalf("RunSQL returned an unexpected error: %v", err)
+	}
+
+	want := []map[string]any{
+		{"first_name": "John", "age": json.Number("30")},
+		{"first_name": "Jane", "age": json.Number("25")},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("RunSQL result mismatch (-want +got):\n%s", diff)
 	}
 }

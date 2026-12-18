@@ -28,12 +28,18 @@ on:
         required: false
         default: ""
         type: string
+      post_comments:
+        description: "Post the triage comment on this manual run ('true' or 'false'; leave empty for 'false')"
+        required: false
+        default: ""
+        type: string
 
 permissions: {}
 
 env:
   DRY_RUN: "false"
   ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
+  POST_COMMENTS: "false"
 
 jobs:
   # Reads the issue and asks the model. Cannot write to GitHub.
@@ -87,3 +93,60 @@ jobs:
         run: |
           DRY_RUN="${DISPATCH_DRY_RUN:-$DRY_RUN}" \
             python3 .ci/label_issue.py apply --issue "$ISSUE" --labels "$PROPOSED"
+
+  # Looks for duplicates and missing bug details. A failure here does not stop the labels.
+  # Cannot write to GitHub.
+  triage:
+    if: github.repository == 'googleapis/mcp-toolbox'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      triage: ${{ steps.find.outputs.triage }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+      - name: Ask the model for duplicates and missing details
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python3 .ci/label_issue.py triage --issue "$ISSUE"
+
+  # Posts the triage comment, built from fixed templates. Has no model key and does not
+  # read the issue text.
+  comment:
+    if: github.repository == 'googleapis/mcp-toolbox'
+    needs: [apply, triage]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+      - name: Post the triage comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIAGE: ${{ needs.triage.outputs.triage }}
+          DISPATCH_POST_COMMENTS: ${{ inputs.post_comments }}
+        run: |
+          # POST_COMMENTS is for new issues. A manual run posts only when asked to.
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            POST_COMMENTS="${DISPATCH_POST_COMMENTS:-false}"
+          fi
+          python3 .ci/label_issue.py comment --issue "$ISSUE" --triage "$TRIAGE"
