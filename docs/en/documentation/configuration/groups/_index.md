@@ -63,6 +63,8 @@ cacheScope: private
 
 A single **default (nameless) group** always exists and contains **all** configured primitives (every tool, prompt, resource, and resource template). Connecting to the default MCP endpoint (`/mcp`) returns everything.
 
+If [`--allowlist-file`](../../../reference/cli.md#filtering-tools-with-an-allowlist) is provided, only the allowlisted tools are loaded. Otherwise, all tools are loaded.
+
 You may declare a `kind: group` document with no `name` to set a `description` for the default group. Because the default group always contains everything, it **cannot** declare `tools`, `prompts`, `resources`, `resourceTemplates`, or any other primitive list:
 
 ```yaml
