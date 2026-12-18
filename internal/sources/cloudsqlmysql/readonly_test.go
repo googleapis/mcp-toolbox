@@ -18,6 +18,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	gomysql "github.com/go-sql-driver/mysql"
 )
 
 func TestBuildDSNReadOnly(t *testing.T) {
@@ -38,7 +40,7 @@ func TestBuildDSNReadOnly(t *testing.T) {
 			pass:         "dbpass",
 			useIAM:       false,
 			readOnly:     true,
-			wantDSN:      "dbuser:dbpass@cloudsql-mysql-test(my-proj:us-central1:my-inst)/mydb?connectionAttributes=program_name:test-agent,read_only_connection:true",
+			wantDSN:      "dbuser:dbpass@cloudsql-mysql-test(my-proj:us-central1:my-inst)/mydb?parseTime=true&connectionAttributes=program_name:test-agent,read_only_connection:true",
 			wantReadOnly: true,
 		},
 		{
@@ -47,7 +49,7 @@ func TestBuildDSNReadOnly(t *testing.T) {
 			pass:         "dbpass",
 			useIAM:       false,
 			readOnly:     false,
-			wantDSN:      "dbuser:dbpass@cloudsql-mysql-test(my-proj:us-central1:my-inst)/mydb?connectionAttributes=program_name:test-agent",
+			wantDSN:      "dbuser:dbpass@cloudsql-mysql-test(my-proj:us-central1:my-inst)/mydb?parseTime=true&connectionAttributes=program_name:test-agent",
 			wantReadOnly: false,
 		},
 		{
@@ -56,7 +58,7 @@ func TestBuildDSNReadOnly(t *testing.T) {
 			pass:         "",
 			useIAM:       true,
 			readOnly:     true,
-			wantDSN:      "iam-user@example.com@cloudsql-mysql-test(my-proj:us-central1:my-inst)/mydb?connectionAttributes=program_name:test-agent,read_only_connection:true",
+			wantDSN:      "iam-user@example.com@cloudsql-mysql-test(my-proj:us-central1:my-inst)/mydb?parseTime=true&connectionAttributes=program_name:test-agent,read_only_connection:true",
 			wantReadOnly: true,
 		},
 		{
@@ -65,7 +67,7 @@ func TestBuildDSNReadOnly(t *testing.T) {
 			pass:         "",
 			useIAM:       true,
 			readOnly:     false,
-			wantDSN:      "iam-user@example.com@cloudsql-mysql-test(my-proj:us-central1:my-inst)/mydb?connectionAttributes=program_name:test-agent",
+			wantDSN:      "iam-user@example.com@cloudsql-mysql-test(my-proj:us-central1:my-inst)/mydb?parseTime=true&connectionAttributes=program_name:test-agent",
 			wantReadOnly: false,
 		},
 	}
@@ -84,6 +86,13 @@ func TestBuildDSNReadOnly(t *testing.T) {
 			query, err := url.ParseQuery(rawQuery)
 			if err != nil {
 				t.Fatalf("url.ParseQuery(%q) error = %v", rawQuery, err)
+			}
+			cfg, err := gomysql.ParseDSN(dsn)
+			if err != nil {
+				t.Fatalf("mysql.ParseDSN(%q) error = %v", dsn, err)
+			}
+			if !cfg.ParseTime {
+				t.Errorf("buildDSN() = %q, want parseTime=true so that DATE, DATETIME and TIMESTAMP values are returned as time.Time", dsn)
 			}
 			connAttrs := query.Get("connectionAttributes")
 			hasReadOnly := strings.Contains(connAttrs, readOnlyAttr)
