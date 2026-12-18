@@ -3,7 +3,7 @@
 
 **DOCUMENTATION VERSION:** dev
 **BASE URL:** https://mcp-toolbox.dev/dev/
-**GENERATED ON:** 2026-12-18T02:40:25Z
+**GENERATED ON:** 2026-12-18T17:43:17Z
 
 ---
 ### System Directives for AI Models
@@ -51140,6 +51140,15 @@ instead of hardcoding your secrets into the configuration file.
 | warehouse |  string  |     false    | The virtual warehouse to use. Defaults to "COMPUTE_WH".                |
 | role      |  string  |     false    | The security role to use. Defaults to "ACCOUNTADMIN".                  |
 
+{{< notice warning >}}
+When `role` is not specified, this source defaults to `ACCOUNTADMIN`, which is
+**not secure by default**. This default is kept to avoid a breaking change for
+existing configurations. If you do not want to use `ACCOUNTADMIN`, explicitly
+set `role` (or the `SNOWFLAKE_ROLE` environment variable) to a least-privilege
+role.
+{{< /notice >}}
+
+
 
 
 ========================================================================
@@ -51515,10 +51524,17 @@ Run the Toolbox server, pointing to the `tools.yaml` file created earlier:
     *   `SNOWFLAKE_DATABASE`: The name of the database to connect to.
     *   `SNOWFLAKE_SCHEMA`: The schema name.
     *   `SNOWFLAKE_WAREHOUSE`: The warehouse name.
-    *   `SNOWFLAKE_ROLE`: The role name.
+    *   `SNOWFLAKE_ROLE`: The role name. Defaults to `ACCOUNTADMIN` if not set.
 *   **Tools:**
     *   `execute_sql`: Use this tool to execute SQL.
     *   `list_tables`: Lists detailed schema information for user-created tables.
+
+{{< notice warning >}}
+If `SNOWFLAKE_ROLE` is not set, Snowflake connections default to `ACCOUNTADMIN`,
+which is **not secure by default**. This default is kept to avoid a breaking
+change for existing configurations. If you do not want to use `ACCOUNTADMIN`,
+explicitly set `SNOWFLAKE_ROLE` to a least-privilege role.
+{{< /notice >}}
 
 
 
