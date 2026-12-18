@@ -112,10 +112,11 @@ func TestParseFromYaml(t *testing.T) {
 			maxResults: 25
 			context:
 				datasourceReferences:
-					bigtableReference:
+					spannerReference:
 						databaseReference:
 							projectId: p
 							instanceId: i
+							databaseId: d
 			`,
 			want: map[string]tools.ToolConfig{
 				"capped_qd": cloudgdatool.Config{
@@ -131,11 +132,12 @@ func TestParseFromYaml(t *testing.T) {
 					Context: &cloudgdatool.QueryDataContext{
 						QueryDataContext: &geminidataanalyticspb.QueryDataContext{
 							DatasourceReferences: &geminidataanalyticspb.DatasourceReferences{
-								References: &geminidataanalyticspb.DatasourceReferences_BigtableReference{
-									BigtableReference: &geminidataanalyticspb.BigtableReference{
-										DatabaseReference: &geminidataanalyticspb.BigtableDatabaseReference{
+								References: &geminidataanalyticspb.DatasourceReferences_SpannerReference{
+									SpannerReference: &geminidataanalyticspb.SpannerReference{
+										DatabaseReference: &geminidataanalyticspb.SpannerDatabaseReference{
 											ProjectId:  "p",
 											InstanceId: "i",
+											DatabaseId: "d",
 										},
 									},
 								},
@@ -159,17 +161,31 @@ func TestParseFromYaml(t *testing.T) {
 				geminidataanalyticspb.DatasourceReferences{},
 				geminidataanalyticspb.SpannerReference{},
 				geminidataanalyticspb.SpannerDatabaseReference{},
-				geminidataanalyticspb.BigtableReference{},
-				geminidataanalyticspb.BigtableDatabaseReference{},
 				geminidataanalyticspb.AgentContextReference{},
 				geminidataanalyticspb.GenerationOptions{},
 				geminidataanalyticspb.DatasourceReferences_SpannerReference{},
-				geminidataanalyticspb.DatasourceReferences_BigtableReference{},
 			)) {
 				t.Fatalf("incorrect parse: want %v, got %v", tc.want, got)
 			}
 		})
 	}
+
+	t.Run("negative maxResults rejected during YAML decode", func(t *testing.T) {
+		t.Parallel()
+		in := `
+		kind: tool
+		name: bad_cap_qd
+		type: cloud-gemini-data-analytics-query
+		source: my-gda
+		location: us-central1
+		description: Invalid cap
+		maxResults: -1
+		context: {}
+		`
+		if _, _, _, _, _, _, _, _, err := server.UnmarshalPrimitiveConfig(ctx, testutils.FormatYaml(in)); err == nil {
+			t.Fatal("expected negative maxResults to fail YAML validation")
+		}
+	})
 }
 
 // fakeSource implements the compatibleSource interface for testing.
@@ -351,17 +367,12 @@ func TestMaxResultsTruncation(t *testing.T) {
 			}
 		}
 		return &geminidataanalyticspb.QueryDataResponse{
-			GeneratedQuery: "SELECT id FROM events",
 			QueryResult: &geminidataanalyticspb.ExecutedQueryResult{
-				Columns:       []*geminidataanalyticspb.ExecutedQueryResult_Column{{Name: "id", Type: "STRING"}},
 				Rows:          rows,
 				TotalRowCount: totalRowCount,
 				PartialResult: partial,
 			},
-			TokenUsage: &geminidataanalyticspb.TokenUsage{
-				InputTokenCount:  120,
-				OutputTokenCount: 45,
-			},
+			TokenUsage: &geminidataanalyticspb.TokenUsage{InputTokenCount: 120, OutputTokenCount: 45},
 		}
 	}
 
@@ -390,32 +401,30 @@ func TestMaxResultsTruncation(t *testing.T) {
 		wantRows          int
 		wantPartial       bool
 		wantTotalRowCount int64
-		checkImmutability bool
 	}{
 		{
 			name:              "default maxResults 0 returns all rows without truncation",
 			maxResults:        0,
-			resp:              makeResp(10, 500, false),
+			resp:              makeResp(10, 10, false),
 			wantRows:          10,
 			wantPartial:       false,
-			wantTotalRowCount: 500,
+			wantTotalRowCount: 10,
 		},
 		{
-			name:              "positive maxResults clones response, slices rows, sets PartialResult, preserves proto fields",
+			name:              "positive maxResults slices first N rows, sets PartialResult, preserves proto fields",
 			maxResults:        3,
-			resp:              makeResp(10, 500, false),
+			resp:              makeResp(10, 500, true),
 			wantRows:          3,
 			wantPartial:       true,
 			wantTotalRowCount: 500,
-			checkImmutability: true,
 		},
 		{
 			name:              "len(Rows) == maxResults returns without truncation",
 			maxResults:        5,
-			resp:              makeResp(5, 500, false),
+			resp:              makeResp(5, 5, false),
 			wantRows:          5,
 			wantPartial:       false,
-			wantTotalRowCount: 500,
+			wantTotalRowCount: 5,
 		},
 		{
 			name:          "QueryResult nil returns safely",
@@ -472,19 +481,22 @@ func TestMaxResultsTruncation(t *testing.T) {
 			if len(qr.GetRows()) != tc.wantRows {
 				t.Fatalf("got %d rows, want %d", len(qr.GetRows()), tc.wantRows)
 			}
+			for i, row := range qr.GetRows() {
+				if wantVal := fmt.Sprintf("row-%d", i); row.GetValues()[0].GetValue() != wantVal {
+					t.Fatalf("row[%d] = %q, want %q", i, row.GetValues()[0].GetValue(), wantVal)
+				}
+			}
 			if qr.GetPartialResult() != tc.wantPartial {
 				t.Fatalf("PartialResult = %v, want %v", qr.GetPartialResult(), tc.wantPartial)
 			}
 			if qr.GetTotalRowCount() != tc.wantTotalRowCount {
 				t.Fatalf("TotalRowCount = %d, want %d", qr.GetTotalRowCount(), tc.wantTotalRowCount)
 			}
-			if tc.checkImmutability {
-				if got.GetTokenUsage().GetInputTokenCount() != 120 || got.GetTokenUsage().GetOutputTokenCount() != 45 {
-					t.Fatalf("TokenUsage not preserved: %+v", got.GetTokenUsage())
-				}
-				if len(tc.resp.GetQueryResult().GetRows()) != origRows || tc.resp.GetQueryResult().GetPartialResult() != origPartial {
-					t.Fatalf("original QueryDataResponse was mutated in place")
-				}
+			if got.GetTokenUsage().GetInputTokenCount() != 120 || got.GetTokenUsage().GetOutputTokenCount() != 45 {
+				t.Fatalf("TokenUsage not preserved: %+v", got.GetTokenUsage())
+			}
+			if len(tc.resp.GetQueryResult().GetRows()) != origRows || tc.resp.GetQueryResult().GetPartialResult() != origPartial {
+				t.Fatalf("original QueryDataResponse was mutated in place")
 			}
 		})
 	}

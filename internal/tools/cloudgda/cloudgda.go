@@ -265,8 +265,8 @@ func truncateQueryDataResponse(resp *geminidataanalyticspb.QueryDataResponse, ma
 		return resp
 	}
 	out := proto.CloneOf(resp)
-	if out.QueryResult.TotalRowCount == 0 && !resp.QueryResult.PartialResult {
-		out.QueryResult.TotalRowCount = int64(len(resp.QueryResult.Rows))
+	if out.QueryResult.TotalRowCount == 0 && !out.QueryResult.PartialResult {
+		out.QueryResult.TotalRowCount = int64(len(out.QueryResult.Rows))
 	}
 	out.QueryResult.Rows = out.QueryResult.Rows[:maxResults]
 	out.QueryResult.PartialResult = true
