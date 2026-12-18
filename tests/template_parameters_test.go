@@ -99,7 +99,7 @@ func TestTemplateParametersExecuteRequests(t *testing.T) {
 					}
 					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(body)))}, nil
 				})}
-				options := []TemplateParamOption{WithSelectAllWant("[]"), WithTmplSelectId1Want("[]"), WithTmplSelectNameWant("[]")}
+				options := []TemplateParamOption{WithSelectAllWant("[]"), WithTmplSelectId1Want("[]"), WithTmplSelectNameWant("[]"), EnableTemplateCases()}
 				options = append(options, tc.options...)
 				if mcp {
 					options = append(options, WithMCPTemplate())

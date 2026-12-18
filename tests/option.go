@@ -240,10 +240,19 @@ type TemplateParameterTestConfig struct {
 	supportDdl          bool
 	supportInsert       bool
 	supportSelectFields bool
+	supportTemplateCases bool
 	isMCP               bool
 }
 
 type TemplateParamOption func(*TemplateParameterTestConfig)
+
+// EnableTemplateCases enables template parameter test cases. By default they are disabled.
+// e.g. tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.EnableTemplateCases())
+func EnableTemplateCases() TemplateParamOption {
+	return func(c *TemplateParameterTestConfig) {
+		c.supportTemplateCases = true
+	}
+}
 
 // WithMCPTemplate flags the test harness to route the request through the local MCP server.
 // e.g. tests.RunToolInvokeWithTemplateParameters(t, tableName, tests.WithMCPTemplate())

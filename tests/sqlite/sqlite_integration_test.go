@@ -182,7 +182,7 @@ func runSQLiteCallTests(t *testing.T, tableName string, invokeOptions []tests.In
 		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
 	})
 	t.Run("template_parameters", func(t *testing.T) {
-		tests.RunToolInvokeWithTemplateParameters(t, tableName, templateOptions...)
+		tests.RunToolInvokeWithTemplateParameters(t, tableName, append(templateOptions, tests.EnableTemplateCases())...)
 	})
 }
 
@@ -469,7 +469,7 @@ func assertPrebuiltSQLiteDatabaseIntact(t *testing.T, ctx context.Context, dbPat
 }
 
 func TestSQLitePrebuiltListTablesTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 
 	tempDir := t.TempDir()

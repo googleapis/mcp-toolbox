@@ -56,7 +56,6 @@ func TestMCPToolCallPreservesIntegerArguments(t *testing.T) {
 	defer cleanup()
 	defer func() {
 		cmd.Stop()
-		cmd.Close()
 		stopCtx, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancelStop()
 		if err := cmd.Wait(stopCtx); err != nil && !errors.Is(err, context.Canceled) {
