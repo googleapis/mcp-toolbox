@@ -68,9 +68,9 @@ func NormalizeValue(val any, oid uint32) any {
 			return strs
 		}
 	}
-	// Geometric types other than point, and tid, are decoded by pgx into
-	// pgtype structs without a MarshalJSON method, which encoding/json would
-	// otherwise return as their Go fields (e.g. {"P":[{"X":1,"Y":2}],"Valid":true}).
+	// Geometric types other than point, tid and tsvector are decoded by pgx
+	// into pgtype structs without a MarshalJSON method, which encoding/json
+	// would otherwise return as their Go fields (e.g. {"P":[{"X":1,"Y":2}],"Valid":true}).
 	// Return them in PostgreSQL's text format instead.
 	if textFormatOIDs[oid] {
 		return pgValueToText(val)
@@ -88,17 +88,17 @@ func NormalizeValue(val any, oid uint32) any {
 }
 
 // textFormatOIDs are the PostgreSQL types (lseg, path, box, polygon, line,
-// circle and tid) whose pgx values are returned in text format.
-var textFormatOIDs = map[uint32]bool{601: true, 602: true, 603: true, 604: true, 628: true, 718: true, 27: true}
+// circle, tid and tsvector) whose pgx values are returned in text format.
+var textFormatOIDs = map[uint32]bool{601: true, 602: true, 603: true, 604: true, 628: true, 718: true, 27: true, 3614: true}
 
 // textFormatArrayOIDs are the array types of textFormatOIDs.
-var textFormatArrayOIDs = map[uint32]bool{1018: true, 1019: true, 1020: true, 1027: true, 629: true, 719: true, 1010: true}
+var textFormatArrayOIDs = map[uint32]bool{1018: true, 1019: true, 1020: true, 1027: true, 629: true, 719: true, 1010: true, 3643: true}
 
-// pgValueToText converts a pgx geometric or tid value to its PostgreSQL text
-// format. Any other value, including nil, is returned unchanged.
+// pgValueToText converts a pgx geometric, tid or tsvector value to its
+// PostgreSQL text format. Any other value, including nil, is returned unchanged.
 func pgValueToText(val any) any {
 	switch val.(type) {
-	case pgtype.Lseg, pgtype.Path, pgtype.Box, pgtype.Polygon, pgtype.Line, pgtype.Circle, pgtype.TID:
+	case pgtype.Lseg, pgtype.Path, pgtype.Box, pgtype.Polygon, pgtype.Line, pgtype.Circle, pgtype.TID, pgtype.TSVector:
 		text, err := val.(driver.Valuer).Value()
 		if err != nil {
 			return val
