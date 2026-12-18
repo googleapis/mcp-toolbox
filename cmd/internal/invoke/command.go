@@ -96,6 +96,12 @@ func runInvoke(cmd *cobra.Command, args []string, opts *internal.ToolboxOptions)
 		return errMsg
 	}
 
+	if len(tool.GetScopesRequired()) > 0 {
+		errMsg := fmt.Errorf("tool %q requires OAuth scopes (scopesRequired), which the invoke command does not support", toolName)
+		opts.Logger.ErrorContext(ctx, errMsg.Error())
+		return errMsg
+	}
+
 	srcName := tool.GetSourceName()
 	var src sources.Source
 	if srcName != "" {

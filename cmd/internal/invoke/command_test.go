@@ -240,3 +240,72 @@ tools:
 		t.Fatalf("expected no query result in output, got: %q", got)
 	}
 }
+
+func TestInvokeTool_ScopesRequiredUnsupported(t *testing.T) {
+	tcs := []struct {
+		name             string
+		toolsFileContent string
+	}{
+		{
+			name: "with mcpEnabled authService",
+			toolsFileContent: `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+authServices:
+  my-google-auth:
+    kind: google
+    clientId: test-client-id
+    mcpEnabled: true
+tools:
+  scoped-tool:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "tool requiring scopes"
+    statement: "SELECT 'protected' as val"
+    scopesRequired:
+      - https://www.googleapis.com/auth/cloud-platform
+`,
+		},
+		{
+			name: "without mcpEnabled authService",
+			toolsFileContent: `
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  scoped-tool:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "tool requiring scopes"
+    statement: "SELECT 'protected' as val"
+    scopesRequired:
+      - mcp:tools
+`,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			toolsFilePath := filepath.Join(tmpDir, "scopes_required_tools.yaml")
+			if err := os.WriteFile(toolsFilePath, []byte(tc.toolsFileContent), 0644); err != nil {
+				t.Fatalf("failed to write config: %v", err)
+			}
+
+			args := []string{"invoke", "scoped-tool", "--config", toolsFilePath}
+			got, err := invokeCommand(args)
+			if err == nil {
+				t.Fatal("expected error for tool with scopesRequired, but got nil")
+			}
+			if !strings.Contains(err.Error(), "scopesRequired") {
+				t.Fatalf("unexpected error message: %v", err)
+			}
+			if strings.Contains(got, "protected") {
+				t.Fatalf("expected no query result in output, got: %q", got)
+			}
+		})
+	}
+}
