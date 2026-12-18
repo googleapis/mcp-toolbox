@@ -74,8 +74,10 @@ func collectOAuthProxySources(sourcesMap map[string]sources.Source) map[string]s
 }
 
 // resolveOAuthProxyBaseURL validates and normalizes an explicit --toolbox-url
-// for OAuth discovery metadata. Relative paths accepted by PRM parsing fall
-// back to validated request headers at request time.
+// for OAuth discovery metadata. Only the scheme and host are kept because OAuth
+// proxy routes are always mounted at the server root (/oauth-proxy/...), even
+// when --toolbox-url includes an MCP resource path such as /mcp. Relative paths
+// accepted by PRM parsing fall back to validated request headers at request time.
 func resolveOAuthProxyBaseURL(toolboxURL string) (string, error) {
 	if toolboxURL == "" {
 		return "", nil
@@ -90,7 +92,7 @@ func resolveOAuthProxyBaseURL(toolboxURL string) (string, error) {
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", fmt.Errorf("oauth proxy: invalid toolbox-url %q: must use http or https scheme with host", toolboxURL)
 	}
-	return u.Scheme + "://" + u.Host + strings.TrimRight(u.Path, "/"), nil
+	return u.Scheme + "://" + u.Host, nil
 }
 
 // mountOAuthProxyRoutes registers OAuth discovery and token proxy endpoints

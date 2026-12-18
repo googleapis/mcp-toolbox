@@ -724,7 +724,9 @@ func TestResolveOAuthProxyBaseURL(t *testing.T) {
 		{name: "relative_path", input: "/mcp", want: ""},
 		{name: "valid_https", input: "https://toolbox.example.com", want: "https://toolbox.example.com"},
 		{name: "valid_http_trailing_slash", input: "http://toolbox.example.com/", want: "http://toolbox.example.com"},
-		{name: "valid_with_path_prefix", input: "https://toolbox.example.com/subpath/", want: "https://toolbox.example.com/subpath"},
+		{name: "valid_with_mcp_path_strips_path", input: "https://toolbox.example.com/mcp", want: "https://toolbox.example.com"},
+		{name: "valid_with_subpath_strips_path", input: "https://toolbox.example.com/subpath/", want: "https://toolbox.example.com"},
+		{name: "valid_with_port_and_path", input: "https://toolbox.example.com:8443/mcp", want: "https://toolbox.example.com:8443"},
 		{name: "invalid_ftp_scheme", input: "ftp://toolbox.example.com", wantErr: true},
 		{name: "invalid_javascript_scheme", input: "javascript://alert(1)", wantErr: true},
 		{name: "missing_host", input: "https://", wantErr: true},
@@ -883,6 +885,72 @@ func TestOAuthDiscoveryHandler_FixedToolboxURLIgnoresSpoofedHeaders(t *testing.T
 	}
 	if metadata.TokenEndpoint != "https://toolbox.example.com/oauth-proxy/looker/token" {
 		t.Errorf("token_endpoint = %q, want https://toolbox.example.com/oauth-proxy/looker/token", metadata.TokenEndpoint)
+	}
+}
+
+func TestOAuthDiscoveryHandler_ToolboxURLWithPathAdvertisesWorkingTokenEndpoint(t *testing.T) {
+	authTS, captured := newFakeAuthServer(t, http.StatusOK, `{"access_token":"tok-from-path-test","token_type":"Bearer"}`)
+	defer authTS.Close()
+
+	r := chi.NewRouter()
+	proxyTS := httptest.NewUnstartedServer(r)
+	baseURL := "http://" + proxyTS.Listener.Addr().String()
+	// TOOLBOX_URL is the MCP resource URL and commonly includes a path (e.g. /mcp).
+	// OAuth proxy routes are always mounted at the server root (/oauth-proxy/...),
+	// so discovery must strip the path and advertise a working root token_endpoint.
+	if err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
+		"looker": fakeOAuthProxySource{
+			clientOAuthEnabled: true,
+			authEndpoint:       authTS.URL + "/auth",
+			tokenEndpoint:      authTS.URL + "/api/token",
+		},
+	}, "", baseURL+"/mcp", testLogger(t)); err != nil {
+		proxyTS.Close()
+		t.Fatalf("unexpected error: %v", err)
+	}
+	proxyTS.Start()
+	defer proxyTS.Close()
+
+	discResp, err := http.Get(proxyTS.URL + "/.well-known/oauth-authorization-server/oauth-proxy/looker")
+	if err != nil {
+		t.Fatalf("GET discovery failed: %v", err)
+	}
+	defer discResp.Body.Close()
+	if discResp.StatusCode != http.StatusOK {
+		t.Fatalf("discovery status = %d, want 200", discResp.StatusCode)
+	}
+
+	var metadata oauthAuthorizationServerMetadata
+	if err := json.NewDecoder(discResp.Body).Decode(&metadata); err != nil {
+		t.Fatalf("failed to decode discovery response: %v", err)
+	}
+	wantIssuer := baseURL + "/oauth-proxy/looker"
+	wantTokenEndpoint := baseURL + "/oauth-proxy/looker/token"
+	if metadata.Issuer != wantIssuer {
+		t.Errorf("issuer = %q, want %q", metadata.Issuer, wantIssuer)
+	}
+	if metadata.TokenEndpoint != wantTokenEndpoint {
+		t.Errorf("token_endpoint = %q, want %q", metadata.TokenEndpoint, wantTokenEndpoint)
+	}
+
+	// Verify the advertised token_endpoint actually routes to the proxy (not 404).
+	tokenResp, err := http.Post(metadata.TokenEndpoint, "application/x-www-form-urlencoded", strings.NewReader("grant_type=authorization_code&code=abc"))
+	if err != nil {
+		t.Fatalf("POST to advertised token_endpoint %q failed: %v", metadata.TokenEndpoint, err)
+	}
+	defer tokenResp.Body.Close()
+	if tokenResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST %q status = %d, want 200", metadata.TokenEndpoint, tokenResp.StatusCode)
+	}
+	if captured.path != "/api/token" {
+		t.Errorf("upstream received path %q, want /api/token", captured.path)
+	}
+	var tokenBody map[string]any
+	if err := json.NewDecoder(tokenResp.Body).Decode(&tokenBody); err != nil {
+		t.Fatalf("failed to decode token response: %v", err)
+	}
+	if tokenBody["access_token"] != "tok-from-path-test" {
+		t.Errorf("access_token = %v, want tok-from-path-test", tokenBody["access_token"])
 	}
 }
 
