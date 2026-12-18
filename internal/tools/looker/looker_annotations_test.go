@@ -475,28 +475,32 @@ annotations:
   idempotentHint: true
   openWorldHint: true
 `
-	decoder := yaml.NewDecoder(strings.NewReader(yamlConfig))
-	cfg, err := tools.DecodeConfig(ctx, "looker-get-models", "test_tool", decoder)
-	if err != nil {
-		t.Fatalf("failed to decode config: %v", err)
-	}
+	for _, toolType := range []string{"looker-get-models", "looker-render-dashboard", "looker-render-visualization"} {
+		t.Run(toolType, func(t *testing.T) {
+			decoder := yaml.NewDecoder(strings.NewReader(yamlConfig))
+			cfg, err := tools.DecodeConfig(ctx, toolType, "test_tool", decoder)
+			if err != nil {
+				t.Fatalf("failed to decode config: %v", err)
+			}
 
-	tool, err := cfg.Initialize(ctx)
-	if err != nil {
-		t.Fatalf("failed to initialize tool: %v", err)
-	}
+			tool, err := cfg.Initialize(ctx)
+			if err != nil {
+				t.Fatalf("failed to initialize tool: %v", err)
+			}
 
-	annotations := tool.GetAnnotations(nil)
-	if annotations == nil {
-		t.Fatal("expected non-nil annotations")
-	}
-	if annotations.IdempotentHint == nil || *annotations.IdempotentHint != true {
-		t.Errorf("expected idempotentHint=true preserved, got %v", annotations.IdempotentHint)
-	}
-	if annotations.OpenWorldHint == nil || *annotations.OpenWorldHint != false {
-		t.Errorf("expected openWorldHint=false enforced, got %v", annotations.OpenWorldHint)
-	}
-	if annotations.DestructiveHint == nil || *annotations.DestructiveHint != false {
-		t.Errorf("expected destructiveHint=false, got %v", annotations.DestructiveHint)
+			annotations := tool.GetAnnotations(nil)
+			if annotations == nil {
+				t.Fatal("expected non-nil annotations")
+			}
+			if annotations.IdempotentHint == nil || *annotations.IdempotentHint != true {
+				t.Errorf("expected idempotentHint=true preserved, got %v", annotations.IdempotentHint)
+			}
+			if annotations.OpenWorldHint == nil || *annotations.OpenWorldHint != false {
+				t.Errorf("expected openWorldHint=false enforced, got %v", annotations.OpenWorldHint)
+			}
+			if annotations.DestructiveHint == nil || *annotations.DestructiveHint != false {
+				t.Errorf("expected destructiveHint=false, got %v", annotations.DestructiveHint)
+			}
+		})
 	}
 }

@@ -795,7 +795,7 @@ description: |
   This tool executes the queries associated with each tile in a specified dashboard
   and returns the aggregated data in a JSON structure.
 
-  IMPORTANT: If the user asks to view, open, show, or display a dashboard (including when they ask to open a dashboard AND answer a question about its metrics), you MUST also call `render_dashboard` so the interactive dashboard UI is rendered for the user.
+  IMPORTANT: If the user only asked to view, open, show, or display a dashboard, call `render_dashboard` directly instead of `run_dashboard`. If they asked to open a dashboard AND answer a question about its unfiltered metrics, call both `render_dashboard` and `run_dashboard`.
 
   Parameters:
   - dashboard_id (required): The unique identifier of the dashboard to run,
@@ -1158,12 +1158,12 @@ description: |
   This tool retrieves a Looker dashboard definition by ID and returns an interactive dashboard UI response adhering to the MCP Apps specification, allowing dashboard tiles to load and execute queries asynchronously.
 
   IMPORTANT:
-  - Whenever the user asks to view, open, show, or display a dashboard—even if they also ask a specific question about its metrics or tiles in the same prompt—always call `render_dashboard` so the interactive dashboard UI renders for the user (you may also call `run_dashboard` if you need tile data to answer their specific question).
+  - Whenever the user asks to view, open, show, or display a dashboard—even if they also ask a specific question about its metrics or tiles in the same prompt—always call `render_dashboard` so the interactive dashboard UI renders for the user. If you also need tile data to answer an unfiltered metric question, you may call `run_dashboard` (note: `run_dashboard` does not accept `filters`; for filtered metric questions, use `query` with the same filters instead).
   - Because the interactive UI already displays the dashboard tiles and visualizations, do NOT output duplicate markdown tables or raw data dumps in your text response. Provide only a concise summary or answer to the user's question.
 
   Parameters:
-  - dashboard_id (required): The unique identifier of the dashboard to render.
-  - filters (optional): Optional dashboard filter overrides as key-value pairs.
+  - dashboard_id (required): The unique identifier (or slug) of the dashboard to render.
+  - filters (optional): Optional dashboard filter overrides as key-value pairs (e.g. {"State": "California"}).
 ---
 kind: group
 name: looker_tools

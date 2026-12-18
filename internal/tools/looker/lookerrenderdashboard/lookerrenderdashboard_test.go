@@ -17,6 +17,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/tools/looker/lookercommon"
 	lkr "github.com/googleapis/mcp-toolbox/internal/tools/looker/lookerrenderdashboard"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/looker-open-source/sdk-codegen/go/rtl"
@@ -138,6 +140,39 @@ func TestInitializeAndResourceProvider(t *testing.T) {
 	defer ts.Close()
 
 	t.Setenv("LOOKER_UI_URL", ts.URL)
+	t.Setenv("LOOKER_BASE_URL", "")
+	t.Setenv("LOOKER_VERIFY_SSL", "")
+
+	t.Run("missing description fails", func(t *testing.T) {
+		badCfg := lkr.Config{
+			ConfigBase: tools.ConfigBase{Name: "render_dashboard"},
+			Type:       "looker-render-dashboard",
+			Source:     "my-instance",
+		}
+		if _, err := badCfg.Initialize(ctx); err == nil {
+			t.Fatalf("expected Initialize error for empty description")
+		}
+	})
+
+	t.Run("custom ui.resource derives distinct URI", func(t *testing.T) {
+		customCfg := lkr.Config{
+			ConfigBase: tools.ConfigBase{
+				Name:        "render_dashboard_custom",
+				Description: "Render dashboard tool",
+				UI:          &tools.ToolUIMetadata{Resource: "custom_dash"},
+			},
+			Type:   "looker-render-dashboard",
+			Source: "my-instance",
+		}
+		customTool, err := customCfg.Initialize(ctx)
+		if err != nil {
+			t.Fatalf("Initialize failed: %v", err)
+		}
+		customRes := customTool.(resources.ResourceProvider).GetResources()
+		if len(customRes) != 1 || customRes[0].GetURI() != "ui://looker/custom_dash.html" {
+			t.Fatalf("expected URI ui://looker/custom_dash.html, got %v", customRes)
+		}
+	})
 
 	cfg := lkr.Config{
 		ConfigBase: tools.ConfigBase{
@@ -205,6 +240,7 @@ func TestRemoteUIPublicOriginDiscovery(t *testing.T) {
 
 	t.Setenv("LOOKER_UI_URL", ts.URL)
 	t.Setenv("LOOKER_BASE_URL", "")
+	t.Setenv("LOOKER_VERIFY_SSL", "")
 
 	cfg := lkr.Config{
 		ConfigBase: tools.ConfigBase{Name: "render_dashboard", Description: "Render dashboard tool"},
@@ -249,7 +285,7 @@ func TestRemoteUIPublicOriginDiscovery(t *testing.T) {
 		"https://fonts.googleapis.com",
 		"https://fonts.gstatic.com",
 	} {
-		if !contains(csp.ResourceDomains, want) {
+		if !slices.Contains(csp.ResourceDomains, want) {
 			t.Errorf("expected ResourceDomains to contain %q, got %v", want, csp.ResourceDomains)
 		}
 	}
@@ -258,10 +294,10 @@ func TestRemoteUIPublicOriginDiscovery(t *testing.T) {
 		"https://*.googleapis.com",
 		"https://*.googleusercontent.com",
 	} {
-		if contains(csp.ResourceDomains, forbidden) {
+		if slices.Contains(csp.ResourceDomains, forbidden) {
 			t.Errorf("expected ResourceDomains NOT to contain wildcard %q, got %v", forbidden, csp.ResourceDomains)
 		}
-		if contains(csp.ConnectDomains, forbidden) {
+		if slices.Contains(csp.ConnectDomains, forbidden) {
 			t.Errorf("expected ConnectDomains NOT to contain wildcard %q, got %v", forbidden, csp.ConnectDomains)
 		}
 	}
@@ -277,23 +313,16 @@ func TestRemoteUIPublicOriginDiscovery(t *testing.T) {
 		"https://fonts.googleapis.com",
 		"https://fonts.gstatic.com",
 	} {
-		if !contains(csp.ConnectDomains, want) {
+		if !slices.Contains(csp.ConnectDomains, want) {
 			t.Errorf("expected ConnectDomains to contain %q, got %v", want, csp.ConnectDomains)
 		}
 	}
 }
 
-func contains(list []string, value string) bool {
-	for _, v := range list {
-		if v == value {
-			return true
-		}
-	}
-	return false
-}
-
 func TestRemoteUIFetching(t *testing.T) {
 	ctx := context.Background()
+	t.Setenv("LOOKER_BASE_URL", "")
+	t.Setenv("LOOKER_VERIFY_SSL", "")
 
 	// 1. Success with Remote Server
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -304,6 +333,39 @@ func TestRemoteUIFetching(t *testing.T) {
 	defer ts.Close()
 
 	t.Setenv("LOOKER_UI_URL", ts.URL)
+	t.Setenv("LOOKER_BASE_URL", "")
+	t.Setenv("LOOKER_VERIFY_SSL", "")
+
+	t.Run("missing description fails", func(t *testing.T) {
+		badCfg := lkr.Config{
+			ConfigBase: tools.ConfigBase{Name: "render_dashboard"},
+			Type:       "looker-render-dashboard",
+			Source:     "my-instance",
+		}
+		if _, err := badCfg.Initialize(ctx); err == nil {
+			t.Fatalf("expected Initialize error for empty description")
+		}
+	})
+
+	t.Run("custom ui.resource derives distinct URI", func(t *testing.T) {
+		customCfg := lkr.Config{
+			ConfigBase: tools.ConfigBase{
+				Name:        "render_dashboard_custom",
+				Description: "Render dashboard tool",
+				UI:          &tools.ToolUIMetadata{Resource: "custom_dash"},
+			},
+			Type:   "looker-render-dashboard",
+			Source: "my-instance",
+		}
+		customTool, err := customCfg.Initialize(ctx)
+		if err != nil {
+			t.Fatalf("Initialize failed: %v", err)
+		}
+		customRes := customTool.(resources.ResourceProvider).GetResources()
+		if len(customRes) != 1 || customRes[0].GetURI() != "ui://looker/custom_dash.html" {
+			t.Fatalf("expected URI ui://looker/custom_dash.html, got %v", customRes)
+		}
+	})
 
 	cfg := lkr.Config{
 		ConfigBase: tools.ConfigBase{
@@ -406,60 +468,23 @@ func TestRemoteUIFetching(t *testing.T) {
 	}
 }
 
-func TestPruneDashboardMapPreservesComponentGroupIDs(t *testing.T) {
-	rawDashboard := map[string]any{
-		"id":    "30",
-		"title": "Dashboard with Tile Group",
-		"dashboard_layouts": []any{
-			map[string]any{
-				"id": "1",
-				"dashboard_layout_components": []any{
-					map[string]any{
-						"id":                   "100",
-						"dashboard_element_id": "50",
-						"row":                  float64(0),
-						"column":               float64(0),
-						"width":                float64(24),
-						"height":               float64(9),
-					},
-					map[string]any{
-						"id":                   "101",
-						"dashboard_element_id": "51",
-						"group_id":             "100",
-						"row":                  float64(0),
-						"column":               float64(0),
-						"width":                float64(12),
-						"height":               float64(8),
-					},
-				},
-			},
-		},
-	}
-
-	lkr.PruneDashboardMap(rawDashboard)
-
-	layouts := rawDashboard["dashboard_layouts"].([]any)
-	comps := layouts[0].(map[string]any)["dashboard_layout_components"].([]any)
-	comp0 := comps[0].(map[string]any)
-	comp1 := comps[1].(map[string]any)
-	if _, hasGroup := comp0["group_id"]; hasGroup {
-		t.Errorf("expected comp 100 not to have group_id, got %v", comp0["group_id"])
-	}
-	if comp1["group_id"] != "100" {
-		t.Errorf("expected comp 101 to preserve group_id \"100\", got %v", comp1["group_id"])
-	}
-}
-
 func TestPruneDashboardMap(t *testing.T) {
+	if got := lkr.PruneDashboardMap(nil); got != nil {
+		t.Fatalf("expected PruneDashboardMap(nil) to return nil, got %v", got)
+	}
+
 	rawDash := map[string]any{
-		"id":    "30",
-		"title": "Large Dashboard",
-		"can":   map[string]any{"show": true, "update": true},
+		"id":       "30",
+		"title":    "Large Dashboard",
+		"edit_uri": "/projects/thelook/files/dash.dashboard.lookml",
+		"space":    map[string]any{"id": "1", "name": "Shared"},
+		"can":      map[string]any{"show": true, "update": true},
 		"dashboard_elements": []any{
 			map[string]any{
-				"id":    "1",
-				"title": "Revenue Tile",
-				"can":   map[string]any{"explore": true},
+				"id":       "1",
+				"title":    "Revenue Tile",
+				"edit_uri": "/projects/thelook/files/tile.lookml",
+				"can":      map[string]any{"explore": true},
 				"query": map[string]any{
 					"id":            "999",
 					"filter_config": map[string]any{"huge": "blob"},
@@ -477,10 +502,48 @@ func TestPruneDashboardMap(t *testing.T) {
 						"view":               "order_items",
 						"vis_config":         map[string]any{"type": "looker_column"},
 						"filter_config":      map[string]any{"huge": "blob"},
+						"runtime":            float64(1.23),
 						"expanded_share_url": "https://looker.example.com/explore/thelook/order_items?fields=...",
 						"url":                "https://looker.example.com/x/abc123slug",
 						"can":                map[string]any{"run": true},
 					},
+				},
+				"look": map[string]any{
+					"id":                         "77",
+					"space":                      map[string]any{"id": "1"},
+					"folder":                     map[string]any{"id": "2"},
+					"user":                       map[string]any{"id": "3"},
+					"user_name":                  "Alice",
+					"user_id":                    "3",
+					"last_updater_id":            "4",
+					"deleter_id":                 "5",
+					"public_slug":                "secret-public-slug",
+					"public_url":                 "https://looker.example.com/looks/secret.json",
+					"embed_url":                  "https://looker.example.com/embed/public/secret",
+					"image_embed_url":            "https://looker.example.com/looks/secret.png",
+					"excel_file_url":             "https://looker.example.com/looks/secret.xlsx",
+					"google_spreadsheet_formula": "=IMPORTDATA(...)",
+					"query":                      map[string]any{"id": "999", "filter_config": map[string]any{"dup": true}},
+				},
+			},
+			map[string]any{
+				"id":    "2",
+				"title": "Empty Override VisConfig & Distinct Queries Tile",
+				"query": map[string]any{
+					"id":            "elem-distinct",
+					"filter_config": map[string]any{"strip": true},
+				},
+				"result_maker": map[string]any{
+					"id":         "501",
+					"vis_config": map[string]any{},
+					"query": map[string]any{
+						"id":         "rm-distinct",
+						"vis_config": map[string]any{"type": "looker_line", "query_fields": map[string]any{"x": 1}},
+					},
+				},
+				"look": map[string]any{
+					"id":    "78",
+					"query": map[string]any{"id": "look-distinct", "runtime": float64(0.5)},
 				},
 			},
 		},
@@ -491,11 +554,26 @@ func TestPruneDashboardMap(t *testing.T) {
 				"title": "Date",
 				"can":   map[string]any{"index": true},
 				"field": map[string]any{
-					"name":         "orders.created_date",
-					"type":         "date_date",
-					"sql":          "${TABLE}.created_at",
-					"drill_fields": []any{"orders.id"},
-					"can":          map[string]any{"filter": true},
+					"name":             "orders.created_date",
+					"type":             "date_date",
+					"sql":              "${TABLE}.created_at",
+					"drill_fields":     []any{"orders.id"},
+					"source_file_path": "views/orders.view.lkml",
+					"can":              map[string]any{"filter": true},
+				},
+			},
+		},
+		"dashboard_layouts": []any{
+			map[string]any{
+				"id":  "1",
+				"can": map[string]any{"update": true},
+				"dashboard_layout_components": []any{
+					map[string]any{
+						"id":                   "101",
+						"dashboard_element_id": "1",
+						"group_id":             "100",
+						"can":                  map[string]any{"update": true},
+					},
 				},
 			},
 		},
@@ -506,13 +584,21 @@ func TestPruneDashboardMap(t *testing.T) {
 	if _, hasCan := pruned["can"]; !hasCan {
 		t.Errorf("expected top-level dashboard can to be preserved")
 	}
+	for _, stripped := range []string{"edit_uri", "space"} {
+		if _, exists := pruned[stripped]; exists {
+			t.Errorf("expected top-level dashboard.%s to be pruned", stripped)
+		}
+	}
 
 	el := pruned["dashboard_elements"].([]any)[0].(map[string]any)
 	if _, hasElCan := el["can"]; !hasElCan {
 		t.Errorf("expected element.can to be preserved")
 	}
+	if _, hasEditURI := el["edit_uri"]; hasEditURI {
+		t.Errorf("expected element.edit_uri to be pruned")
+	}
 	if _, hasQuery := el["query"]; hasQuery {
-		t.Errorf("expected duplicate element.query to be pruned when result_maker.query exists")
+		t.Errorf("expected duplicate element.query to be pruned when result_maker.query exists with matching ID")
 	}
 	rm := el["result_maker"].(map[string]any)
 	rmVisCfg := rm["vis_config"].(map[string]any)
@@ -520,7 +606,7 @@ func TestPruneDashboardMap(t *testing.T) {
 		t.Errorf("expected result_maker.vis_config.query_fields to be pruned")
 	}
 	rmQuery := rm["query"].(map[string]any)
-	for _, stripped := range []string{"filter_config", "vis_config", "expanded_share_url", "url"} {
+	for _, stripped := range []string{"filter_config", "runtime", "vis_config", "expanded_share_url", "url"} {
 		if _, exists := rmQuery[stripped]; exists {
 			t.Errorf("expected result_maker.query.%s to be pruned", stripped)
 		}
@@ -531,16 +617,65 @@ func TestPruneDashboardMap(t *testing.T) {
 	if rmQuery["client_id"] != "abc123slug" {
 		t.Errorf("expected result_maker.query.client_id to be preserved, got %v", rmQuery["client_id"])
 	}
+	look := el["look"].(map[string]any)
+	for _, stripped := range []string{
+		"space", "folder", "user", "user_name", "user_id", "last_updater_id", "deleter_id",
+		"public_slug", "public_url", "embed_url", "image_embed_url", "excel_file_url", "google_spreadsheet_formula", "query",
+	} {
+		if _, exists := look[stripped]; exists {
+			t.Errorf("expected element.look.%s to be pruned", stripped)
+		}
+	}
+
+	// Verify empty result_maker.vis_config does not wipe rmQuery.vis_config, and distinct query IDs are kept & pruned.
+	el2 := pruned["dashboard_elements"].([]any)[1].(map[string]any)
+	el2RMQuery := el2["result_maker"].(map[string]any)["query"].(map[string]any)
+	el2RMQueryVC, ok := el2RMQuery["vis_config"].(map[string]any)
+	if !ok || el2RMQueryVC["type"] != "looker_line" {
+		t.Errorf("expected rmQuery.vis_config to be preserved when result_maker.vis_config is empty, got %v", el2RMQuery["vis_config"])
+	}
+	if _, hasQF := el2RMQueryVC["query_fields"]; hasQF {
+		t.Errorf("expected rmQuery.vis_config.query_fields to be pruned")
+	}
+	el2Query, ok := el2["query"].(map[string]any)
+	if !ok || el2Query["id"] != "elem-distinct" {
+		t.Errorf("expected distinct element.query to be preserved, got %v", el2["query"])
+	}
+	if _, hasFC := el2Query["filter_config"]; hasFC {
+		t.Errorf("expected preserved element.query.filter_config to be pruned")
+	}
+	el2LookQuery, ok := el2["look"].(map[string]any)["query"].(map[string]any)
+	if !ok || el2LookQuery["id"] != "look-distinct" {
+		t.Errorf("expected distinct look.query to be preserved, got %v", el2["look"])
+	}
+	if _, hasRT := el2LookQuery["runtime"]; hasRT {
+		t.Errorf("expected preserved look.query.runtime to be pruned")
+	}
 
 	filter := pruned["dashboard_filters"].([]any)[0].(map[string]any)
+	if _, hasFilterCan := filter["can"]; hasFilterCan {
+		t.Errorf("expected dashboard_filters[].can to be pruned")
+	}
 	field := filter["field"].(map[string]any)
-	for _, stripped := range []string{"sql", "drill_fields", "can"} {
+	for _, stripped := range []string{"sql", "drill_fields", "source_file_path", "can"} {
 		if _, exists := field[stripped]; exists {
 			t.Errorf("expected filter.field.%s to be pruned", stripped)
 		}
 	}
 	if field["name"] != "orders.created_date" || field["type"] != "date_date" {
 		t.Errorf("expected essential filter.field properties to be preserved, got %v", field)
+	}
+
+	layout := pruned["dashboard_layouts"].([]any)[0].(map[string]any)
+	if _, hasLayoutCan := layout["can"]; hasLayoutCan {
+		t.Errorf("expected dashboard_layouts[].can to be pruned")
+	}
+	comp := layout["dashboard_layout_components"].([]any)[0].(map[string]any)
+	if _, hasCompCan := comp["can"]; hasCompCan {
+		t.Errorf("expected dashboard_layout_components[].can to be pruned")
+	}
+	if comp["group_id"] != "100" {
+		t.Errorf("expected component group_id \"100\" to be preserved, got %v", comp["group_id"])
 	}
 }
 
@@ -549,6 +684,11 @@ func TestInvokeRenderDashboardSuccessAndFilterNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	t.Setenv("LOOKER_UI_URL", "")
+	t.Setenv("LOOKER_BASE_URL", "")
+	t.Setenv("LOOKER_VERIFY_SSL", "")
+	lookercommon.ClearMcpAppStateCacheForTesting()
+	defer lookercommon.ClearMcpAppStateCacheForTesting()
 
 	dashJSON := `{
 		"id": "30",
@@ -591,6 +731,10 @@ func TestInvokeRenderDashboardSuccessAndFilterNormalization(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/dashboards/30":
 			_, _ = w.Write([]byte(dashJSON))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/dashboards/slugAbC":
+			_, _ = w.Write([]byte(dashJSON))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/dashboards/thelook::business_pulse":
+			_, _ = w.Write([]byte(`{"id":"thelook::business_pulse","title":"Business Pulse","dashboard_filters":[{"name":"Date","title":"Created Date","dimension":"orders.created_date"},{"name":"Created Date","title":"Created","dimension":"users.created_date"}],"dashboard_elements":[{"id":"1","look":{"query":{"view":"users","fields":["users.city"]}}}]}`))
 		case r.URL.Path == "/api/4.0/user":
 			_, _ = w.Write([]byte(`{"id":"1","locale":"ja_JP"}`))
 		case r.URL.Path == "/api/4.0/color_collections/active":
@@ -624,12 +768,13 @@ func TestInvokeRenderDashboardSuccessAndFilterNormalization(t *testing.T) {
 	params := parameters.ParamValues{
 		{Name: "dashboard_id", Value: "  30  "},
 		{Name: "filters", Value: map[string]any{
-			"state":                 "California",
-			"Customer Region":       "West",
+			"state":                 "\"California\"",
+			"[Customer Region]":     "West",
 			"order_date":            "last 30 days",
 			"users.country":         "USA",
 			"orders_status":         "complete",
 			"orders_traffic_source": "Search",
+			"date_range":            "7 days",
 		}},
 	}
 	res, tbErr := toolInstance.Invoke(ctx, mockDashLookerSource{settings: settings, sdk: sdk}, params, "")
@@ -649,6 +794,7 @@ func TestInvokeRenderDashboardSuccessAndFilterNormalization(t *testing.T) {
 		"Country":               "USA",
 		"Status":                "complete",
 		"orders.traffic_source": "Search",
+		"date_range":            "7 days",
 	}
 
 	summary, ok := structured.Content.(map[string]any)
@@ -666,6 +812,10 @@ func TestInvokeRenderDashboardSuccessAndFilterNormalization(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected dashboardData map in StructuredContent, got %v", structured.StructuredContent)
 	}
+	dashObj, ok := dashData["dashboard"].(map[string]any)
+	if !ok || dashObj["id"] != "30" || dashObj["title"] != "Executive Overview" {
+		t.Errorf("expected dashboardData.dashboard with id=30 and title, got %v", dashData["dashboard"])
+	}
 	if diff := cmp.Diff(wantFilters, dashData["filters"]); diff != "" {
 		t.Errorf("dashboardData.filters mismatch (-want +got):\n%s", diff)
 	}
@@ -679,6 +829,61 @@ func TestInvokeRenderDashboardSuccessAndFilterNormalization(t *testing.T) {
 	if userMap, ok := appState["user"].(map[string]any); !ok || userMap["locale"] != "ja_JP" {
 		t.Errorf("expected app_state.user.locale=ja_JP, got %v", appState["user"])
 	}
+
+	// Verify deterministic collision resolution: canonical name always wins over case/field/alias variants.
+	for i := 0; i < 25; i++ {
+		collidingRes, tbErr := toolInstance.Invoke(ctx, mockDashLookerSource{settings: settings, sdk: sdk}, parameters.ParamValues{
+			{Name: "dashboard_id", Value: "slugAbC"},
+			{Name: "filters", Value: map[string]any{
+				"State":       "CA",
+				"state":       "TX",
+				"users.state": "NY",
+				"users_state": "FL",
+			}},
+		}, "")
+		if tbErr != nil {
+			t.Fatalf("colliding Invoke failed: %v", tbErr)
+		}
+		collidingStructured := collidingRes.(tools.StructuredToolResult)
+		if collidingStructured.StructuredContent["dashboard_id"] != "30" {
+			t.Fatalf("expected canonical dashboard_id=30 for slug input, got %v", collidingStructured.StructuredContent["dashboard_id"])
+		}
+		gotFilters := collidingStructured.StructuredContent["dashboardData"].(map[string]any)["filters"].(map[string]any)
+		if gotFilters["State"] != "CA" {
+			t.Fatalf("iteration %d: expected canonical key State=CA to win deterministically, got %v", i, gotFilters)
+		}
+	}
+
+	// Verify LookML model::name ID, name-over-title precedence, Look-tile query hints, and non-nil empty filters.
+	lookmlRes, tbErr := toolInstance.Invoke(ctx, mockDashLookerSource{settings: settings, sdk: sdk}, parameters.ParamValues{
+		{Name: "dashboard_id", Value: "thelook::business_pulse"},
+		{Name: "filters", Value: map[string]any{
+			"Created Date": "7 days",
+			"users_city":   "Seattle",
+		}},
+	}, "")
+	if tbErr != nil {
+		t.Fatalf("LookML Invoke failed: %v", tbErr)
+	}
+	lookmlFilters := lookmlRes.(tools.StructuredToolResult).StructuredContent["dashboardData"].(map[string]any)["filters"].(map[string]any)
+	wantLookmlFilters := map[string]any{
+		"Created Date": "7 days",
+		"users.city":   "Seattle",
+	}
+	if diff := cmp.Diff(wantLookmlFilters, lookmlFilters); diff != "" {
+		t.Errorf("LookML filter normalization mismatch (-want +got):\n%s", diff)
+	}
+
+	omittedFiltersRes, tbErr := toolInstance.Invoke(ctx, mockDashLookerSource{settings: settings, sdk: sdk}, parameters.ParamValues{
+		{Name: "dashboard_id", Value: "30"},
+	}, "")
+	if tbErr != nil {
+		t.Fatalf("omitted filters Invoke failed: %v", tbErr)
+	}
+	omittedDashData := omittedFiltersRes.(tools.StructuredToolResult).StructuredContent["dashboardData"].(map[string]any)
+	if omittedDashData["filters"] == nil {
+		t.Errorf("expected non-nil empty filters map when omitted, got nil")
+	}
 }
 
 func TestInvokeValidationAndAPIErrors(t *testing.T) {
@@ -689,8 +894,17 @@ func TestInvokeValidationAndAPIErrors(t *testing.T) {
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"message":"Not found"}`))
+		switch r.URL.Path {
+		case "/api/4.0/dashboards/null-body":
+			_, _ = w.Write([]byte(`null`))
+		case "/api/4.0/dashboards/empty-obj":
+			_, _ = w.Write([]byte(`{}`))
+		case "/api/4.0/dashboards/array-body":
+			_, _ = w.Write([]byte(`[{"id":"1"}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Not found"}`))
+		}
 	}))
 	defer ts.Close()
 
@@ -738,6 +952,42 @@ func TestInvokeValidationAndAPIErrors(t *testing.T) {
 			wantErr: "dashboard_id parameter missing or invalid",
 		},
 		{
+			name:    "dot-segment dashboard_id",
+			source:  src,
+			params:  parameters.ParamValues{{Name: "dashboard_id", Value: ".."}},
+			wantErr: "dashboard_id parameter missing or invalid",
+		},
+		{
+			name:    "path delimiter in dashboard_id",
+			source:  src,
+			params:  parameters.ParamValues{{Name: "dashboard_id", Value: "../user"}},
+			wantErr: "dashboard_id parameter contains invalid characters",
+		},
+		{
+			name:    "query delimiter in dashboard_id",
+			source:  src,
+			params:  parameters.ParamValues{{Name: "dashboard_id", Value: "30?fields=id"}},
+			wantErr: "dashboard_id parameter contains invalid characters",
+		},
+		{
+			name:    "null 2xx dashboard body fails closed",
+			source:  src,
+			params:  parameters.ParamValues{{Name: "dashboard_id", Value: "null-body"}},
+			wantErr: "empty or invalid dashboard response from Looker",
+		},
+		{
+			name:    "empty object 2xx dashboard body fails closed",
+			source:  src,
+			params:  parameters.ParamValues{{Name: "dashboard_id", Value: "empty-obj"}},
+			wantErr: "empty or invalid dashboard response from Looker",
+		},
+		{
+			name:    "array 2xx dashboard body fails closed",
+			source:  src,
+			params:  parameters.ParamValues{{Name: "dashboard_id", Value: "array-body"}},
+			wantErr: "empty or invalid dashboard response from Looker",
+		},
+		{
 			name:   "invalid non-map filters",
 			source: src,
 			params: parameters.ParamValues{
@@ -769,13 +1019,21 @@ func TestInvokeResponseTooLarge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	t.Setenv("LOOKER_UI_URL", "")
+	t.Setenv("LOOKER_BASE_URL", "")
+	t.Setenv("LOOKER_VERIFY_SSL", "")
+	lookercommon.ClearMcpAppStateCacheForTesting()
+	defer lookercommon.ClearMcpAppStateCacheForTesting()
 
 	hugeText := strings.Repeat("x", 950*1024)
+	longTitle := strings.Repeat("日", 600)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/4.0/dashboards/huge":
-			_, _ = w.Write([]byte(`{"id":"huge","title":"Huge Dashboard","description":"` + hugeText + `"}`))
+			_, _ = w.Write([]byte(`{"id":"huge","title":"` + longTitle + `","description":"` + hugeText + `","dashboard_elements":[{"id":"1"}],"dashboard_filters":[{"id":"2"}]}`))
+		case r.URL.Path == "/api/4.0/user":
+			_, _ = w.Write([]byte(`{"id":"1","locale":"en"}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -810,8 +1068,31 @@ func TestInvokeResponseTooLarge(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected StructuredToolResult, got %T", res)
 	}
-	if structured.StructuredContent["response_too_large"] != true {
-		t.Errorf("expected response_too_large=true, got %v", structured.StructuredContent)
+	if structured.StructuredContent["response_too_large"] != true || structured.StructuredContent["status"] != "response_too_large" {
+		t.Errorf("expected response_too_large=true and status=response_too_large, got %v", structured.StructuredContent)
+	}
+	if _, hasDashData := structured.StructuredContent["dashboardData"]; hasDashData {
+		t.Errorf("expected dashboardData to be omitted on response_too_large so frontend renders error state, got %v", structured.StructuredContent["dashboardData"])
+	}
+	if _, hasAppState := structured.StructuredContent["app_state"]; !hasAppState {
+		t.Errorf("expected app_state to be preserved on response_too_large when under payload cap")
+	}
+	if gotTitle, _ := structured.StructuredContent["title"].(string); len([]rune(gotTitle)) != 512 {
+		t.Errorf("expected oversized title to be truncated to 512 runes, got %d runes", len([]rune(gotTitle)))
+	}
+	if _, stillTooLarge := lookercommon.ExceedsMCPPayloadLimit(structured.StructuredContent, lookercommon.MaxMCPPayloadBytes); stillTooLarge {
+		t.Errorf("expected tooLargePayload itself to stay under MaxMCPPayloadBytes")
+	}
+
+	summary, ok := structured.Content.(map[string]any)
+	if !ok {
+		t.Fatalf("expected summary Content map, got %T", structured.Content)
+	}
+	if summary["status"] != "response_too_large" || summary["response_too_large"] != true || summary["tile_count"] != 1 || summary["filter_count"] != 1 {
+		t.Errorf("unexpected too-large summary Content: %v", summary)
+	}
+	if _, hasDashData := summary["dashboardData"]; hasDashData {
+		t.Errorf("expected Content summary not to contain dashboardData")
 	}
 }
 

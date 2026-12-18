@@ -3611,15 +3611,49 @@ func testRunDashboard(t *testing.T, dashboardId string) {
 	tests.RunToolInvokeParametersTest(t, "render_dashboard", []byte(fmt.Sprintf(`{"dashboard_id": "%s", "filters": {"TestDashboardFilter": "2024"}}`, dashboardId)), `"dashboardData":`)
 
 	mcpHeaders := map[string]string{
-		"Content-Type":          "application/json",
-		"Accept":                "application/json, text/event-stream",
-		"Mcp-Protocol-Version":  "2025-11-25",
-		"X-Mcp-Capabilities-Ui": "true",
+		"Content-Type":         "application/json",
+		"Accept":               "application/json, text/event-stream",
+		"Mcp-Protocol-Version": "2025-11-25",
+	}
+	listToolsReq := []byte(`{"jsonrpc":"2.0","id":"list-dash-tools","method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}}`)
+	resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(listToolsReq), mcpHeaders)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status code from tools/list: got %d, body: %s", resp.StatusCode, string(bodyBytes))
+	}
+	if !strings.Contains(string(bodyBytes), "ui://looker/render_dashboard.html") {
+		t.Fatalf("expected tools/list with UI capability to advertise ui://looker/render_dashboard.html, got: %s", string(bodyBytes))
+	}
+	listReq := []byte(`{"jsonrpc":"2.0","id":"list-dash-res","method":"resources/list"}`)
+	resp, bodyBytes = tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(listReq), mcpHeaders)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status code from resources/list: got %d, body: %s", resp.StatusCode, string(bodyBytes))
 	}
 	readReq := []byte(`{"jsonrpc":"2.0","id":"read-dash-res","method":"resources/read","params":{"uri":"ui://looker/render_dashboard.html"}}`)
-	resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(readReq), mcpHeaders)
+	resp, bodyBytes = tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/mcp", bytes.NewBuffer(readReq), mcpHeaders)
 	switch resp.StatusCode {
 	case http.StatusOK:
+		var rpcResp struct {
+			Result struct {
+				Contents []struct {
+					URI  string `json:"uri"`
+					Text string `json:"text"`
+				} `json:"contents"`
+			} `json:"result"`
+			Error *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(bodyBytes, &rpcResp); err != nil {
+			t.Fatalf("failed to parse resources/read JSON-RPC response for render_dashboard: %v (body: %s)", err, string(bodyBytes))
+		}
+		if rpcResp.Error != nil {
+			if !strings.Contains(rpcResp.Error.Message, "disabled by administrator") {
+				t.Fatalf("unexpected JSON-RPC error from resources/read for render_dashboard: %+v", rpcResp.Error)
+			}
+		} else if len(rpcResp.Result.Contents) == 0 || !strings.Contains(rpcResp.Result.Contents[0].Text, "<") {
+			t.Fatalf("expected HTML content in resources/read response for render_dashboard, got: %s", string(bodyBytes))
+		}
 	case http.StatusInternalServerError:
 		if !strings.Contains(string(bodyBytes), "disabled by administrator") {
 			t.Fatalf("unexpected 500 response from resources/read for render_dashboard: %s", string(bodyBytes))
