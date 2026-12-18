@@ -279,11 +279,6 @@ func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...tests.Tool
 			arguments:   map[string]any{"sql": fmt.Sprintf("SELECT name FROM %s WHERE id = 1", tableName)},
 			wantContent: []v20251125.TextContent{{Type: "text", Text: `{"name":"Bob"}`}},
 		},
-		/*{
-			name:        "preserve large integer in JSON",
-			arguments:   map[string]any{"sql": "SELECT json_object('id', 9007199254740993) AS payload"},
-			wantContent: []v20251125.TextContent{{Type: "text", Text: `{"payload":"{\"id\":9007199254740993}"}`}},
-		},*/
 		{
 			name:        "select no rows",
 			arguments:   map[string]any{"sql": fmt.Sprintf("SELECT name FROM %s WHERE id = 999", tableName)},
