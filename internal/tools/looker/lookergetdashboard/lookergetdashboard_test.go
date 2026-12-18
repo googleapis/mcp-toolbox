@@ -214,6 +214,7 @@ func TestInvokeLookerGetDashboard(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{
 			"id": "123",
+			"slug": "AbCdEfGhIjKlMnOpQrSt12",
 			"title": "Certified Dashboard",
 			"description": "Board certified dashboard",
 			"view_count": 42,
@@ -262,7 +263,7 @@ func TestInvokeLookerGetDashboard(t *testing.T) {
 		t.Fatalf("unexpected invoke error: %v", toolboxErr)
 	}
 
-	for _, expectedField := range []string{"certification_metadata", "rich_content_json", "note_text", "title_hidden"} {
+	for _, expectedField := range []string{"slug", "certification_metadata", "rich_content_json", "note_text", "title_hidden"} {
 		if !strings.Contains(requestedFields, expectedField) {
 			t.Errorf("expected requested fields to include %q, got %q", expectedField, requestedFields)
 		}
@@ -271,6 +272,9 @@ func TestInvokeLookerGetDashboard(t *testing.T) {
 	dash, ok := got.(v4.Dashboard)
 	if !ok {
 		t.Fatalf("expected v4.Dashboard, got %T", got)
+	}
+	if dash.Slug == nil || *dash.Slug != "AbCdEfGhIjKlMnOpQrSt12" {
+		t.Errorf("expected slug 'AbCdEfGhIjKlMnOpQrSt12', got %v", dash.Slug)
 	}
 	if dash.CertificationMetadata == nil {
 		t.Fatalf("expected CertificationMetadata to be populated, got nil")

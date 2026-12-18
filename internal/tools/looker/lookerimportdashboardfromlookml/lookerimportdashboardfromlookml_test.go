@@ -235,8 +235,9 @@ func TestInvokeSuccess(t *testing.T) {
 		case "/api/4.0/dashboards/lookml":
 			_ = json.NewDecoder(r.Body).Decode(&receivedBody)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":  "42",
-				"url": "/dashboards/42",
+				"id":   "42",
+				"slug": "AbCdEfGhIjKlMnOpQrSt12",
+				"url":  "/dashboards/AbCdEfGhIjKlMnOpQrSt12",
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -275,17 +276,37 @@ func TestInvokeSuccess(t *testing.T) {
 		t.Errorf("expected folder_id to be omitted when folder is empty, got %v", receivedBody["folder_id"])
 	}
 	want := map[string]any{
-		"id":  "42",
-		"url": "https://looker.example.com/dashboards/42",
+		"id":   "42",
+		"slug": "AbCdEfGhIjKlMnOpQrSt12",
+		"url":  "https://looker.example.com/dashboards/AbCdEfGhIjKlMnOpQrSt12",
 	}
 	if diff := cmp.Diff(want, res); diff != "" {
 		t.Errorf("unexpected response diff: %s", diff)
 	}
 
-	// Case 2: folder specified -> folder_id should be sent in request body
+	// Case 2: folder specified + valid 22-char preferred_slug + valid multi-tab LookML
 	receivedBody = nil
+	validMultiTab := `- dashboard: test_dash
+  title: Test Dash
+  preferred_slug: AbCdEfGhIjKlMnOpQrSt12
+  layout: newspaper
+  tabs:
+  - name: ''
+    label: Overview
+  - name: details
+    label: Details
+  elements:
+  - name: t1
+    type: text
+    body_text: hello
+    tab_name: ''
+  - name: t2
+    type: text
+    body_text: world
+    tab_name: details
+`
 	_, invokeErr = tool.Invoke(ctx, mockSrc, parameters.ParamValues{
-		{Name: "lookml", Value: "- dashboard: test_dash\n  title: Test Dash\n"},
+		{Name: "lookml", Value: validMultiTab},
 		{Name: "folder", Value: "99"},
 	}, "")
 	if invokeErr != nil {
@@ -293,5 +314,102 @@ func TestInvokeSuccess(t *testing.T) {
 	}
 	if gotFolder, _ := receivedBody["folder_id"].(string); gotFolder != "99" {
 		t.Errorf("expected folder_id '99', got %v", receivedBody["folder_id"])
+	}
+}
+
+func TestInvokeNoPersonalFolder404(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	tcs := []struct {
+		desc             string
+		folder           string
+		personalFolderID any
+		wantErr          string
+		wantMeCalled     bool
+	}{
+		{
+			desc:             "omitted folder + 404 + null personal_folder_id returns actionable error",
+			folder:           "",
+			personalFolderID: nil,
+			wantErr:          `user does not have a personal folder. A folder must be specified (e.g., "1" for the Shared folder)`,
+			wantMeCalled:     true,
+		},
+		{
+			desc:             "omitted folder + 404 + valid personal_folder_id preserves original 404",
+			folder:           "",
+			personalFolderID: "306",
+			wantErr:          "status=404",
+			wantMeCalled:     true,
+		},
+		{
+			desc:             "explicit folder + 404 skips Me() and preserves original 404",
+			folder:           "99999",
+			personalFolderID: nil,
+			wantErr:          "status=404",
+			wantMeCalled:     false,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			meCalled := false
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/4.0/login":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token": "mock-token",
+						"token_type":   "Bearer",
+						"expires_in":   3600,
+					})
+				case "/api/4.0/dashboards/lookml":
+					w.WriteHeader(http.StatusNotFound)
+					_ = json.NewEncoder(w).Encode(map[string]any{"message": "Not found"})
+				case "/api/4.0/user":
+					meCalled = true
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":                 "340",
+						"personal_folder_id": tc.personalFolderID,
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer ts.Close()
+
+			cfg := lkr.Config{
+				ConfigBase: tools.ConfigBase{
+					Name:        "import_dashboard_from_lookml",
+					Description: "test description",
+				},
+				Type:   "looker-import-dashboard-from-lookml",
+				Source: "my-instance",
+			}
+			tool, err := cfg.Initialize(context.Background())
+			if err != nil {
+				t.Fatalf("failed to initialize tool: %v", err)
+			}
+			mockSrc := MockSource{
+				baseURL: ts.URL,
+				hostURL: "https://looker.example.com",
+			}
+
+			_, invokeErr := tool.Invoke(ctx, mockSrc, parameters.ParamValues{
+				{Name: "lookml", Value: "- dashboard: test_dash\n  title: Test Dash\n"},
+				{Name: "folder", Value: tc.folder},
+			}, "")
+			if invokeErr == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !strings.Contains(invokeErr.Error(), tc.wantErr) {
+				t.Errorf("unexpected error: got %q, want substring %q", invokeErr.Error(), tc.wantErr)
+			}
+			if meCalled != tc.wantMeCalled {
+				t.Errorf("Me() called=%v, want %v", meCalled, tc.wantMeCalled)
+			}
+		})
 	}
 }

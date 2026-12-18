@@ -122,6 +122,9 @@ func dashboardToMap(v v4.Dashboard) map[string]any {
 	if v.Id != nil {
 		vMap["id"] = *v.Id
 	}
+	if v.Slug != nil && *v.Slug != "" {
+		vMap["slug"] = *v.Slug
+	}
 	if v.Title != nil {
 		vMap["title"] = *v.Title
 	}
@@ -256,7 +259,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if err != nil {
 		return nil, util.NewClientServerError("error getting sdk", http.StatusInternalServerError, err)
 	}
-	fields := "id,title,description,certification_metadata"
+	fields := "id,slug,title,description,certification_metadata"
 	fetchLimit := limit
 	if limit > 0 && offset > 0 {
 		fetchLimit = offset + limit

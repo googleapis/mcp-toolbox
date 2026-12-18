@@ -152,6 +152,12 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		if strings.Contains(err.Error(), "status=401") {
 			return nil, util.NewClientServerError("unauthorized error", http.StatusUnauthorized, err)
 		}
+		if folder == "" && strings.Contains(err.Error(), "status=404") {
+			mresp, meErr := sdk.Me("id,personal_folder_id", source.LookerApiSettings())
+			if meErr == nil && (mresp.PersonalFolderId == nil || *mresp.PersonalFolderId == "") {
+				return nil, util.NewAgentError(`user does not have a personal folder. A folder must be specified (e.g., "1" for the Shared folder)`, nil)
+			}
+		}
 		return nil, util.ProcessGeneralError(err)
 	}
 	logger.DebugContext(ctx, "received response from Looker", "resp", resp)
@@ -164,6 +170,9 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	data := make(map[string]any)
 	if resp.Id != nil {
 		data["id"] = *resp.Id
+	}
+	if resp.Slug != nil && *resp.Slug != "" {
+		data["slug"] = *resp.Slug
 	}
 	if resp.Url != nil {
 		if hostURL != "" {
