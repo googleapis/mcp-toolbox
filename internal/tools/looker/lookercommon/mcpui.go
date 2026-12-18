@@ -1325,10 +1325,7 @@ func (m *LookerUIResourceManager) allowUIOrigin(remoteURL, publicOrigin, discove
 		return
 	}
 	nextCSP := m.csp.Clone()
-	addedAny := false
-	if publicOrigin != "" && AddCSPOrigin(nextCSP, publicOrigin) {
-		addedAny = true
-	}
+	addedAny := publicOrigin != "" && AddCSPOrigin(nextCSP, publicOrigin)
 	if discoveredOrigin != "" && discoveredOrigin != publicOrigin && AddCSPOrigin(nextCSP, discoveredOrigin) {
 		addedAny = true
 	}
