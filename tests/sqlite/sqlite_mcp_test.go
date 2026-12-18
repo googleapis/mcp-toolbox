@@ -20,7 +20,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-func TestSQLiteListTools(t *testing.T) {
+func TestSQLiteMCPListTools(t *testing.T) {
 	t.Run("tools", func(t *testing.T) {
 		setupSQLiteTest(t)
 		expected := tests.GetBaseMCPExpectedTools()
@@ -41,7 +41,7 @@ func TestSQLiteListTools(t *testing.T) {
 	})
 }
 
-func TestSQLiteCallTools(t *testing.T) {
+func TestSQLiteMCPCallTool(t *testing.T) {
 	t.Run("tools", func(t *testing.T) {
 		tableName := setupSQLiteTest(t)
 		runSQLiteCallTests(t, tableName, []tests.InvokeTestOption{tests.WithMCP()}, []tests.TemplateParamOption{tests.WithMCPTemplate()})
