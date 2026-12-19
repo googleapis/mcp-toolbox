@@ -157,9 +157,10 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 	return out, nil
 }
 
-// oceanbaseDSN builds the MySQL driver DSN through mysql.Config so every config
-// value is escaped and passed as data.
-func oceanbaseDSN(host, port, user, pass, dbname, queryTimeout string) (string, error) {
+// oceanbaseDriverConfig builds the MySQL driver config for an OceanBase
+// source. Pass it to mysql.NewConnector instead of formatting a DSN: FormatDSN
+// does not escape User, Passwd, or Addr, so re-parsing the DSN can change them.
+func oceanbaseDriverConfig(host, port, user, pass, dbname, queryTimeout string) (*mysql.Config, error) {
 	cfg := mysql.NewConfig()
 	cfg.User = user
 	cfg.Passwd = pass
@@ -170,25 +171,25 @@ func oceanbaseDSN(host, port, user, pass, dbname, queryTimeout string) (string, 
 	if queryTimeout != "" {
 		timeout, err := time.ParseDuration(queryTimeout)
 		if err != nil {
-			return "", fmt.Errorf("invalid queryTimeout %q: %w", queryTimeout, err)
+			return nil, fmt.Errorf("invalid queryTimeout %q: %w", queryTimeout, err)
 		}
 		cfg.ReadTimeout = timeout
 	}
-	return cfg.FormatDSN(), nil
+	return cfg, nil
 }
 
 func initOceanBaseConnectionPool(ctx context.Context, tracer trace.Tracer, name, host, port, user, pass, dbname, queryTimeout string) (*sql.DB, error) {
 	_, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
 	defer span.End()
 
-	dsn, err := oceanbaseDSN(host, port, user, pass, dbname, queryTimeout)
+	cfg, err := oceanbaseDriverConfig(host, port, user, pass, dbname, queryTimeout)
 	if err != nil {
 		return nil, err
 	}
 
-	pool, err := sql.Open("mysql", dsn)
+	connector, err := mysql.NewConnector(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("sql.Open: %w", err)
+		return nil, fmt.Errorf("mysql.NewConnector: %w", err)
 	}
-	return pool, nil
+	return sql.OpenDB(connector), nil
 }

@@ -162,9 +162,10 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 	return out, nil
 }
 
-// mindsdbDSN builds the MySQL driver DSN through mysql.Config so every config
-// value is escaped and passed as data.
-func mindsdbDSN(host, port, user, pass, dbname, queryTimeout string) (string, error) {
+// mindsdbDriverConfig builds the MySQL driver config for a MindsDB source.
+// Pass it to mysql.NewConnector instead of formatting a DSN: FormatDSN does
+// not escape User, Passwd, or Addr, so re-parsing the DSN can change them.
+func mindsdbDriverConfig(host, port, user, pass, dbname, queryTimeout string) (*mysql.Config, error) {
 	cfg := mysql.NewConfig()
 	cfg.User = user
 	cfg.Passwd = pass
@@ -175,11 +176,11 @@ func mindsdbDSN(host, port, user, pass, dbname, queryTimeout string) (string, er
 	if queryTimeout != "" {
 		timeout, err := time.ParseDuration(queryTimeout)
 		if err != nil {
-			return "", fmt.Errorf("invalid queryTimeout %q: %w", queryTimeout, err)
+			return nil, fmt.Errorf("invalid queryTimeout %q: %w", queryTimeout, err)
 		}
 		cfg.ReadTimeout = timeout
 	}
-	return cfg.FormatDSN(), nil
+	return cfg, nil
 }
 
 func initMindsDBConnectionPool(ctx context.Context, tracer trace.Tracer, name, host, port, user, pass, dbname, queryTimeout string) (*sql.DB, error) {
@@ -188,15 +189,15 @@ func initMindsDBConnectionPool(ctx context.Context, tracer trace.Tracer, name, h
 	defer span.End()
 
 	// Configure the driver to connect to the database
-	dsn, err := mindsdbDSN(host, port, user, pass, dbname, queryTimeout)
+	cfg, err := mindsdbDriverConfig(host, port, user, pass, dbname, queryTimeout)
 	if err != nil {
 		return nil, err
 	}
 
 	// Interact with the driver directly as you normally would
-	pool, err := sql.Open("mysql", dsn)
+	connector, err := mysql.NewConnector(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("sql.Open: %w", err)
+		return nil, fmt.Errorf("mysql.NewConnector: %w", err)
 	}
-	return pool, nil
+	return sql.OpenDB(connector), nil
 }
