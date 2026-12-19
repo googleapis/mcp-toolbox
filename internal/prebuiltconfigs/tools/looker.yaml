@@ -720,6 +720,22 @@ description: |
     - `"NOT NULL"`: Excludes Looks where the field is null.
 ---
 kind: tool
+name: get_look
+type: looker-get-look
+source: looker-source
+description: |
+  This tool retrieves the metadata and full query definition of a saved Look by its ID.
+  The output is trimmed to essential Look metadata (including id, title, description, folder,
+  model, query_id, certification_metadata, view_count, created_at, and updated_at) and the
+  embedded query object (including fields, pivots, fill_fields, filters, filter_expression,
+  sorts, limit, column_limit, total, row_total, subtotals, vis_config, dynamic_fields, and
+  query_timezone).
+
+  Parameters:
+  - look_id (required): The unique identifier of the Look to retrieve,
+    typically obtained from the `get_looks` tool.
+---
+kind: tool
 name: run_look
 type: looker-run-look
 source: looker-source
@@ -1123,6 +1139,7 @@ tools:
 - query_sql
 - query_url
 - get_looks
+- get_look
 - run_look
 - make_look
 - get_dashboards
