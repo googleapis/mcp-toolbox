@@ -293,16 +293,19 @@ func (a AuthService) GetClaimsFromHeader(ctx context.Context, h http.Header) (ma
 // MCPAuthError represents an error during MCP authentication validation.
 type MCPAuthError = auth.MCPAuthError
 
-// ValidateMCPAuth handles MCP auth token validation
-func (a AuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[string]any, error) {
+// ValidateMCPAuth validates the bearer token in the Authorization header. JWTs
+// are verified locally against the authorization server's JWKS and classified
+// as OIDC ID tokens or OAuth access tokens; opaque tokens are verified through
+// the introspection endpoint and are always OAuth access tokens.
+func (a AuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[string]any, auth.MCPAuthTokenType, error) {
 	tokenString := h.Get("Authorization")
 	if tokenString == "" {
-		return nil, &MCPAuthError{Code: http.StatusUnauthorized, Message: "missing access token", ScopesRequired: a.ScopesRequired}
+		return nil, auth.MCPAuthTokenTypeUnknown, &MCPAuthError{Code: http.StatusUnauthorized, Message: "missing access token", ScopesRequired: a.ScopesRequired}
 	}
 
 	headerParts := strings.Split(tokenString, " ")
 	if len(headerParts) != 2 || strings.ToLower(headerParts[0]) != "bearer" {
-		return nil, &MCPAuthError{Code: http.StatusUnauthorized, Message: "authorization header must be in the format 'Bearer <token>'", ScopesRequired: a.ScopesRequired}
+		return nil, auth.MCPAuthTokenTypeUnknown, &MCPAuthError{Code: http.StatusUnauthorized, Message: "authorization header must be in the format 'Bearer <token>'", ScopesRequired: a.ScopesRequired}
 	}
 
 	tokenStr := headerParts[1]
@@ -310,7 +313,11 @@ func (a AuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[st
 	if isJWTFormat(tokenStr) {
 		return a.validateJwtToken(ctx, tokenStr)
 	}
-	return a.validateOpaqueToken(ctx, tokenStr)
+	claims, err := a.validateOpaqueToken(ctx, tokenStr)
+	if err != nil {
+		return nil, auth.MCPAuthTokenTypeUnknown, err
+	}
+	return claims, auth.MCPAuthTokenTypeAccessToken, nil
 }
 
 func isJWTFormat(token string) bool {
@@ -330,40 +337,78 @@ func isJWTFormat(token string) bool {
 	return hasAlg
 }
 
-// validateJwtToken validates a JWT token locally
-func (a AuthService) validateJwtToken(ctx context.Context, tokenStr string) (map[string]any, error) {
+// validateJwtToken validates a JWT token locally and reports whether it is an
+// OIDC ID token or an OAuth access token.
+func (a AuthService) validateJwtToken(ctx context.Context, tokenStr string) (map[string]any, auth.MCPAuthTokenType, error) {
 	token, err := jwt.Parse(tokenStr, a.kf.Keyfunc)
 	if err != nil || !token.Valid {
-		return nil, &MCPAuthError{Code: http.StatusUnauthorized, Message: "invalid or expired token", ScopesRequired: a.ScopesRequired}
+		return nil, auth.MCPAuthTokenTypeUnknown, &MCPAuthError{Code: http.StatusUnauthorized, Message: "invalid or expired token", ScopesRequired: a.ScopesRequired}
 	}
 
 	claims, ok := token.Claims.(jwt.MapClaims)
 	if !ok {
-		return nil, &MCPAuthError{Code: http.StatusUnauthorized, Message: "invalid JWT claims format", ScopesRequired: a.ScopesRequired}
+		return nil, auth.MCPAuthTokenTypeUnknown, &MCPAuthError{Code: http.StatusUnauthorized, Message: "invalid JWT claims format", ScopesRequired: a.ScopesRequired}
 	}
 
 	// Validate issuer
 	iss, err := claims.GetIssuer()
 	if err != nil {
-		return nil, &MCPAuthError{Code: http.StatusUnauthorized, Message: "could not parse issuer from token", ScopesRequired: a.ScopesRequired}
+		return nil, auth.MCPAuthTokenTypeUnknown, &MCPAuthError{Code: http.StatusUnauthorized, Message: "could not parse issuer from token", ScopesRequired: a.ScopesRequired}
 	}
 	if iss == "" {
-		return nil, &MCPAuthError{Code: http.StatusUnauthorized, Message: "missing issuer claim in token", ScopesRequired: a.ScopesRequired}
+		return nil, auth.MCPAuthTokenTypeUnknown, &MCPAuthError{Code: http.StatusUnauthorized, Message: "missing issuer claim in token", ScopesRequired: a.ScopesRequired}
 	}
 
 	// Validate audience
 	aud, err := claims.GetAudience()
 	if err != nil {
-		return nil, &MCPAuthError{Code: http.StatusUnauthorized, Message: "could not parse audience from token", ScopesRequired: a.ScopesRequired}
+		return nil, auth.MCPAuthTokenTypeUnknown, &MCPAuthError{Code: http.StatusUnauthorized, Message: "could not parse audience from token", ScopesRequired: a.ScopesRequired}
 	}
 
 	scopeClaim, _ := claims["scope"].(string)
 
 	err = a.validateClaims(ctx, iss, aud, scopeClaim)
 	if err != nil {
-		return nil, err
+		return nil, auth.MCPAuthTokenTypeUnknown, err
 	}
-	return claims, nil
+	return claims, classifyJWT(token.Header, claims, iss), nil
+}
+
+// googleIssuers are the issuer values used in Google-signed OIDC ID tokens.
+// Google issues OAuth access tokens as opaque strings, so any JWT from these
+// issuers is an ID token.
+var googleIssuers = map[string]bool{
+	"https://accounts.google.com": true,
+	"accounts.google.com":         true,
+}
+
+// idTokenOnlyClaims are OpenID Connect ID token claims that OAuth access tokens
+// do not carry.
+var idTokenOnlyClaims = []string{"nonce", "at_hash", "c_hash"}
+
+// classifyJWT reports whether a validated JWT is an OAuth access token or an
+// OIDC ID token:
+//   - A JWT typed as an access token ("at+jwt", RFC 9068) is an access token.
+//   - A JWT from a Google issuer, or one carrying ID-token-only claims, is an
+//     ID token.
+//   - Any other JWT is treated as an access token.
+func classifyJWT(header map[string]any, claims jwt.MapClaims, iss string) auth.MCPAuthTokenType {
+	typ, _ := header["typ"].(string)
+	// Media type names are case-insensitive, and the "application/" prefix may
+	// be omitted (RFC 7515 Section 4.1.9).
+	switch strings.ToLower(typ) {
+	case "at+jwt", "application/at+jwt":
+		return auth.MCPAuthTokenTypeAccessToken
+	}
+	if googleIssuers[iss] {
+		return auth.MCPAuthTokenTypeIDToken
+	}
+	for _, claim := range idTokenOnlyClaims {
+		if _, ok := claims[claim]; ok {
+			return auth.MCPAuthTokenTypeIDToken
+		}
+	}
+	return auth.MCPAuthTokenTypeAccessToken
 }
 
 // validateOpaqueToken validates an opaque token by calling the introspection endpoint

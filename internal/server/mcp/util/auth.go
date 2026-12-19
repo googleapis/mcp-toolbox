@@ -68,7 +68,7 @@ func ValidateScopes(ctx context.Context, toolScopes []string, authServices map[s
 // that expects an OAuth access token in the same header.
 func ValidateClientAuthHeader(ctx context.Context, authTokenHeaderName string) error {
 	if strings.EqualFold(authTokenHeaderName, "Authorization") &&
-		util.MCPAuthTokenTypeFromContext(ctx) == util.MCPAuthTokenTypeIDToken {
+		auth.MCPAuthTokenTypeFromContext(ctx) == auth.MCPAuthTokenTypeIDToken {
 		return util.NewClientServerError(
 			"cannot forward MCP OIDC ID token in the 'Authorization' header to a client-OAuth source: provide an OAuth access token or configure a separate auth token header",
 			http.StatusUnauthorized,

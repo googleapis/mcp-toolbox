@@ -895,14 +895,17 @@ type prmResponse struct {
 
 // prmHandler generates the Protected Resource Metadata (PRM) file for MCP Authorization.
 func prmHandler(s *Server, w http.ResponseWriter, r *http.Request) {
+	mcpSvc, err := s.mcpAuthService()
+	if err != nil {
+		s.logger.ErrorContext(r.Context(), "unable to serve PRM due to invalid MCP auth configuration", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
 	var server string
 	scopes := []string{}
-	for _, authSvc := range s.PrimitiveMgr.AuthServices() {
-		if mSvc, ok := authSvc.(auth.MCPAuthService); ok && mSvc.IsMCPEnabled() {
-			server = mSvc.GetAuthorizationServer()
-			scopes = mSvc.GetScopesRequired()
-			break
-		}
+	if mcpSvc != nil {
+		server = mcpSvc.GetAuthorizationServer()
+		scopes = mcpSvc.GetScopesRequired()
 	}
 
 	res := prmResponse{

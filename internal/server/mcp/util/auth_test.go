@@ -75,8 +75,8 @@ func (aS mockAuthService) GetAuthorizationServer() string {
 	return ""
 }
 
-func (aS mockAuthService) ValidateMCPAuth(context.Context, http.Header) (map[string]any, error) {
-	return nil, nil
+func (aS mockAuthService) ValidateMCPAuth(context.Context, http.Header) (map[string]any, auth.MCPAuthTokenType, error) {
+	return nil, auth.MCPAuthTokenTypeAccessToken, nil
 }
 
 func TestValidateScopes(t *testing.T) {
@@ -184,37 +184,37 @@ func TestValidateClientAuthHeader(t *testing.T) {
 	tests := []struct {
 		name       string
 		headerName string
-		tokenType  util.MCPAuthTokenType
+		tokenType  auth.MCPAuthTokenType
 		wantErr    bool
 	}{
 		{
 			name:       "rejects OIDC ID token on Authorization header",
 			headerName: "Authorization",
-			tokenType:  util.MCPAuthTokenTypeIDToken,
+			tokenType:  auth.MCPAuthTokenTypeIDToken,
 			wantErr:    true,
 		},
 		{
 			name:       "rejects OIDC ID token on lowercase authorization header",
 			headerName: "authorization",
-			tokenType:  util.MCPAuthTokenTypeIDToken,
+			tokenType:  auth.MCPAuthTokenTypeIDToken,
 			wantErr:    true,
 		},
 		{
 			name:       "allows OIDC ID token when client OAuth uses custom header",
 			headerName: "X-Custom-Auth",
-			tokenType:  util.MCPAuthTokenTypeIDToken,
+			tokenType:  auth.MCPAuthTokenTypeIDToken,
 			wantErr:    false,
 		},
 		{
 			name:       "allows OAuth access token on Authorization header",
 			headerName: "Authorization",
-			tokenType:  util.MCPAuthTokenTypeAccessToken,
+			tokenType:  auth.MCPAuthTokenTypeAccessToken,
 			wantErr:    false,
 		},
 		{
-			name:       "allows unknown token type on Authorization header",
+			name:       "allows Authorization header when MCP auth is not enabled",
 			headerName: "Authorization",
-			tokenType:  util.MCPAuthTokenTypeUnknown,
+			tokenType:  auth.MCPAuthTokenTypeUnknown,
 			wantErr:    false,
 		},
 	}
@@ -222,8 +222,8 @@ func TestValidateClientAuthHeader(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			if tc.tokenType != util.MCPAuthTokenTypeUnknown {
-				ctx = util.WithMCPAuthTokenType(ctx, tc.tokenType)
+			if tc.tokenType != auth.MCPAuthTokenTypeUnknown {
+				ctx = auth.WithMCPAuthTokenType(ctx, tc.tokenType)
 			}
 
 			err := ValidateClientAuthHeader(ctx, tc.headerName)

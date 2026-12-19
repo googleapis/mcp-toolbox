@@ -29,6 +29,7 @@ import (
 
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/googleapis/mcp-toolbox/internal/auth"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 )
@@ -44,12 +45,19 @@ func generateRSAPrivateKey(t *testing.T) *rsa.PrivateKey {
 
 func setupJWKSMockServer(t *testing.T, key *rsa.PrivateKey, keyID string) *httptest.Server {
 	t.Helper()
+	return setupJWKSMockServerWithIssuer(t, key, keyID, "https://example.com")
+}
+
+// setupJWKSMockServerWithIssuer serves an OIDC discovery document that
+// advertises the given issuer, and a JWKS containing the public key of key.
+func setupJWKSMockServerWithIssuer(t *testing.T, key *rsa.PrivateKey, keyID, issuer string) *httptest.Server {
+	t.Helper()
 
 	jwksHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/.well-known/openid-configuration" {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"issuer":   "https://example.com",
+				"issuer":   issuer,
 				"jwks_uri": "http://" + r.Host + "/jwks",
 			})
 			return
@@ -80,8 +88,18 @@ func setupJWKSMockServer(t *testing.T, key *rsa.PrivateKey, keyID string) *httpt
 
 func generateValidToken(t *testing.T, key *rsa.PrivateKey, keyID string, claims jwt.MapClaims) string {
 	t.Helper()
+	return generateTypedToken(t, key, keyID, "", claims)
+}
+
+// generateTypedToken returns an RS256-signed JWT. If typ is not empty, it
+// overrides the default "JWT" value of the "typ" header.
+func generateTypedToken(t *testing.T, key *rsa.PrivateKey, keyID, typ string, claims jwt.MapClaims) string {
+	t.Helper()
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 	token.Header["kid"] = keyID
+	if typ != "" {
+		token.Header["typ"] = typ
+	}
 	signedString, err := token.SignedString(key)
 	if err != nil {
 		t.Fatalf("failed to sign token: %v", err)
@@ -274,7 +292,7 @@ func TestInitialize_JWKSUsesSecureHTTPClient(t *testing.T) {
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+token)
 
-	if _, err := genericAuth.ValidateMCPAuth(ctx, header); err == nil {
+	if _, _, err := genericAuth.ValidateMCPAuth(ctx, header); err == nil {
 		t.Fatalf("expected token verification to fail when JWKS endpoint redirected, got nil")
 	}
 	if hits := targetHits.Load(); hits != 0 {
@@ -684,7 +702,7 @@ func TestValidateMCPAuth_Opaque(t *testing.T) {
 			header := http.Header{}
 			header.Set("Authorization", "Bearer "+tc.token)
 
-			_, err = genericAuth.ValidateMCPAuth(ctx, header)
+			_, _, err = genericAuth.ValidateMCPAuth(ctx, header)
 
 			if tc.wantError {
 				if err == nil {
@@ -802,7 +820,7 @@ func TestValidateJwtToken(t *testing.T) {
 				t.Fatalf("failed to create logger: %v", err)
 			}
 			ctx := util.WithLogger(context.Background(), logger)
-			_, err = genericAuth.validateJwtToken(ctx, tc.token)
+			_, _, err = genericAuth.validateJwtToken(ctx, tc.token)
 			if tc.wantError {
 				if err == nil {
 					t.Fatalf("expected error, got nil")
@@ -1084,4 +1102,186 @@ func TestIsJWTFormat(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateMCPAuth_TokenType(t *testing.T) {
+	privateKey := generateRSAPrivateKey(t)
+	otherKey := generateRSAPrivateKey(t)
+	keyID := "test-key-id"
+
+	logger, err := log.NewLogger("standard", log.Debug, &bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("failed to create logger: %v", err)
+	}
+	ctx := util.WithLogger(context.Background(), logger)
+
+	newService := func(t *testing.T, issuer string) *AuthService {
+		t.Helper()
+		server := setupJWKSMockServerWithIssuer(t, privateKey, keyID, issuer)
+		t.Cleanup(server.Close)
+		svc, err := Config{
+			Name:                "test-generic-auth",
+			Type:                AuthServiceType,
+			Audience:            "my-audience",
+			AuthorizationServer: server.URL,
+			McpEnabled:          true,
+		}.Initialize()
+		if err != nil {
+			t.Fatalf("failed to initialize auth service: %v", err)
+		}
+		genericAuth, ok := svc.(*AuthService)
+		if !ok {
+			t.Fatalf("expected *AuthService, got %T", svc)
+		}
+		t.Cleanup(genericAuth.Close)
+		return genericAuth
+	}
+	idpAuth := newService(t, "https://example.com")
+	googleAuth := newService(t, "https://accounts.google.com")
+
+	claims := func(iss string, extra jwt.MapClaims) jwt.MapClaims {
+		c := jwt.MapClaims{
+			"iss": iss,
+			"aud": "my-audience",
+			"sub": "user-1",
+			"exp": time.Now().Add(time.Hour).Unix(),
+		}
+		for k, v := range extra {
+			c[k] = v
+		}
+		return c
+	}
+
+	tests := []struct {
+		name   string
+		svc    *AuthService
+		typ    string
+		claims jwt.MapClaims
+		want   auth.MCPAuthTokenType
+	}{
+		{
+			name:   "JWT without access token type or ID token claims is an access token",
+			svc:    idpAuth,
+			claims: claims("https://example.com", nil),
+			want:   auth.MCPAuthTokenTypeAccessToken,
+		},
+		{
+			name:   "RFC 9068 at+jwt is an access token",
+			svc:    idpAuth,
+			typ:    "at+jwt",
+			claims: claims("https://example.com", nil),
+			want:   auth.MCPAuthTokenTypeAccessToken,
+		},
+		{
+			name:   "RFC 9068 application/at+jwt is an access token",
+			svc:    idpAuth,
+			typ:    "application/at+jwt",
+			claims: claims("https://example.com", nil),
+			want:   auth.MCPAuthTokenTypeAccessToken,
+		},
+		{
+			name:   "access token type is case-insensitive",
+			svc:    idpAuth,
+			typ:    "AT+JWT",
+			claims: claims("https://example.com", nil),
+			want:   auth.MCPAuthTokenTypeAccessToken,
+		},
+		{
+			name:   "at+jwt takes precedence over ID token claims",
+			svc:    idpAuth,
+			typ:    "at+jwt",
+			claims: claims("https://example.com", jwt.MapClaims{"nonce": "n-0S6_WzA2Mj"}),
+			want:   auth.MCPAuthTokenTypeAccessToken,
+		},
+		{
+			name:   "JWT from a Google issuer is an ID token",
+			svc:    googleAuth,
+			claims: claims("https://accounts.google.com", nil),
+			want:   auth.MCPAuthTokenTypeIDToken,
+		},
+		{
+			name:   "JWT with nonce claim is an ID token",
+			svc:    idpAuth,
+			claims: claims("https://example.com", jwt.MapClaims{"nonce": "n-0S6_WzA2Mj"}),
+			want:   auth.MCPAuthTokenTypeIDToken,
+		},
+		{
+			name:   "JWT with at_hash claim is an ID token",
+			svc:    idpAuth,
+			claims: claims("https://example.com", jwt.MapClaims{"at_hash": "77QmUPtjPfzWtF2AnpK9RQ"}),
+			want:   auth.MCPAuthTokenTypeIDToken,
+		},
+		{
+			name:   "JWT with c_hash claim is an ID token",
+			svc:    idpAuth,
+			claims: claims("https://example.com", jwt.MapClaims{"c_hash": "LDktKdoQak3Pk0cnXxCltA"}),
+			want:   auth.MCPAuthTokenTypeIDToken,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			header := http.Header{}
+			header.Set("Authorization", "Bearer "+generateTypedToken(t, privateKey, keyID, tc.typ, tc.claims))
+
+			gotClaims, got, err := tc.svc.ValidateMCPAuth(ctx, header)
+			if err != nil {
+				t.Fatalf("ValidateMCPAuth() unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("token type = %q, want %q", got, tc.want)
+			}
+			if gotClaims["sub"] != "user-1" {
+				t.Errorf("claims[sub] = %v, want %q", gotClaims["sub"], "user-1")
+			}
+		})
+	}
+
+	t.Run("opaque token validated by introspection is an access token", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/introspect" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"active": true,
+				"iss":    "https://example.com",
+				"aud":    "my-audience",
+				"exp":    time.Now().Add(time.Hour).Unix(),
+			})
+		}))
+		defer server.Close()
+		svc := &AuthService{
+			Config: Config{
+				Audience:            "my-audience",
+				AuthorizationServer: server.URL,
+			},
+			client: newSecureHTTPClient(),
+			issuer: "https://example.com",
+		}
+		header := http.Header{}
+		header.Set("Authorization", "Bearer opaque-token")
+
+		_, got, err := svc.ValidateMCPAuth(ctx, header)
+		if err != nil {
+			t.Fatalf("ValidateMCPAuth() unexpected error: %v", err)
+		}
+		if got != auth.MCPAuthTokenTypeAccessToken {
+			t.Errorf("token type = %q, want %q", got, auth.MCPAuthTokenTypeAccessToken)
+		}
+	})
+
+	t.Run("invalid token returns unknown token type", func(t *testing.T) {
+		header := http.Header{}
+		header.Set("Authorization", "Bearer "+generateTypedToken(t, otherKey, keyID, "", claims("https://example.com", nil)))
+
+		_, got, err := idpAuth.ValidateMCPAuth(ctx, header)
+		if err == nil {
+			t.Fatal("ValidateMCPAuth() expected error for token signed by an unknown key, got nil")
+		}
+		if got != auth.MCPAuthTokenTypeUnknown {
+			t.Errorf("token type = %q, want %q", got, auth.MCPAuthTokenTypeUnknown)
+		}
+	})
 }

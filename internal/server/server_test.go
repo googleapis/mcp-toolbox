@@ -22,6 +22,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -37,6 +38,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/auth"
 	"github.com/googleapis/mcp-toolbox/internal/auth/generic"
@@ -1870,8 +1872,8 @@ func (s mockClashAuthService) ToConfig() auth.AuthServiceConfig { return mockCla
 func (s mockClashAuthService) IsMCPEnabled() bool               { return true }
 func (s mockClashAuthService) GetScopesRequired() []string      { return nil }
 func (s mockClashAuthService) GetAuthorizationServer() string   { return "mock-auth-server" }
-func (s mockClashAuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[string]any, error) {
-	return nil, nil
+func (s mockClashAuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[string]any, auth.MCPAuthTokenType, error) {
+	return nil, auth.MCPAuthTokenTypeAccessToken, nil
 }
 
 func TestMCPAuthEnableAPIClash(t *testing.T) {
@@ -2508,7 +2510,7 @@ func (t mockClientAuthInvokeTool) Invoke(_ context.Context, _ sources.Source, _ 
 
 type mockTypedMCPAuthConfig struct {
 	name      string
-	tokenType util.MCPAuthTokenType
+	tokenType auth.MCPAuthTokenType
 }
 
 func (c mockTypedMCPAuthConfig) AuthServiceConfigType() string { return "mock-typed-mcp" }
@@ -2519,11 +2521,10 @@ func (c mockTypedMCPAuthConfig) Initialize() (auth.AuthService, error) {
 
 type mockTypedMCPAuthService struct {
 	name      string
-	tokenType util.MCPAuthTokenType
+	tokenType auth.MCPAuthTokenType
 }
 
 var _ auth.MCPAuthService = mockTypedMCPAuthService{}
-var _ auth.MCPTokenTypeValidator = mockTypedMCPAuthService{}
 
 func (s mockTypedMCPAuthService) AuthServiceType() string { return "mock-typed-mcp" }
 func (s mockTypedMCPAuthService) GetName() string         { return s.name }
@@ -2538,27 +2539,15 @@ func (s mockTypedMCPAuthService) GetScopesRequired() []string { return nil }
 func (s mockTypedMCPAuthService) GetAuthorizationServer() string {
 	return "https://accounts.google.com"
 }
-func (s mockTypedMCPAuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[string]any, error) {
-	claims, _, err := s.ValidateMCPAuthWithTokenType(ctx, h)
-	return claims, err
-}
-func (s mockTypedMCPAuthService) ValidateMCPAuthWithTokenType(_ context.Context, h http.Header) (map[string]any, util.MCPAuthTokenType, error) {
+func (s mockTypedMCPAuthService) ValidateMCPAuth(_ context.Context, h http.Header) (map[string]any, auth.MCPAuthTokenType, error) {
 	if h.Get("Authorization") == "" {
-		return nil, util.MCPAuthTokenTypeUnknown, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: "missing access token"}
+		return nil, auth.MCPAuthTokenTypeUnknown, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: "missing access token"}
 	}
 	return map[string]any{"sub": "test-user"}, s.tokenType, nil
 }
 
 func TestInitializeConfigs_AuthRequiredAndUseClientOAuth(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("error setting up logger: %s", err)
-	}
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 
 	t.Run("rejects tool with authRequired bound to cloudgda source with useClientOAuth", func(t *testing.T) {
 		cfg := server.ServerConfig{
@@ -2578,7 +2567,7 @@ func TestInitializeConfigs_AuthRequiredAndUseClientOAuth(t *testing.T) {
 						Description:  "Query data",
 						AuthRequired: []string{"my-google-auth"},
 					},
-					Type:     "cloud-gemini-data-analytics-query-data",
+					Type:     cloudgdatool.Config{}.ToolConfigType(),
 					Source:   "gda-oauth",
 					Location: "us-central1",
 				},
@@ -2660,7 +2649,7 @@ func TestInitializeConfigs_AuthRequiredAndUseClientOAuth(t *testing.T) {
 						Description:  "Query data",
 						AuthRequired: []string{},
 					},
-					Type:     "cloud-gemini-data-analytics-query-data",
+					Type:     cloudgdatool.Config{}.ToolConfigType(),
 					Source:   "gda-oauth",
 					Location: "us-central1",
 				},
@@ -2690,25 +2679,17 @@ func TestInitializeConfigs_AuthRequiredAndUseClientOAuth(t *testing.T) {
 }
 
 func TestInitializeConfigs_MultipleMCPEnabledAuthServices(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("error setting up logger: %s", err)
-	}
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 
 	cfg := server.ServerConfig{
 		Version: "0.0.0",
 		AuthServiceConfigs: server.AuthServiceConfigs{
-			"auth-b": mockTypedMCPAuthConfig{name: "auth-b", tokenType: util.MCPAuthTokenTypeAccessToken},
-			"auth-a": mockTypedMCPAuthConfig{name: "auth-a", tokenType: util.MCPAuthTokenTypeIDToken},
+			"auth-b": mockTypedMCPAuthConfig{name: "auth-b", tokenType: auth.MCPAuthTokenTypeAccessToken},
+			"auth-a": mockTypedMCPAuthConfig{name: "auth-a", tokenType: auth.MCPAuthTokenTypeIDToken},
 		},
 	}
 
-	_, _, _, _, _, _, _, _, err = server.InitializeConfigs(ctx, cfg)
+	_, _, _, _, _, _, _, _, err := server.InitializeConfigs(ctx, cfg)
 	if err == nil {
 		t.Fatal("expected error for multiple mcpEnabled auth services, got nil")
 	}
@@ -2718,22 +2699,42 @@ func TestInitializeConfigs_MultipleMCPEnabledAuthServices(t *testing.T) {
 	}
 }
 
-func TestMCPAuthMiddleware_ClientOAuthTokenTypeSeparation(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("error setting up logger: %s", err)
+// newMCPToolsCallRequest builds an MCP tools/call request for toolName with the
+// transport headers, and for 2026-07-28 the _meta fields, that select protoVer.
+func newMCPToolsCallRequest(ctx context.Context, addr, protoVer, toolName string) (*http.Request, error) {
+	payload := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, toolName)
+	if protoVer == "2026-07-28" {
+		payload = fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"TestClient","version":"1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}`, toolName)
 	}
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s/mcp", addr), strings.NewReader(payload))
 	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
+		return nil, err
 	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	req.Header.Set("Content-Type", "application/json")
+	switch protoVer {
+	case "2024-11-05":
+		// Requests without a session ID or protocol version header use
+		// 2024-11-05.
+	case "2025-03-26":
+		req.Header.Set("Mcp-Session-Id", "test-session")
+	default:
+		req.Header.Set("MCP-Protocol-Version", protoVer)
+	}
+	if protoVer == "2026-07-28" {
+		req.Header.Set("Mcp-Method", "tools/call")
+		req.Header.Set("Mcp-Name", toolName)
+	}
+	return req, nil
+}
 
-	protocolVersions := []string{"2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"}
+func TestMCPAuthMiddleware_ClientOAuthTokenTypeSeparation(t *testing.T) {
+	baseCtx := testutils.ContextWithLoggerAndInstrumentation(t)
+
+	protocolVersions := []string{"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"}
 
 	tests := []struct {
 		name            string
-		tokenType       util.MCPAuthTokenType
+		tokenType       auth.MCPAuthTokenType
 		authTokenHeader string
 		extraHeaders    map[string]string
 		wantStatus      int
@@ -2742,20 +2743,20 @@ func TestMCPAuthMiddleware_ClientOAuthTokenTypeSeparation(t *testing.T) {
 	}{
 		{
 			name:        "blocks OIDC ID token from forwarding on Authorization header",
-			tokenType:   util.MCPAuthTokenTypeIDToken,
+			tokenType:   auth.MCPAuthTokenTypeIDToken,
 			wantStatus:  http.StatusUnauthorized,
 			wantInvoked: false,
 		},
 		{
 			name:        "allows OAuth access token on Authorization header",
-			tokenType:   util.MCPAuthTokenTypeAccessToken,
+			tokenType:   auth.MCPAuthTokenTypeAccessToken,
 			wantStatus:  http.StatusOK,
 			wantInvoked: true,
 			wantToken:   "Bearer test-access-token",
 		},
 		{
 			name:            "allows OIDC ID token when client OAuth uses separate header",
-			tokenType:       util.MCPAuthTokenTypeIDToken,
+			tokenType:       auth.MCPAuthTokenTypeIDToken,
 			authTokenHeader: "X-Custom-Auth",
 			extraHeaders:    map[string]string{"X-Custom-Auth": "Bearer custom-header-token"},
 			wantStatus:      http.StatusOK,
@@ -2767,6 +2768,11 @@ func TestMCPAuthMiddleware_ClientOAuthTokenTypeSeparation(t *testing.T) {
 	for _, tc := range tests {
 		for _, protoVer := range protocolVersions {
 			t.Run(tc.name+"/"+protoVer, func(t *testing.T) {
+				// Cancel the server context when the subtest ends so that
+				// background routines started by NewServer do not leak.
+				ctx, cancel := context.WithCancel(baseCtx)
+				defer cancel()
+
 				var invoked bool
 				var gotToken string
 
@@ -2806,25 +2812,11 @@ func TestMCPAuthMiddleware_ClientOAuthTokenTypeSeparation(t *testing.T) {
 				go func() { _ = s.Serve(ctx) }()
 				defer func() { _ = s.Shutdown(ctx) }()
 
-				payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oauth-tool","arguments":{}}}`
-				if protoVer == "2026-07-28" {
-					payload = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oauth-tool","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"TestClient","version":"1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}`
-				}
-				req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s/mcp", s.Addr()), strings.NewReader(payload))
+				req, err := newMCPToolsCallRequest(ctx, s.Addr(), protoVer, "oauth-tool")
 				if err != nil {
 					t.Fatalf("failed to create request: %v", err)
 				}
-				req.Header.Set("Content-Type", "application/json")
-				if protoVer == "2025-03-26" {
-					req.Header.Set("Mcp-Session-Id", "test-session")
-				} else {
-					req.Header.Set("MCP-Protocol-Version", protoVer)
-				}
-				if protoVer == "2026-07-28" {
-					req.Header.Set("Mcp-Method", "tools/call")
-					req.Header.Set("Mcp-Name", "oauth-tool")
-				}
-				if tc.tokenType == util.MCPAuthTokenTypeIDToken {
+				if tc.tokenType == auth.MCPAuthTokenTypeIDToken {
 					req.Header.Set("Authorization", "Bearer test-id-token")
 				} else {
 					req.Header.Set("Authorization", "Bearer test-access-token")
@@ -2860,6 +2852,9 @@ func TestMCPAuthMiddleware_ClientOAuthTokenTypeSeparation(t *testing.T) {
 	}
 
 	t.Run("fails closed when multiple mcpEnabled auth services exist at runtime", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(baseCtx)
+		defer cancel()
+
 		cfg := server.ServerConfig{
 			Version:      "0.0.0",
 			Address:      "127.0.0.1",
@@ -2867,7 +2862,7 @@ func TestMCPAuthMiddleware_ClientOAuthTokenTypeSeparation(t *testing.T) {
 			ToolboxUrl:   "http://127.0.0.1",
 			AllowedHosts: []string{"*"},
 			AuthServiceConfigs: server.AuthServiceConfigs{
-				"auth-a": mockTypedMCPAuthConfig{name: "auth-a", tokenType: util.MCPAuthTokenTypeAccessToken},
+				"auth-a": mockTypedMCPAuthConfig{name: "auth-a", tokenType: auth.MCPAuthTokenTypeAccessToken},
 			},
 		}
 
@@ -2879,8 +2874,8 @@ func TestMCPAuthMiddleware_ClientOAuthTokenTypeSeparation(t *testing.T) {
 		s.PrimitiveMgr.SetPrimitives(
 			nil,
 			map[string]auth.AuthService{
-				"auth-a": mockTypedMCPAuthService{name: "auth-a", tokenType: util.MCPAuthTokenTypeAccessToken},
-				"auth-b": mockTypedMCPAuthService{name: "auth-b", tokenType: util.MCPAuthTokenTypeIDToken},
+				"auth-a": mockTypedMCPAuthService{name: "auth-a", tokenType: auth.MCPAuthTokenTypeAccessToken},
+				"auth-b": mockTypedMCPAuthService{name: "auth-b", tokenType: auth.MCPAuthTokenTypeIDToken},
 			},
 			nil, nil, nil, nil, nil, nil,
 		)
@@ -2891,26 +2886,269 @@ func TestMCPAuthMiddleware_ClientOAuthTokenTypeSeparation(t *testing.T) {
 		go func() { _ = s.Serve(ctx) }()
 		defer func() { _ = s.Shutdown(ctx) }()
 
-		payload := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s/mcp", s.Addr()), strings.NewReader(payload))
+		mcpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s/mcp", s.Addr()), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+		if err != nil {
+			t.Fatalf("failed to create MCP request: %v", err)
+		}
+		mcpReq.Header.Set("Content-Type", "application/json")
+		mcpReq.Header.Set("Authorization", "Bearer test-access-token")
+
+		prmReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s/.well-known/oauth-protected-resource", s.Addr()), nil)
+		if err != nil {
+			t.Fatalf("failed to create PRM request: %v", err)
+		}
+
+		for name, req := range map[string]*http.Request{"MCP endpoint": mcpReq, "PRM endpoint": prmReq} {
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("%s request failed: %v", name, err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatalf("%s: failed to read response body: %v", name, err)
+			}
+			if resp.StatusCode != http.StatusInternalServerError {
+				t.Errorf("%s status = %d, want %d; body = %s", name, resp.StatusCode, http.StatusInternalServerError, string(body))
+			}
+		}
+	})
+
+	t.Run("fails closed when the MCP auth service does not report a token type", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(baseCtx)
+		defer cancel()
+
+		var invoked bool
+		cfg := server.ServerConfig{
+			Version:      "0.0.0",
+			Address:      "127.0.0.1",
+			Port:         0,
+			ToolboxUrl:   "http://127.0.0.1",
+			AllowedHosts: []string{"*"},
+			AuthServiceConfigs: server.AuthServiceConfigs{
+				"untyped-mcp": mockTypedMCPAuthConfig{name: "untyped-mcp", tokenType: auth.MCPAuthTokenTypeUnknown},
+			},
+			SourceConfigs: server.SourceConfigs{
+				"oauth-src": mockClientOAuthSourceConfig{name: "oauth-src", useClientOAuth: true},
+			},
+			ToolConfigs: server.ToolConfigs{
+				"oauth-tool": mockClientAuthInvokeToolConfig{
+					ConfigBase: tools.ConfigBase{
+						Name:        "oauth-tool",
+						Description: "Client OAuth test tool",
+					},
+					source:  "oauth-src",
+					invoked: &invoked,
+				},
+			},
+		}
+
+		s, err := server.NewServer(ctx, cfg)
+		if err != nil {
+			t.Fatalf("unable to initialize server: %v", err)
+		}
+		if err := s.Listen(ctx, "", ""); err != nil {
+			t.Fatalf("unable to start listener: %v", err)
+		}
+		go func() { _ = s.Serve(ctx) }()
+		defer func() { _ = s.Shutdown(ctx) }()
+
+		req, err := newMCPToolsCallRequest(ctx, s.Addr(), "2025-06-18", "oauth-tool")
 		if err != nil {
 			t.Fatalf("failed to create request: %v", err)
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer test-access-token")
+		req.Header.Set("Authorization", "Bearer test-token")
 
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("request failed: %v", err)
 		}
 		defer resp.Body.Close()
-
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("failed to read response body: %v", err)
+		}
 		if resp.StatusCode != http.StatusInternalServerError {
-			body, err := io.ReadAll(resp.Body)
-			if err != nil {
-				t.Fatalf("status = %d, want %d; failed to read body: %v", resp.StatusCode, http.StatusInternalServerError, err)
-			}
 			t.Fatalf("status = %d, want %d; body = %s", resp.StatusCode, http.StatusInternalServerError, string(body))
 		}
+		if invoked {
+			t.Error("tool was invoked even though the token type is unknown")
+		}
 	})
+}
+
+// newGenericOIDCServer starts an OIDC provider that advertises issuer and
+// serves the public key of key under keyID.
+func newGenericOIDCServer(t *testing.T, issuer string, key *rsa.PrivateKey, keyID string) *httptest.Server {
+	t.Helper()
+	jwks, err := json.Marshal(map[string]any{
+		"keys": []map[string]string{{
+			"kty": "RSA",
+			"alg": "RS256",
+			"use": "sig",
+			"kid": keyID,
+			"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+			"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal JWKS: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":   issuer,
+				"jwks_uri": "http://" + r.Host + "/jwks",
+			})
+		case "/jwks":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(jwks)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestMCPAuthMiddleware_GenericAuthClientOAuthTokenTypes verifies that the
+// generic MCP auth service classifies JWTs, so OIDC ID tokens are not forwarded
+// to client-OAuth sources in the Authorization header.
+func TestMCPAuthMiddleware_GenericAuthClientOAuthTokenTypes(t *testing.T) {
+	baseCtx := testutils.ContextWithLoggerAndInstrumentation(t)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("failed to generate RSA key: %v", err)
+	}
+	const keyID = "test-key"
+
+	tests := []struct {
+		name        string
+		issuer      string
+		typ         string
+		extraClaims jwt.MapClaims
+		wantStatus  int
+		wantInvoked bool
+	}{
+		{
+			name:       "rejects Google OIDC ID token",
+			issuer:     "https://accounts.google.com",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:        "rejects OIDC ID token with nonce claim",
+			issuer:      "https://idp.example.com",
+			extraClaims: jwt.MapClaims{"nonce": "n-0S6_WzA2Mj"},
+			wantStatus:  http.StatusUnauthorized,
+		},
+		{
+			name:        "forwards RFC 9068 access token",
+			issuer:      "https://idp.example.com",
+			typ:         "at+jwt",
+			wantStatus:  http.StatusOK,
+			wantInvoked: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(baseCtx)
+			defer cancel()
+
+			oidc := newGenericOIDCServer(t, tc.issuer, key, keyID)
+
+			var invoked bool
+			var gotToken string
+			cfg := server.ServerConfig{
+				Version:      "0.0.0",
+				Address:      "127.0.0.1",
+				Port:         0,
+				ToolboxUrl:   "http://127.0.0.1",
+				AllowedHosts: []string{"*"},
+				AuthServiceConfigs: server.AuthServiceConfigs{
+					"generic-mcp": generic.Config{
+						Name:                "generic-mcp",
+						Type:                generic.AuthServiceType,
+						Audience:            "toolbox-audience",
+						AuthorizationServer: oidc.URL,
+						McpEnabled:          true,
+					},
+				},
+				SourceConfigs: server.SourceConfigs{
+					"oauth-src": mockClientOAuthSourceConfig{name: "oauth-src", useClientOAuth: true},
+				},
+				ToolConfigs: server.ToolConfigs{
+					"oauth-tool": mockClientAuthInvokeToolConfig{
+						ConfigBase: tools.ConfigBase{
+							Name:        "oauth-tool",
+							Description: "Client OAuth test tool",
+						},
+						source:   "oauth-src",
+						invoked:  &invoked,
+						gotToken: &gotToken,
+					},
+				},
+			}
+
+			s, err := server.NewServer(ctx, cfg)
+			if err != nil {
+				t.Fatalf("unable to initialize server: %v", err)
+			}
+			if err := s.Listen(ctx, "", ""); err != nil {
+				t.Fatalf("unable to start listener: %v", err)
+			}
+			go func() { _ = s.Serve(ctx) }()
+			defer func() { _ = s.Shutdown(ctx) }()
+
+			claims := jwt.MapClaims{
+				"iss": tc.issuer,
+				"aud": "toolbox-audience",
+				"sub": "user-1",
+				"exp": time.Now().Add(time.Hour).Unix(),
+			}
+			for k, v := range tc.extraClaims {
+				claims[k] = v
+			}
+			token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+			token.Header["kid"] = keyID
+			if tc.typ != "" {
+				token.Header["typ"] = tc.typ
+			}
+			signed, err := token.SignedString(key)
+			if err != nil {
+				t.Fatalf("failed to sign token: %v", err)
+			}
+
+			req, err := newMCPToolsCallRequest(ctx, s.Addr(), "2025-06-18", "oauth-tool")
+			if err != nil {
+				t.Fatalf("failed to create request: %v", err)
+			}
+			req.Header.Set("Authorization", "Bearer "+signed)
+
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("failed to read response body: %v", err)
+			}
+
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body = %s", resp.StatusCode, tc.wantStatus, string(body))
+			}
+			if invoked != tc.wantInvoked {
+				t.Errorf("tool invoked = %v, want %v", invoked, tc.wantInvoked)
+			}
+			if tc.wantInvoked && gotToken != "Bearer "+signed {
+				t.Errorf("forwarded token = %q, want the MCP access token", gotToken)
+			}
+			if !tc.wantInvoked && !strings.Contains(string(body), "cannot forward MCP OIDC ID token") {
+				t.Errorf("expected OIDC ID token error in body, got: %s", string(body))
+			}
+		})
+	}
 }

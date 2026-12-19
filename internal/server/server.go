@@ -854,21 +854,35 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	return s, nil
 }
 
+// mcpAuthService returns the MCP-enabled auth service, or nil if MCP auth is
+// not enabled. It returns an error if more than one auth service is
+// MCP-enabled, so callers fail closed instead of picking one from the
+// unordered auth services map.
+func (s *Server) mcpAuthService() (auth.MCPAuthService, error) {
+	var mcpSvc auth.MCPAuthService
+	var names []string
+	for name, authSvc := range s.PrimitiveMgr.AuthServices() {
+		if mSvc, ok := authSvc.(auth.MCPAuthService); ok && mSvc.IsMCPEnabled() {
+			mcpSvc = mSvc
+			names = append(names, name)
+		}
+	}
+	if len(names) > 1 {
+		slices.Sort(names)
+		return nil, fmt.Errorf("multiple MCP-enabled auth services configured: %s", strings.Join(names, ", "))
+	}
+	return mcpSvc, nil
+}
+
 func mcpAuthMiddleware(s *Server) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Find McpEnabled auth service and fail closed if more than one is configured
-			var mcpSvc auth.MCPAuthService
-			for _, authSvc := range s.PrimitiveMgr.AuthServices() {
-				if mSvc, ok := authSvc.(auth.MCPAuthService); ok && mSvc.IsMCPEnabled() {
-					if mcpSvc != nil {
-						s.logger.ErrorContext(r.Context(), "multiple MCP-enabled auth services configured; rejecting request")
-						render.Status(r, http.StatusInternalServerError)
-						render.JSON(w, r, jsonrpc.NewError(nil, jsonrpc.INTERNAL_ERROR, "Internal Server Error", nil))
-						return
-					}
-					mcpSvc = mSvc
-				}
+			mcpSvc, err := s.mcpAuthService()
+			if err != nil {
+				s.logger.ErrorContext(r.Context(), "rejecting request due to invalid MCP auth configuration", "error", err)
+				render.Status(r, http.StatusInternalServerError)
+				render.JSON(w, r, jsonrpc.NewError(nil, jsonrpc.INTERNAL_ERROR, "Internal Server Error", nil))
+				return
 			}
 
 			// MCP Auth not enabled
@@ -877,16 +891,7 @@ func mcpAuthMiddleware(s *Server) func(http.Handler) http.Handler {
 				return
 			}
 
-			var (
-				claims    map[string]any
-				tokenType util.MCPAuthTokenType
-				err       error
-			)
-			if typedSvc, ok := mcpSvc.(auth.MCPTokenTypeValidator); ok {
-				claims, tokenType, err = typedSvc.ValidateMCPAuthWithTokenType(r.Context(), r.Header)
-			} else {
-				claims, err = mcpSvc.ValidateMCPAuth(r.Context(), r.Header)
-			}
+			claims, tokenType, err := mcpSvc.ValidateMCPAuth(r.Context(), r.Header)
 			if err != nil {
 				var mcpErr *auth.MCPAuthError
 				if errors.As(err, &mcpErr) {
@@ -913,11 +918,17 @@ func mcpAuthMiddleware(s *Server) func(http.Handler) http.Handler {
 				render.JSON(w, r, jsonrpc.NewError(nil, jsonrpc.INTERNAL_ERROR, "Internal Server Error", nil))
 				return
 			}
+			if tokenType == auth.MCPAuthTokenTypeUnknown {
+				// Fail closed: client-OAuth tools rely on the token type to avoid
+				// forwarding OIDC ID tokens to sources that expect access tokens.
+				s.logger.ErrorContext(r.Context(), "MCP auth service did not report the validated token type", "authService", mcpSvc.GetName())
+				render.Status(r, http.StatusInternalServerError)
+				render.JSON(w, r, jsonrpc.NewError(nil, jsonrpc.INTERNAL_ERROR, "Internal Server Error", nil))
+				return
+			}
 
 			ctx := util.WithAuthTokenClaims(r.Context(), claims)
-			if tokenType != util.MCPAuthTokenTypeUnknown {
-				ctx = util.WithMCPAuthTokenType(ctx, tokenType)
-			}
+			ctx = auth.WithMCPAuthTokenType(ctx, tokenType)
 			r = r.WithContext(ctx)
 
 			next.ServeHTTP(w, r)
