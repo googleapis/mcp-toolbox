@@ -529,6 +529,13 @@ func (c *TemplateConfig) Validate() error {
 			return fmt.Errorf("invalid scheme for file resource template %q: must be '%s'", c.Name, resourceType)
 		}
 	}
+	// Reject a URI host such as docs in file://docs/{path}. Check only the
+	// part before {path}, since file://{path} puts {path} in the host.
+	prefix, _, _ := strings.Cut(c.URITemplate, "{path}")
+	if _, err := resolveTemplateURIPath(prefix); err != nil {
+		scheme, _, _ := strings.Cut(c.URITemplate, ":")
+		return fmt.Errorf("invalid uriTemplate for file resource template %q: %w (use an absolute path such as %s:///abs/dir/{path})", c.Name, err, scheme)
+	}
 
 	if c.MaxSize != nil {
 		if *c.MaxSize <= 0 {
@@ -606,15 +613,22 @@ func resolveTemplateURIPath(fullURI string) (string, error) {
 		return "", err
 	}
 	base := parsed.Path
+	host := parsed.Host
 	// Handle Windows drive letter quirks exclusively on Windows:
 	// If 2 slashes were used (e.g., file://C:/...), parsed.Host contains "C:".
 	// If 3 slashes were used (e.g., file:///C:/...), parsed.Path contains "/C:/...".
 	if runtime.GOOS == "windows" {
 		if len(parsed.Host) == 2 && parsed.Host[1] == ':' && ((parsed.Host[0] >= 'a' && parsed.Host[0] <= 'z') || (parsed.Host[0] >= 'A' && parsed.Host[0] <= 'Z')) {
 			base = parsed.Host + base
+			host = ""
 		} else if len(base) > 2 && base[0] == '/' && base[2] == ':' && ((base[1] >= 'a' && base[1] <= 'z') || (base[1] >= 'A' && base[1] <= 'Z')) {
 			base = base[1:]
 		}
+	}
+	// A URI host other than localhost is not a local path, and dropping it
+	// would resolve file://docs/{path} from the filesystem root.
+	if host != "" && !strings.EqualFold(host, "localhost") {
+		return "", fmt.Errorf("%s URI host %q is not supported", parsed.Scheme, host)
 	}
 	return filepath.FromSlash(base), nil
 }
