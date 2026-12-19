@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/googleapis/mcp-toolbox/internal/log"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 )
 
 // sourcePresets maps preset names accepted in TOOLBOX_ALLOWED_SOURCES to the
@@ -129,6 +130,46 @@ func checkRestrictions(ctx context.Context, cfg ServerConfig, l log.Logger) erro
 		for _, v := range toolViolations {
 			fmt.Fprintf(&b, "\n    - %s", v)
 		}
+	}
+	return errors.New(b.String())
+}
+
+type clientAuthSource interface {
+	UseClientAuthorization() bool
+}
+
+func sourceUsesClientOAuth(src sources.Source) bool {
+	if ca, ok := src.(clientAuthSource); ok && ca.UseClientAuthorization() {
+		return true
+	}
+	if proxy, ok := src.(sources.OAuthProxySource); ok && proxy.ClientOAuthEnabled() {
+		return true
+	}
+	return false
+}
+
+// checkClientOAuthSources rejects any initialized source configured for
+// caller-supplied OAuth tokens when DisableClientOAuth is enabled.
+func checkClientOAuthSources(ctx context.Context, cfg ServerConfig, sourcesMap map[string]sources.Source, l log.Logger) error {
+	if !cfg.DisableClientOAuth {
+		return nil
+	}
+	l.InfoContext(ctx, "Disallowing client OAuth sources and tools")
+
+	var rejected []string
+	for _, name := range slices.Sorted(maps.Keys(sourcesMap)) {
+		src := sourcesMap[name]
+		if sourceUsesClientOAuth(src) {
+			rejected = append(rejected, fmt.Sprintf("%s (type: %s)", name, src.SourceType()))
+		}
+	}
+	if len(rejected) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString("config contains sources disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:")
+	for _, r := range rejected {
+		fmt.Fprintf(&b, "\n  - %s", r)
 	}
 	return errors.New(b.String())
 }
