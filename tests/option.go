@@ -237,13 +237,22 @@ type TemplateParameterTestConfig struct {
 	nameColFilter  string
 	createColArray string
 
-	supportDdl          bool
-	supportInsert       bool
-	supportSelectFields bool
-	isMCP               bool
+	supportDdl           bool
+	supportInsert        bool
+	supportSelectFields  bool
+	supportTemplateCases bool
+	isMCP                bool
 }
 
 type TemplateParamOption func(*TemplateParameterTestConfig)
+
+// EnableTemplateCases enables template parameter test cases. By default they are disabled.
+// e.g. tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.EnableTemplateCases())
+func EnableTemplateCases() TemplateParamOption {
+	return func(c *TemplateParameterTestConfig) {
+		c.supportTemplateCases = true
+	}
+}
 
 // WithMCPTemplate flags the test harness to route the request through the local MCP server.
 // e.g. tests.RunToolInvokeWithTemplateParameters(t, tableName, tests.WithMCPTemplate())
@@ -365,4 +374,9 @@ func WithMCPExec() ToolExecOption {
 	return func(c *ToolExecConfig) {
 		c.isMCP = true
 	}
+}
+
+// IsMCP reports whether a tool test should use the MCP endpoint.
+func (c *ToolExecConfig) IsMCP() bool {
+	return c.isMCP
 }
