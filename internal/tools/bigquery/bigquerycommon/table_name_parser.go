@@ -100,6 +100,8 @@ var tableFollowsKeywords = map[string]bool{
 	"using":  true, // MERGE ... USING
 	"insert": true, // INSERT my_table
 	"merge":  true, // MERGE my_table
+	"clone":  true, // CREATE TABLE ... CLONE source_table
+	"copy":   true, // CREATE TABLE ... COPY source_table
 }
 
 var tableContextExitKeywords = map[string]bool{
