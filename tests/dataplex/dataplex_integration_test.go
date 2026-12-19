@@ -77,8 +77,9 @@ var (
 )
 
 const (
-	dataplexDatasetPrefix = "temp_toolbox_dataplex_test_"
-	dataplexBucketPrefix  = "temp-toolbox-test-"
+	dataplexDatasetPrefix   = "temp_toolbox_dataplex_test_"
+	dataplexBucketPrefix    = "temp-toolbox-test-"
+	dataplexTeardownTimeout = 3 * time.Minute
 )
 
 func getDataplexVars(t *testing.T) map[string]any {
@@ -124,34 +125,133 @@ type pollableDeleteOperation interface {
 	Done() bool
 }
 
-// waitSlowlyForDeletion blocks and polls the deletion operation status using
-// an exponential backoff, polling for the first time after 3s, doubling up to
-// a maximum of 60s.
-// We use our own function for polling LROs during the aspect type and data
-// product cleanup since the default op.Wait(ctx) method polls too quickly,
-// hitting rate limits (sending ~3 poll requests per call).
-func waitSlowlyForDeletion(ctx context.Context, op pollableDeleteOperation) error {
-	backoff := 3 * time.Second
-	const maxBackoff = 60 * time.Second
+var dataplexSleep = gax.Sleep
+
+func isTransientDataplexQuotaErr(err error) bool {
+	code := grpcstatus.Code(err)
+	return code == grpccodes.ResourceExhausted || code == grpccodes.Unavailable
+}
+
+func isDataProductNestedResourcesErr(err error) bool {
+	return grpcstatus.Code(err) == grpccodes.FailedPrecondition &&
+		strings.Contains(err.Error(), "has nested resources")
+}
+
+func retryDataplexDeleteOp[T any](
+	ctx context.Context,
+	retryNestedResources bool,
+	call func(context.Context) (T, error),
+) (T, error) {
+	const (
+		initialBackoff     = 5 * time.Second
+		quotaMinBackoff    = 15 * time.Second
+		maxBackoff         = 30 * time.Second
+		maxNonQuotaRetries = 5
+	)
+	backoff := initialBackoff
+	nonQuotaRetries := 0
 
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(backoff):
+		op, err := call(ctx)
+		if err == nil {
+			return op, nil
 		}
 
-		if err := op.Poll(ctx); err != nil {
+		if isTransientDataplexQuotaErr(err) {
+			wait := backoff
+			if wait < quotaMinBackoff {
+				wait = quotaMinBackoff
+			}
+			if wait > maxBackoff {
+				wait = maxBackoff
+			}
+			if sleepErr := dataplexSleep(ctx, wait); sleepErr != nil {
+				var zero T
+				return zero, fmt.Errorf("%w (last delete error: %v)", sleepErr, err)
+			}
+			backoff = wait * 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+
+		if retryNestedResources && isDataProductNestedResourcesErr(err) && nonQuotaRetries < maxNonQuotaRetries {
+			nonQuotaRetries++
+			wait := backoff
+			if wait > maxBackoff {
+				wait = maxBackoff
+			}
+			if sleepErr := dataplexSleep(ctx, wait); sleepErr != nil {
+				var zero T
+				return zero, fmt.Errorf("%w (last delete error: %v)", sleepErr, err)
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+
+		var zero T
+		return zero, err
+	}
+}
+
+// waitSlowlyForDeletion blocks and polls the deletion operation status using
+// an exponential backoff, polling for the first time after 3s and capping at
+// 30s. If Poll fails with a transient quota/availability error before the LRO
+// completes (!op.Done()), polling continues after backing off at least 15s so
+// the per-minute Dataplex API quota window can replenish.
+// We use our own function for polling deletion LROs since the default
+// op.Wait(ctx) method polls too quickly (hitting the 60 req/min/region limit)
+// and immediately aborts on ResourceExhausted.
+func waitSlowlyForDeletion(ctx context.Context, op pollableDeleteOperation) error {
+	const (
+		initialBackoff  = 3 * time.Second
+		quotaMinBackoff = 15 * time.Second
+		maxBackoff      = 30 * time.Second
+	)
+	backoff := initialBackoff
+	var lastErr error
+
+	for {
+		if err := dataplexSleep(ctx, backoff); err != nil {
+			if lastErr != nil {
+				return fmt.Errorf("%w (last poll error: %v)", err, lastErr)
+			}
 			return err
 		}
-		if op.Done() {
-			return nil
+
+		err := op.Poll(ctx)
+		if err == nil {
+			lastErr = nil
+			if op.Done() {
+				return nil
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
 		}
 
-		backoff *= 2
-		if backoff > maxBackoff {
-			backoff = maxBackoff
+		// Per cloud.google.com/go/longrunning.Operation.Poll, if Poll fails
+		// with a transport/quota RPC error, op is unmodified and op.Done()
+		// remains false. Only retry while the LRO itself has not completed.
+		if !op.Done() && isTransientDataplexQuotaErr(err) {
+			lastErr = err
+			backoff *= 2
+			if backoff < quotaMinBackoff {
+				backoff = quotaMinBackoff
+			}
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
 		}
+
+		return err
 	}
 }
 
@@ -195,7 +295,9 @@ func cleanupOldAspectTypes(t *testing.T, ctx context.Context, client *dataplex.C
 
 	for _, aspectTypeName := range aspectTypesToDelete {
 		deleteReq := &dataplexpb.DeleteAspectTypeRequest{Name: aspectTypeName}
-		op, err := client.DeleteAspectType(ctx, deleteReq)
+		op, err := retryDataplexDeleteOp(ctx, false, func(ctx context.Context) (*dataplex.DeleteAspectTypeOperation, error) {
+			return client.DeleteAspectType(ctx, deleteReq)
+		})
 		if err != nil {
 			t.Logf("Warning: Failed to delete aspect type %s: %v", aspectTypeName, err)
 			continue // Skip to the next item if initiation fails
@@ -252,6 +354,7 @@ func cleanupOldDataProducts(t *testing.T, ctx context.Context, client *dataplex.
 			Parent:   dpName,
 			PageSize: 50, // Max Data Assets per Data Product.
 		})
+		retryNestedResources := true
 		for {
 			asset, err := assetIt.Next()
 			if err == iterator.Done {
@@ -259,21 +362,30 @@ func cleanupOldDataProducts(t *testing.T, ctx context.Context, client *dataplex.
 			}
 			if err != nil {
 				t.Logf("Warning: Failed to list data assets for %s: %v", dpName, err)
+				retryNestedResources = false
 				break
 			}
-			op, err := client.DeleteDataAsset(ctx, &dataplexpb.DeleteDataAssetRequest{Name: asset.GetName()})
+			assetName := asset.GetName()
+			op, err := retryDataplexDeleteOp(ctx, false, func(ctx context.Context) (*dataplex.DeleteDataAssetOperation, error) {
+				return client.DeleteDataAsset(ctx, &dataplexpb.DeleteDataAssetRequest{Name: assetName})
+			})
 			if err != nil {
-				t.Logf("Warning: Failed to initiate DeleteDataAsset for %s: %v", asset.GetName(), err)
+				t.Logf("Warning: Failed to initiate DeleteDataAsset for %s: %v", assetName, err)
+				if grpcstatus.Code(err) != grpccodes.NotFound {
+					retryNestedResources = false
+				}
 				continue
 			}
 			if err := waitSlowlyForDeletion(ctx, op); err != nil {
-				t.Logf("Warning: Failed to wait for DeleteDataAsset %s: %v", asset.GetName(), err)
+				t.Logf("Warning: Failed to wait for DeleteDataAsset %s: %v", assetName, err)
 			} else {
-				t.Logf("cleanupOldDataProducts: Successfully deleted asset %s", asset.GetName())
+				t.Logf("cleanupOldDataProducts: Successfully deleted asset %s", assetName)
 			}
 		}
 
-		op, err := client.DeleteDataProduct(ctx, &dataplexpb.DeleteDataProductRequest{Name: dpName})
+		op, err := retryDataplexDeleteOp(ctx, retryNestedResources, func(ctx context.Context) (*dataplex.DeleteDataProductOperation, error) {
+			return client.DeleteDataProduct(ctx, &dataplexpb.DeleteDataProductRequest{Name: dpName})
+		})
 		if err != nil {
 			t.Logf("Warning: Failed to initiate DeleteDataProduct for %s: %v", dpName, err)
 			continue
@@ -326,14 +438,15 @@ func cleanupOldDataScans(t *testing.T, ctx context.Context, client *dataplex.Dat
 
 	for _, scanName := range dataScansToDelete {
 		deleteReq := &dataplexpb.DeleteDataScanRequest{Name: scanName, Force: true}
-		op, err := client.DeleteDataScan(ctx, deleteReq)
+		op, err := retryDataplexDeleteOp(ctx, false, func(ctx context.Context) (*dataplex.DeleteDataScanOperation, error) {
+			return client.DeleteDataScan(ctx, deleteReq)
+		})
 		if err != nil {
 			t.Logf("Warning: Failed to delete data scan %s: %v", scanName, err)
 			continue
 		}
 
-		err = op.Wait(ctx)
-		if err != nil {
+		if err := waitSlowlyForDeletion(ctx, op); err != nil {
 			t.Logf("Warning: Failed to wait for DeleteDataScan %s: %v", scanName, err)
 		} else {
 			t.Logf("cleanupOldDataScans: Successfully deleted data scan %s", scanName)
@@ -479,20 +592,25 @@ func setupDataplexSearchDataQualityScan(t *testing.T, ctx context.Context, clien
 	}
 
 	teardown := func(t *testing.T) {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 		defer cleanupCancel()
 		deleteDataScanReq := &dataplexpb.DeleteDataScanRequest{
 			Name:  fmt.Sprintf("%s/dataScans/%s", parent, dataScanId),
 			Force: true,
 		}
-		op, err := client.DeleteDataScan(cleanupCtx, deleteDataScanReq)
+		op, err := retryDataplexDeleteOp(cleanupCtx, false, func(ctx context.Context) (*dataplex.DeleteDataScanOperation, error) {
+			return client.DeleteDataScan(ctx, deleteDataScanReq)
+		})
 		if err != nil {
 			if grpcstatus.Code(err) != grpccodes.NotFound {
 				t.Errorf("Failed to delete data scan %s: %v", dataScanId, err)
 			}
 			return
 		}
-		if err := op.Wait(cleanupCtx); err != nil {
+		if err := waitSlowlyForDeletion(cleanupCtx, op); err != nil {
+			if grpcstatus.Code(err) == grpccodes.NotFound {
+				return
+			}
 			if op.Done() {
 				t.Errorf("Failed to delete data scan %s: %v", dataScanId, err)
 			} else {
@@ -768,12 +886,14 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 }
 
 func teardownDataProduct(t *testing.T, client *dataplex.DataProductClient, dataProductId string) {
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 	defer cleanupCancel()
 	deleteReq := &dataplexpb.DeleteDataProductRequest{
 		Name: fmt.Sprintf("projects/%s/locations/us/dataProducts/%s", DataplexProject, dataProductId),
 	}
-	op, err := client.DeleteDataProduct(cleanupCtx, deleteReq)
+	op, err := retryDataplexDeleteOp(cleanupCtx, true, func(ctx context.Context) (*dataplex.DeleteDataProductOperation, error) {
+		return client.DeleteDataProduct(ctx, deleteReq)
+	})
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			t.Logf("Data Product %s was not found, skipping deletion", dataProductId)
@@ -782,7 +902,7 @@ func teardownDataProduct(t *testing.T, client *dataplex.DataProductClient, dataP
 		t.Errorf("Failed to initiate DeleteDataProduct for %s: %v", dataProductId, err)
 		return
 	}
-	err = op.Wait(cleanupCtx)
+	err = waitSlowlyForDeletion(cleanupCtx, op)
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			t.Logf("Data Product %s was not found during wait, skipping deletion", dataProductId)
@@ -841,12 +961,14 @@ func setupDataplexDataProduct(t *testing.T, ctx context.Context, client *dataple
 }
 
 func teardownDataAsset(t *testing.T, client *dataplex.DataProductClient, dataProductId string, dataAssetId string) {
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 	defer cleanupCancel()
 	deleteReq := &dataplexpb.DeleteDataAssetRequest{
 		Name: fmt.Sprintf("projects/%s/locations/us/dataProducts/%s/dataAssets/%s", DataplexProject, dataProductId, dataAssetId),
 	}
-	op, err := client.DeleteDataAsset(cleanupCtx, deleteReq)
+	op, err := retryDataplexDeleteOp(cleanupCtx, false, func(ctx context.Context) (*dataplex.DeleteDataAssetOperation, error) {
+		return client.DeleteDataAsset(ctx, deleteReq)
+	})
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			t.Logf("Data Asset %s was not found, skipping deletion", dataAssetId)
@@ -855,7 +977,7 @@ func teardownDataAsset(t *testing.T, client *dataplex.DataProductClient, dataPro
 		t.Errorf("Failed to initiate DeleteDataAsset for %s: %v", dataAssetId, err)
 		return
 	}
-	err = op.Wait(cleanupCtx)
+	err = waitSlowlyForDeletion(cleanupCtx, op)
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			t.Logf("Data Asset %s was not found during wait, skipping deletion", dataAssetId)
@@ -944,14 +1066,16 @@ func setupDataplexThirdPartyAspectType(t *testing.T, ctx context.Context, client
 	}
 
 	teardown := func(t *testing.T) {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 		defer cleanupCancel()
 
 		// tear down aspect type
 		deleteAspectTypeReq := &dataplexpb.DeleteAspectTypeRequest{
 			Name: fmt.Sprintf("%s/aspectTypes/%s", parent, aspectTypeId),
 		}
-		op, err := client.DeleteAspectType(cleanupCtx, deleteAspectTypeReq)
+		op, err := retryDataplexDeleteOp(cleanupCtx, false, func(ctx context.Context) (*dataplex.DeleteAspectTypeOperation, error) {
+			return client.DeleteAspectType(ctx, deleteAspectTypeReq)
+		})
 		if err != nil {
 			if grpcstatus.Code(err) != grpccodes.NotFound {
 				t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
@@ -959,6 +1083,9 @@ func setupDataplexThirdPartyAspectType(t *testing.T, ctx context.Context, client
 			return
 		}
 		if err := waitSlowlyForDeletion(cleanupCtx, op); err != nil {
+			if grpcstatus.Code(err) == grpccodes.NotFound {
+				return
+			}
 			if op.Done() {
 				t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
 			} else {
@@ -2852,7 +2979,6 @@ func runDataplexCreateAndUpdateDataAssetToolsInvokeTest(
 }
 
 func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, datasetName string, bucketName string, client *dataplex.DataScanClient) {
-	ctx := context.Background()
 	tableResource := fmt.Sprintf("//bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s", DataplexProject, datasetName, tableName)
 	bucketResource := fmt.Sprintf("//storage.googleapis.com/projects/%s/buckets/%s", DataplexProject, bucketName)
 
@@ -2954,21 +3080,26 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 				if scanID == "" {
 					return
 				}
-				cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 2*time.Minute)
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 				defer cleanupCancel()
 				parent := fmt.Sprintf("projects/%s/locations/us-central1", DataplexProject)
 				deleteReq := &dataplexpb.DeleteDataScanRequest{
 					Name:  fmt.Sprintf("%s/dataScans/%s", parent, scanID),
 					Force: true,
 				}
-				op, err := client.DeleteDataScan(cleanupCtx, deleteReq)
+				op, err := retryDataplexDeleteOp(cleanupCtx, false, func(ctx context.Context) (*dataplex.DeleteDataScanOperation, error) {
+					return client.DeleteDataScan(ctx, deleteReq)
+				})
 				if err != nil {
 					if grpcstatus.Code(err) != grpccodes.NotFound {
 						t.Errorf("Failed to delete scan template %s: %v", scanID, err)
 					}
 					return
 				}
-				if err := op.Wait(cleanupCtx); err != nil {
+				if err := waitSlowlyForDeletion(cleanupCtx, op); err != nil {
+					if grpcstatus.Code(err) == grpccodes.NotFound {
+						return
+					}
 					if op.Done() {
 						t.Errorf("Failed to delete scan template %s: %v", scanID, err)
 					} else {
