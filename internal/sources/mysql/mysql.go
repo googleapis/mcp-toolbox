@@ -60,6 +60,11 @@ type Config struct {
 	QueryTimeout string            `yaml:"queryTimeout"`
 	QueryParams  map[string]string `yaml:"queryParams"`
 	SQLCommenter *bool             `yaml:"sqlCommenter"`
+	// Connection pool settings. When omitted, database/sql defaults apply.
+	MaxOpenConns    *int   `yaml:"maxOpenConns"`
+	MaxIdleConns    *int   `yaml:"maxIdleConns"`
+	ConnMaxLifetime string `yaml:"connMaxLifetime"`
+	ConnMaxIdleTime string `yaml:"connMaxIdleTime"`
 }
 
 func (r Config) SourceConfigType() string {
@@ -70,6 +75,11 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 	pool, err := initMySQLConnectionPool(ctx, tracer, r.Name, r.Host, r.Port, r.User, r.Password, r.Database, r.QueryTimeout, r.QueryParams)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create pool: %w", err)
+	}
+
+	if err := applyPoolSettings(pool, r); err != nil {
+		pool.Close()
+		return nil, err
 	}
 
 	err = pool.PingContext(ctx)
@@ -181,6 +191,38 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 	}
 
 	return out, nil
+}
+
+// applyPoolSettings applies the optional connection pool settings to pool.
+// Unset fields leave the database/sql defaults untouched.
+func applyPoolSettings(pool *sql.DB, c Config) error {
+	if c.MaxOpenConns != nil {
+		if *c.MaxOpenConns < 0 {
+			return fmt.Errorf("invalid maxOpenConns %d: must be >= 0 (0 means unlimited)", *c.MaxOpenConns)
+		}
+		pool.SetMaxOpenConns(*c.MaxOpenConns)
+	}
+	if c.MaxIdleConns != nil {
+		if *c.MaxIdleConns < 0 {
+			return fmt.Errorf("invalid maxIdleConns %d: must be >= 0", *c.MaxIdleConns)
+		}
+		pool.SetMaxIdleConns(*c.MaxIdleConns)
+	}
+	if c.ConnMaxLifetime != "" {
+		d, err := time.ParseDuration(c.ConnMaxLifetime)
+		if err != nil || d < 0 {
+			return fmt.Errorf("invalid connMaxLifetime %q: must be a non-negative duration", c.ConnMaxLifetime)
+		}
+		pool.SetConnMaxLifetime(d)
+	}
+	if c.ConnMaxIdleTime != "" {
+		d, err := time.ParseDuration(c.ConnMaxIdleTime)
+		if err != nil || d < 0 {
+			return fmt.Errorf("invalid connMaxIdleTime %q: must be a non-negative duration", c.ConnMaxIdleTime)
+		}
+		pool.SetConnMaxIdleTime(d)
+	}
+	return nil
 }
 
 func initMySQLConnectionPool(ctx context.Context, tracer trace.Tracer, name, host, port, user, pass, dbname, queryTimeout string, queryParams map[string]string) (*sql.DB, error) {
