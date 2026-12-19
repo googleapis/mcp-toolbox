@@ -119,13 +119,14 @@ func TestValidateQueryAgainstAllowedDatasets(t *testing.T) {
 			wantErrSubs:   []string{"query references table \"secret_table\" without a dataset qualifier"},
 		},
 		{
-			name: "unqualified table name allowed when dry run references allowed dataset",
+			name: "unqualified table name forbidden even when dry run references allowed dataset",
 			sql:  "SELECT * FROM t",
 			referencedTables: []*bigquery.TableReference{
 				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
 			},
 			statementType: "SELECT",
-			wantErr:       false,
+			wantErr:       true,
+			wantErrSubs:   []string{"query references table \"t\" without a dataset qualifier"},
 		},
 		{
 			name: "mixed authorized view and unqualified table forbidden",
@@ -191,8 +192,8 @@ func TestValidateQueryAgainstAllowedDatasets(t *testing.T) {
 			wantErrSubs:      []string{"session variable assignment ('SET') is not allowed"},
 		},
 		{
-			// The dry run accepts dynamic SQL as a SCRIPT, so only the deferred
-			// lexical analysis error rejects it.
+			// The deferred lexical analysis error takes precedence over the SCRIPT
+			// statement type gate so callers receive the specific EXECUTE IMMEDIATE error.
 			name:          "EXECUTE IMMEDIATE rejected even when dry run succeeds",
 			sql:           "EXECUTE IMMEDIATE 'SELECT * FROM proj.forbidden_ds.secret'",
 			statementType: "SCRIPT",
@@ -200,9 +201,8 @@ func TestValidateQueryAgainstAllowedDatasets(t *testing.T) {
 			wantErrSubs:   []string{"EXECUTE IMMEDIATE is not allowed"},
 		},
 		{
-			// A table named only inside a string literal is not an explicit reference, so
-			// without the deferred lexical analysis error this would be exempted like an
-			// authorized view.
+			// Even when dry run reports the forbidden table, the deferred lexical
+			// analysis error takes precedence and rejects EXECUTE IMMEDIATE directly.
 			name: "EXECUTE IMMEDIATE rejected even when dry run reports the forbidden table",
 			sql:  "EXECUTE IMMEDIATE 'SELECT * FROM proj.forbidden_ds.secret'",
 			referencedTables: []*bigquery.TableReference{
@@ -506,6 +506,142 @@ func TestValidateQueryAgainstAllowedDatasetsBeforeDryRun(t *testing.T) {
 			wantErrSubs:   []string{"CALL is not allowed when dataset restrictions are in place"},
 			unwantedInErr: "no_such_table",
 		},
+		{
+			name:          "GRANT ON SCHEMA forbidden dataset rejected before dry run",
+			projectID:     "proj",
+			sql:           "GRANT `roles/bigquery.dataViewer` ON SCHEMA proj.forbidden_ds TO 'user:alice@example.com'",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "REVOKE ON SCHEMA forbidden dataset rejected before dry run",
+			projectID:     "proj",
+			sql:           "REVOKE `roles/bigquery.dataViewer` ON SCHEMA proj.forbidden_ds FROM 'user:alice@example.com'",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "CREATE EXTERNAL SCHEMA forbidden dataset rejected before dry run",
+			projectID:     "proj",
+			sql:           "CREATE EXTERNAL SCHEMA proj.forbidden_ds OPTIONS(location='US')",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "DROP EXTERNAL SCHEMA domain-scoped forbidden dataset rejected before dry run",
+			projectID:     "proj",
+			sql:           "DROP EXTERNAL SCHEMA IF EXISTS `google.com:corp-proj.forbidden_ds`",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'google.com:corp-proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "LOAD DATA OVERWRITE forbidden dataset rejected before dry run",
+			projectID:     "proj",
+			sql:           "LOAD DATA OVERWRITE proj.forbidden_ds.t FROM FILES(format='CSV', uris=['gs://b/f.csv'])",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "SELECT DISTINCT star forbidden dataset rejected before dry run",
+			projectID:     "proj",
+			sql:           "SELECT DISTINCT * FROM proj.forbidden_ds.no_such_table",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "pipe SQL EXISTS forbidden dataset rejected before dry run",
+			projectID:     "proj",
+			sql:           "SELECT EXISTS(FROM proj.forbidden_ds.no_such_table |> SELECT 1)",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "VECTOR_SEARCH forbidden dataset rejected before dry run",
+			projectID:     "proj",
+			sql:           "SELECT * FROM VECTOR_SEARCH(TABLE proj.forbidden_ds.emb, 'embedding', (SELECT embedding FROM proj.allowed_ds.q), top_k => 5)",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "VECTOR_SEARCH subquery then forbidden TABLE rejected before dry run",
+			projectID:     "proj",
+			sql:           "SELECT * FROM VECTOR_SEARCH((SELECT embedding FROM proj.allowed_ds.base), 'embedding', TABLE proj.forbidden_ds.no_such_table)",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "DROP TABLE FUNCTION forbidden target rejected before dry run",
+			projectID:     "proj",
+			sql:           "DROP TABLE FUNCTION proj.forbidden_ds.no_such_tvf",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "EXPORT MODEL forbidden dataset rejected before dry run",
+			projectID:     "proj",
+			sql:           "EXPORT MODEL proj.forbidden_ds.secret_model OPTIONS(uri='gs://bucket/m')",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "GAP_FILL named TABLE arg forbidden dataset rejected before dry run",
+			projectID:     "proj",
+			sql:           "SELECT * FROM GAP_FILL(table => TABLE proj.forbidden_ds.no_such_table, ts_column => 'ts', bucket_width => INTERVAL 1 MINUTE)",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "pipe SQL CALL forbidden TVF rejected before dry run",
+			projectID:     "proj",
+			sql:           "FROM proj.allowed_ds.t |> CALL proj.forbidden_ds.no_such_tvf()",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "CROSS JOIN comma ML.FEATURE_INFO forbidden model rejected before dry run",
+			projectID:     "proj",
+			sql:           "SELECT * FROM proj.allowed_ds.a CROSS JOIN proj.allowed_ds.b, ML.FEATURE_INFO(MODEL proj.forbidden_ds.m)",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "parenthesized FROM ML.PREDICT forbidden model rejected before dry run",
+			projectID:     "proj",
+			sql:           "SELECT * FROM (ML.PREDICT(MODEL proj.forbidden_ds.m, TABLE proj.allowed_ds.t) CROSS JOIN proj.allowed_ds.u)",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "parenthesized FROM join forbidden table rejected before dry run",
+			projectID:     "proj",
+			sql:           "SELECT * FROM (proj.forbidden_ds.no_such_table CROSS JOIN proj.allowed_ds.u)",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
+		{
+			name:          "comma after JOIN ON forbidden table rejected before dry run",
+			projectID:     "proj",
+			sql:           "SELECT * FROM proj.allowed_ds.a JOIN proj.allowed_ds.b ON a.id = b.id, proj.forbidden_ds.no_such_table",
+			wantDryRun:    false,
+			wantErrSubs:   []string{"access to dataset 'proj.forbidden_ds' is not allowed"},
+			unwantedInErr: "no_such_table",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -706,6 +842,51 @@ func TestValidateQueryAgainstAllowedDatasetsFailClosed(t *testing.T) {
 			wantErr:    true,
 			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
 		},
+		{
+			name: "SELECT DISTINCT star from authorized view allowed",
+			sql:  "SELECT DISTINCT * FROM proj.allowed_ds.auth_view",
+			mainReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			viewReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "pipe SQL subquery from authorized view allowed",
+			sql:  "SELECT (FROM proj.allowed_ds.auth_view |> SELECT COUNT(*))",
+			mainReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			viewReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "VECTOR_SEARCH subquery followed by TABLE authorized view allowed",
+			sql:  "SELECT * FROM VECTOR_SEARCH((SELECT embedding FROM proj.allowed_ds.base), 'embedding', TABLE proj.allowed_ds.auth_view)",
+			mainReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "base"},
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "secret_base"},
+			},
+			viewReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "secret_base"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "GAP_FILL named TABLE arg authorized view allowed",
+			sql:  "SELECT * FROM GAP_FILL(table => TABLE proj.allowed_ds.auth_view, ts_column => 'ts', bucket_width => INTERVAL 1 MINUTE)",
+			mainReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "secret_base"},
+			},
+			viewReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "secret_base"},
+			},
+			wantErr: false,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -718,7 +899,11 @@ func TestValidateQueryAgainstAllowedDatasetsFailClosed(t *testing.T) {
 					}
 					tblType := tc.tableType
 					if tblType == "" {
-						tblType = "VIEW"
+						if strings.HasSuffix(r.URL.Path, "/tables/base") {
+							tblType = "TABLE"
+						} else {
+							tblType = "VIEW"
+						}
 					}
 					_ = json.NewEncoder(w).Encode(&bigquery.Table{Type: tblType})
 					return
@@ -854,6 +1039,19 @@ func TestValidateQueryAgainstAllowedDatasetsResidualFixes(t *testing.T) {
 		{
 			name:          "slash-star-slash comment cannot hide piggyback read behind allowed view",
 			sql:           "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view), secret_col/*/ ' */ FROM proj.forbidden_ds.base -- '",
+			statementType: "SELECT",
+			mainReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			viewReferenced: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "dash comment immediately after identifier cannot hide piggyback read behind allowed view",
+			sql:           "SELECT (SELECT COUNT(*) FROM proj.allowed_ds.safe_view), secret_col--'\nFROM proj.forbidden_ds.base -- '",
 			statementType: "SELECT",
 			mainReferenced: []*bigquery.TableReference{
 				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "base"},
@@ -1029,6 +1227,629 @@ func TestValidateQueryAgainstAllowedDatasetsResidualFixes(t *testing.T) {
 				mockDatasetValidator{},
 				0,
 				false,
+			)
+			if tc.wantErr {
+				if errToolbox == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantErrSub)
+				}
+				if !strings.Contains(errToolbox.Error(), tc.wantErrSub) {
+					t.Errorf("error = %q, want it to contain %q", errToolbox.Error(), tc.wantErrSub)
+				}
+			} else if errToolbox != nil {
+				t.Fatalf("unexpected error: %v", errToolbox)
+			}
+		})
+	}
+}
+
+func TestValidateQueryAgainstAllowedDatasetsScriptAndBypassFixes(t *testing.T) {
+	testCases := []struct {
+		name             string
+		sql              string
+		statementType    string
+		referencedTables []*bigquery.TableReference
+		destinationTable *bigquery.TableReference
+		ddlTargetTable   *bigquery.TableReference
+		dclTargetDataset *bigquery.DatasetReference
+		opts             []bigquerycommon.ValidateOption
+		wantErr          bool
+		wantErrSub       string
+	}{
+		{
+			name:          "multi-statement SCRIPT is rejected fail-closed",
+			sql:           "DECLARE x INT64 DEFAULT 1; SELECT x FROM proj.allowed_ds.t;",
+			statementType: "SCRIPT",
+			wantErr:       true,
+			wantErrSub:    "multi-statement scripts ('SCRIPT') are not allowed",
+		},
+		{
+			name:          "BEGIN END SCRIPT is rejected fail-closed",
+			sql:           "BEGIN SELECT * FROM proj.allowed_ds.t; END;",
+			statementType: "SCRIPT",
+			wantErr:       true,
+			wantErrSub:    "multi-statement scripts ('SCRIPT') are not allowed",
+		},
+		{
+			name:          "EXECUTE IMMEDIATE inside SCRIPT keeps specific error",
+			sql:           "BEGIN EXECUTE IMMEDIATE 'SELECT * FROM proj.forbidden_ds.secret'; END;",
+			statementType: "SCRIPT",
+			wantErr:       true,
+			wantErrSub:    "EXECUTE IMMEDIATE is not allowed",
+		},
+		{
+			name:          "tuple SET session variable inside SCRIPT rejected",
+			sql:           "SET (x, @@dataset_id) = (1, 'forbidden_ds'); SELECT * FROM secret;",
+			statementType: "SCRIPT",
+			wantErr:       true,
+			wantErrSub:    "session variable assignment ('SET @@') is not allowed",
+		},
+		{
+			name:          "commented SET session variable in BEGIN block rejected",
+			sql:           "BEGIN SET /*c*/ @@dataset_id = 'forbidden_ds'; SELECT * FROM secret; END;",
+			statementType: "SCRIPT",
+			wantErr:       true,
+			wantErrSub:    "session variable assignment ('SET @@') is not allowed",
+		},
+		{
+			name:          "labeled SET session variable rejected",
+			sql:           "lbl: SET @@dataset_id = 'forbidden_ds';",
+			statementType: "SCRIPT",
+			wantErr:       true,
+			wantErrSub:    "session variable assignment ('SET @@') is not allowed",
+		},
+		{
+			name:          "REPEAT CALL rejected",
+			sql:           "REPEAT CALL proj.allowed_ds.p(); UNTIL TRUE END REPEAT;",
+			statementType: "SCRIPT",
+			wantErr:       true,
+			wantErrSub:    "CALL is not allowed",
+		},
+		{
+			name:          "labeled CALL rejected",
+			sql:           "lbl: CALL proj.allowed_ds.p();",
+			statementType: "SCRIPT",
+			wantErr:       true,
+			wantErrSub:    "CALL is not allowed",
+		},
+		{
+			name:          "CTE prefix shadowing forbidden dataset rejected",
+			sql:           "WITH proj AS (SELECT 1) SELECT * FROM proj.forbidden_ds.secret",
+			statementType: "SELECT",
+			wantErr:       true,
+			wantErrSub:    "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "CTE leaking out of subquery rejected as unqualified",
+			sql:           "SELECT * FROM (WITH inner_cte AS (SELECT 1) SELECT * FROM inner_cte) sub JOIN inner_cte ON true",
+			statementType: "SELECT",
+			wantErr:       true,
+			wantErrSub:    "without a dataset qualifier",
+		},
+		{
+			name:          "forward alias cannot bypass unqualified table check",
+			sql:           "SELECT * FROM proj.allowed_ds.t AS secret, secret",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			wantErr:    true,
+			wantErrSub: "without a dataset qualifier",
+		},
+		{
+			name:          "multi-part backtick alias cannot hide forbidden dataset",
+			sql:           "SELECT * FROM proj.allowed_ds.t AS `proj.forbidden_ds.secret`, proj.forbidden_ds.secret",
+			statementType: "SELECT",
+			wantErr:       true,
+			wantErrSub:    "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "GRANT ON SCHEMA allowed dataset is permitted",
+			sql:           "GRANT `roles/bigquery.dataViewer` ON SCHEMA proj.allowed_ds TO 'user:alice@example.com'",
+			statementType: "GRANT_ON_SCHEMA",
+			dclTargetDataset: &bigquery.DatasetReference{
+				ProjectId: "proj",
+				DatasetId: "allowed_ds",
+			},
+			wantErr: false,
+		},
+		{
+			name:          "disallowed Configuration.Query.DestinationTable on non-SELECT rejected",
+			sql:           "SELECT * FROM proj.allowed_ds.t",
+			statementType: "CREATE_TABLE_AS_SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			destinationTable: &bigquery.TableReference{
+				ProjectId: "proj",
+				DatasetId: "forbidden_ds",
+				TableId:   "out",
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "disallowed Configuration.Query.DestinationTable on SELECT rejected",
+			sql:           "SELECT * FROM proj.allowed_ds.t",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			destinationTable: &bigquery.TableReference{
+				ProjectId: "proj",
+				DatasetId: "forbidden_ds",
+				TableId:   "out",
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "anonymous session DestinationTable on SELECT is permitted",
+			sql:           "SELECT * FROM proj.allowed_ds.t",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			destinationTable: &bigquery.TableReference{
+				ProjectId: "proj",
+				DatasetId: "_a1b2c3d4",
+				TableId:   "anon_result",
+			},
+			wantErr: false,
+		},
+		{
+			name:          "cross-project anonymous DestinationTable on SELECT is rejected",
+			sql:           "SELECT * FROM proj.allowed_ds.t",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			destinationTable: &bigquery.TableReference{
+				ProjectId: "other-proj",
+				DatasetId: "_hidden",
+				TableId:   "anon1",
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'other-proj._hidden' is not allowed",
+		},
+		{
+			name:          "same-project anonymous DestinationTable on EXPORT_DATA is permitted",
+			sql:           "EXPORT DATA OPTIONS(uri='gs://bucket/*.csv', format='CSV') AS SELECT * FROM proj.allowed_ds.t",
+			statementType: "EXPORT_DATA",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			destinationTable: &bigquery.TableReference{
+				ProjectId: "proj",
+				DatasetId: "_a1b2",
+				TableId:   "anon1",
+			},
+			wantErr: false,
+		},
+		{
+			name:          "session temp DestinationTable on CREATE_MODEL with option is permitted",
+			sql:           "CREATE TEMP MODEL tmp_model_1 OPTIONS(model_type = 'contribution_analysis') AS SELECT * FROM proj.allowed_ds.t",
+			statementType: "CREATE_MODEL",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			destinationTable: &bigquery.TableReference{
+				ProjectId: "proj",
+				DatasetId: "_a1b2c3d4",
+				TableId:   "_sess_tmp_model_1",
+			},
+			opts: []bigquerycommon.ValidateOption{
+				bigquerycommon.WithSessionTempObject("tmp_model_1"),
+			},
+			wantErr: false,
+		},
+		{
+			name:          "GRANT_ON_PROJECT statement type rejected",
+			sql:           "GRANT `roles/bigquery.admin` ON PROJECT proj TO 'user:alice@example.com'",
+			statementType: "GRANT_ON_PROJECT",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'GRANT_ON_PROJECT' are not allowed",
+		},
+		{
+			name:          "REVOKE_ON_PROJECT statement type rejected",
+			sql:           "REVOKE `roles/bigquery.admin` ON PROJECT proj FROM 'user:alice@example.com'",
+			statementType: "REVOKE_ON_PROJECT",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'REVOKE_ON_PROJECT' are not allowed",
+		},
+		{
+			name:          "ALTER_PROJECT statement type rejected",
+			sql:           "ALTER PROJECT proj SET OPTIONS()",
+			statementType: "ALTER_PROJECT",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'ALTER_PROJECT' are not allowed",
+		},
+		{
+			name:          "ALTER_ORGANIZATION statement type rejected",
+			sql:           "ALTER ORGANIZATION SET OPTIONS()",
+			statementType: "ALTER_ORGANIZATION",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'ALTER_ORGANIZATION' are not allowed",
+		},
+		{
+			name:          "CREATE_CONNECTION statement type rejected",
+			sql:           "CREATE CONNECTION proj.us.conn OPTIONS()",
+			statementType: "CREATE_CONNECTION",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'CREATE_CONNECTION' are not allowed",
+		},
+		{
+			name:          "ALTER_CONNECTION statement type rejected",
+			sql:           "ALTER CONNECTION proj.us.conn SET OPTIONS()",
+			statementType: "ALTER_CONNECTION",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'ALTER_CONNECTION' are not allowed",
+		},
+		{
+			name:          "DROP_CONNECTION statement type rejected",
+			sql:           "DROP CONNECTION proj.us.conn",
+			statementType: "DROP_CONNECTION",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'DROP_CONNECTION' are not allowed",
+		},
+		{
+			name:          "CREATE_DATA_POLICY statement type rejected",
+			sql:           "CREATE DATA POLICY dp OPTIONS()",
+			statementType: "CREATE_DATA_POLICY",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'CREATE_DATA_POLICY' are not allowed",
+		},
+		{
+			name:          "ALTER_DATA_POLICY statement type rejected",
+			sql:           "ALTER DATA POLICY dp SET OPTIONS()",
+			statementType: "ALTER_DATA_POLICY",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'ALTER_DATA_POLICY' are not allowed",
+		},
+		{
+			name:          "DROP_DATA_POLICY statement type rejected",
+			sql:           "DROP DATA POLICY dp",
+			statementType: "DROP_DATA_POLICY",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'DROP_DATA_POLICY' are not allowed",
+		},
+		{
+			name:          "CREATE_CAPACITY statement type rejected",
+			sql:           "CREATE CAPACITY proj.us.cap OPTIONS()",
+			statementType: "CREATE_CAPACITY",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'CREATE_CAPACITY' are not allowed",
+		},
+		{
+			name:          "ALTER_CAPACITY statement type rejected",
+			sql:           "ALTER CAPACITY proj.us.cap SET OPTIONS()",
+			statementType: "ALTER_CAPACITY",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'ALTER_CAPACITY' are not allowed",
+		},
+		{
+			name:          "DROP_CAPACITY statement type rejected",
+			sql:           "DROP CAPACITY proj.us.cap",
+			statementType: "DROP_CAPACITY",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'DROP_CAPACITY' are not allowed",
+		},
+		{
+			name:          "CREATE_RESERVATION statement type rejected",
+			sql:           "CREATE RESERVATION proj.us.res OPTIONS()",
+			statementType: "CREATE_RESERVATION",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'CREATE_RESERVATION' are not allowed",
+		},
+		{
+			name:          "ALTER_RESERVATION statement type rejected",
+			sql:           "ALTER RESERVATION proj.us.res SET OPTIONS()",
+			statementType: "ALTER_RESERVATION",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'ALTER_RESERVATION' are not allowed",
+		},
+		{
+			name:          "DROP_RESERVATION statement type rejected",
+			sql:           "DROP RESERVATION proj.us.res",
+			statementType: "DROP_RESERVATION",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'DROP_RESERVATION' are not allowed",
+		},
+		{
+			name:          "CREATE_ASSIGNMENT statement type rejected",
+			sql:           "CREATE ASSIGNMENT proj.us.res.a OPTIONS()",
+			statementType: "CREATE_ASSIGNMENT",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'CREATE_ASSIGNMENT' are not allowed",
+		},
+		{
+			name:          "DROP_ASSIGNMENT statement type rejected",
+			sql:           "DROP ASSIGNMENT proj.us.res.a",
+			statementType: "DROP_ASSIGNMENT",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'DROP_ASSIGNMENT' are not allowed",
+		},
+		{
+			name:          "ALTER_BI_CAPACITY statement type rejected",
+			sql:           "ALTER BI_CAPACITY proj.us.default SET OPTIONS()",
+			statementType: "ALTER_BI_CAPACITY",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'ALTER_BI_CAPACITY' are not allowed",
+		},
+		{
+			name:          "GRANT_ON_DATA_POLICY statement type rejected",
+			sql:           "GRANT `roles/bigquerydatapolicy.maskedReader` ON DATA POLICY dp TO 'user:alice@example.com'",
+			statementType: "GRANT_ON_DATA_POLICY",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'GRANT_ON_DATA_POLICY' are not allowed",
+		},
+		{
+			name:          "REVOKE_ON_DATA_POLICY statement type rejected",
+			sql:           "REVOKE `roles/bigquerydatapolicy.maskedReader` ON DATA POLICY dp FROM 'user:alice@example.com'",
+			statementType: "REVOKE_ON_DATA_POLICY",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'REVOKE_ON_DATA_POLICY' are not allowed",
+		},
+		{
+			name:          "ALTER_ASSIGNMENT statement type rejected",
+			sql:           "ALTER ASSIGNMENT proj.us.res.a SET OPTIONS()",
+			statementType: "ALTER_ASSIGNMENT",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'ALTER_ASSIGNMENT' are not allowed",
+		},
+		{
+			name:          "CREATE_RESERVATION_GROUP statement type rejected",
+			sql:           "CREATE RESERVATION GROUP proj.us.rg OPTIONS()",
+			statementType: "CREATE_RESERVATION_GROUP",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'CREATE_RESERVATION_GROUP' are not allowed",
+		},
+		{
+			name:          "ALTER_RESERVATION_GROUP statement type rejected",
+			sql:           "ALTER RESERVATION GROUP proj.us.rg SET OPTIONS()",
+			statementType: "ALTER_RESERVATION_GROUP",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'ALTER_RESERVATION_GROUP' are not allowed",
+		},
+		{
+			name:          "DROP_RESERVATION_GROUP statement type rejected",
+			sql:           "DROP RESERVATION GROUP proj.us.rg",
+			statementType: "DROP_RESERVATION_GROUP",
+			wantErr:       true,
+			wantErrSub:    "project- or organization-level operations like 'DROP_RESERVATION_GROUP' are not allowed",
+		},
+		{
+			name:          "ASSERT statement type rejected",
+			sql:           "ASSERT (SELECT COUNT(*) FROM proj.allowed_ds.t) > 0",
+			statementType: "ASSERT",
+			wantErr:       true,
+			wantErrSub:    "ASSERT statements are not allowed",
+		},
+		{
+			name:          "EXPORT_DATA from allowed dataset is permitted",
+			sql:           "EXPORT DATA OPTIONS(uri='gs://bucket/*.csv', format='CSV') AS SELECT * FROM proj.allowed_ds.t",
+			statementType: "EXPORT_DATA",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			wantErr: false,
+		},
+		{
+			name:          "EXPORT_DATA from forbidden dataset is rejected",
+			sql:           "EXPORT DATA OPTIONS(uri='gs://bucket/*.csv', format='CSV') AS SELECT * FROM proj.forbidden_ds.t",
+			statementType: "EXPORT_DATA",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "forbidden_ds", TableId: "t"},
+			},
+			wantErr:    true,
+			wantErrSub: "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "legitimate EXTRACT TRIM SUBSTRING and IS NOT DISTINCT FROM query allowed",
+			sql:           "SELECT EXTRACT(YEAR FROM ts), TRIM(a FROM b), SUBSTRING(c FROM 1 FOR 3), a IS NOT DISTINCT FROM b FROM proj.allowed_ds.t",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			wantErr: false,
+		},
+		{
+			name:          "legitimate WITH RECURSIVE and CTE column list query allowed",
+			sql:           "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r JOIN proj.allowed_ds.t ON r.n = t.id",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			wantErr: false,
+		},
+		{
+			name:          "legitimate TABLESAMPLE FOR SYSTEM_TIME and UNNEST WITH OFFSET query allowed",
+			sql:           "SELECT x, off FROM proj.allowed_ds.t FOR SYSTEM_TIME AS OF TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR) TABLESAMPLE SYSTEM (10 PERCENT), UNNEST(t.arr) AS x WITH OFFSET AS off",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			wantErr: false,
+		},
+		{
+			name:          "legitimate PIVOT query allowed",
+			sql:           "SELECT * FROM proj.allowed_ds.t PIVOT(SUM(x) FOR y IN ('a', 'b'))",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			wantErr: false,
+		},
+		{
+			name:          "legitimate MERGE with INSERT ROW and UPDATE SET allowed",
+			sql:           "MERGE proj.allowed_ds.target T USING proj.allowed_ds.source S ON T.id = S.id WHEN MATCHED THEN UPDATE SET T.val = S.val WHEN NOT MATCHED THEN INSERT ROW WHEN NOT MATCHED BY SOURCE THEN DELETE",
+			statementType: "MERGE",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "target"},
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "source"},
+			},
+			wantErr: false,
+		},
+		{
+			name:          "legitimate UPDATE tuple SET allowed",
+			sql:           "UPDATE proj.allowed_ds.t SET (a, b) = (@@project_id, 2) WHERE id = 1",
+			statementType: "UPDATE",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			wantErr: false,
+		},
+		{
+			name:          "legitimate VECTOR_SEARCH over allowed tables allowed",
+			sql:           "SELECT * FROM VECTOR_SEARCH(TABLE proj.allowed_ds.emb, 'embedding', (SELECT embedding FROM proj.allowed_ds.q), top_k => 5)",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "emb"},
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "q"},
+			},
+			wantErr: false,
+		},
+		{
+			name:          "legitimate CHANGES TVF over allowed table allowed",
+			sql:           "SELECT * FROM CHANGES(TABLE proj.allowed_ds.t, TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR))",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			wantErr: false,
+		},
+		{
+			name:          "unqualified table named changes rejected",
+			sql:           "SELECT * FROM changes",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "changes"},
+			},
+			wantErr:    true,
+			wantErrSub: "query references table \"changes\" without a dataset qualifier",
+		},
+		{
+			name:          "legitimate top-level pipe SQL allowed",
+			sql:           "FROM proj.allowed_ds.t |> SELECT a, b",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			wantErr: false,
+		},
+		{
+			name:          "legitimate QUALIFY with array literal allowed",
+			sql:           "SELECT a, b FROM proj.allowed_ds.t QUALIFY [a, b] = [1, 2]",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			wantErr: false,
+		},
+		{
+			name:          "legitimate DROP TABLE FUNCTION on allowed dataset allowed",
+			sql:           "DROP TABLE FUNCTION proj.allowed_ds.my_tvf",
+			statementType: "DROP_TABLE_FUNCTION",
+			wantErr:       false,
+		},
+		{
+			name:          "legitimate DROP TABLE FUNCTION IF EXISTS on allowed dataset allowed",
+			sql:           "DROP TABLE FUNCTION IF EXISTS proj.allowed_ds.my_tvf",
+			statementType: "DROP_TABLE_FUNCTION",
+			wantErr:       false,
+		},
+		{
+			name:          "legitimate pipe SQL |> WITH CTE and INNER JOIN allowed",
+			sql:           "SELECT 1 AS key |> WITH t AS (SELECT 1 AS key, 'v' AS val) |> INNER JOIN t USING (key)",
+			statementType: "SELECT",
+			wantErr:       false,
+		},
+		{
+			name:          "legitimate pipe SQL |> DROP schema column allowed",
+			sql:           "FROM proj.allowed_ds.t |> DROP schema",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			wantErr: false,
+		},
+		{
+			name:          "pipe SQL |> CALL unqualified TVF rejected",
+			sql:           "FROM proj.allowed_ds.t |> CALL secret_tvf()",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			wantErr:    true,
+			wantErrSub: "without a dataset qualifier",
+		},
+		{
+			name:          "parenthesized FROM join unqualified table rejected",
+			sql:           "SELECT * FROM (secret_table CROSS JOIN proj.allowed_ds.u)",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "secret_table"},
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "u"},
+			},
+			wantErr:    true,
+			wantErrSub: "without a dataset qualifier",
+		},
+		{
+			name:          "comma after CROSS JOIN unqualified table rejected",
+			sql:           "SELECT * FROM proj.allowed_ds.a CROSS JOIN proj.allowed_ds.b, secret_table",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "a"},
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "b"},
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "secret_table"},
+			},
+			wantErr:    true,
+			wantErrSub: "without a dataset qualifier",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/tables/") {
+					_ = json.NewEncoder(w).Encode(&bigquery.Table{Type: "TABLE"})
+					return
+				}
+				job := &bigquery.Job{
+					Configuration: &bigquery.JobConfiguration{
+						Query: &bigquery.JobConfigurationQuery{
+							DestinationTable: tc.destinationTable,
+						},
+					},
+					Statistics: &bigquery.JobStatistics{
+						Query: &bigquery.JobStatistics2{
+							StatementType:    tc.statementType,
+							ReferencedTables: tc.referencedTables,
+							DdlTargetTable:   tc.ddlTargetTable,
+							DclTargetDataset: tc.dclTargetDataset,
+						},
+					},
+				}
+				_ = json.NewEncoder(w).Encode(job)
+			}))
+			defer server.Close()
+
+			restService, err := bigquery.NewService(context.Background(), option.WithoutAuthentication(), option.WithEndpoint(server.URL))
+			if err != nil {
+				t.Fatalf("failed to create bigquery service: %v", err)
+			}
+
+			_, errToolbox := bigquerycommon.ValidateQueryAgainstAllowedDatasets(
+				context.Background(),
+				restService,
+				"proj",
+				"US",
+				tc.sql,
+				nil,
+				nil,
+				mockDatasetValidator{},
+				0,
+				false,
+				tc.opts...,
 			)
 			if tc.wantErr {
 				if errToolbox == nil {

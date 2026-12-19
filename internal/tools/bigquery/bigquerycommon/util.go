@@ -242,6 +242,15 @@ func ValidateQueryAgainstAllowedDatasets(
 	if parseErr == nil {
 		var parsedViolatingDatasets []string
 		seenParsedDatasets := make(map[string]struct{})
+		addParsedViolatingDataset := func(pID, dsID string) {
+			if !validator.IsDatasetAllowed(pID, dsID) {
+				datasetFQN := fmt.Sprintf("%s.%s", pID, dsID)
+				if _, seen := seenParsedDatasets[datasetFQN]; !seen {
+					parsedViolatingDatasets = append(parsedViolatingDatasets, datasetFQN)
+					seenParsedDatasets[datasetFQN] = struct{}{}
+				}
+			}
+		}
 		for _, tableID := range parsed.TableIDs {
 			parts := strings.Split(tableID, ".")
 			if len(parts) == 4 && strings.Contains(parts[1], ":") {
@@ -251,13 +260,16 @@ func ValidateQueryAgainstAllowedDatasets(
 				if IsSystemResource(parts[1], parts[2]) {
 					continue
 				}
-				if !validator.IsDatasetAllowed(parts[0], parts[1]) {
-					datasetFQN := fmt.Sprintf("%s.%s", parts[0], parts[1])
-					if _, seen := seenParsedDatasets[datasetFQN]; !seen {
-						parsedViolatingDatasets = append(parsedViolatingDatasets, datasetFQN)
-						seenParsedDatasets[datasetFQN] = struct{}{}
-					}
-				}
+				addParsedViolatingDataset(parts[0], parts[1])
+			}
+		}
+		for _, datasetID := range parsed.DatasetIDs {
+			parts := strings.Split(datasetID, ".")
+			if len(parts) == 3 && strings.Contains(parts[1], ":") {
+				parts = []string{parts[0] + "." + parts[1], parts[2]}
+			}
+			if len(parts) == 2 {
+				addParsedViolatingDataset(parts[0], parts[1])
 			}
 		}
 		if len(parsedViolatingDatasets) > 0 {
@@ -291,6 +303,17 @@ func ValidateQueryAgainstAllowedDatasets(
 		return nil, util.NewAgentError(fmt.Sprintf(
 			"dataset-level operations like '%s' are not allowed when dataset restrictions are in place",
 			queryStats.StatementType), nil)
+	case "GRANT_ON_PROJECT", "REVOKE_ON_PROJECT", "ALTER_PROJECT", "ALTER_ORGANIZATION",
+		"CREATE_CONNECTION", "ALTER_CONNECTION", "DROP_CONNECTION",
+		"CREATE_DATA_POLICY", "ALTER_DATA_POLICY", "DROP_DATA_POLICY",
+		"GRANT_ON_DATA_POLICY", "REVOKE_ON_DATA_POLICY",
+		"CREATE_CAPACITY", "ALTER_CAPACITY", "DROP_CAPACITY",
+		"CREATE_RESERVATION", "ALTER_RESERVATION", "DROP_RESERVATION",
+		"CREATE_RESERVATION_GROUP", "ALTER_RESERVATION_GROUP", "DROP_RESERVATION_GROUP",
+		"CREATE_ASSIGNMENT", "ALTER_ASSIGNMENT", "DROP_ASSIGNMENT", "ALTER_BI_CAPACITY":
+		return nil, util.NewAgentError(fmt.Sprintf(
+			"project- or organization-level operations like '%s' are not allowed when dataset restrictions are in place",
+			queryStats.StatementType), nil)
 	case "CREATE_FUNCTION", "CREATE_TABLE_FUNCTION", "CREATE_PROCEDURE":
 		return nil, util.NewAgentError(fmt.Sprintf(
 			"creating stored routines ('%s') is not allowed when dataset restrictions are in place, as their contents cannot be safely analyzed",
@@ -303,13 +326,24 @@ func ValidateQueryAgainstAllowedDatasets(
 		return nil, util.NewAgentError(
 			"session variable assignment ('SET') is not allowed when dataset restrictions are in place, "+
 				"as it can change how unqualified table names are resolved", nil)
+	case "ASSERT":
+		return nil, util.NewAgentError(
+			"ASSERT statements are not allowed when dataset restrictions are in place", nil)
 	}
 
-	// The deferred lexical analysis error is the only guard for statements the analyzer
-	// rejects but the dry run accepts with a statement type not gated above, e.g.
-	// EXECUTE IMMEDIATE (SCRIPT), EXTERNAL_QUERY, or non-dataset-level INFORMATION_SCHEMA views.
+	// Check the deferred lexical analysis error before the SCRIPT gate so specific
+	// parser errors (EXECUTE IMMEDIATE, EXTERNAL_QUERY, non-dataset-level INFORMATION_SCHEMA,
+	// CREATE PROCEDURE, etc.) take precedence over the generic SCRIPT rejection.
 	if parseErr != nil {
 		return nil, util.NewAgentError("could not safely analyze query with dataset restrictions", parseErr)
+	}
+
+	// BigQuery dry runs of multi-statement scripts do not populate per-statement
+	// ReferencedTables or DdlTargetTable metadata, so reject scripts fail-closed.
+	if queryStats.StatementType == "SCRIPT" {
+		return nil, util.NewAgentError(
+			"multi-statement scripts ('SCRIPT') are not allowed when dataset restrictions are in place, "+
+				"as their accessed tables cannot be reliably verified by dry run", nil)
 	}
 
 	for _, ds := range []*bigqueryrestapi.DatasetReference{queryStats.DdlTargetDataset, queryStats.DclTargetDataset} {
@@ -322,6 +356,19 @@ func ValidateQueryAgainstAllowedDatasets(
 				return nil, notAllowedDatasetsErr([]string{fmt.Sprintf("%s.%s", pID, ds.DatasetId)})
 			}
 		}
+	}
+
+	// Unconditionally reject unqualified table references (unless explicitly exempted as a
+	// server-generated session temporary object) so session default dataset state cannot
+	// resolve an unqualified name unexpectedly.
+	for _, unqualRef := range parsed.UnqualifiedRefs {
+		if vOpts.isSessionTempObject(unqualRef) {
+			continue
+		}
+		return nil, util.NewAgentError(fmt.Sprintf(
+			"query references table %q without a dataset qualifier; "+
+				"fully qualify all table names (dataset.table) when dataset restrictions are in place",
+			unqualRef), nil)
 	}
 
 	// Use a structured map to avoid duplicate table names from the dry run result.
@@ -349,6 +396,16 @@ func ValidateQueryAgainstAllowedDatasets(
 	// session-prefixed table ID (_<session_uuid>_<model_id>).
 	if tableRef := queryStats.DdlTargetTable; tableRef != nil && !vOpts.isSessionTempTargetTable(projectID, tableRef) {
 		addTableRef(tableRef.ProjectId, tableRef.DatasetId, tableRef.TableId)
+	}
+	if dryRunJob.Configuration != nil && dryRunJob.Configuration.Query != nil {
+		if dest := dryRunJob.Configuration.Query.DestinationTable; dest != nil && !vOpts.isSessionTempTargetTable(projectID, dest) {
+			isAnonymousQueryCacheTable := (queryStats.StatementType == "SELECT" || queryStats.StatementType == "EXPORT_DATA") &&
+				(dest.ProjectId == "" || strings.EqualFold(dest.ProjectId, projectID)) &&
+				strings.HasPrefix(dest.DatasetId, "_")
+			if !isAnonymousQueryCacheTable {
+				addTableRef(dest.ProjectId, dest.DatasetId, dest.TableId)
+			}
+		}
 	}
 	for _, tableRef := range []*bigqueryrestapi.TableReference{
 		queryStats.DdlDestinationTable,
@@ -402,18 +459,6 @@ func ValidateQueryAgainstAllowedDatasets(
 		}
 		if explicitlyReferenced {
 			return nil, notAllowedDatasetsErr(collectViolatingDatasets(violatingRefs))
-		}
-
-		// Only when all table references in the query are explicit and fully-qualified
-		// do we consider this an authorized view and grant exemption.
-		for _, unqualRef := range parsed.UnqualifiedRefs {
-			if vOpts.isSessionTempObject(unqualRef) {
-				continue
-			}
-			return nil, util.NewAgentError(fmt.Sprintf(
-				"query references table %q without a dataset qualifier; "+
-					"fully qualify all table names (dataset.table) when dataset restrictions are in place",
-				unqualRef), nil)
 		}
 
 		// Fail-closed Authorized View verification: confirm via BigQuery Tables API
