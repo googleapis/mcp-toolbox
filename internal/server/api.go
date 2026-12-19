@@ -324,7 +324,7 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 			switch tbErr.Category() {
 			case util.CategoryAgent:
 				// Agent Errors -> 200 OK
-				s.logger.DebugContext(ctx, fmt.Sprintf("Tool invocation agent error: %v", err))
+				s.logger.DebugContext(ctx, fmt.Sprintf("Tool invocation agent error: %v", util.LogError(err)))
 				res = map[string]string{
 					"error": err.Error(),
 				}
@@ -344,7 +344,7 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 				if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
 					if clientAuth {
 						// Token error, pass through 401/403
-						s.logger.DebugContext(ctx, fmt.Sprintf("Client credentials lack authorization: %v", err))
+						s.logger.DebugContext(ctx, fmt.Sprintf("Client credentials lack authorization: %v", util.LogError(err)))
 						_ = render.Render(w, r, newErrResponse(err, statusCode))
 						return
 					}
@@ -352,7 +352,11 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 					statusCode = http.StatusInternalServerError
 				}
 
-				s.logger.ErrorContext(ctx, fmt.Sprintf("Tool invocation server error: %v", err))
+				if statusCode < http.StatusInternalServerError {
+					s.logger.DebugContext(ctx, fmt.Sprintf("Tool invocation client error: %v", util.LogError(err)))
+				} else {
+					s.logger.ErrorContext(ctx, fmt.Sprintf("Tool invocation server error: %v", util.LogError(err)))
+				}
 				_ = render.Render(w, r, newErrResponse(err, statusCode))
 				return
 			}

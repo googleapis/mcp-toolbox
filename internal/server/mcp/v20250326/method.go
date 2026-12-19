@@ -405,6 +405,7 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 			case util.CategoryAgent:
 				// MCP - Tool execution error
 				// Return SUCCESS but with IsError: true
+				logger.DebugContext(ctx, fmt.Sprintf("Tool invocation agent error: %v", util.LogError(err)))
 				text := TextContent{
 					Type: "text",
 					Text: err.Error(),

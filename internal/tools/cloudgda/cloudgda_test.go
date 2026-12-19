@@ -15,7 +15,6 @@
 package cloudgda_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -26,7 +25,6 @@ import (
 	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
@@ -381,30 +379,28 @@ func TestInvokeErrorHandling(t *testing.T) {
 		t.Fatalf("Initialize: %v", err)
 	}
 
-	t.Run("RunQuery gRPC error delegates to ProcessGcpErrorWithContext and logs raw error", func(t *testing.T) {
+	t.Run("RunQuery gRPC error delegates to ProcessGcpError with scrubbed message and log-only raw error", func(t *testing.T) {
 		t.Parallel()
 		const secretHost = "psc-internal-10-0-0-42.private.internal:443"
-		var outBuf, errBuf bytes.Buffer
-		logger, err := log.NewStdLogger(&outBuf, &errBuf, "debug")
-		if err != nil {
-			t.Fatalf("NewStdLogger: %v", err)
-		}
-		ctx := util.WithLogger(context.Background(), logger)
+		rawErr := status.Error(grpccodes.Internal, "panic at "+secretHost)
 		src := &fakeSource{
 			projectID: "p",
-			err:       status.Error(grpccodes.Internal, "panic at "+secretHost),
+			err:       rawErr,
 		}
 
-		_, tbErr := tool.Invoke(ctx, src, parameters.ParamValues{{Name: "query", Value: "test"}}, "")
+		_, tbErr := tool.Invoke(context.Background(), src, parameters.ParamValues{{Name: "query", Value: "test"}}, "")
 		var csErr *util.ClientServerError
 		if !errors.As(tbErr, &csErr) || csErr.Code != http.StatusInternalServerError {
 			t.Fatalf("expected 500 ClientServerError, got %T (%v)", tbErr, tbErr)
 		}
+		if tbErr.Unwrap() != nil {
+			t.Fatalf("expected nil unwrapped cause, got %v", tbErr.Unwrap())
+		}
 		if strings.Contains(tbErr.Error(), secretHost) {
 			t.Fatalf("sanitized error leaked backend host: %s", tbErr.Error())
 		}
-		if !strings.Contains(outBuf.String()+errBuf.String(), secretHost) {
-			t.Fatalf("expected raw error in server logs, got %q", outBuf.String()+errBuf.String())
+		if !strings.Contains(util.LogError(tbErr).Error(), secretHost) {
+			t.Fatalf("expected raw error preserved via util.LogError, got %q", util.LogError(tbErr))
 		}
 	})
 

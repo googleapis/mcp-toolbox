@@ -255,7 +255,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	resp, err := source.RunQuery(ctx, tokenStr, req)
 	if err != nil {
-		return nil, util.ProcessGcpErrorWithContext(ctx, err)
+		return nil, util.ProcessGcpError(err)
 	}
 	return truncateQueryDataResponse(resp, t.Cfg.MaxResults), nil
 }

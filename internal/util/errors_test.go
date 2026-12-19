@@ -13,23 +13,21 @@
 package util
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/googleapis/gax-go/v2/apierror"
-	"github.com/googleapis/mcp-toolbox/internal/log"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/protoadapt"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 func TestProcessGcpErrorNil(t *testing.T) {
@@ -219,6 +217,9 @@ func TestProcessGcpErrorPreservesAuthFailuresAsScrubbedServerErrors(t *testing.T
 			if strings.Contains(got.Error(), "projects/123456789") || strings.Contains(got.Error(), "service-account@") {
 				t.Fatalf("upstream resource details leaked in error string: %q", got.Error())
 			}
+			if LogError(got) != tc.err {
+				t.Fatalf("expected LogError(got) to preserve raw error %v, got %v", tc.err, LogError(got))
+			}
 		})
 	}
 }
@@ -228,11 +229,14 @@ type nonVerbatimWrapper struct{ err error }
 func (w nonVerbatimWrapper) Error() string { return fmt.Sprintf("quoted wrapper: %q", w.err.Error()) }
 func (w nonVerbatimWrapper) Unwrap() error { return w.err }
 
-func TestProcessGcpErrorGRPCSanitizationAndLogging(t *testing.T) {
+func TestProcessGcpErrorGRPCSanitization(t *testing.T) {
 	const (
-		leakedStack   = "com.example.backend.InternalStatusException"
-		leakedDetail  = "internal_debug_detail=trace-123 project_number: 1234567890"
-		leakedPSCHost = "psc-internal-10-0-0-42.private.internal:443"
+		leakedStack       = "com.example.backend.InternalStatusException"
+		leakedDetail      = "internal_debug_detail=trace-123 project_number: 1234567890"
+		leakedPSCHost     = "psc-internal-10-0-0-42.private.internal:443"
+		leakedRequestID   = "req-internal-987654321"
+		leakedServingData = "serving-cell=us-east1-prod-shard-7"
+		leakedUnknown     = "opaque-backend-extension-payload"
 	)
 
 	newDetail := func(msgName string, fields map[string]any) protoadapt.MessageV1 {
@@ -262,6 +266,11 @@ func TestProcessGcpErrorGRPCSanitizationAndLogging(t *testing.T) {
 		"stack_entries": []string{leakedStack, "at org.example.Service.call(Service.java:42)"},
 		"detail":        leakedDetail,
 	})
+	requestInfoDetail := newDetail("google.rpc.RequestInfo", map[string]any{
+		"request_id":   leakedRequestID,
+		"serving_data": leakedServingData,
+	})
+	unknownDetail := protoadapt.MessageV1Of(wrapperspb.String(leakedUnknown))
 	errorInfoDetail := newDetail("google.rpc.ErrorInfo", map[string]any{
 		"reason": "INVALID_TABLE_REF",
 		"domain": "geminidataanalytics.googleapis.com",
@@ -289,49 +298,48 @@ func TestProcessGcpErrorGRPCSanitizationAndLogging(t *testing.T) {
 		wantCategory ErrorCategory
 		wantCode     int
 		wantSubstr   []string
-		wantLogLevel string
 	}{
 		{
 			name:         "ResourceExhausted maps to retryable AgentError without DebugInfo leak",
 			err:          wrapWithDebugInfo(codes.ResourceExhausted, "quota exceeded for project"),
 			wantCategory: CategoryAgent,
 			wantSubstr:   []string{"ResourceExhausted", "quota exceeded for project", "retry"},
-			wantLogLevel: "DEBUG",
 		},
 		{
 			name:         "ResourceExhausted with empty message does not stutter code name",
 			err:          wrapWithDebugInfo(codes.ResourceExhausted, ""),
 			wantCategory: CategoryAgent,
 			wantSubstr:   []string{"GCP rate limit or quota exceeded (ResourceExhausted); wait briefly"},
-			wantLogLevel: "DEBUG",
 		},
 		{
-			name:         "InvalidArgument strips DebugInfo while preserving client-safe ErrorInfo",
-			err:          wrapWithDetails(codes.InvalidArgument, "invalid table reference", errorInfoDetail, debugDetail),
+			name:         "InvalidArgument strips DebugInfo, RequestInfo, and Unknown while preserving client-safe ErrorInfo",
+			err:          wrapWithDetails(codes.InvalidArgument, "invalid table reference", errorInfoDetail, debugDetail, requestInfoDetail, unknownDetail),
 			wantCategory: CategoryAgent,
 			wantSubstr:   []string{"rpc error: code = InvalidArgument desc = invalid table reference", "INVALID_TABLE_REF"},
-			wantLogLevel: "DEBUG",
+		},
+		{
+			name:         "Aborted maps to retryable AgentError and strips internal details",
+			err:          wrapWithDetails(codes.Aborted, "transaction aborted due to concurrent update", debugDetail, requestInfoDetail),
+			wantCategory: CategoryAgent,
+			wantSubstr:   []string{"rpc error: code = Aborted desc = transaction aborted due to concurrent update"},
 		},
 		{
 			name:         "wrapped NotFound with DebugInfo preserves tool context without leaking DebugInfo",
 			err:          fmt.Errorf("failed to get batch: %w", wrapWithDebugInfo(codes.NotFound, "Not found: Batch projects/p/locations/l/batches/INVALID")),
 			wantCategory: CategoryAgent,
 			wantSubstr:   []string{"error processing GCP request: failed to get batch: rpc error: code = NotFound desc = Not found: Batch projects/p/locations/l/batches/INVALID"},
-			wantLogLevel: "DEBUG",
 		},
 		{
 			name:         "errors.Join with two DebugInfo apierrors scrubs both",
 			err:          errors.Join(wrapWithDebugInfo(codes.InvalidArgument, "first bad arg"), wrapWithDebugInfo(codes.NotFound, "second missing")),
 			wantCategory: CategoryAgent,
 			wantSubstr:   []string{"first bad arg", "second missing"},
-			wantLogLevel: "DEBUG",
 		},
 		{
 			name:         "non-verbatim wrapper around DebugInfo fails closed",
 			err:          nonVerbatimWrapper{err: wrapWithDebugInfo(codes.InvalidArgument, "bad arg")},
 			wantCategory: CategoryAgent,
 			wantSubstr:   []string{"rpc error: code = InvalidArgument desc = bad arg"},
-			wantLogLevel: "DEBUG",
 		},
 		{
 			name:         "DeadlineExceeded maps to 504 without leaking backend details",
@@ -339,7 +347,6 @@ func TestProcessGcpErrorGRPCSanitizationAndLogging(t *testing.T) {
 			wantCategory: CategoryServer,
 			wantCode:     http.StatusGatewayTimeout,
 			wantSubstr:   []string{"timed out", "DeadlineExceeded"},
-			wantLogLevel: "ERROR",
 		},
 		{
 			name:         "Unavailable maps to 503 without leaking internal host",
@@ -347,15 +354,13 @@ func TestProcessGcpErrorGRPCSanitizationAndLogging(t *testing.T) {
 			wantCategory: CategoryServer,
 			wantCode:     http.StatusServiceUnavailable,
 			wantSubstr:   []string{"unavailable", "Unavailable"},
-			wantLogLevel: "ERROR",
 		},
 		{
-			name:         "Canceled maps to 503 without leaking backend details",
+			name:         "Canceled maps to 499 without leaking backend details",
 			err:          wrapWithDebugInfo(codes.Canceled, "canceled at "+leakedPSCHost),
 			wantCategory: CategoryServer,
-			wantCode:     http.StatusServiceUnavailable,
+			wantCode:     StatusClientClosedRequest,
 			wantSubstr:   []string{"canceled", "Canceled"},
-			wantLogLevel: "ERROR",
 		},
 		{
 			name:         "Internal maps to 500 without leaking backend message or DebugInfo",
@@ -363,7 +368,6 @@ func TestProcessGcpErrorGRPCSanitizationAndLogging(t *testing.T) {
 			wantCategory: CategoryServer,
 			wantCode:     http.StatusInternalServerError,
 			wantSubstr:   []string{"backend error", "Internal"},
-			wantLogLevel: "ERROR",
 		},
 		{
 			name:         "context.DeadlineExceeded maps to 504",
@@ -371,28 +375,20 @@ func TestProcessGcpErrorGRPCSanitizationAndLogging(t *testing.T) {
 			wantCategory: CategoryServer,
 			wantCode:     http.StatusGatewayTimeout,
 			wantSubstr:   []string{"timed out"},
-			wantLogLevel: "ERROR",
 		},
 		{
-			name:         "context.Canceled maps to 503",
+			name:         "context.Canceled maps to 499",
 			err:          fmt.Errorf("call canceled: %w", context.Canceled),
 			wantCategory: CategoryServer,
-			wantCode:     http.StatusServiceUnavailable,
+			wantCode:     StatusClientClosedRequest,
 			wantSubstr:   []string{"canceled"},
-			wantLogLevel: "ERROR",
 		},
 	}
 
+	leakedTokens := []string{leakedStack, leakedDetail, leakedPSCHost, leakedRequestID, leakedServingData, leakedUnknown, "DebugInfo", "RequestInfo"}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			var outBuf, errBuf bytes.Buffer
-			logger, err := log.NewStdLogger(&outBuf, &errBuf, "debug")
-			if err != nil {
-				t.Fatalf("NewStdLogger: %v", err)
-			}
-			ctx := WithLogger(context.Background(), logger)
-
-			got := ProcessGcpErrorWithContext(ctx, tc.err)
+			got := ProcessGcpError(tc.err)
 			if got == nil {
 				t.Fatal("expected non-nil ToolboxError")
 			}
@@ -417,18 +413,16 @@ func TestProcessGcpErrorGRPCSanitizationAndLogging(t *testing.T) {
 					t.Fatalf("expected error %q to contain %q", errStr, sub)
 				}
 			}
-			if strings.Contains(errStr, leakedStack) || strings.Contains(errStr, leakedDetail) || strings.Contains(errStr, leakedPSCHost) || strings.Contains(errStr, "DebugInfo") {
-				t.Fatalf("sanitized error leaked internal detail: %s", errStr)
+			for _, leaked := range leakedTokens {
+				if strings.Contains(errStr, leaked) {
+					t.Fatalf("sanitized error leaked %q: %s", leaked, errStr)
+				}
 			}
-
-			// Verify raw underlying error was logged at the expected severity.
-			logs := outBuf.String()
-			if tc.wantLogLevel == "ERROR" {
-				logs = errBuf.String()
+			if LogError(got) != tc.err {
+				t.Fatalf("LogError(got) = %v, want raw error %v", LogError(got), tc.err)
 			}
-			wantLog := strings.Trim(strconv.Quote(tc.err.Error()), `"`)
-			if !strings.Contains(logs, tc.wantLogLevel) || !strings.Contains(logs, wantLog) {
-				t.Fatalf("expected %s log containing %q, got out=%q err=%q", tc.wantLogLevel, wantLog, outBuf.String(), errBuf.String())
+			if LogError(fmt.Errorf("wrapped: %w", got)) != tc.err {
+				t.Fatalf("LogError(wrapped) did not preserve raw error")
 			}
 		})
 	}
@@ -441,6 +435,9 @@ func TestProcessGcpErrorGRPCSanitizationAndLogging(t *testing.T) {
 		}
 		if !strings.Contains(got.Error(), "INVALID_TABLE_REF") {
 			t.Fatalf("expected client-safe ErrorInfo preserved, got %q", got.Error())
+		}
+		if LogError(got) != got {
+			t.Fatalf("expected LogError to fall back to unsanitized error itself")
 		}
 	})
 }

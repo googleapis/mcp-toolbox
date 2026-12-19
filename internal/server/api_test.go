@@ -16,6 +16,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,9 +27,13 @@ import (
 
 	"github.com/googleapis/mcp-toolbox/internal/group"
 	"github.com/googleapis/mcp-toolbox/internal/log"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
+	grpccodes "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestToolsetEndpoint(t *testing.T) {
@@ -541,4 +546,100 @@ func TestToolInvokeSecureParamsRedactionAndErrors(t *testing.T) {
 			t.Errorf("errPayload[error] = %q, want %q", errPayload["error"], `parameter "query" is required`)
 		}
 	})
+}
+
+type failingInvokeTool struct {
+	testutils.MockTool
+	invokeErr util.ToolboxError
+}
+
+func (f failingInvokeTool) Invoke(_ context.Context, _ sources.Source, _ parameters.ParamValues, _ tools.AccessToken) (any, util.ToolboxError) {
+	return nil, f.invokeErr
+}
+
+func TestApiLogsRawInternalErrorOnceAndSanitizesResponse(t *testing.T) {
+	const secretHost = "psc-internal-10-0-0-42.private.internal:443"
+
+	tcs := []struct {
+		name         string
+		rawErr       error
+		wantStatus   int
+		wantErrLog   bool
+		wantDebugLog bool
+	}{
+		{
+			name:       "5xx backend error logs raw once at ERROR",
+			rawErr:     status.Error(grpccodes.Internal, "panic at "+secretHost),
+			wantStatus: http.StatusInternalServerError,
+			wantErrLog: true,
+		},
+		{
+			name:       "ADC 403 error maps to 500 and logs raw once at ERROR",
+			rawErr:     status.Error(grpccodes.PermissionDenied, "adc denied on "+secretHost),
+			wantStatus: http.StatusInternalServerError,
+			wantErrLog: true,
+		},
+		{
+			name:         "Canceled maps to 499 and logs raw once at DEBUG",
+			rawErr:       status.Error(grpccodes.Canceled, "canceled at "+secretHost),
+			wantStatus:   util.StatusClientClosedRequest,
+			wantDebugLog: true,
+		},
+		{
+			name:         "ResourceExhausted AgentError returns 200 and logs raw once at DEBUG",
+			rawErr:       status.Error(grpccodes.ResourceExhausted, "quota exceeded"),
+			wantStatus:   http.StatusOK,
+			wantDebugLog: true,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			var outBuf, errBuf syncBuffer
+			logger, err := log.NewStdLogger(&outBuf, &errBuf, "debug")
+			if err != nil {
+				t.Fatalf("NewStdLogger: %v", err)
+			}
+
+			tool := failingInvokeTool{
+				MockTool:  testutils.NewMockTool("err_tool", "Failing tool", "", nil, false, false),
+				invokeErr: util.ProcessGcpError(tc.rawErr),
+			}
+			toolsMap := map[string]tools.Tool{"err_tool": tool}
+			groups := map[string]group.Group{"": group.NewGroup(group.GroupConfig{Name: "", ToolNames: []string{"err_tool"}})}
+			r, shutdown := setUpServer(t, "api", toolsMap, nil, nil, nil, groups, func(s *Server) {
+				s.logger = logger
+			})
+			defer shutdown()
+			ts := runServer(r, false)
+			defer ts.Close()
+
+			resp, body, err := runRequest(ts, http.MethodPost, "/tool/err_tool/invoke", strings.NewReader(`{}`), nil)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body = %s", resp.StatusCode, tc.wantStatus, string(body))
+			}
+			if strings.Contains(string(body), secretHost) {
+				t.Fatalf("response body leaked secret host: %s", string(body))
+			}
+
+			wantMarker := tc.rawErr.Error()
+			errLogs := errBuf.String()
+			outLogs := outBuf.String()
+			if tc.wantErrLog {
+				if got := strings.Count(errLogs, wantMarker); got != 1 {
+					t.Fatalf("expected raw error logged once at ERROR, got %d; err=%q out=%q", got, errLogs, outLogs)
+				}
+			} else if strings.Contains(errLogs, wantMarker) {
+				t.Fatalf("unexpected ERROR log: %q", errLogs)
+			}
+			if tc.wantDebugLog {
+				if got := strings.Count(outLogs, wantMarker); got != 1 {
+					t.Fatalf("expected raw error logged once at DEBUG, got %d; out=%q err=%q", got, outLogs, errLogs)
+				}
+			}
+		})
+	}
 }

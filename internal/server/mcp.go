@@ -279,7 +279,12 @@ func (s *stdioSession) readInputStream(ctx context.Context) error {
 			if err != nil {
 				// errors during the processing of message will generate a valid MCP Error response.
 				// server can continue to run.
-				s.server.logger.ErrorContext(msgCtx, err.Error())
+				var clientServerErr *util.ClientServerError
+				if errors.As(err, &clientServerErr) && clientServerErr.Code == util.StatusClientClosedRequest {
+					s.server.logger.DebugContext(msgCtx, util.LogError(err).Error())
+				} else {
+					s.server.logger.ErrorContext(msgCtx, util.LogError(err).Error())
+				}
 				span.SetStatus(codes.Error, err.Error())
 			}
 
@@ -594,7 +599,13 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 
 	v, res, err := processMcpMessage(ctx, body, s, protocolVersion, groupName, r.Header, networkProtocolVersion)
 	if err != nil {
-		s.logger.DebugContext(ctx, fmt.Errorf("error processing message: %w", err).Error())
+		var clientServerErr *util.ClientServerError
+		isCanceled := errors.As(err, &clientServerErr) && clientServerErr.Code == util.StatusClientClosedRequest
+		if rpcResponse, ok := res.(jsonrpc.JSONRPCError); ok && rpcResponse.Error.Code == jsonrpc.INTERNAL_ERROR && !isCanceled {
+			s.logger.ErrorContext(ctx, fmt.Sprintf("error processing message: %v", util.LogError(err)))
+		} else {
+			s.logger.DebugContext(ctx, fmt.Sprintf("error processing message: %v", util.LogError(err)))
+		}
 	}
 
 	// notifications will return empty string
@@ -627,8 +638,13 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 		code := rpcResponse.Error.Code
 		switch code {
 		case jsonrpc.INTERNAL_ERROR:
-			// Map Internal RPC Error (-32603) to HTTP 500
-			render.Status(r, http.StatusInternalServerError)
+			// Map Internal RPC Error (-32603) to HTTP 500, except client-canceled (499).
+			var clientServerErr *util.ClientServerError
+			if errors.As(err, &clientServerErr) && clientServerErr.Code == util.StatusClientClosedRequest {
+				render.Status(r, util.StatusClientClosedRequest)
+			} else {
+				render.Status(r, http.StatusInternalServerError)
+			}
 		case jsonrpc.INVALID_REQUEST:
 			var clientServerErr *util.ClientServerError
 			if errors.As(err, &clientServerErr) {
