@@ -14,6 +14,8 @@
 
 name: Schedule Reporter
 
+permissions: {}
+
 on:
   schedule:
     - cron: '0 6 * * *'  # Runs at 6 AM every morning
@@ -21,9 +23,9 @@ on:
 jobs:
   run_reporter:
     permissions:
-        issues: 'write'
-        checks: 'read'
-        contents: 'read'
+        issues: 'write' # forwarded to cloud_build_failure_reporter.yml to file or update failure issues
+        checks: 'read' # forwarded to cloud_build_failure_reporter.yml to inspect Cloud Build check runs
+        contents: 'read' # forwarded to cloud_build_failure_reporter.yml to list recent commits
     uses: ./.github/workflows/cloud_build_failure_reporter.yml
     with:
       trigger_names: "toolbox-test-nightly,toolbox-evals-nightly,toolbox-test-on-merge,toolbox-continuous-release"

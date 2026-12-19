@@ -30,7 +30,7 @@ on:
       - ".github/**"
       - "!.github/workflows/tests.yaml"
 
-permissions: read-all
+permissions: {}
 
 jobs:
   integration:
