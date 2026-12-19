@@ -179,6 +179,11 @@ bodyParams:
     type: string
 ```
 
+Parameters inside a JSON string, such as `"{{.name}}"`, are JSON-escaped, so
+quotes, backslashes, and control characters in a value stay inside the string.
+Parameters outside quotes, such as `{{.age}}`, are inserted as-is, so they can
+pass raw JSON; use `{{json .param}}` to insert a value as JSON instead.
+
 #### Formatting Parameters
 
 Some complex parameters (such as arrays) may require additional formatting to
