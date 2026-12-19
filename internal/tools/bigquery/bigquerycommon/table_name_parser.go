@@ -519,6 +519,13 @@ func parseSQL(
 					continue
 				}
 
+				// Skip RECURSIVE so the name after WITH RECURSIVE is parsed as the CTE name.
+				if expectingCTE && len(parts) == 1 && runes[i] != '`' && keyword == "recursive" && lastToken == "with" {
+					lastToken = keyword
+					i += consumed
+					continue
+				}
+
 				// Resolve aliases and identify table references.
 				isKnownAlias := false
 				if _, ok := aliases[fullID]; ok {
@@ -593,7 +600,10 @@ func parseSQL(
 							expectingAlias = true
 						}
 						expectingTable = false
-					} else if _, ok := tableFollowsKeywords[keyword]; ok {
+					} else if _, ok := tableFollowsKeywords[keyword]; ok && !(keyword == "from" && parenDepth > 0) {
+						// FROM inside function arguments, e.g. EXTRACT(YEAR FROM ts) or
+						// TRIM(BOTH ' ' FROM s), is skipped. Subqueries in parentheses are parsed
+						// recursively with parenDepth reset, so that FROM is never a table clause.
 						expectingTable = true
 						lastTableKeyword = keyword
 						expectingAlias = false
