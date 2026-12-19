@@ -35,12 +35,13 @@ var _ auth.AuthServiceConfig = Config{}
 
 // Auth service configuration
 type Config struct {
-	Name           string   `yaml:"name" validate:"required"`
-	Type           string   `yaml:"type" validate:"required"`
-	ClientID       string   `yaml:"clientId"`
-	Audience       string   `yaml:"audience"`
-	McpEnabled     bool     `yaml:"mcpEnabled"`
-	ScopesRequired []string `yaml:"scopesRequired"`
+	Name                string   `yaml:"name" validate:"required"`
+	Type                string   `yaml:"type" validate:"required"`
+	ClientID            string   `yaml:"clientId"`
+	Audience            string   `yaml:"audience"`
+	McpEnabled          bool     `yaml:"mcpEnabled"`
+	ScopesRequired      []string `yaml:"scopesRequired"`
+	FilterToolsByScopes bool     `yaml:"filterToolsByScopes"`
 }
 
 // Returns the auth service type
@@ -67,6 +68,9 @@ func (cfg Config) Initialize() (auth.AuthService, error) {
 		}
 		if len(cfg.ScopesRequired) > 0 {
 			return nil, fmt.Errorf("`scopesRequired` is not allowed when `mcpEnabled` is false")
+		}
+		if cfg.FilterToolsByScopes {
+			return nil, fmt.Errorf("`filterToolsByScopes` is not allowed when `mcpEnabled` is false")
 		}
 	}
 	httpClient := &http.Client{
@@ -117,6 +121,10 @@ func (a AuthService) IsMCPEnabled() bool {
 
 func (a AuthService) GetScopesRequired() []string {
 	return a.ScopesRequired
+}
+
+func (a AuthService) FiltersToolsByScopes() bool {
+	return a.FilterToolsByScopes
 }
 
 func (a AuthService) GetAuthorizationServer() string {

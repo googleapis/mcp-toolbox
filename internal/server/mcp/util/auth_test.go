@@ -20,13 +20,19 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/auth"
+	"github.com/googleapis/mcp-toolbox/internal/group"
+	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
+	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 )
 
 type mockAuthService struct {
-	name       string
-	mcpEnabled bool
+	name                string
+	mcpEnabled          bool
+	filterToolsByScopes bool
 }
 
 func (aS mockAuthService) AuthServiceType() string {
@@ -69,6 +75,10 @@ func (aS mockAuthService) IsMCPEnabled() bool {
 
 func (aS mockAuthService) GetScopesRequired() []string {
 	return nil
+}
+
+func (aS mockAuthService) FiltersToolsByScopes() bool {
+	return aS.filterToolsByScopes
 }
 
 func (aS mockAuthService) GetAuthorizationServer() string {
@@ -177,5 +187,129 @@ func TestValidateScopes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func newScopedMockTool(t *testing.T, name string, scopesRequired []string) tools.Tool {
+	t.Helper()
+	tool, err := testutils.MockToolConfig{
+		ConfigBase: tools.ConfigBase{Name: name, ScopesRequired: scopesRequired},
+		Type:       "mock-tool",
+	}.Initialize(context.Background())
+	if err != nil {
+		t.Fatalf("unable to initialize mock tool %q: %s", name, err)
+	}
+	return tool
+}
+
+func TestFilterToolsByScopesDisabled(t *testing.T) {
+	pMgr := primitives.NewPrimitiveManager(
+		nil,
+		map[string]auth.AuthService{
+			"svc1": mockAuthService{name: "svc1", mcpEnabled: true, filterToolsByScopes: false},
+		},
+		nil,
+		map[string]tools.Tool{
+			"unscoped": newScopedMockTool(t, "unscoped", nil),
+			"writer":   newScopedMockTool(t, "writer", []string{"write"}),
+		},
+		nil, nil, nil, nil,
+	)
+	g := group.NewGroup(group.GroupConfig{Name: "test-group", ToolNames: []string{"unscoped", "writer"}})
+	ctx := util.WithAuthTokenClaims(context.Background(), map[string]any{"scope": "read"})
+
+	got := FilterToolsByScopes(ctx, pMgr, g)
+
+	if diff := cmp.Diff([]string{"unscoped", "writer"}, got.ToolNames); diff != "" {
+		t.Errorf("unexpected tool names (-want +got):\n%s", diff)
+	}
+	if got.GetCacheScope() != "public" {
+		t.Errorf("CacheScope = %q, want %q", got.GetCacheScope(), "public")
+	}
+}
+
+func TestFilterToolsByScopesRequiresMCPEnabled(t *testing.T) {
+	pMgr := primitives.NewPrimitiveManager(
+		nil,
+		map[string]auth.AuthService{
+			"svc1": mockAuthService{name: "svc1", mcpEnabled: false, filterToolsByScopes: true},
+		},
+		nil,
+		map[string]tools.Tool{
+			"writer": newScopedMockTool(t, "writer", []string{"write"}),
+		},
+		nil, nil, nil, nil,
+	)
+	g := group.NewGroup(group.GroupConfig{Name: "test-group", ToolNames: []string{"writer"}})
+
+	got := FilterToolsByScopes(context.Background(), pMgr, g)
+
+	if diff := cmp.Diff([]string{"writer"}, got.ToolNames); diff != "" {
+		t.Errorf("unexpected tool names (-want +got):\n%s", diff)
+	}
+	if got.GetCacheScope() != "public" {
+		t.Errorf("CacheScope = %q, want %q", got.GetCacheScope(), "public")
+	}
+}
+
+func TestFilterToolsByScopesHidesToolsWithMissingScopes(t *testing.T) {
+	pMgr := primitives.NewPrimitiveManager(
+		nil,
+		map[string]auth.AuthService{
+			"svc1": mockAuthService{name: "svc1", mcpEnabled: true, filterToolsByScopes: true},
+		},
+		nil,
+		map[string]tools.Tool{
+			"unscoped":    newScopedMockTool(t, "unscoped", nil),
+			"reader":      newScopedMockTool(t, "reader", []string{"read"}),
+			"writer":      newScopedMockTool(t, "writer", []string{"write"}),
+			"read_writer": newScopedMockTool(t, "read_writer", []string{"read", "write"}),
+		},
+		nil, nil, nil, nil,
+	)
+	g := group.NewGroup(group.GroupConfig{
+		Name:      "test-group",
+		ToolNames: []string{"unscoped", "reader", "writer", "read_writer", "unknown"},
+	})
+	ctx := util.WithAuthTokenClaims(context.Background(), map[string]any{"scope": "openid read"})
+
+	got := FilterToolsByScopes(ctx, pMgr, g)
+
+	if diff := cmp.Diff([]string{"unscoped", "reader", "unknown"}, got.ToolNames); diff != "" {
+		t.Errorf("unexpected tool names (-want +got):\n%s", diff)
+	}
+	if got.ContainsTool("writer") {
+		t.Errorf("ContainsTool(%q) = true, want false", "writer")
+	}
+	if got.GetCacheScope() != "private" {
+		t.Errorf("CacheScope = %q, want %q", got.GetCacheScope(), "private")
+	}
+	if diff := cmp.Diff([]string{"unscoped", "reader", "writer", "read_writer", "unknown"}, g.ToolNames); diff != "" {
+		t.Errorf("original group was modified (-want +got):\n%s", diff)
+	}
+}
+
+func TestFilterToolsByScopesWithoutClaims(t *testing.T) {
+	pMgr := primitives.NewPrimitiveManager(
+		nil,
+		map[string]auth.AuthService{
+			"svc1": mockAuthService{name: "svc1", mcpEnabled: true, filterToolsByScopes: true},
+		},
+		nil,
+		map[string]tools.Tool{
+			"unscoped": newScopedMockTool(t, "unscoped", nil),
+			"reader":   newScopedMockTool(t, "reader", []string{"read"}),
+		},
+		nil, nil, nil, nil,
+	)
+	g := group.NewGroup(group.GroupConfig{Name: "test-group", ToolNames: []string{"unscoped", "reader"}})
+
+	got := FilterToolsByScopes(context.Background(), pMgr, g)
+
+	if diff := cmp.Diff([]string{"unscoped"}, got.ToolNames); diff != "" {
+		t.Errorf("unexpected tool names (-want +got):\n%s", diff)
+	}
+	if got.GetCacheScope() != "private" {
+		t.Errorf("CacheScope = %q, want %q", got.GetCacheScope(), "private")
 	}
 }
