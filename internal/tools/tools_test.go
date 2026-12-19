@@ -16,6 +16,8 @@ package tools_test
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"reflect"
 	"testing"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
@@ -316,6 +319,45 @@ func TestConfigBase_GetToolUIMetadata(t *testing.T) {
 			got := tc.config.GetToolUIMetadata()
 			if !reflect.DeepEqual(got, tc.expected) {
 				t.Errorf("GetToolUIMetadata() mismatch: expected %v, got %v", tc.expected, got)
+			}
+		})
+	}
+}
+
+func TestParseBearerToken(t *testing.T) {
+	tcs := []struct {
+		name    string
+		header  tools.AccessToken
+		want    string
+		wantErr bool
+	}{
+		{name: "valid bearer token", header: "Bearer test-token-123", want: "test-token-123"},
+		{name: "lowercase bearer scheme", header: "bearer test-token-123", want: "test-token-123"},
+		{name: "empty header", header: "", wantErr: true},
+		{name: "scheme only", header: "Bearer", wantErr: true},
+		{name: "empty token after space", header: "Bearer ", wantErr: true},
+		{name: "tab-only token", header: "Bearer \t", wantErr: true},
+		{name: "multiple spaces only", header: "Bearer   ", wantErr: true},
+		{name: "wrong scheme", header: "Basic dXNlcjpwYXNz", wantErr: true},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.header.ParseBearerToken()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ParseBearerToken(%q) = %q, want error", tc.header, got)
+				}
+				var csErr *util.ClientServerError
+				if !errors.As(err, &csErr) || csErr.Code != http.StatusUnauthorized {
+					t.Fatalf("expected 401 ClientServerError, got %T (%v)", err, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseBearerToken(%q) unexpected error: %v", tc.header, err)
+			}
+			if got != tc.want {
+				t.Fatalf("ParseBearerToken(%q) = %q, want %q", tc.header, got, tc.want)
 			}
 		})
 	}

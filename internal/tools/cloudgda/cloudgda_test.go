@@ -16,7 +16,10 @@ package cloudgda_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"testing"
 
 	"cloud.google.com/go/geminidataanalytics/apiv1beta/geminidataanalyticspb"
@@ -27,7 +30,10 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	cloudgdatool "github.com/googleapis/mcp-toolbox/internal/tools/cloudgda"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
+	grpccodes "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestParseFromYaml(t *testing.T) {
@@ -195,6 +201,8 @@ type fakeSource struct {
 	expectedQuery  string
 	expectedParent string
 	response       *geminidataanalyticspb.QueryDataResponse
+	err            error
+	called         int
 }
 
 func (f *fakeSource) GetProjectID() string {
@@ -222,6 +230,10 @@ func (f *fakeSource) Initialize(ctx context.Context, tracer interface{}) (source
 }
 
 func (f *fakeSource) RunQuery(ctx context.Context, token string, req *geminidataanalyticspb.QueryDataRequest) (*geminidataanalyticspb.QueryDataResponse, error) {
+	f.called++
+	if f.err != nil {
+		return nil, f.err
+	}
 	if f.expectedQuery != "" && req.Prompt != f.expectedQuery {
 		return nil, fmt.Errorf("unexpected query: got %q, want %q", req.Prompt, f.expectedQuery)
 	}
@@ -352,6 +364,63 @@ func TestInvoke(t *testing.T) {
 	if diff := cmp.Diff(expectedResp, gotResp, cmpopts.IgnoreUnexported(geminidataanalyticspb.QueryDataResponse{})); diff != "" {
 		t.Errorf("unexpected result mismatch (-want +got):\n%s", diff)
 	}
+}
+
+func TestInvokeErrorHandling(t *testing.T) {
+	t.Parallel()
+
+	tool, err := (cloudgdatool.Config{
+		ConfigBase: tools.ConfigBase{Name: "err_tool", Description: "Error test"},
+		Type:       "cloud-gemini-data-analytics-query",
+		Source:     "gda",
+		Location:   "us-central1",
+	}).Initialize(context.Background())
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	t.Run("RunQuery gRPC error delegates to ProcessGcpError with scrubbed message and log-only raw error", func(t *testing.T) {
+		t.Parallel()
+		const secretHost = "psc-internal-10-0-0-42.private.internal:443"
+		rawErr := status.Error(grpccodes.Internal, "panic at "+secretHost)
+		src := &fakeSource{
+			projectID: "p",
+			err:       rawErr,
+		}
+
+		_, tbErr := tool.Invoke(context.Background(), src, parameters.ParamValues{{Name: "query", Value: "test"}}, "")
+		var csErr *util.ClientServerError
+		if !errors.As(tbErr, &csErr) || csErr.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 ClientServerError, got %T (%v)", tbErr, tbErr)
+		}
+		if tbErr.Unwrap() != nil {
+			t.Fatalf("expected nil unwrapped cause, got %v", tbErr.Unwrap())
+		}
+		if strings.Contains(tbErr.Error(), secretHost) {
+			t.Fatalf("sanitized error leaked backend host: %s", tbErr.Error())
+		}
+		if !strings.Contains(util.LogError(tbErr).Error(), secretHost) {
+			t.Fatalf("expected raw error preserved via util.LogError, got %q", util.LogError(tbErr))
+		}
+	})
+
+	t.Run("blank Bearer tokens return 401 ClientServerError without calling RunQuery", func(t *testing.T) {
+		t.Parallel()
+		for _, tok := range []tools.AccessToken{"Bearer ", "Bearer \t", "Bearer   "} {
+			src := &fakeSource{
+				projectID:      "p",
+				useClientOAuth: true,
+			}
+			_, invokeErr := tool.Invoke(context.Background(), src, parameters.ParamValues{{Name: "query", Value: "events"}}, tok)
+			var csErr *util.ClientServerError
+			if !errors.As(invokeErr, &csErr) || csErr.Code != http.StatusUnauthorized {
+				t.Fatalf("token %q: expected 401 ClientServerError, got %T (%v)", tok, invokeErr, invokeErr)
+			}
+			if src.called != 0 {
+				t.Fatalf("token %q: RunQuery called %d times", tok, src.called)
+			}
+		}
+	})
 }
 
 func TestMaxResultsTruncation(t *testing.T) {
