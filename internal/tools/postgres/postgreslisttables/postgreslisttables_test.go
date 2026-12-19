@@ -15,6 +15,7 @@
 package postgreslisttables_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -72,4 +73,29 @@ func TestParseFromYamlPostgresListTables(t *testing.T) {
 		})
 	}
 
+}
+
+func TestInitializePostgresIncludesCompactFormat(t *testing.T) {
+	cfg := postgreslisttables.Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "list_tables",
+			Description: "Lists tables",
+		},
+		Type:   "postgres-list-tables",
+		Source: "my-pg",
+	}
+	tool, err := cfg.Initialize(t.Context())
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	manifest := tool.StaticManifest()
+	for _, p := range manifest.Parameters {
+		if p.Name == "output_format" {
+			if !strings.Contains(p.Description, "compact") {
+				t.Fatalf("output_format description missing 'compact': %q", p.Description)
+			}
+			return
+		}
+	}
+	t.Fatal("output_format parameter missing from manifest")
 }
