@@ -17,6 +17,8 @@ package yugabytedb
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/url"
 
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
@@ -138,8 +140,26 @@ func initYugabyteDBConnectionPool(ctx context.Context, tracer trace.Tracer, name
 	//nolint:all // Reassigned ctx
 	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
 	defer span.End()
+	pool, err := pgxpool.New(ctx, buildYugabyteDBURL(host, port, user, pass, dbname, loadBalance, topologyKeys, refreshInterval, explicitFallback, failedHostTTL))
+	if err != nil {
+		return nil, fmt.Errorf("unable to create connection pool: %w", err)
+	}
+
+	return pool, nil
+}
+
+// buildYugabyteDBURL returns the connection URL for the pool. The user,
+// password and database name are escaped, so values that contain URL-reserved
+// characters such as '@', '#', '/', '?' or '%' reach the server unchanged.
+func buildYugabyteDBURL(host, port, user, pass, dbname, loadBalance, topologyKeys, refreshInterval, explicitFallback, failedHostTTL string) string {
 	// urlExample := "postgres://username:password@localhost:5433/database_name"
-	i := fmt.Sprintf("postgres://%s:%s@%s:%s/%s", user, pass, host, port, dbname)
+	u := &url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword(user, pass),
+		Host:   net.JoinHostPort(host, port),
+		Path:   dbname,
+	}
+	i := u.String()
 	if loadBalance == "true" {
 		i = fmt.Sprintf("%s?load_balance=%s", i, loadBalance)
 		if topologyKeys != "" {
@@ -155,10 +175,5 @@ func initYugabyteDBConnectionPool(ctx context.Context, tracer trace.Tracer, name
 			i = fmt.Sprintf("%s&failed_host_reconnect_delay_secs=%s", i, failedHostTTL)
 		}
 	}
-	pool, err := pgxpool.New(ctx, i)
-	if err != nil {
-		return nil, fmt.Errorf("unable to create connection pool: %w", err)
-	}
-
-	return pool, nil
+	return i
 }
