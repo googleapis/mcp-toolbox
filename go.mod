@@ -18,6 +18,7 @@ require (
 	cloud.google.com/go/longrunning v1.5.0
 	cloud.google.com/go/monitoring v1.32.1
 	cloud.google.com/go/resourcemanager v1.18.1
+	cloud.google.com/go/secretmanager v1.22.0
 	cloud.google.com/go/spanner v1.96.2
 	cloud.google.com/go/storage v1.71.1
 	cloud.google.com/go/trace v1.18.1

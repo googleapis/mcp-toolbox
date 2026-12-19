@@ -143,16 +143,15 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.ProcessGeneralError(err)
 	}
 
-	wq := v4.WriteQuery{
-		Model:         look.Query.Model,
-		View:          look.Query.View,
-		Fields:        look.Query.Fields,
-		Pivots:        look.Query.Pivots,
-		Filters:       look.Query.Filters,
-		Sorts:         look.Query.Sorts,
-		QueryTimezone: look.Query.QueryTimezone,
-		Limit:         &limitStr,
+	if look.Query == nil {
+		return nil, util.NewAgentError(fmt.Sprintf("look %q has no query to run", look_id), nil)
 	}
+
+	// Re-run the saved query as it was saved, so custom fields, table
+	// calculations and filter expressions survive. The limit is the tool's
+	// own parameter and overrides the saved one.
+	wq := lookercommon.WriteQueryFromSavedQuery(*look.Query)
+	wq.Limit = &limitStr
 
 	resp, err := lookercommon.RunInlineQuery(ctx, sdk, &wq, "json", source.LookerApiSettings())
 	if err != nil {

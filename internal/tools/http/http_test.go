@@ -16,13 +16,16 @@ package http_test
 
 import (
 	"context"
+	"fmt"
 	nethttp "net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
+	httpsource "github.com/googleapis/mcp-toolbox/internal/sources/http"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	http "github.com/googleapis/mcp-toolbox/internal/tools/http"
@@ -310,4 +313,143 @@ func TestInvokeOptionalHeaderParams(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInvokeRedactsSourceSecretsOnTransportError(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error creating logger context: %s", err)
+	}
+
+	toolCfg := http.Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "weather_tool",
+			Description: "fetch weather",
+		},
+		Type:   "http",
+		Source: "weather-source",
+		Method: "GET",
+		Path:   "weather",
+		QueryParams: []parameters.Parameter{
+			parameters.NewStringParameter("city", "city name"),
+		},
+	}
+	tool, err := toolCfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error initializing tool: %s", err)
+	}
+	params, err := parameters.ParseParams(toolCfg.QueryParams, map[string]any{"city": "tokyo"}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error parsing params: %s", err)
+	}
+
+	t.Run("successful invoke still sends configured queryParams and userinfo", func(t *testing.T) {
+		var gotAPIKey, gotCity, gotUser, gotPass string
+		var gotBasicOK bool
+		srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+			gotAPIKey = r.URL.Query().Get("api_key")
+			gotCity = r.URL.Query().Get("city")
+			gotUser, gotPass, gotBasicOK = r.BasicAuth()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}))
+		defer srv.Close()
+
+		srcCfg := httpsource.Config{
+			Name:                 "weather-source",
+			Type:                 httpsource.SourceType,
+			BaseURL:              fmt.Sprintf("http://svc-user:svc-pass@%s/api/", srv.Listener.Addr().String()),
+			Timeout:              "5s",
+			QueryParams:          map[string]string{"api_key": "e2e-static-secret"},
+			AllowPrivateNetworks: true,
+		}
+		src, err := srcCfg.Initialize(ctx, nil)
+		if err != nil {
+			t.Fatalf("failed to initialize http source: %s", err)
+		}
+
+		res, toolErr := tool.Invoke(ctx, src, params, "")
+		if toolErr != nil {
+			t.Fatalf("expected successful invoke, got error: %s", toolErr)
+		}
+		if gotAPIKey != "e2e-static-secret" || gotCity != "tokyo" || !gotBasicOK || gotUser != "svc-user" || gotPass != "svc-pass" {
+			t.Fatalf("upstream did not receive expected credentials/params: api_key=%q city=%q basic=(%v,%q,%q)", gotAPIKey, gotCity, gotBasicOK, gotUser, gotPass)
+		}
+		want := map[string]any{"status": "ok"}
+		if diff := cmp.Diff(want, res); diff != "" {
+			t.Fatalf("unexpected invoke result (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("transport error redacts configured queryParams and userinfo", func(t *testing.T) {
+		closedSrv := httptest.NewServer(nethttp.NewServeMux())
+		closedAddr := closedSrv.Listener.Addr().String()
+		closedSrv.Close()
+
+		for _, returnFullError := range []bool{false, true} {
+			srcCfg := httpsource.Config{
+				Name:                 "weather-source",
+				Type:                 httpsource.SourceType,
+				BaseURL:              fmt.Sprintf("http://svc-user:svc-pass@%s/api/", closedAddr),
+				Timeout:              "5s",
+				QueryParams:          map[string]string{"api_key": "e2e-static-secret"},
+				ReturnFullError:      returnFullError,
+				AllowPrivateNetworks: true,
+			}
+			src, err := srcCfg.Initialize(ctx, nil)
+			if err != nil {
+				t.Fatalf("failed to initialize http source: %s", err)
+			}
+
+			_, toolErr := tool.Invoke(ctx, src, params, "")
+			if toolErr == nil {
+				t.Fatalf("expected transport error for closed server (returnFullError=%t)", returnFullError)
+			}
+			errStr := toolErr.Error()
+			for _, secret := range []string{"e2e-static-secret", "api_key", "svc-user", "svc-pass", "city=tokyo"} {
+				if strings.Contains(errStr, secret) {
+					t.Fatalf("expected %q to be redacted from tool error (returnFullError=%t), got %q", secret, returnFullError, errStr)
+				}
+			}
+			wantSanitized := fmt.Sprintf("http://%s/api/weather", closedAddr)
+			if !strings.Contains(errStr, wantSanitized) {
+				t.Fatalf("expected sanitized URL %q in tool error %q", wantSanitized, errStr)
+			}
+		}
+	})
+
+	t.Run("ssrf redirect error redacts both source and redirect secrets", func(t *testing.T) {
+		redirectSrv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+			nethttp.Redirect(w, r, "http://internal-user:internal-pass@169.254.169.254/latest/meta-data?token=meta-secret", nethttp.StatusFound)
+		}))
+		defer redirectSrv.Close()
+
+		srcCfg := httpsource.Config{
+			Name:                 "weather-source",
+			Type:                 httpsource.SourceType,
+			BaseURL:              fmt.Sprintf("http://svc-user:svc-pass@%s/api/", redirectSrv.Listener.Addr().String()),
+			Timeout:              "5s",
+			QueryParams:          map[string]string{"api_key": "e2e-static-secret"},
+			AllowPrivateNetworks: false,
+			AllowedIPRanges:      []string{"127.0.0.1", "::1"},
+		}
+		src, err := srcCfg.Initialize(ctx, nil)
+		if err != nil {
+			t.Fatalf("failed to initialize http source: %s", err)
+		}
+
+		_, toolErr := tool.Invoke(ctx, src, params, "")
+		if toolErr == nil {
+			t.Fatalf("expected SSRF redirect block error")
+		}
+		errStr := toolErr.Error()
+		for _, secret := range []string{"e2e-static-secret", "svc-user", "svc-pass", "internal-user", "internal-pass", "meta-secret"} {
+			if strings.Contains(errStr, secret) {
+				t.Fatalf("expected %q to be redacted from tool error %q", secret, errStr)
+			}
+		}
+		if !strings.Contains(errStr, "http://169.254.169.254/latest/meta-data") || !strings.Contains(errStr, "redirect to blocked IP") {
+			t.Fatalf("expected sanitized redirect target and SSRF reason in tool error %q", errStr)
+		}
+	})
 }

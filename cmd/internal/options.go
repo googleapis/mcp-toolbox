@@ -17,6 +17,7 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -49,6 +50,7 @@ type ToolboxOptions struct {
 	Configs         []string
 	ConfigFolder    string
 	PrebuiltConfigs []string
+	AllowlistFile   string
 	VersionNum      string
 }
 
@@ -117,6 +119,14 @@ func (opts *ToolboxOptions) Setup(ctx context.Context) (context.Context, func(co
 
 	ctx = util.WithLogger(ctx, logger)
 	opts.Logger = logger
+
+	// Set the user agent before LoadConfig, so that Secret Manager calls made
+	// while parsing the config also send the Toolbox user agent.
+	userAgent := opts.Cfg.Version
+	if len(opts.Cfg.UserAgentMetadata) > 0 {
+		userAgent += "+" + strings.Join(opts.Cfg.UserAgentMetadata, "+")
+	}
+	ctx = util.WithUserAgent(ctx, userAgent)
 
 	ctx = util.WithIgnoreUnknownTools(ctx, opts.Cfg.IgnoreUnknownTools)
 
@@ -197,13 +207,19 @@ func (opts *ToolboxOptions) GetCustomConfigFiles(ctx context.Context) ([]string,
 
 // LoadConfig checks and merge files that should be loaded into the server
 func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser) (bool, error) {
-	// get all the file paths for custom config file
-	filesPaths, isCustomConfigured, err := opts.GetCustomConfigFiles(ctx)
+	logger, err := util.LoggerFromContext(ctx)
 	if err != nil {
-		return isCustomConfigured, err
+		return false, err
 	}
 
-	logger, err := util.LoggerFromContext(ctx)
+	if opts.AllowlistFile != "" && len(opts.PrebuiltConfigs) == 0 {
+		err := errors.New("--allowlist-file can only be used with --prebuilt")
+		logger.ErrorContext(ctx, err.Error())
+		return false, err
+	}
+
+	// get all the file paths for custom config file
+	filesPaths, isCustomConfigured, err := opts.GetCustomConfigFiles(ctx)
 	if err != nil {
 		return isCustomConfigured, err
 	}
@@ -314,6 +330,17 @@ func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser
 	if err != nil {
 		logger.ErrorContext(ctx, err.Error())
 		return isCustomConfigured, err
+	}
+
+	// Apply the allowlist after merging the prebuilt configs.
+	if opts.AllowlistFile != "" {
+		allowlist, err := LoadAllowlist(opts.AllowlistFile)
+		if err != nil {
+			logger.ErrorContext(ctx, err.Error())
+			return isCustomConfigured, err
+		}
+		logger.InfoContext(ctx, fmt.Sprintf("Applying allowlist from %q", opts.AllowlistFile))
+		finalConfig = applyAllowlist(ctx, logger, finalConfig, allowlist)
 	}
 
 	opts.Cfg.SourceConfigs = finalConfig.Sources
