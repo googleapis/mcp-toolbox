@@ -78,6 +78,57 @@ func TestNormalizeValueRange(t *testing.T) {
 	}
 }
 
+func TestNormalizeValueBits(t *testing.T) {
+	tcs := []struct {
+		name string
+		val  any
+		oid  uint32
+		want any
+	}{
+		{name: "bit(4)", val: pgtype.Bits{Bytes: []byte{0xa0}, Len: 4, Valid: true}, oid: 1560, want: "1010"},
+		{name: "varbit across bytes", val: pgtype.Bits{Bytes: []byte{0xaa, 0x80}, Len: 9, Valid: true}, oid: 1562, want: "101010101"},
+		{name: "empty varbit", val: pgtype.Bits{Bytes: []byte{}, Len: 0, Valid: true}, oid: 1562, want: ""},
+		{name: "NULL bit", val: nil, oid: 1560, want: nil},
+		{name: "bit OID with other type", val: "1010", oid: 1560, want: "1010"},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeValue(tc.val, tc.oid); got != tc.want {
+				t.Errorf("NormalizeValue(%v, %d) = %#v, want %#v", tc.val, tc.oid, got, tc.want)
+			}
+		})
+	}
+
+	// bit array OID (1561) with []any, including a NULL element
+	result := NormalizeValue([]any{pgtype.Bits{Bytes: []byte{0x80}, Len: 1, Valid: true}, nil}, 1561)
+	if arr, ok := result.([]any); !ok || len(arr) != 2 || arr[0] != "1" || arr[1] != nil {
+		t.Errorf("Expected []any with normalized bit values, got %#v", result)
+	}
+}
+
+func TestPgBitsTextInvalidLen(t *testing.T) {
+	tcs := []struct {
+		name string
+		val  pgtype.Bits
+	}{
+		{name: "negative Len", val: pgtype.Bits{Bytes: []byte{0xa0}, Len: -1, Valid: true}},
+		{name: "negative Len without bytes", val: pgtype.Bits{Len: -8, Valid: true}},
+		{name: "Len longer than Bytes", val: pgtype.Bits{Bytes: []byte{0xa0}, Len: 9, Valid: true}},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, ok := pgBitsText(tc.val); ok {
+				t.Errorf("pgBitsText(%#v) = %q, true; want false", tc.val, got)
+			}
+			// NormalizeValue must not panic and returns the value unchanged.
+			got, ok := NormalizeValue(tc.val, 1562).(pgtype.Bits)
+			if !ok || got.Len != tc.val.Len || got.Valid != tc.val.Valid {
+				t.Errorf("NormalizeValue(%#v, 1562) = %#v, want the value unchanged", tc.val, got)
+			}
+		})
+	}
+}
+
 func TestNormalizeValue(t *testing.T) {
 	// Test case 1: UUID OID (2950) with [16]byte
 	uuidBytes := [16]byte{1, 158, 103, 138, 45, 22, 120, 229, 146, 32, 191, 118, 245, 114, 247, 50}
