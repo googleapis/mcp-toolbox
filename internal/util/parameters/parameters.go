@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -163,27 +164,76 @@ func CheckParamRequired(required bool, defaultV any) bool {
 	return required && defaultV == nil
 }
 
+func paramSensitivity(ps Parameters, p Parameter) (sensitive, fromAuth bool) {
+	if p == nil {
+		return false, false
+	}
+	cur := p
+	for range len(ps) + 1 {
+		if cur.GetSecure() {
+			sensitive = true
+		}
+		src := cur.GetValueFromParam()
+		if src == "" {
+			if len(cur.GetAuthServices()) > 0 {
+				return true, true
+			}
+			return sensitive, false
+		}
+		var next Parameter
+		for _, cand := range ps {
+			if cand != nil && cand.GetName() == src {
+				next = cand
+				break
+			}
+		}
+		if next == nil {
+			return sensitive, false
+		}
+		cur = next
+	}
+	return sensitive, false
+}
+
+// IsSensitiveParam reports whether p in ps is secure, authServices-bound, or
+// transitively derived from one via valueFromParam.
+func IsSensitiveParam(ps Parameters, p Parameter) bool {
+	sensitive, _ := paramSensitivity(ps, p)
+	return sensitive
+}
+
+func sensitiveParamError(p Parameter, isSensitive, isAuthSensitive bool, reason string, rawErr error) error {
+	name := p.GetName()
+	if isAuthSensitive && !p.GetSecure() {
+		return util.NewClientServerError(
+			fmt.Sprintf("invalid authenticated parameter %q: %s", name, reason),
+			http.StatusUnauthorized,
+			nil,
+		)
+	}
+	if isSensitive {
+		return &SecureParamError{Name: name, Reason: reason}
+	}
+	return util.NewAgentError(fmt.Sprintf("unable to parse value for %q", name), rawErr)
+}
+
 // ParseParams is a helper function for parsing Parameters from an arbitraryJSON object.
 func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[string]any) (ParamValues, error) {
 	params := make([]ParamValue, 0, len(ps))
 	// resolved holds each parameter's value before parsing, so valueFromParam
 	// copies the resolved source value instead of the raw client arguments.
 	resolved := make(map[string]any, len(ps))
-	secureByName := make(map[string]bool, len(ps))
 	for _, p := range ps {
 		var v, newV any
 		var err error
 		paramAuthServices := p.GetAuthServices()
 		name := p.GetName()
-		isSecure := p.GetSecure()
-		if isSecure {
-			secureByName[name] = true
-		}
+		isSensitive, isAuth := paramSensitivity(ps, p)
 
 		sourceParamName := p.GetValueFromParam()
 		if sourceParamName != "" {
 			// Set below, after every source parameter is resolved.
-			params = append(params, ParamValue{Name: name, Secure: isSecure})
+			params = append(params, ParamValue{Name: name, Secure: isSensitive})
 			continue
 		} else if len(paramAuthServices) == 0 {
 			// parse non auth-required parameter
@@ -193,7 +243,7 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 				v = p.GetDefault()
 				// if the parameter is required and no value given, throw an error
 				if CheckParamRequired(p.GetRequired(), v) {
-					if isSecure {
+					if p.GetSecure() {
 						return nil, &SecureParamError{Name: name, Reason: "value is required"}
 					}
 					return nil, util.NewAgentError(fmt.Sprintf("parameter %q is required", name), nil)
@@ -210,30 +260,37 @@ func ParseParams(ps Parameters, data map[string]any, claimsMap map[string]map[st
 		if v != nil {
 			newV, err = p.Parse(v)
 			if err != nil {
-				if isSecure {
-					return nil, &SecureParamError{Name: name, Reason: redactSecureParseError(p, err)}
-				}
-				return nil, util.NewAgentError(fmt.Sprintf("unable to parse value for %q", name), err)
+				return nil, sensitiveParamError(p, isSensitive, isAuth, redactSecureParseError(p, err), err)
 			}
 		}
-		params = append(params, ParamValue{Name: name, Value: newV, Secure: isSecure})
+		params = append(params, ParamValue{Name: name, Value: newV, Secure: isSensitive})
 	}
 	for i, p := range ps {
 		sourceParamName := p.GetValueFromParam()
 		if sourceParamName == "" {
 			continue
 		}
-		isSecure := p.GetSecure() || secureByName[sourceParamName]
-		params[i].Secure = isSecure
-		if resolved[sourceParamName] == nil {
+		name := p.GetName()
+		isSensitive, isAuth := paramSensitivity(ps, p)
+		params[i].Secure = isSensitive
+		v := resolved[sourceParamName]
+		if v == nil {
+			// Nothing to copy: fall back to the parameter's own default and
+			// required settings, as for any other parameter.
+			v = p.GetDefault()
+			if CheckParamRequired(p.GetRequired(), v) {
+				if isSensitive {
+					return nil, sensitiveParamError(p, isSensitive, isAuth, "value is required", nil)
+				}
+				return nil, util.NewAgentError(fmt.Sprintf("parameter %q is required, but its source parameter %q has no value", name, sourceParamName), nil)
+			}
+		}
+		if v == nil {
 			continue
 		}
-		newV, err := p.Parse(resolved[sourceParamName])
+		newV, err := p.Parse(v)
 		if err != nil {
-			if isSecure {
-				return nil, &SecureParamError{Name: p.GetName(), Reason: redactSecureParseError(p, err)}
-			}
-			return nil, util.NewAgentError(fmt.Sprintf("unable to parse value for %q", p.GetName()), err)
+			return nil, sensitiveParamError(p, isSensitive, isAuth, redactSecureParseError(p, err), err)
 		}
 		params[i].Value = newV
 	}
@@ -335,14 +392,14 @@ func ConvertArrayParamToString(param any) (string, error) {
 
 // GetParams return the ParamValues that are associated with the Parameters.
 func GetParams(params Parameters, paramValuesMap map[string]any) (ParamValues, error) {
-	resultParamValues := make(ParamValues, 0)
+	resultParamValues := make(ParamValues, 0, len(params))
 	for _, p := range params {
 		k := p.GetName()
 		v, ok := paramValuesMap[k]
 		if !ok {
 			return nil, fmt.Errorf("missing parameter %s", k)
 		}
-		resultParamValues = append(resultParamValues, ParamValue{Name: k, Value: v, Secure: p.GetSecure()})
+		resultParamValues = append(resultParamValues, ParamValue{Name: k, Value: v, Secure: IsSensitiveParam(params, p)})
 	}
 	return resultParamValues, nil
 }
@@ -649,7 +706,9 @@ func (p *CommonParameter) IsExcludedValues(v any) bool {
 		return false
 	}
 	for _, av := range p.ExcludedValues {
-		if MatchStringOrRegex(v, av) {
+		// "." also matches a newline here, so a newline in the value cannot
+		// keep an excluded pattern from matching.
+		if matchStringOrRegex(v, av, true) {
 			return true
 		}
 	}
@@ -668,20 +727,66 @@ func (p *CommonParameter) GetValueFromParam() string {
 
 // MatchStringOrRegex checks if the entire input matches the target value or regex pattern.
 func MatchStringOrRegex(input, target any) bool {
+	return matchStringOrRegex(input, target, false)
+}
+
+// matchStringOrRegex is MatchStringOrRegex with a choice of whether "." in a
+// regex pattern also matches a newline. MatchStringOrRegex keeps the regexp
+// default, where it does not, so an allowed pattern such as "users_.*" still
+// rejects multi-line input.
+func matchStringOrRegex(input, target any, dotMatchesNewline bool) bool {
 	targetS, ok := target.(string)
 	if !ok {
-		return input == target
+		return input == target || equalNumbers(input, target)
 	}
 	if _, err := regexp.Compile(targetS); err != nil {
 		// if target is not a valid regex, run direct comparison
 		return input == target
 	}
-	re, err := regexp.Compile(`\A(?:` + targetS + `)\z`)
+	pattern := `\A(?:` + targetS + `)\z`
+	if dotMatchesNewline {
+		pattern = `(?s)` + pattern
+	}
+	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return input == target
 	}
 	inputS := fmt.Sprintf("%v", input)
 	return re.MatchString(inputS)
+}
+
+// equalNumbers reports whether a and b are numbers with the same value. The
+// comparison ignores the Go type: a YAML integer decodes to uint64 or int64,
+// while IntParameter and FloatParameter parse to int and float64.
+func equalNumbers(a, b any) bool {
+	x, y := reflect.ValueOf(a), reflect.ValueOf(b)
+	switch {
+	case x.CanInt() && y.CanInt():
+		return x.Int() == y.Int()
+	case x.CanUint() && y.CanUint():
+		return x.Uint() == y.Uint()
+	case x.CanInt() && y.CanUint():
+		return x.Int() >= 0 && uint64(x.Int()) == y.Uint()
+	case x.CanUint() && y.CanInt():
+		return y.Int() >= 0 && uint64(y.Int()) == x.Uint()
+	}
+	// Not two integers: equal only if both are numbers with the same float value.
+	xf, xok := toFloat64(x)
+	yf, yok := toFloat64(y)
+	return xok && yok && xf == yf
+}
+
+// toFloat64 returns v as a float64 when v is an integer or a float.
+func toFloat64(v reflect.Value) (float64, bool) {
+	switch {
+	case v.CanInt():
+		return float64(v.Int()), true
+	case v.CanUint():
+		return float64(v.Uint()), true
+	case v.CanFloat():
+		return v.Float(), true
+	}
+	return 0, false
 }
 
 // McpManifest returns the MCP manifest for the Parameter.
@@ -993,6 +1098,16 @@ func (p *IntParameter) Parse(v any) (any, error) {
 	case int32:
 		out = int(newV)
 	case int64:
+		out = int(newV)
+	case float64:
+		// JWT claims and standard JSON decoding produce float64 for numbers.
+		// float64(math.MinInt) is exact (-2^(N-1)), while float64(math.MaxInt)
+		// rounds up to +2^(N-1) (-minInt) on 64-bit, so valid ints satisfy
+		// [minInt, -minInt).
+		minInt := float64(math.MinInt)
+		if math.Trunc(newV) != newV || newV < minInt || newV >= -minInt {
+			return nil, p.typeError(TypeInt, v)
+		}
 		out = int(newV)
 	case json.Number:
 		newI, err := newV.Int64()
