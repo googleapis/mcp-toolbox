@@ -21,6 +21,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/googleapis/mcp-toolbox/internal/group"
@@ -361,6 +362,23 @@ func TestApiRequestBodyLimitOverride(t *testing.T) {
 	if got["error"] != wantError {
 		t.Fatalf("unexpected error message: got %v, want %s", got["error"], wantError)
 	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func TestApiRejectsSecureParams(t *testing.T) {
