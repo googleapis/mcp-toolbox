@@ -20,8 +20,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"go.opentelemetry.io/otel/trace"
@@ -192,18 +193,41 @@ func IsTiDBCloudHost(host string) bool {
 	return match
 }
 
+// tidbDriverConfig builds the MySQL driver config for a TiDB source. Pass it
+// to mysql.NewConnector instead of formatting a DSN: FormatDSN does not
+// escape User, Passwd, or Addr, so re-parsing the DSN can change them.
+func tidbDriverConfig(host, port, user, pass, dbname string, useSSL bool) (*mysql.Config, error) {
+	cfg := mysql.NewConfig()
+	cfg.User = user
+	cfg.Passwd = pass
+	cfg.Net = "tcp"
+	cfg.Addr = fmt.Sprintf("%s:%s", host, port)
+	cfg.DBName = dbname
+	cfg.ParseTime = true
+	cfg.TLSConfig = strconv.FormatBool(useSSL)
+	// The Charset option makes the driver run SET NAMES utf8mb4. A "charset"
+	// entry in Params would be sent as a system variable instead.
+	if err := cfg.Apply(mysql.Charset("utf8mb4", "")); err != nil {
+		return nil, fmt.Errorf("unable to set charset: %w", err)
+	}
+	return cfg, nil
+}
+
 func initTiDBConnectionPool(ctx context.Context, tracer trace.Tracer, name, host, port, user, pass, dbname string, useSSL bool) (*sql.DB, error) {
 	//nolint:all // Reassigned ctx
 	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
 	defer span.End()
 
 	// Configure the driver to connect to the database
-	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true&charset=utf8mb4&tls=%t", user, pass, host, port, dbname, useSSL)
+	cfg, err := tidbDriverConfig(host, port, user, pass, dbname, useSSL)
+	if err != nil {
+		return nil, err
+	}
 
 	// Interact with the driver directly as you normally would
-	pool, err := sql.Open("mysql", dsn)
+	connector, err := mysql.NewConnector(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("sql.Open: %w", err)
+		return nil, fmt.Errorf("mysql.NewConnector: %w", err)
 	}
-	return pool, nil
+	return sql.OpenDB(connector), nil
 }
