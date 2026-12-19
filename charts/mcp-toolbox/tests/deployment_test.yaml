@@ -1,0 +1,262 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: deployment
+templates:
+  - templates/deployment.yaml
+release:
+  name: test
+tests:
+  - it: fails without any tool configuration
+    asserts:
+      - failedTemplate:
+          errorMessage: "mcp-toolbox: set config.toolsYaml, config.existingSecret, or flags.prebuilt"
+
+  - it: fails when toolsYaml and existingSecret are both set
+    set:
+      config.toolsYaml: "kind: source"
+      config.existingSecret: my-secret
+    asserts:
+      - failedTemplate:
+          errorMessage: "mcp-toolbox: config.toolsYaml and config.existingSecret are mutually exclusive"
+
+  - it: fails when a config flag would pass --config twice
+    set:
+      config.existingSecret: my-secret
+      flags.config: /other/tools.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "mcp-toolbox: flags.config cannot be combined with config.toolsYaml or config.existingSecret, which already pass --config"
+
+  - it: accepts a config flag when no Secret is mounted
+    set:
+      flags.config-folder: /etc/extra
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --config-folder=/etc/extra
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --config=/etc/toolbox/tools.yaml
+
+  - it: renders the default flags in sorted order after --config
+    set:
+      config.toolsYaml: "kind: source"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --config=/etc/toolbox/tools.yaml
+            - --address=0.0.0.0
+            - --poll-interval=10
+            - --port=5000
+      - equal:
+          path: spec.template.spec.volumes[0].secret.secretName
+          value: test-mcp-toolbox-config
+      - exists:
+          path: spec.template.metadata.annotations["checksum/config"]
+
+  - it: passes any flag through, repeating lists and keeping false and 0
+    set:
+      config.toolsYaml: "kind: source"
+      flags:
+        allowed-hosts: [toolbox.example.com, localhost]
+        disable-reload: true
+        enable-api: false
+        log-level: DEBUG
+        poll-interval: 0
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --config=/etc/toolbox/tools.yaml
+            - --address=0.0.0.0
+            - --allowed-hosts=toolbox.example.com
+            - --allowed-hosts=localhost
+            - --disable-reload=true
+            - --enable-api=false
+            - --log-level=DEBUG
+            - --poll-interval=0
+            - --port=5000
+
+  - it: omits a default flag set to null
+    set:
+      config.toolsYaml: "kind: source"
+      flags.poll-interval: null
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --poll-interval=10
+
+  - it: prints large whole numbers as integers
+    set:
+      config.toolsYaml: "kind: source"
+    values:
+      - values/large-number.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --poll-interval=1000000
+
+  - it: keeps the container port in sync with flags.port
+    set:
+      config.toolsYaml: "kind: source"
+      flags.port: 8080
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --port=8080
+      - equal:
+          path: spec.template.spec.containers[0].ports[0].containerPort
+          value: 8080
+
+  - it: mounts the config directory without subPath so reloads work
+    set:
+      config.toolsYaml: "kind: source"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[0]
+          value:
+            name: config
+            mountPath: /etc/toolbox
+            readOnly: true
+
+  - it: uses an existing Secret and custom key
+    set:
+      config.existingSecret: my-secret
+      config.secretKey: config.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[0].secret.secretName
+          value: my-secret
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --config=/etc/toolbox/config.yaml
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/config"]
+
+  - it: runs prebuilt tools without mounting a config
+    set:
+      flags.prebuilt: [postgres]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --prebuilt=postgres
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --config=/etc/toolbox/tools.yaml
+      - lengthEqual:
+          path: spec.template.spec.volumes
+          count: 1
+
+  - it: adds extra volumes and mounts
+    set:
+      config.toolsYaml: "kind: source"
+      extraVolumes:
+        - name: db-certs
+          secret:
+            secretName: db-certs
+      extraVolumeMounts:
+        - name: db-certs
+          mountPath: /etc/db-certs
+          readOnly: true
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: db-certs
+            secret:
+              secretName: db-certs
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: db-certs
+            mountPath: /etc/db-certs
+            readOnly: true
+
+  - it: defaults the image tag to the chart appVersion
+    set:
+      config.toolsYaml: "kind: source"
+    chart:
+      appVersion: 9.9.9
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:9.9.9
+
+  - it: pins the image by digest when set
+    set:
+      config.toolsYaml: "kind: source"
+      image.digest: sha256:0123456789abcdef
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox@sha256:0123456789abcdef
+
+  - it: labels the version from appVersion, not the image tag
+    set:
+      config.toolsYaml: "kind: source"
+      image.tag: 1.20.0@sha256:0123456789abcdef
+    chart:
+      appVersion: 9.9.9
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/version"]
+          value: 9.9.9
+
+  - it: meets the restricted Pod Security Standard by default
+    set:
+      config.toolsYaml: "kind: source"
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      # A numeric UID is required for the kubelet to verify runAsNonRoot
+      # against the image's named "nonroot" user.
+      - equal:
+          path: spec.template.spec.securityContext.runAsUser
+          value: 65532
+      - equal:
+          path: spec.template.spec.securityContext.seccompProfile.type
+          value: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+
+  - it: probes /healthz
+    set:
+      config.toolsYaml: "kind: source"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /healthz
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /healthz
+
+  - it: drops replicas when autoscaling is enabled
+    set:
+      config.toolsYaml: "kind: source"
+      autoscaling.enabled: true
+    asserts:
+      - notExists:
+          path: spec.replicas
