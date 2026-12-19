@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	ybpgtype "github.com/yugabyte/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -765,4 +766,48 @@ func TestNewReloadingTokenSource_DiskIntegration(t *testing.T) {
 			t.Errorf("token endpoint called %d times, want 1 (cached by ReuseTokenSource)", got)
 		}
 	})
+}
+
+// TestNormalizeValueYugabyteDB checks that values decoded by the yugabyte/pgx
+// fork, which the yugabytedb source uses, are converted like pgx values.
+func TestNormalizeValueYugabyteDB(t *testing.T) {
+	tcs := []struct {
+		name string
+		val  any
+		oid  uint32
+		want any
+	}{
+		{name: "lseg", val: ybpgtype.Lseg{P: [2]ybpgtype.Vec2{{X: 0, Y: 0}, {X: 1, Y: 1}}, Valid: true}, oid: 601, want: "[(0,0),(1,1)]"},
+		{name: "path", val: ybpgtype.Path{P: []ybpgtype.Vec2{{X: 0, Y: 0}, {X: 1, Y: 1}}, Valid: true}, oid: 602, want: "[(0,0),(1,1)]"},
+		{name: "box", val: ybpgtype.Box{P: [2]ybpgtype.Vec2{{X: 3, Y: 4}, {X: 1, Y: 2}}, Valid: true}, oid: 603, want: "(3,4),(1,2)"},
+		{name: "polygon", val: ybpgtype.Polygon{P: []ybpgtype.Vec2{{X: 0, Y: 0}, {X: 1, Y: 0}, {X: 1, Y: 1}}, Valid: true}, oid: 604, want: "((0,0),(1,0),(1,1))"},
+		{name: "line", val: ybpgtype.Line{A: 1, B: -1, C: 0, Valid: true}, oid: 628, want: "{1,-1,0}"},
+		{name: "circle", val: ybpgtype.Circle{P: ybpgtype.Vec2{X: 1, Y: 2}, R: 3.5, Valid: true}, oid: 718, want: "<(1,2),3.5>"},
+		{name: "tid", val: ybpgtype.TID{BlockNumber: 0, OffsetNumber: 1, Valid: true}, oid: 27, want: "(0,1)"},
+		{name: "bit", val: ybpgtype.Bits{Bytes: []byte{0xa0}, Len: 4, Valid: true}, oid: 1560, want: "1010"},
+		{name: "varbit", val: ybpgtype.Bits{Bytes: []byte{0xa0}, Len: 3, Valid: true}, oid: 1562, want: "101"},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeValue(tc.val, tc.oid); got != tc.want {
+				t.Errorf("NormalizeValue(%v, %d) = %#v, want %#v", tc.val, tc.oid, got, tc.want)
+			}
+		})
+	}
+
+	// _bit OID (1561) and _box OID (1020) with []any
+	bits := NormalizeValue([]any{ybpgtype.Bits{Bytes: []byte{0x80}, Len: 2, Valid: true}, nil}, 1561)
+	if arr, ok := bits.([]any); !ok || len(arr) != 2 || arr[0] != "10" || arr[1] != nil {
+		t.Errorf("Expected []any with normalized bit values, got %#v", bits)
+	}
+	boxes := NormalizeValue([]any{ybpgtype.Box{P: [2]ybpgtype.Vec2{{X: 1, Y: 1}, {X: 0, Y: 0}}, Valid: true}}, 1020)
+	if arr, ok := boxes.([]any); !ok || len(arr) != 1 || arr[0] != "(1,1),(0,0)" {
+		t.Errorf("Expected []any with normalized box values, got %#v", boxes)
+	}
+
+	// An invalid Len must not panic and leaves the value unchanged.
+	bad := ybpgtype.Bits{Bytes: []byte{0xff}, Len: 16, Valid: true}
+	if got, ok := NormalizeValue(bad, 1560).(ybpgtype.Bits); !ok || got.Len != bad.Len || len(got.Bytes) != len(bad.Bytes) {
+		t.Errorf("NormalizeValue(%#v, 1560) = %#v, want the value unchanged", bad, got)
+	}
 }
