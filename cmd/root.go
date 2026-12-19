@@ -121,6 +121,10 @@ func NewCommand(opts *internal.ToolboxOptions) *cobra.Command {
 	flags.BoolVar(&opts.Cfg.DisableReload, "disable-reload", false, "Disables dynamic reloading of tools file.")
 	flags.BoolVar(&opts.Cfg.IgnoreUnknownTools, "ignore-unknown-tools", false, "Log warnings and skip unknown/unsupported tool types instead of failing to start.")
 	flags.IntVar(&opts.Cfg.PollInterval, "poll-interval", 0, "Specifies the polling frequency (seconds) for configuration file updates.")
+	flags.StringVar(&opts.AllowlistFile, "allowlist-file", "", "File path listing the tools to load from --prebuilt configurations. Tools that are not listed are not loaded, and groups are narrowed to the listed tools. The file is reloaded on change. Requires --prebuilt and cannot be used with --config, --configs, or --config-folder.")
+	for _, flag := range []string{"config", "configs", "config-folder", "tools-file", "tools-files", "tools-folder"} {
+		cmd.MarkFlagsMutuallyExclusive("allowlist-file", flag)
+	}
 	// wrap RunE command so that we have access to original Command object
 	cmd.RunE = func(*cobra.Command, []string) error { return run(cmd, opts) }
 
@@ -372,7 +376,9 @@ func watchChanges(ctx context.Context, watchDirs map[string]bool, watchedFiles m
 	}
 }
 
-func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder string) (map[string]bool, map[string]bool) {
+// resolveWatcherInputs returns the directories and files to watch, as absolute
+// paths.
+func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder string, allowlistFile string) (map[string]bool, map[string]bool) {
 	var relevantFiles []string
 
 	// map for efficiently checking if a file is relevant
@@ -384,24 +390,44 @@ func resolveWatcherInputs(toolsFile string, toolsFiles []string, toolsFolder str
 	if len(toolsFiles) > 0 {
 		relevantFiles = toolsFiles
 	} else if toolsFolder != "" {
-		watchDirs[filepath.Clean(toolsFolder)] = true
+		watchDirs[absPath(toolsFolder)] = true
 	} else if toolsFile != "" {
 		relevantFiles = []string{toolsFile}
+	} else if allowlistFile != "" {
+		relevantFiles = []string{allowlistFile}
 	} else {
 		relevantFiles = []string{"tools.yaml"}
 	}
 
 	// extract parent dir for relevant files and dedup
 	for _, f := range relevantFiles {
-		cleanFile := filepath.Clean(f)
-		watchedFiles[cleanFile] = true
-		watchDirs[filepath.Dir(cleanFile)] = true
+		absFile := absPath(f)
+		watchedFiles[absFile] = true
+		watchDirs[filepath.Dir(absFile)] = true
 	}
 
 	return watchDirs, watchedFiles
 }
 
+// absPath returns p as an absolute path, so that relative and absolute paths
+// to the same file match.
+func absPath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return filepath.Clean(p)
+}
+
 func run(cmd *cobra.Command, opts *internal.ToolboxOptions) error {
+	if cmd.Flags().Changed("allowlist-file") {
+		if len(opts.PrebuiltConfigs) == 0 {
+			return fmt.Errorf("--allowlist-file can only be used with --prebuilt")
+		}
+		if opts.AllowlistFile == "" {
+			return fmt.Errorf("--allowlist-file cannot be empty")
+		}
+	}
+
 	ctx, cancel := context.WithCancel(cmd.Context())
 	defer cancel()
 
@@ -514,8 +540,8 @@ func run(cmd *cobra.Command, opts *internal.ToolboxOptions) error {
 		}()
 	}
 
-	if isCustomConfigured && !opts.Cfg.DisableReload {
-		watchDirs, watchedFiles := resolveWatcherInputs(opts.Config, opts.Configs, opts.ConfigFolder)
+	if (isCustomConfigured || opts.AllowlistFile != "") && !opts.Cfg.DisableReload {
+		watchDirs, watchedFiles := resolveWatcherInputs(opts.Config, opts.Configs, opts.ConfigFolder, opts.AllowlistFile)
 
 		// start watching the file(s) or folder for changes to trigger dynamic reloading
 		go watchChanges(ctx, watchDirs, watchedFiles, s, opts)

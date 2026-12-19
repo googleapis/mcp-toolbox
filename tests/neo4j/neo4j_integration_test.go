@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -64,18 +65,15 @@ func getNeo4jVars(t *testing.T) map[string]any {
 	}
 }
 
-// TestNeo4jToolEndpoints sets up an integration test server and tests the API endpoints
-// for various Neo4j tools, including cypher execution and schema retrieval.
-func TestNeo4jToolEndpoints(t *testing.T) {
+// getNeo4jToolsConfig returns the tools file shared by the Neo4j integration
+// tests.
+func getNeo4jToolsConfig(t *testing.T) map[string]any {
+	t.Helper()
 	sourceConfig := getNeo4jVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-
-	args := []string{"--enable-api"}
 
 	// Write config into a file and pass it to the command.
 	// This configuration defines the data source and the tools to be tested.
-	toolsFile := map[string]any{
+	return map[string]any{
 		"sources": map[string]any{
 			"my-instance": sourceConfig,
 		},
@@ -121,6 +119,16 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 			},
 		},
 	}
+}
+
+// TestNeo4jToolEndpoints sets up an integration test server and tests the API endpoints
+// for various Neo4j tools, including cypher execution and schema retrieval.
+func TestNeo4jToolEndpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	args := []string{"--enable-api"}
+	toolsFile := getNeo4jToolsConfig(t)
 
 	insertStmt := `CREATE (n:SenseAIDocument {content: $content, embedding: $text_to_embed}) RETURN 1 as result`
 	searchStmt := `
@@ -242,28 +250,142 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 	}
 
 	// Test tool `invoke` endpoints to verify their functionality.
-	invokeTcs := []struct {
-		name               string
-		api                string
-		requestBody        io.Reader
-		want               string
-		wantStatus         int
-		wantErrorSubstring string
-		prepareData        func(t *testing.T)
-		validateFunc       func(t *testing.T, body string)
-	}{
+	runNeo4jInvokeTests(t, ctx)
+
+	// Semantic search tests
+	semanticInsertWant := `[{"result":1}]`
+	semanticSearchWant := `[{"content":"The quick brown fox jumps over the lazy dog"}]`
+	tests.RunSemanticSearchToolInvokeTest(t, semanticInsertWant, semanticInsertWant, semanticSearchWant)
+}
+
+type neo4jExecConfig struct {
+	isMCP bool
+}
+
+type neo4jExecOption func(*neo4jExecConfig)
+
+func withMCPExec() neo4jExecOption {
+	return func(c *neo4jExecConfig) {
+		c.isMCP = true
+	}
+}
+
+// runNeo4jInvokeTests runs the Neo4j tool invocation cases against either the
+// REST API (default) or the MCP endpoint (when withMCPExec is passed).
+func runNeo4jInvokeTests(t *testing.T, ctx context.Context, opts ...neo4jExecOption) {
+	cfg := &neo4jExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+
+	for _, tc := range getNeo4jInvokeTestCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.prepareData != nil {
+				tc.prepareData(t)
+			}
+
+			var got string
+			if cfg.isMCP {
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
+				if err != nil {
+					t.Fatalf("native error executing %s: %s", tc.toolName, err)
+				}
+				if statusCode != http.StatusOK {
+					t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
+				}
+				if mcpResp.Error != nil {
+					t.Fatalf("%s returned JSON-RPC error: %v", tc.toolName, mcpResp.Error)
+				}
+
+				if tc.wantErr {
+					if !mcpResp.Result.IsError {
+						t.Fatalf("%s: expected an error result, got: %v", tc.toolName, mcpResp.Result)
+					}
+					var errText strings.Builder
+					for _, content := range mcpResp.Result.Content {
+						errText.WriteString(content.Text)
+					}
+					got = errText.String()
+				} else {
+					if mcpResp.Result.IsError {
+						t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
+					}
+					// Neo4j results are returned as a single JSON document, which the
+					// MCP server sends as one text content block.
+					if len(mcpResp.Result.Content) != 1 {
+						t.Fatalf("%s returned %d content blocks, want 1: %v", tc.toolName, len(mcpResp.Result.Content), mcpResp.Result.Content)
+					}
+					got = mcpResp.Result.Content[0].Text
+				}
+			} else {
+				api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
+				reqBytes, err := json.Marshal(tc.args)
+				if err != nil {
+					t.Fatalf("error marshaling request body: %s", err)
+				}
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, api, bytes.NewBuffer(reqBytes))
+				if err != nil {
+					t.Fatalf("error creating request: %s", err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("error when sending a request: %s", err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code: got %d, want %d: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
+				}
+
+				var body map[string]interface{}
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				if err != nil {
+					t.Fatalf("error parsing response body")
+				}
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
+			}
+
+			if tc.validateFunc != nil {
+				tc.validateFunc(t, got)
+			} else if got != tc.want {
+				t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// neo4jInvokeTestCase describes one tool invocation shared by the REST and MCP
+// Neo4j integration tests. wantErr marks invocations the tool is expected to
+// reject; the MCP test asserts these return an error result.
+type neo4jInvokeTestCase struct {
+	name         string
+	toolName     string
+	args         map[string]any
+	want         string
+	wantErr      bool
+	prepareData  func(t *testing.T)
+	validateFunc func(t *testing.T, body string)
+}
+
+// getNeo4jInvokeTestCases returns the tool invocations exercised by both the
+// REST and MCP Neo4j integration tests.
+func getNeo4jInvokeTestCases() []neo4jInvokeTestCase {
+	return []neo4jInvokeTestCase{
 		{
-			name:        "invoke my-simple-cypher-tool",
-			api:         "http://127.0.0.1:5000/api/tool/my-simple-cypher-tool/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{}`)),
-			want:        "[{\"a\":1}]",
-			wantStatus:  http.StatusOK,
+			name:     "invoke my-simple-cypher-tool",
+			toolName: "my-simple-cypher-tool",
+			args:     map[string]any{},
+			want:     "[{\"a\":1}]",
 		},
 		{
-			name:        "invoke my-empty-cypher-tool returns an empty slice, not null",
-			api:         "http://127.0.0.1:5000/api/tool/my-empty-cypher-tool/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{}`)),
-			wantStatus:  http.StatusOK,
+			name:     "invoke my-empty-cypher-tool returns an empty slice, not null",
+			toolName: "my-empty-cypher-tool",
+			args:     map[string]any{},
 			validateFunc: func(t *testing.T, body string) {
 				if body != "[]" {
 					t.Fatalf("a query that matches no rows should serialize as [], got %q", body)
@@ -271,17 +393,15 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "invoke my-simple-execute-cypher-tool",
-			api:         "http://127.0.0.1:5000/api/tool/my-simple-execute-cypher-tool/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{"cypher": "RETURN 1 as a;"}`)),
-			want:        "[{\"a\":1}]",
-			wantStatus:  http.StatusOK,
+			name:     "invoke my-simple-execute-cypher-tool",
+			toolName: "my-simple-execute-cypher-tool",
+			args:     map[string]any{"cypher": "RETURN 1 as a;"},
+			want:     "[{\"a\":1}]",
 		},
 		{
-			name:        "invoke my-simple-execute-cypher-tool with dry_run",
-			api:         "http://127.0.0.1:5000/api/tool/my-simple-execute-cypher-tool/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{"cypher": "MATCH (n:Test) RETURN n", "dry_run": true}`)),
-			wantStatus:  http.StatusOK,
+			name:     "invoke my-simple-execute-cypher-tool with dry_run",
+			toolName: "my-simple-execute-cypher-tool",
+			args:     map[string]any{"cypher": "MATCH (n:Test) RETURN n", "dry_run": true},
 			validateFunc: func(t *testing.T, body string) {
 				var result []map[string]any
 				if err := json.Unmarshal([]byte(body), &result); err != nil {
@@ -316,10 +436,10 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "invoke my-simple-execute-cypher-tool with dry_run and invalid syntax",
-			api:         "http://127.0.0.1:5000/api/tool/my-simple-execute-cypher-tool/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{"cypher": "RTN 1", "dry_run": true}`)),
-			wantStatus:  http.StatusOK,
+			name:     "invoke my-simple-execute-cypher-tool with dry_run and invalid syntax",
+			toolName: "my-simple-execute-cypher-tool",
+			args:     map[string]any{"cypher": "RTN 1", "dry_run": true},
+			wantErr:  true,
 			validateFunc: func(t *testing.T, body string) {
 				if !strings.Contains(body, "unable to execute query") {
 					t.Errorf("expected error message not found in body: %s", body)
@@ -327,10 +447,10 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "invoke readonly tool with write query",
-			api:         "http://127.0.0.1:5000/api/tool/my-readonly-execute-cypher-tool/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{"cypher": "CREATE (n:TestNode)"}`)),
-			wantStatus:  http.StatusOK,
+			name:     "invoke readonly tool with write query",
+			toolName: "my-readonly-execute-cypher-tool",
+			args:     map[string]any{"cypher": "CREATE (n:TestNode)"},
+			wantErr:  true,
 			validateFunc: func(t *testing.T, body string) {
 				if !strings.Contains(body, "this tool is read-only and cannot execute write queries") {
 					t.Errorf("expected error message not found in body: %s", body)
@@ -338,10 +458,10 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "invoke readonly tool with write query and dry_run",
-			api:         "http://127.0.0.1:5000/api/tool/my-readonly-execute-cypher-tool/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{"cypher": "CREATE (n:TestNode)", "dry_run": true}`)),
-			wantStatus:  http.StatusOK,
+			name:     "invoke readonly tool with write query and dry_run",
+			toolName: "my-readonly-execute-cypher-tool",
+			args:     map[string]any{"cypher": "CREATE (n:TestNode)", "dry_run": true},
+			wantErr:  true,
 			validateFunc: func(t *testing.T, body string) {
 				if !strings.Contains(body, "this tool is read-only and cannot execute write queries") {
 					t.Errorf("expected error message not found in body: %s", body)
@@ -349,10 +469,24 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "invoke my-schema-tool",
-			api:         "http://127.0.0.1:5000/api/tool/my-schema-tool/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{}`)),
-			wantStatus:  http.StatusOK,
+			// The keyword check reads "//" inside the string literal as the start
+			// of a comment, so it classifies this write as a read. Neo4j must still
+			// reject it, because readOnly queries run in a READ access mode
+			// transaction.
+			name:     "invoke readonly tool with write query that the keyword check misses",
+			toolName: "my-readonly-execute-cypher-tool",
+			args:     map[string]any{"cypher": "WITH 'http://example.com' AS url CREATE (n:TestNode {url: url})"},
+			wantErr:  true,
+			validateFunc: func(t *testing.T, body string) {
+				if !strings.Contains(body, "Neo.ClientError.Statement.AccessMode") {
+					t.Errorf("expected Neo4j access mode error not found in body: %s", body)
+				}
+			},
+		},
+		{
+			name:     "invoke my-schema-tool",
+			toolName: "my-schema-tool",
+			args:     map[string]any{},
 			validateFunc: func(t *testing.T, body string) {
 				var result map[string]any
 				if err := json.Unmarshal([]byte(body), &result); err != nil {
@@ -368,10 +502,9 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "invoke my-schema-tool-with-cache",
-			api:         "http://127.0.0.1:5000/api/tool/my-schema-tool-with-cache/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{}`)),
-			wantStatus:  http.StatusOK,
+			name:     "invoke my-schema-tool-with-cache",
+			toolName: "my-schema-tool-with-cache",
+			args:     map[string]any{},
 			validateFunc: func(t *testing.T, body string) {
 				var result map[string]any
 				if err := json.Unmarshal([]byte(body), &result); err != nil {
@@ -387,10 +520,9 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name:        "invoke my-schema-tool with populated data",
-			api:         "http://127.0.0.1:5000/api/tool/my-populated-schema-tool/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{}`)),
-			wantStatus:  http.StatusOK,
+			name:     "invoke my-schema-tool with populated data",
+			toolName: "my-populated-schema-tool",
+			args:     map[string]any{},
 			prepareData: func(t *testing.T) {
 				ctx := context.Background()
 				driver, err := neo4j.NewDriver(Neo4jUri, neo4j.BasicAuth(Neo4jUser, Neo4jPass, ""))
@@ -560,56 +692,4 @@ func TestNeo4jToolEndpoints(t *testing.T) {
 			},
 		},
 	}
-	for _, tc := range invokeTcs {
-		t.Run(tc.name, func(t *testing.T) {
-			// Prepare data if a preparation function is provided.
-			if tc.prepareData != nil {
-				tc.prepareData(t)
-			}
-
-			resp, err := http.Post(tc.api, "application/json", tc.requestBody)
-			if err != nil {
-				t.Fatalf("error when sending a request: %s", err)
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != tc.wantStatus {
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code: got %d, want %d: %s", resp.StatusCode, tc.wantStatus, string(bodyBytes))
-			}
-
-			if tc.wantStatus == http.StatusOK {
-				var body map[string]interface{}
-				err = json.NewDecoder(resp.Body).Decode(&body)
-				if err != nil {
-					t.Fatalf("error parsing response body")
-				}
-				got, ok := body["result"].(string)
-				if !ok {
-					t.Fatalf("unable to find result in response body")
-				}
-
-				if tc.validateFunc != nil {
-					// Use the custom validation function if provided.
-					tc.validateFunc(t, got)
-				} else if got != tc.want {
-					// Otherwise, perform a direct string comparison.
-					t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
-				}
-			} else {
-				bodyBytes, err := io.ReadAll(resp.Body)
-				if err != nil {
-					t.Fatalf("failed to read error response body: %s", err)
-				}
-				bodyString := string(bodyBytes)
-				if !strings.Contains(bodyString, tc.wantErrorSubstring) {
-					t.Fatalf("response body %q does not contain expected error %q", bodyString, tc.wantErrorSubstring)
-				}
-			}
-		})
-	}
-
-	// Semantic search tests
-	semanticInsertWant := `[{"result":1}]`
-	semanticSearchWant := `[{"content":"The quick brown fox jumps over the lazy dog"}]`
-	tests.RunSemanticSearchToolInvokeTest(t, semanticInsertWant, semanticInsertWant, semanticSearchWant)
 }
