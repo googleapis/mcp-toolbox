@@ -25,6 +25,7 @@ import (
 
 	"github.com/googleapis/mcp-toolbox/cmd/internal"
 	"github.com/googleapis/mcp-toolbox/internal/group"
+	fileresource "github.com/googleapis/mcp-toolbox/internal/resources/file"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
@@ -138,6 +139,12 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 		return err
 	}
 
+	relativeFileAssets, err := collectRelativeFileAssets(ctx, opts)
+	if err != nil {
+		opts.Logger.ErrorContext(ctx, err.Error())
+		return err
+	}
+
 	if err := os.MkdirAll(cmd.outputDir, 0755); err != nil {
 		errMsg := fmt.Errorf("error creating output directory: %w", err)
 		opts.Logger.ErrorContext(ctx, errMsg.Error())
@@ -210,6 +217,9 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 			if err := copyConfigFolder(ctx, opts.ConfigFolder, destFolder); err != nil {
 				return err
 			}
+			if err := copyRelativeFileAssets(destFolder, relativeFileAssets); err != nil {
+				return err
+			}
 			jsConfigArgs = append(jsConfigArgs, `"--config-folder"`, fmt.Sprintf(`path.join(__dirname, "..", "assets", %q)`, folderName))
 		} else if len(opts.Configs) > 0 {
 			for _, f := range opts.Configs {
@@ -223,6 +233,9 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 				}
 				jsConfigArgs = append(jsConfigArgs, `"--configs"`, fmt.Sprintf(`path.join(__dirname, "..", "assets", %q)`, baseName))
 			}
+			if err := copyRelativeFileAssets(assetsPath, relativeFileAssets); err != nil {
+				return err
+			}
 		} else if opts.Config != "" {
 			baseName := filepath.Base(opts.Config)
 			destPath, err := safeJoinWithin(assetsPath, baseName)
@@ -230,6 +243,9 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 				return err
 			}
 			if err := copyFile(opts.Config, destPath); err != nil {
+				return err
+			}
+			if err := copyRelativeFileAssets(assetsPath, relativeFileAssets); err != nil {
 				return err
 			}
 			jsConfigArgs = append(jsConfigArgs, `"--config"`, fmt.Sprintf(`path.join(__dirname, "..", "assets", %q)`, baseName))
@@ -243,6 +259,9 @@ func run(cmd *skillsCmd, opts *internal.ToolboxOptions) error {
 				return err
 			}
 			if err := copyFile(defaultConfig, destPath); err != nil {
+				return err
+			}
+			if err := copyRelativeFileAssets(assetsPath, relativeFileAssets); err != nil {
 				return err
 			}
 			jsConfigArgs = append(jsConfigArgs, `"--config"`, fmt.Sprintf(`path.join(__dirname, "..", "assets", %q)`, defaultConfig))
@@ -444,6 +463,187 @@ func copyConfigFolder(ctx context.Context, src, dst string) error {
 		}
 	}
 	return nil
+}
+
+// relativeFileAsset represents a relative `type: file` resource file to bundle
+// alongside its owning configuration file inside the skill's assets directory.
+type relativeFileAsset struct {
+	srcPath string
+	relPath string
+}
+
+// collectRelativeFileAssets resolves and validates local files referenced by
+// relative `type: file` resources in the bundled configuration files.
+func collectRelativeFileAssets(ctx context.Context, opts *internal.ToolboxOptions) ([]relativeFileAsset, error) {
+	if len(opts.Cfg.ResourceConfigs) == 0 {
+		return nil, nil
+	}
+
+	allowedBaseDirs := make(map[string]struct{})
+	seenTargets := make(map[string]string)
+
+	switch {
+	case opts.ConfigFolder != "":
+		absFolder, err := filepath.Abs(opts.ConfigFolder)
+		if err != nil {
+			return nil, fmt.Errorf("resolving config folder %q: %w", opts.ConfigFolder, err)
+		}
+		allowedBaseDirs[filepath.Clean(absFolder)] = struct{}{}
+
+		cfgPaths, err := internal.GetPathsFromConfigFolder(ctx, opts.ConfigFolder)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range cfgPaths {
+			info, err := os.Stat(p)
+			if err != nil {
+				return nil, err
+			}
+			if info.IsDir() {
+				continue
+			}
+			rel, err := filepath.Rel(opts.ConfigFolder, p)
+			if err != nil {
+				return nil, err
+			}
+			absP, err := filepath.Abs(p)
+			if err != nil {
+				return nil, err
+			}
+			seenTargets[assetTargetKey(rel)] = absP
+		}
+	case len(opts.Configs) > 0:
+		for _, f := range opts.Configs {
+			absF, err := filepath.Abs(f)
+			if err != nil {
+				return nil, fmt.Errorf("resolving config file %q: %w", f, err)
+			}
+			allowedBaseDirs[filepath.Clean(filepath.Dir(absF))] = struct{}{}
+			seenTargets[assetTargetKey(filepath.Base(f))] = absF
+		}
+	case opts.Config != "":
+		absF, err := filepath.Abs(opts.Config)
+		if err != nil {
+			return nil, fmt.Errorf("resolving config file %q: %w", opts.Config, err)
+		}
+		allowedBaseDirs[filepath.Clean(filepath.Dir(absF))] = struct{}{}
+		seenTargets[assetTargetKey(filepath.Base(opts.Config))] = absF
+	case len(opts.PrebuiltConfigs) == 0:
+		absF, err := filepath.Abs("tools.yaml")
+		if err != nil {
+			return nil, fmt.Errorf("resolving default tools.yaml: %w", err)
+		}
+		allowedBaseDirs[filepath.Clean(filepath.Dir(absF))] = struct{}{}
+		seenTargets[assetTargetKey("tools.yaml")] = absF
+	default:
+		// Prebuilt-only mode does not bundle local config files.
+		return nil, nil
+	}
+
+	resourceNames := make([]string, 0, len(opts.Cfg.ResourceConfigs))
+	for name := range opts.Cfg.ResourceConfigs {
+		resourceNames = append(resourceNames, name)
+	}
+	sort.Strings(resourceNames)
+
+	var assets []relativeFileAsset
+	for _, name := range resourceNames {
+		fc, ok := opts.Cfg.ResourceConfigs[name].(*fileresource.Config)
+		if !ok || fc == nil || fc.Path == "" || filepath.IsAbs(fc.Path) {
+			continue
+		}
+		if fc.BaseDir() == "" {
+			continue
+		}
+		absBaseDir, err := filepath.Abs(fc.BaseDir())
+		if err != nil {
+			return nil, fmt.Errorf("resolving base directory for file resource %q: %w", name, err)
+		}
+		absBaseDir = filepath.Clean(absBaseDir)
+		if _, allowed := allowedBaseDirs[absBaseDir]; !allowed {
+			continue
+		}
+
+		cleanRel := filepath.Clean(fc.Path)
+		if !filepath.IsLocal(fc.Path) || !filepath.IsLocal(cleanRel) || cleanRel == "." {
+			return nil, fmt.Errorf("file resource %q has unsafe relative path %q", name, fc.Path)
+		}
+
+		srcPath := filepath.Join(absBaseDir, cleanRel)
+		resolvedBaseDir := absBaseDir
+		if evalBase, err := filepath.EvalSymlinks(absBaseDir); err == nil {
+			resolvedBaseDir = evalBase
+		}
+
+		resolvedSrc, err := filepath.EvalSymlinks(srcPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolving file resource %q (%q): %w", name, fc.Path, err)
+		}
+
+		relResolved, err := filepath.Rel(resolvedBaseDir, resolvedSrc)
+		if err != nil || !filepath.IsLocal(relResolved) || relResolved == "." {
+			return nil, fmt.Errorf("file resource %q path %q escapes config directory %q", name, fc.Path, absBaseDir)
+		}
+
+		if err := fileresource.ValidateExtension(srcPath); err != nil {
+			return nil, fmt.Errorf("file resource %q (%q): %w", name, fc.Path, err)
+		}
+		if err := fileresource.ValidateExtension(resolvedSrc); err != nil {
+			return nil, fmt.Errorf("file resource %q (%q): %w", name, fc.Path, err)
+		}
+
+		info, err := os.Stat(resolvedSrc)
+		if err != nil {
+			return nil, fmt.Errorf("stat file resource %q (%q): %w", name, fc.Path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("file resource %q path %q is not a regular file", name, fc.Path)
+		}
+
+		key := assetTargetKey(cleanRel)
+		if prevSrc, exists := seenTargets[key]; exists {
+			if sameFile(prevSrc, resolvedSrc) {
+				continue
+			}
+			return nil, fmt.Errorf("file resource %q path %q conflicts with bundled asset from %q", name, cleanRel, prevSrc)
+		}
+		seenTargets[key] = resolvedSrc
+		assets = append(assets, relativeFileAsset{
+			srcPath: resolvedSrc,
+			relPath: cleanRel,
+		})
+	}
+
+	return assets, nil
+}
+
+func copyRelativeFileAssets(destDir string, assets []relativeFileAsset) error {
+	for _, asset := range assets {
+		destPath, err := safeJoinWithin(destDir, asset.relPath)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+			return err
+		}
+		if err := copyFile(asset.srcPath, destPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func assetTargetKey(relPath string) string {
+	return strings.ToLower(filepath.ToSlash(filepath.Clean(relPath)))
+}
+
+func sameFile(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return os.SameFile(infoA, infoB)
 }
 
 func validateSkillOutputs(skillNames []string, skillsToContents map[string]skillContent, opts *internal.ToolboxOptions) error {
