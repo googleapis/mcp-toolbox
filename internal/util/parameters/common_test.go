@@ -295,3 +295,95 @@ func TestPopulateTemplateWithJSON(t *testing.T) {
 		})
 	}
 }
+
+// TestConvertAnySliceToTypedUnsupportedItemType covers item types the function
+// cannot convert. These must be reported as an error: callers such as the
+// Spanner and BigQuery SQL tools bind the returned value as a query parameter,
+// so returning a nil slice with a nil error would silently replace the caller's
+// array with NULL. An array parameter can declare `items: {type: map}` or
+// `items: {type: array}`, so these values are reachable from ordinary config.
+func TestConvertAnySliceToTypedUnsupportedItemType(t *testing.T) {
+	tcs := []struct {
+		name     string
+		s        []any
+		itemType string
+	}{
+		{
+			name:     "map items",
+			s:        []any{map[string]any{"a": "b"}},
+			itemType: "map",
+		},
+		{
+			name:     "array items",
+			s:        []any{[]any{"a"}},
+			itemType: "array",
+		},
+		{
+			name:     "unknown type",
+			s:        []any{"a"},
+			itemType: "unknown",
+		},
+		{
+			name:     "empty type",
+			s:        []any{"a"},
+			itemType: "",
+		},
+		{
+			name:     "wrong case",
+			s:        []any{"a"},
+			itemType: "String",
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parameters.ConvertAnySliceToTyped(tc.s, tc.itemType)
+			if err == nil {
+				t.Fatalf("ConvertAnySliceToTyped(%v, %q) returned no error, result: %v", tc.s, tc.itemType, got)
+			}
+			if got != nil {
+				t.Errorf("ConvertAnySliceToTyped returned %v alongside the error, want nil", got)
+			}
+			if !strings.Contains(err.Error(), tc.itemType) {
+				t.Errorf("error %q does not name the offending item type %q", err.Error(), tc.itemType)
+			}
+		})
+	}
+}
+
+// TestConvertAnySliceToTypedSupportedItemTypes guards the conversions that do
+// work, so rejecting unsupported item types does not disturb them.
+func TestConvertAnySliceToTypedSupportedItemTypes(t *testing.T) {
+	tcs := []struct {
+		name     string
+		s        []any
+		itemType string
+		want     any
+	}{
+		{name: "strings", s: []any{"a", "b"}, itemType: "string", want: []string{"a", "b"}},
+		{name: "integers", s: []any{1, 2}, itemType: "integer", want: []int64{1, 2}},
+		{name: "floats", s: []any{1.1, 2.2}, itemType: "float", want: []float64{1.1, 2.2}},
+		{name: "booleans", s: []any{true, false}, itemType: "boolean", want: []bool{true, false}},
+		{name: "empty slice", s: []any{}, itemType: "string", want: []string{}},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parameters.ConvertAnySliceToTyped(tc.s, tc.itemType)
+			if err != nil {
+				t.Fatalf("ConvertAnySliceToTyped returned an unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("result mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestConvertAnySliceToTypedWrongItemValue checks that a supported item type
+// with a mismatched element still reports an error.
+func TestConvertAnySliceToTypedWrongItemValue(t *testing.T) {
+	if _, err := parameters.ConvertAnySliceToTyped([]any{"a", 1}, "string"); err == nil {
+		t.Error("ConvertAnySliceToTyped returned no error for a non-string element")
+	}
+}
