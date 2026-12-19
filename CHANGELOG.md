@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.21.1](https://github.com/googleapis/mcp-toolbox/compare/v1.21.0...v1.21.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **server:** Block tools with secure parameters on legacy HTTP API ([#4689](https://github.com/googleapis/mcp-toolbox/issues/4689)) ([40197b1](https://github.com/googleapis/mcp-toolbox/commit/40197b1953ce51d6838107466880b9a79d92fee2))
+* **server:** Redact authServices, transitive valueFromParam, and SSE query logs ([#4685](https://github.com/googleapis/mcp-toolbox/issues/4685)) ([190e8e5](https://github.com/googleapis/mcp-toolbox/commit/190e8e5ce8d14339cc0ac33bfc1de5fbb73f2f58))
+* **source/postgres:** Return bit and varbit values as bit strings ([#4739](https://github.com/googleapis/mcp-toolbox/issues/4739)) ([6d37f26](https://github.com/googleapis/mcp-toolbox/commit/6d37f26cdc35d83248410f0449a44637a86b13e2))
+* **source/snowflake:** Escape DSN values and document default ACCOUNTADMIN role ([#4872](https://github.com/googleapis/mcp-toolbox/issues/4872)) ([cd2a8e5](https://github.com/googleapis/mcp-toolbox/commit/cd2a8e5af60e78e0a5738a4b2f89ff88b4d06d86))
+
 ## [1.21.0](https://github.com/googleapis/mcp-toolbox/compare/v1.20.0...v1.21.0) (2026-12-18)
 
 
