@@ -721,3 +721,104 @@ func TestFileTemplate_PrefixSuffixAndDirectoryBoundary(t *testing.T) {
 		t.Fatalf("expected MCP resources/read(%q) to fail, got nil error", doubleSlashURI)
 	}
 }
+
+// TestFileTemplate_URIHost pins that a uriTemplate host other than localhost
+// fails closed. Dropping the host would resolve file://docs/{path} against the
+// filesystem root instead of a docs directory.
+func TestFileTemplate_URIHost(t *testing.T) {
+	tempDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	docsDir := filepath.Join(tempDir, "docs")
+	if err := os.Mkdir(docsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(docsDir, "guide.md"), []byte("# Guide"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(tempDir, "tools.yaml")
+	if err := os.WriteFile(secretFile, []byte("password: secret"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	docsRel := strings.TrimPrefix(filepath.ToSlash(docsDir), "/")
+	// On Windows this keeps the drive letter, so Read also rejects it as an
+	// absolute path. Validate checks the host on every OS.
+	secretRel := strings.TrimPrefix(filepath.ToSlash(secretFile), "/")
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name        string
+		ui          bool
+		uriTemplate string
+		path        string
+		wantErr     string
+	}{
+		{
+			name:        "non-local host",
+			uriTemplate: "file://docs/{path}",
+			path:        secretRel,
+			wantErr:     `host "docs"`,
+		},
+		{
+			name:        "non-local host in UI template",
+			ui:          true,
+			uriTemplate: "ui://app/{path}",
+			path:        secretRel,
+			wantErr:     `host "app"`,
+		},
+		{
+			name:        "empty host",
+			uriTemplate: "file:///" + docsRel + "/{path}",
+			path:        "guide.md",
+		},
+		{
+			name:        "empty host in UI template",
+			ui:          true,
+			uriTemplate: "ui:///" + docsRel + "/{path}",
+			path:        "guide.md",
+		},
+		{
+			name:        "localhost",
+			uriTemplate: "file://localhost/" + docsRel + "/{path}",
+			path:        "guide.md",
+		},
+		{
+			name:        "uppercase localhost",
+			uriTemplate: "file://LOCALHOST/" + docsRel + "/{path}",
+			path:        "guide.md",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := file.TemplateConfig{}
+			cfg.Name = "docs"
+			cfg.UI = tc.ui
+			cfg.URITemplate = tc.uriTemplate
+			err := cfg.Validate()
+			if tc.wantErr == "" && err != nil {
+				t.Errorf("Validate() error = %v, want nil", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("Validate() error = %v, want error containing %q", err, tc.wantErr)
+			}
+
+			// Initialize does not call Validate, so Read must also fail closed.
+			tmpl, err := cfg.Initialize(ctx)
+			if err != nil {
+				t.Fatalf("Initialize failed: %v", err)
+			}
+			got, err := tmpl.Read(ctx, map[string]any{"path": tc.path})
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Errorf("Read(%q) = %q, want error", tc.path, got)
+				}
+			} else if err != nil || got != "# Guide" {
+				t.Errorf("Read(%q) = %q, %v, want %q", tc.path, got, err, "# Guide")
+			}
+		})
+	}
+}
