@@ -1077,6 +1077,30 @@ func TestValidateQueryAgainstAllowedDatasetsResidualFixes(t *testing.T) {
 			wantErrSub:    "dataset-level operations like 'UNDROP_SCHEMA' are not allowed",
 		},
 		{
+			name:             "CREATE_EXTERNAL_SCHEMA statement type on allowed dataset is rejected",
+			sql:              "CREATE EXTERNAL SCHEMA proj.allowed_ds OPTIONS(location='US')",
+			statementType:    "CREATE_EXTERNAL_SCHEMA",
+			ddlTargetDataset: &bigquery.DatasetReference{ProjectId: "proj", DatasetId: "allowed_ds"},
+			wantErr:          true,
+			wantErrSub:       "dataset-level operations like 'CREATE_EXTERNAL_SCHEMA' are not allowed",
+		},
+		{
+			name:             "DROP_EXTERNAL_SCHEMA statement type on allowed dataset is rejected",
+			sql:              "DROP EXTERNAL SCHEMA proj.allowed_ds",
+			statementType:    "DROP_EXTERNAL_SCHEMA",
+			ddlTargetDataset: &bigquery.DatasetReference{ProjectId: "proj", DatasetId: "allowed_ds"},
+			wantErr:          true,
+			wantErrSub:       "dataset-level operations like 'DROP_EXTERNAL_SCHEMA' are not allowed",
+		},
+		{
+			name:             "ALTER_EXTERNAL_SCHEMA statement type on allowed dataset is rejected",
+			sql:              "ALTER EXTERNAL SCHEMA proj.allowed_ds SET OPTIONS(description='x')",
+			statementType:    "ALTER_EXTERNAL_SCHEMA",
+			ddlTargetDataset: &bigquery.DatasetReference{ProjectId: "proj", DatasetId: "allowed_ds"},
+			wantErr:          true,
+			wantErrSub:       "dataset-level operations like 'ALTER_EXTERNAL_SCHEMA' are not allowed",
+		},
+		{
 			name:          "disallowed DdlTargetDataset is rejected",
 			sql:           "CREATE EXTERNAL SCHEMA proj.forbidden_ds OPTIONS(location='US')",
 			statementType: "CREATE_EXTERNAL_SCHEMA",
@@ -1410,6 +1434,27 @@ func TestValidateQueryAgainstAllowedDatasetsScriptAndBypassFixes(t *testing.T) {
 			},
 			wantErr:    true,
 			wantErrSub: "access to dataset 'other-proj._hidden' is not allowed",
+		},
+		{
+			name:          "DestinationTable with empty ProjectId defaults to query project and is rejected",
+			sql:           "SELECT * FROM proj.allowed_ds.t",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			destinationTable: &bigquery.TableReference{DatasetId: "forbidden_ds", TableId: "out"},
+			wantErr:          true,
+			wantErrSub:       "access to dataset 'proj.forbidden_ds' is not allowed",
+		},
+		{
+			name:          "anonymous DestinationTable with empty ProjectId on SELECT is permitted",
+			sql:           "SELECT * FROM proj.allowed_ds.t",
+			statementType: "SELECT",
+			referencedTables: []*bigquery.TableReference{
+				{ProjectId: "proj", DatasetId: "allowed_ds", TableId: "t"},
+			},
+			destinationTable: &bigquery.TableReference{DatasetId: "_a1b2c3d4", TableId: "anon_result"},
+			wantErr:          false,
 		},
 		{
 			name:          "same-project anonymous DestinationTable on EXPORT_DATA is permitted",

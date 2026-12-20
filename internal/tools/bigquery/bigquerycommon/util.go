@@ -299,7 +299,8 @@ func ValidateQueryAgainstAllowedDatasets(
 	// rejected outright. The dry run reports these reliably and yields statement-specific
 	// error messages; the lexical analysis error (parseErr) is enforced right after.
 	switch queryStats.StatementType {
-	case "CREATE_SCHEMA", "DROP_SCHEMA", "ALTER_SCHEMA", "UNDROP_SCHEMA":
+	case "CREATE_SCHEMA", "DROP_SCHEMA", "ALTER_SCHEMA", "UNDROP_SCHEMA",
+		"CREATE_EXTERNAL_SCHEMA", "DROP_EXTERNAL_SCHEMA", "ALTER_EXTERNAL_SCHEMA":
 		return nil, util.NewAgentError(fmt.Sprintf(
 			"dataset-level operations like '%s' are not allowed when dataset restrictions are in place",
 			queryStats.StatementType), nil)
