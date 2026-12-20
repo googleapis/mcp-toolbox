@@ -1802,6 +1802,83 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 			}
 		})
 	}
+
+	// A schema privilege that a role received from two grantors appears
+	// twice in nspacl, once per grantor. The privilege must still be listed
+	// once in "grants".
+	t.Run("list_schemas lists a privilege granted by two grantors once", func(t *testing.T) {
+		suffix := strings.ReplaceAll(uuid.New().String(), "-", "")
+		grantorRole := "test_role_grantor_" + suffix
+		memberRole := "test_role_member_" + suffix
+		for _, role := range []string{grantorRole, memberRole} {
+			if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s NOLOGIN;", role)); err != nil {
+				t.Fatalf("unable to create role %s: %v", role, err)
+			}
+		}
+		// Runs after the schema is dropped, so the roles hold no privileges.
+		defer func() {
+			cleanupCtx := context.WithoutCancel(ctx)
+			for _, role := range []string{memberRole, grantorRole} {
+				if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", role)); err != nil {
+					t.Errorf("unable to drop role %s: %v", role, err)
+				}
+			}
+		}()
+
+		grantsSchemaName := "test_schema_grants_" + uniqueID
+		cleanupGrants := setupPostgresSchemas(t, ctx, pool, grantsSchemaName)
+		defer cleanupGrants()
+
+		if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s WITH GRANT OPTION;", grantsSchemaName, grantorRole)); err != nil {
+			t.Fatalf("unable to grant USAGE to %s: %v", grantorRole, err)
+		}
+		if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s;", grantsSchemaName, memberRole)); err != nil {
+			t.Fatalf("unable to grant USAGE to %s: %v", memberRole, err)
+		}
+
+		// Grant the same privilege again as the grantor role, on one
+		// connection, and reset the role before the connection goes back to
+		// the pool.
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("unable to acquire a connection: %v", err)
+		}
+		defer conn.Release()
+		if _, err := conn.Exec(ctx, fmt.Sprintf("GRANT %s TO CURRENT_USER;", grantorRole)); err != nil {
+			t.Skipf("unable to grant %s to the test user: %v", grantorRole, err)
+		}
+		if _, err := conn.Exec(ctx, fmt.Sprintf("SET ROLE %s;", grantorRole)); err != nil {
+			t.Skipf("unable to set role %s: %v", grantorRole, err)
+		}
+		_, grantErr := conn.Exec(ctx, fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s;", grantsSchemaName, memberRole))
+		if _, err := conn.Exec(context.WithoutCancel(ctx), "RESET ROLE;"); err != nil {
+			t.Fatalf("unable to reset role: %v", err)
+		}
+		if grantErr != nil {
+			t.Fatalf("unable to grant USAGE to %s as %s: %v", memberRole, grantorRole, grantErr)
+		}
+
+		statusCode, resultString, _ := invokeToolForResult(t, "list_schemas", map[string]any{"schema_name": grantsSchemaName}, config.isMCP)
+		if statusCode != http.StatusOK {
+			t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, http.StatusOK, resultString)
+		}
+		var got []map[string]any
+		if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+			t.Fatalf("failed to unmarshal nested result string: %v, resultString: %s", err, resultString)
+		}
+		if len(got) != 1 {
+			t.Fatalf("expected 1 schema, got %d: %s", len(got), resultString)
+		}
+		grants, ok := got[0]["grants"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected grants to be an object, got: %s", resultString)
+		}
+		for _, role := range []string{grantorRole, memberRole} {
+			if diff := cmp.Diff([]any{"USAGE"}, grants[role]); diff != "" {
+				t.Errorf("unexpected grants for %s (-want +got):\n%s", role, diff)
+			}
+		}
+	})
 }
 
 func RunPostgresDatabaseOverviewTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, opts ...ToolExecOption) {
