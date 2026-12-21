@@ -108,7 +108,8 @@ func (s *Source) MySQLPool() *sql.DB {
 }
 
 // MySQLDialect marks the source as one that runs MySQL statements through
-// RunSQL, which is what the MySQL tools require of a source.
+// RunSQL. The MySQL tools require it; some also require further methods,
+// which each tool's compatibleSource interface lists.
 func (s *Source) MySQLDialect() {}
 
 func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (any, error) {

@@ -61,9 +61,10 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/tools/postgres/postgressql"
 )
 
-// allSources holds one instance of every source that a Postgres tool could
-// plausibly be paired with. ValidateSource only inspects the source's method
-// set, so zero values are enough.
+// allSources lists the sources this test checks. Add a source here when it
+// gains a dialect marker; a source that is not listed is not covered.
+// ValidateSource only inspects the source's method set, so zero values are
+// enough.
 var allSources = map[string]sources.Source{
 	"postgres":           &postgres.Source{},
 	"alloydb-postgres":   &alloydbpg.Source{},
@@ -78,52 +79,53 @@ type sourceValidator interface {
 	ValidateSource(sources.Source) error
 }
 
-// TestCompatibleSources pins which sources each Postgres tool accepts, so that
-// a change to a tool's compatibleSource interface or to a source's method set
-// cannot add or drop a pairing unnoticed.
+// TestCompatibleSources pins which of the sources in allSources each Postgres
+// tool accepts, so that a change to a tool's compatibleSource interface or to
+// one of those sources' method sets cannot add or drop a pairing unnoticed.
 func TestCompatibleSources(t *testing.T) {
 	postgresSources := []string{"postgres", "alloydb-postgres", "cloud-sql-postgres"}
-	tcs := map[string]struct {
+	tcs := []struct {
+		name       string
 		tool       sourceValidator
 		compatible []string
 	}{
-		"alloydb-ai-nl":                      {alloydbainl.Tool{}, postgresSources},
-		"postgres-database-overview":         {postgresdatabaseoverview.Tool{}, postgresSources},
-		"postgres-execute-sql":               {postgresexecutesql.Tool{}, postgresSources},
-		"postgres-get-column-cardinality":    {postgresgetcolumncardinality.Tool{}, postgresSources},
-		"postgres-list-active-queries":       {postgreslistactivequeries.Tool{}, postgresSources},
-		"postgres-list-available-extensions": {postgreslistavailableextensions.Tool{}, postgresSources},
-		"postgres-list-database-stats":       {postgreslistdatabasestats.Tool{}, postgresSources},
-		"postgres-list-indexes":              {postgreslistindexes.Tool{}, postgresSources},
-		"postgres-list-installed-extensions": {postgreslistinstalledextensions.Tool{}, postgresSources},
-		"postgres-list-locks":                {postgreslistlocks.Tool{}, postgresSources},
-		"postgres-list-pg-settings":          {postgreslistpgsettings.Tool{}, postgresSources},
-		"postgres-list-publication-tables":   {postgreslistpublicationtables.Tool{}, postgresSources},
-		"postgres-list-query-stats":          {postgreslistquerystats.Tool{}, postgresSources},
-		"postgres-list-roles":                {postgreslistroles.Tool{}, postgresSources},
-		"postgres-list-schemas":              {postgreslistschemas.Tool{}, postgresSources},
-		"postgres-list-sequences":            {postgreslistsequences.Tool{}, postgresSources},
-		"postgres-list-stored-procedure":     {postgresliststoredprocedure.Tool{}, postgresSources},
-		"postgres-list-table-stats":          {postgreslisttablestats.Tool{}, postgresSources},
-		"postgres-list-tables":               {postgreslisttables.Tool{}, postgresSources},
-		"postgres-list-tablespaces":          {postgreslisttablespaces.Tool{}, postgresSources},
-		"postgres-list-triggers":             {postgreslisttriggers.Tool{}, postgresSources},
-		"postgres-list-views":                {postgreslistviews.Tool{}, postgresSources},
-		"postgres-long-running-transactions": {postgreslongrunningtransactions.Tool{}, postgresSources},
-		"postgres-replication-stats":         {postgresreplicationstats.Tool{}, postgresSources},
-		"postgres-sql":                       {postgressql.Tool{}, postgresSources},
-		"vector-assist-apply-spec":           {vectorassistapplyspec.Tool{}, postgresSources},
-		"vector-assist-define-spec":          {vectorassistdefinespec.Tool{}, postgresSources},
-		"vector-assist-delete-spec":          {vectorassistdeletespec.Tool{}, postgresSources},
-		"vector-assist-generate-query":       {vectorassistgeneratequery.Tool{}, postgresSources},
-		"vector-assist-get-spec":             {vectorassistgetspec.Tool{}, postgresSources},
-		"vector-assist-improve-query-recall": {vectorassistimprovequeryrecall.Tool{}, postgresSources},
-		"vector-assist-list-specs":           {vectorassistlistspecs.Tool{}, postgresSources},
-		"vector-assist-modify-spec":          {vectorassistmodifyspec.Tool{}, postgresSources},
+		{name: "alloydb-ai-nl", tool: alloydbainl.Tool{}, compatible: postgresSources},
+		{name: "postgres-database-overview", tool: postgresdatabaseoverview.Tool{}, compatible: postgresSources},
+		{name: "postgres-execute-sql", tool: postgresexecutesql.Tool{}, compatible: postgresSources},
+		{name: "postgres-get-column-cardinality", tool: postgresgetcolumncardinality.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-active-queries", tool: postgreslistactivequeries.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-available-extensions", tool: postgreslistavailableextensions.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-database-stats", tool: postgreslistdatabasestats.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-indexes", tool: postgreslistindexes.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-installed-extensions", tool: postgreslistinstalledextensions.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-locks", tool: postgreslistlocks.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-pg-settings", tool: postgreslistpgsettings.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-publication-tables", tool: postgreslistpublicationtables.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-query-stats", tool: postgreslistquerystats.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-roles", tool: postgreslistroles.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-schemas", tool: postgreslistschemas.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-sequences", tool: postgreslistsequences.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-stored-procedure", tool: postgresliststoredprocedure.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-table-stats", tool: postgreslisttablestats.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-tables", tool: postgreslisttables.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-tablespaces", tool: postgreslisttablespaces.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-triggers", tool: postgreslisttriggers.Tool{}, compatible: postgresSources},
+		{name: "postgres-list-views", tool: postgreslistviews.Tool{}, compatible: postgresSources},
+		{name: "postgres-long-running-transactions", tool: postgreslongrunningtransactions.Tool{}, compatible: postgresSources},
+		{name: "postgres-replication-stats", tool: postgresreplicationstats.Tool{}, compatible: postgresSources},
+		{name: "postgres-sql", tool: postgressql.Tool{}, compatible: postgresSources},
+		{name: "vector-assist-apply-spec", tool: vectorassistapplyspec.Tool{}, compatible: postgresSources},
+		{name: "vector-assist-define-spec", tool: vectorassistdefinespec.Tool{}, compatible: postgresSources},
+		{name: "vector-assist-delete-spec", tool: vectorassistdeletespec.Tool{}, compatible: postgresSources},
+		{name: "vector-assist-generate-query", tool: vectorassistgeneratequery.Tool{}, compatible: postgresSources},
+		{name: "vector-assist-get-spec", tool: vectorassistgetspec.Tool{}, compatible: postgresSources},
+		{name: "vector-assist-improve-query-recall", tool: vectorassistimprovequeryrecall.Tool{}, compatible: postgresSources},
+		{name: "vector-assist-list-specs", tool: vectorassistlistspecs.Tool{}, compatible: postgresSources},
+		{name: "vector-assist-modify-spec", tool: vectorassistmodifyspec.Tool{}, compatible: postgresSources},
 	}
-	for toolType, tc := range tcs {
+	for _, tc := range tcs {
 		for sourceType, source := range allSources {
-			t.Run(toolType+"/"+sourceType, func(t *testing.T) {
+			t.Run(tc.name+"/"+sourceType, func(t *testing.T) {
 				want := slices.Contains(tc.compatible, sourceType)
 				err := tc.tool.ValidateSource(source)
 				if got := err == nil; got != want {
