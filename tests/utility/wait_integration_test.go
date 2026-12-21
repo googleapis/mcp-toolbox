@@ -28,11 +28,11 @@ import (
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-func RunWaitTool(t *testing.T) {
+func TestWaitToolEndpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	args := []string{"--port", "5001"}
+	args := []string{"--enable-api", "--port", "5001"}
 
 	toolsFile := map[string]any{
 		"tools": map[string]any{
@@ -68,13 +68,14 @@ func RunWaitTool(t *testing.T) {
 			name:        "invoke my-wait-for-tool",
 			api:         "http://127.0.0.1:5001/api/tool/my-wait-for-tool/invoke",
 			requestBody: bytes.NewBuffer([]byte(`{"duration": "1s"}`)),
-			want:        `["Wait for 1s completed successfully."]`,
+			want:        `"Wait for 1s completed successfully."`,
 			isErr:       false,
 		},
 		{
 			name:        "invoke my-wait-for-tool with invalid duration",
 			api:         "http://127.0.0.1:5001/api/tool/my-wait-for-tool/invoke",
 			requestBody: bytes.NewBuffer([]byte(`{"duration": "invalid"}`)),
+			want:        `{"error":"invalid duration format: time: invalid duration \"invalid\""}`,
 			isErr:       true,
 		},
 	}
