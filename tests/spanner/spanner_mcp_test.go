@@ -24,36 +24,53 @@ import (
 	"testing"
 	"time"
 
-	"cloud.google.com/go/spanner"
-	"cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-const spannerMCPTeardownTimeout = 3 * time.Minute
+func TestSpannerMCPListTools(t *testing.T) {
+	sourceConfig := getSpannerVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
 
-// sqlParamSchema is the input schema shared by the spanner-execute-sql tools.
-func sqlParamSchema() map[string]any {
-	return map[string]any{
+	_, _, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, _ := getSpannerParamToolInfo("param_table")
+	_, _, authToolStmt, _ := getSpannerAuthToolInfo("auth_table")
+	toolsFile := tests.GetToolsConfig(sourceConfig, SpannerToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
+	toolsFile = addSpannerExecuteSqlConfig(t, toolsFile)
+	toolsFile = addSpannerReadOnlyConfig(t, toolsFile)
+	toolsFile = addTemplateParamConfig(t, toolsFile)
+	toolsFile = addSpannerListTablesConfig(t, toolsFile)
+	toolsFile = addSpannerListGraphsConfig(t, toolsFile)
+	toolsFile = addSpannerSearchCatalogConfig(t, toolsFile)
+	insertStmt, searchStmt := getSpannerVectorSearchStmts("vector_table")
+	toolsFile = tests.AddSemanticSearchConfig(t, toolsFile, SpannerToolType, insertStmt, searchStmt)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	defer cleanup()
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	sqlParamSchema := map[string]any{
 		"type":       "object",
 		"properties": map[string]any{"sql": map[string]any{"type": "string", "description": "The sql to execute."}},
 		"required":   []any{"sql"},
 	}
-}
-
-// noParamSchema is the input schema of a spanner-sql tool that takes no parameters.
-func noParamSchema() map[string]any {
-	return map[string]any{
+	noParamSchema := map[string]any{
 		"type":       "object",
 		"properties": map[string]any{},
 		"required":   []any{},
 	}
-}
-
-// searchCatalogSchema is the input schema shared by the spanner-search-catalog tools.
-func searchCatalogSchema() map[string]any {
-	return map[string]any{
+	searchCatalogSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"prompt": map[string]any{"type": "string", "description": "Prompt representing search intention. Do not rewrite the prompt."},
@@ -69,43 +86,28 @@ func searchCatalogSchema() map[string]any {
 				"type": "array", "description": "Array of data types to filter by.", "default": []any{},
 				"items": map[string]any{"type": "string", "description": "The type of the data. Accepted values are: SERVICE, DATABASE, TABLE, VIEW."},
 			},
-			// Numbers in the served schema arrive as float64 once decoded.
 			"pageSize": map[string]any{"type": "integer", "description": "Number of results in the search page.", "default": float64(5)},
 		},
 		"required": []any{"prompt"},
 	}
-}
 
-// getSpannerMCPExpectedTools returns the manifest tools/list serves for the
-// GoogleSQL test config: the shared base tools, the subset of the shared
-// template parameter tools this source registers, and the Spanner-specific
-// tools.
-func getSpannerMCPExpectedTools() []tests.MCPToolManifest {
-	expected := tests.GetBaseMCPExpectedTools()
-
-	// Spanner registers a third, read-only execute-sql tool alongside the two
-	// the shared helper describes.
-	expected = append(expected, tests.GetExecuteSQLMCPExpectedTools()...)
-	expected = append(expected, tests.MCPToolManifest{
+	expectedTools := tests.GetBaseMCPExpectedTools()
+	expectedTools = append(expectedTools, tests.GetExecuteSQLMCPExpectedTools()...)
+	expectedTools = append(expectedTools, tests.MCPToolManifest{
 		Name:        "my-exec-sql-tool-read-only",
 		Description: "Tool to execute sql",
-		InputSchema: sqlParamSchema(),
+		InputSchema: sqlParamSchema,
 	})
-
-	// addTemplateParamConfig in this package registers five of the seven shared
-	// template parameter tools; it has no DDL tools, which is also why the
-	// legacy test passes DisableDdlTest.
 	for _, tool := range tests.GetTemplateParamMCPExpectedTools() {
 		switch tool.Name {
 		case "create-table-templateParams-tool", "drop-table-templateParams-tool":
 			continue
 		}
-		expected = append(expected, tool)
+		expectedTools = append(expectedTools, tool)
 	}
-
-	expected = append(expected,
-		tests.MCPToolManifest{Name: "access-schema", Description: "Tool to access information schema.", InputSchema: noParamSchema()},
-		tests.MCPToolManifest{Name: "access-schema-read-only", Description: "Tool to access information schema in read-only mode.", InputSchema: noParamSchema()},
+	expectedTools = append(expectedTools,
+		tests.MCPToolManifest{Name: "access-schema", Description: "Tool to access information schema.", InputSchema: noParamSchema},
+		tests.MCPToolManifest{Name: "access-schema-read-only", Description: "Tool to access information schema in read-only mode.", InputSchema: noParamSchema},
 		tests.MCPToolManifest{
 			Name:        "list-tables-tool",
 			Description: "Lists tables with their schema information",
@@ -130,16 +132,14 @@ func getSpannerMCPExpectedTools() []tests.MCPToolManifest {
 				"required": []any{},
 			},
 		},
-		tests.MCPToolManifest{Name: "my-search-catalog-tool", Description: "Searches for data assets in catalog", InputSchema: searchCatalogSchema()},
-		tests.MCPToolManifest{Name: "my-auth-search-catalog-tool", Description: "Searches for data assets in catalog", InputSchema: searchCatalogSchema()},
-		tests.MCPToolManifest{Name: "my-client-auth-search-catalog-tool", Description: "Searches for data assets in catalog", InputSchema: searchCatalogSchema()},
+		tests.MCPToolManifest{Name: "my-search-catalog-tool", Description: "Searches for data assets in catalog", InputSchema: searchCatalogSchema},
+		tests.MCPToolManifest{Name: "my-auth-search-catalog-tool", Description: "Searches for data assets in catalog", InputSchema: searchCatalogSchema},
+		tests.MCPToolManifest{Name: "my-client-auth-search-catalog-tool", Description: "Searches for data assets in catalog", InputSchema: searchCatalogSchema},
 		tests.MCPToolManifest{
 			Name:        "insert_docs",
 			Description: "Stores content and its vector embedding into the documents table.",
 			InputSchema: map[string]any{
-				"type": "object",
-				// text_to_embed is generated by the embedding model, so it is
-				// not part of the served schema.
+				"type":       "object",
 				"properties": map[string]any{"content": map[string]any{"type": "string", "description": "The text content associated with the vector."}},
 				"required":   []any{"content"},
 			},
@@ -155,46 +155,56 @@ func getSpannerMCPExpectedTools() []tests.MCPToolManifest {
 		},
 	)
 
-	return expected
+	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
+		tests.RunMCPToolsListMethod(t, expectedTools)
+	})
 }
 
-// setupSpannerMCPServer optionally creates the test fixtures and starts a
-// Toolbox server serving the Spanner GoogleSQL tools over the MCP endpoint.
-// Every teardown step is registered with t.Cleanup so nothing leaks if setup
-// fails partway through; cleanups run LIFO so the server stops before the
-// objects it queries are dropped and the clients close last.
-func setupSpannerMCPServer(t *testing.T, ctx context.Context, createFixtures bool) (tableNameParam, tableNameAuth, tableNameTemplateParam, graphName string) {
-	t.Helper()
-
+func TestSpannerMCPCallTool(t *testing.T) {
 	sourceConfig := getSpannerVars(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
 
-	// create table names with UUID
-	tableNameParam = "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	tableNameAuth = "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	tableNameTemplateParam = "template_param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	vectorTableName := "vector_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	// Create Spanner client
+	dataClient, adminClient, err := initSpannerClients(ctx, SpannerProject, SpannerInstance, SpannerDatabase)
+	if err != nil {
+		t.Fatalf("unable to create Spanner client: %s", err)
+	}
 
+	// create table name with UUID
+	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	tableNameAuth := "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	tableNameTemplateParam := "template_param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+
+	// set up data for param tool
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getSpannerParamToolInfo(tableNameParam)
+	dbString := fmt.Sprintf(
+		"projects/%s/instances/%s/databases/%s",
+		SpannerProject,
+		SpannerInstance,
+		SpannerDatabase,
+	)
+	teardownTable1 := setupSpannerTable(t, ctx, adminClient, dataClient, createParamTableStmt, insertParamTableStmt, tableNameParam, dbString, paramTestParams)
+	defer teardownTable1(t)
+
+	// set up data for auth tool
 	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := getSpannerAuthToolInfo(tableNameAuth)
+	teardownTable2 := setupSpannerTable(t, ctx, adminClient, dataClient, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, dbString, authTestParams)
+	defer teardownTable2(t)
 
-	if createFixtures {
-		// Construct shared test clients from context.Background() so they
-		// remain usable during t.Cleanup even if the test context expires.
-		dataClient, adminClient, err := initSpannerClients(context.Background(), SpannerProject, SpannerInstance, SpannerDatabase)
-		if err != nil {
-			t.Fatalf("unable to create Spanner client: %s", err)
-		}
-		t.Cleanup(dataClient.Close)
-		t.Cleanup(func() { _ = adminClient.Close() })
+	// set up data for template param tool
+	createStatementTmpl := fmt.Sprintf("CREATE TABLE %s (id INT64, name STRING(MAX), age INT64) PRIMARY KEY (id)", tableNameTemplateParam)
+	teardownTableTmpl := setupSpannerTable(t, ctx, adminClient, dataClient, createStatementTmpl, "", tableNameTemplateParam, dbString, nil)
+	defer teardownTableTmpl(t)
 
-		dbString := fmt.Sprintf("projects/%s/instances/%s/databases/%s", SpannerProject, SpannerInstance, SpannerDatabase)
+	// set up for graph tool
+	nodeTableName := "node_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	createNodeStatementTmpl := fmt.Sprintf("CREATE TABLE %s (id INT64 NOT NULL) PRIMARY KEY (id)", nodeTableName)
+	teardownNodeTableTmpl := setupSpannerTable(t, ctx, adminClient, dataClient, createNodeStatementTmpl, "", nodeTableName, dbString, nil)
+	defer teardownNodeTableTmpl(t)
 
-		createStatementTmpl := fmt.Sprintf("CREATE TABLE %s (id INT64, name STRING(MAX), age INT64) PRIMARY KEY (id)", tableNameTemplateParam)
-		nodeTableName := "node_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-		createNodeStatementTmpl := fmt.Sprintf("CREATE TABLE %s (id INT64 NOT NULL) PRIMARY KEY (id)", nodeTableName)
-
-		edgeTableName := "edge_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-		createEdgeStatementTmpl := fmt.Sprintf(`
+	edgeTableName := "edge_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	createEdgeStatementTmpl := fmt.Sprintf(`
 	CREATE TABLE %[1]s (
 		id INT64 NOT NULL,
 		target_id INT64 NOT NULL,
@@ -202,9 +212,11 @@ func setupSpannerMCPServer(t *testing.T, ctx context.Context, createFixtures boo
 	) PRIMARY KEY (id, target_id),
 	 INTERLEAVE IN PARENT %[2]s ON DELETE CASCADE
 	`, edgeTableName, nodeTableName)
+	teardownEdgeTableTmpl := setupSpannerTable(t, ctx, adminClient, dataClient, createEdgeStatementTmpl, "", edgeTableName, dbString, nil)
+	defer teardownEdgeTableTmpl(t)
 
-		graphName = "graph_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-		createGraphStmt := fmt.Sprintf(`
+	graphName := "graph_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	createGraphStmt := fmt.Sprintf(`
 	CREATE PROPERTY GRAPH %[3]s
 		NODE TABLES (
 			%[1]s
@@ -216,74 +228,8 @@ func setupSpannerMCPServer(t *testing.T, ctx context.Context, createFixtures boo
 				LABEL EDGE
 		)
 	`, nodeTableName, edgeTableName, graphName)
-
-		createVectorTableStmt := fmt.Sprintf(`CREATE TABLE %s (
-		id INT64,
-		content STRING(MAX),
-		embedding ARRAY<FLOAT32>
-	) PRIMARY KEY (id)`, vectorTableName)
-
-		// Register one batched DROP LRO before issuing CREATE so partial LROs
-		// or failed seed inserts never leak objects. Ordered graphs -> child
-		// interleaved edge table -> parent/standalone tables.
-		dropStmts := []string{
-			fmt.Sprintf("DROP PROPERTY GRAPH IF EXISTS %s", graphName),
-			fmt.Sprintf("DROP TABLE IF EXISTS %s", edgeTableName),
-			fmt.Sprintf("DROP TABLE IF EXISTS %s", nodeTableName),
-			fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameParam),
-			fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameAuth),
-			fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameTemplateParam),
-			fmt.Sprintf("DROP TABLE IF EXISTS %s", vectorTableName),
-		}
-		t.Cleanup(func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), spannerMCPTeardownTimeout)
-			defer cleanupCancel()
-			op, dropErr := adminClient.UpdateDatabaseDdl(cleanupCtx, &databasepb.UpdateDatabaseDdlRequest{
-				Database:   dbString,
-				Statements: dropStmts,
-			})
-			if dropErr != nil {
-				t.Errorf("unable to start batched drop DDL operation: %s", dropErr)
-				return
-			}
-			if waitErr := op.Wait(cleanupCtx); waitErr != nil {
-				t.Errorf("batched drop DDL teardown failed: %s", waitErr)
-			}
-		})
-
-		// Batch all CREATE DDL statements into a single LRO instead of 7
-		// sequential 10-20s operations.
-		op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
-			Database: dbString,
-			Statements: []string{
-				createParamTableStmt,
-				createAuthTableStmt,
-				createStatementTmpl,
-				createNodeStatementTmpl,
-				createEdgeStatementTmpl,
-				createGraphStmt,
-				createVectorTableStmt,
-			},
-		})
-		if err != nil {
-			t.Fatalf("unable to start batched create DDL operation: %s", err)
-		}
-		if err := op.Wait(ctx); err != nil {
-			t.Fatalf("batched create DDL failed: %s", err)
-		}
-
-		// Seed param and auth tables in a single ReadWriteTransaction.
-		_, err = dataClient.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-			_, err := txn.BatchUpdate(ctx, []spanner.Statement{
-				{SQL: insertParamTableStmt, Params: paramTestParams},
-				{SQL: insertAuthTableStmt, Params: authTestParams},
-			})
-			return err
-		})
-		if err != nil {
-			t.Fatalf("unable to insert test data: %s", err)
-		}
-	}
+	teardownGraph := setupSpannerGraph(t, ctx, adminClient, createGraphStmt, graphName, dbString)
+	defer teardownGraph(t)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, SpannerToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
@@ -294,6 +240,10 @@ func setupSpannerMCPServer(t *testing.T, ctx context.Context, createFixtures boo
 	toolsFile = addSpannerListGraphsConfig(t, toolsFile)
 	toolsFile = addSpannerSearchCatalogConfig(t, toolsFile)
 
+	// Set up table for semantic search
+	vectorTableName, tearDownVectorTable := setupSpannerVectorTable(t, ctx, adminClient, dbString)
+	defer tearDownVectorTable(t)
+
 	// Add semantic search tool config
 	insertStmt, searchStmt := getSpannerVectorSearchStmts(vectorTableName)
 	toolsFile = tests.AddSemanticSearchConfig(t, toolsFile, SpannerToolType, insertStmt, searchStmt)
@@ -302,9 +252,7 @@ func setupSpannerMCPServer(t *testing.T, ctx context.Context, createFixtures boo
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	// Registered last so it runs first, stopping the server before the objects
-	// it queries are dropped.
-	t.Cleanup(cleanup)
+	defer cleanup()
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelWait()
@@ -313,26 +261,6 @@ func setupSpannerMCPServer(t *testing.T, ctx context.Context, createFixtures boo
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
-
-	return tableNameParam, tableNameAuth, tableNameTemplateParam, graphName
-}
-
-func TestSpannerMCPListTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	t.Cleanup(cancel)
-
-	setupSpannerMCPServer(t, ctx, false)
-
-	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
-		tests.RunMCPToolsListMethod(t, getSpannerMCPExpectedTools())
-	})
-}
-
-func TestSpannerMCPCallTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	t.Cleanup(cancel)
-
-	tableNameParam, tableNameAuth, tableNameTemplateParam, graphName := setupSpannerMCPServer(t, ctx, true)
 
 	// Spanner returns INT64 values as JSON strings, so the row expectations
 	// from the legacy test are carried over unchanged.
