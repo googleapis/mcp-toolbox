@@ -668,6 +668,20 @@ func invokeDataplexMCPTool(t *testing.T, toolName string, args map[string]any, h
 	return res
 }
 
+// unmarshalDataplexList decodes a JSON array result, wrapping a single JSON
+// object into a 1-element slice when MCP returns one content block for a list.
+func unmarshalDataplexList(resultStr string) ([]interface{}, error) {
+	var entries []interface{}
+	if err := json.Unmarshal([]byte(resultStr), &entries); err == nil {
+		return entries, nil
+	}
+	var single interface{}
+	if err := json.Unmarshal([]byte(resultStr), &single); err != nil {
+		return nil, err
+	}
+	return []interface{}{single}, nil
+}
+
 func TestDataplexToolEndpoints(t *testing.T) {
 	runDataplexToolEndpointsTest(t)
 }
@@ -1610,8 +1624,8 @@ func runDataplexSearchEntriesToolInvokeTest(t *testing.T, tableName string, data
 				return
 			}
 			resultStr := res.requireResult(t)
-			var entries []interface{}
-			if err := json.Unmarshal([]byte(resultStr), &entries); err != nil {
+			entries, err := unmarshalDataplexList(resultStr)
+			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
 			}
 
@@ -1851,8 +1865,8 @@ func runDataplexSearchAspectTypesToolInvokeTest(t *testing.T, aspectTypeId strin
 				return
 			}
 			resultStr := res.requireResult(t)
-			var entries []interface{}
-			if err := json.Unmarshal([]byte(resultStr), &entries); err != nil {
+			entries, err := unmarshalDataplexList(resultStr)
+			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
 			}
 
@@ -2051,8 +2065,8 @@ func runDataplexSearchDataQualityScansToolInvokeTest(t *testing.T, dataScanId st
 				return
 			}
 			resultStr := res.requireResult(t)
-			var entries []interface{}
-			if err := json.Unmarshal([]byte(resultStr), &entries); err != nil {
+			entries, err := unmarshalDataplexList(resultStr)
+			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
 			}
 
@@ -2138,8 +2152,8 @@ func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 stri
 				return
 			}
 			resultStr := res.requireResult(t)
-			var entries []interface{}
-			if err := json.Unmarshal([]byte(resultStr), &entries); err != nil {
+			entries, err := unmarshalDataplexList(resultStr)
+			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
 			}
 
@@ -2339,8 +2353,8 @@ func runDataplexListDataAssetsToolInvokeTest(t *testing.T, dataProductId string,
 				return
 			}
 			resultStr := res.requireResult(t)
-			var entries []interface{}
-			if err := json.Unmarshal([]byte(resultStr), &entries); err != nil {
+			entries, err := unmarshalDataplexList(resultStr)
+			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
 			}
 
