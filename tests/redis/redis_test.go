@@ -121,7 +121,7 @@ func initRedisClient(ctx context.Context, address, pass string) (*redis.Client, 
 func setupRedisTest(t *testing.T, args ...string) {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	t.Cleanup(cancel)
 
 	useRedis(ctx, t)
