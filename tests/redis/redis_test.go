@@ -118,14 +118,14 @@ func initRedisClient(ctx context.Context, address, pass string) (*redis.Client, 
 	return standaloneClient, nil
 }
 
-func TestRedisToolEndpoints(t *testing.T) {
+func setupRedisTest(t *testing.T, args ...string) {
+	t.Helper()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	useRedis(ctx, t)
 	sourceConfig := getRedisVars(t)
-
-	args := []string{"--enable-api"}
 
 	client, err := initRedisClient(ctx, RedisAddress, RedisPass)
 	if err != nil {
@@ -143,34 +143,41 @@ func TestRedisToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		cmd.Close()
 		cleanup()
-	}()
+	})
 
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
 	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
 	if err != nil {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
+}
 
-	// Get configs for tests
-	select1Want, mcpMyFailToolWant, invokeParamWant, invokeIdNullWant, nullWant, mcpSelect1Want, mcpInvokeParamWant := tests.GetRedisValkeyWants()
+func TestRedisToolEndpoints(t *testing.T) {
+	setupRedisTest(t, "--enable-api")
 
 	// Run tests
 	tests.RunToolGetTest(t)
-	tests.RunToolInvokeTest(t, select1Want,
-		tests.WithMyToolId3NameAliceWant(invokeParamWant),
-		tests.WithMyArrayToolWant(invokeParamWant),
-		tests.WithMyToolById4Want(invokeIdNullWant),
-		tests.WithNullWant(nullWant),
-	)
-	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want,
-		tests.WithMcpMyToolId3NameAliceWant(mcpInvokeParamWant),
-		tests.WithMcpMySecureToolWant(invokeParamWant),
-	)
+	runRedisCallTests(t)
+}
+
+func runRedisCallTests(t *testing.T, options ...tests.InvokeTestOption) {
+	select1Want, mcpMyFailToolWant, invokeParamWant, invokeIdNullWant, nullWant, mcpSelect1Want, mcpInvokeParamWant := tests.GetRedisValkeyWants()
+	t.Run("invoke", func(t *testing.T) {
+		opts := []tests.InvokeTestOption{
+			tests.WithMyToolId3NameAliceWant(invokeParamWant), tests.WithMyArrayToolWant(invokeParamWant),
+			tests.WithMyToolById4Want(invokeIdNullWant), tests.WithNullWant(nullWant),
+		}
+		tests.RunToolInvokeTest(t, select1Want, append(opts, options...)...)
+	})
+	t.Run("mcp_call", func(t *testing.T) {
+		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want,
+			tests.WithMcpMyToolId3NameAliceWant(mcpInvokeParamWant), tests.WithMcpMySecureToolWant(invokeParamWant))
+	})
 }
 
 func setupRedisDB(t *testing.T, ctx context.Context, client *redis.Client) {
