@@ -2207,9 +2207,8 @@ func runBigQueryConversationalAnalyticsInvokeTest(t *testing.T, datasetName, tab
 
 				if config.isMCP {
 					sc, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, tc.requestHeader)
-					result := mcpToolResult{statusCode: sc, resp: mcpResp, err: err}
 					statusCode = sc
-					failed, errText, got, describe = result.failed(), result.errorText(), result.resultJSON(), result.String()
+					failed, errText, got, describe = parseMCPToolResponse(sc, mcpResp, err)
 					if failed && (strings.Contains(errText, "503") || strings.Contains(errText, "Service Unavailable")) {
 						statusCode = http.StatusServiceUnavailable
 					}
@@ -2316,11 +2315,11 @@ func runListDatasetIdsWithRestriction(t *testing.T, allowedDatasetName1, allowed
 			var gotJSON string
 			if config.isMCP {
 				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "list-dataset-ids-restricted", map[string]any{}, nil)
-				result := mcpToolResult{statusCode: statusCode, resp: mcpResp, err: err}
-				if result.failed() {
-					t.Fatalf("list-dataset-ids-restricted failed: %s", result)
+				failed, _, got, describe := parseMCPToolResponse(statusCode, mcpResp, err)
+				if failed {
+					t.Fatalf("list-dataset-ids-restricted failed: %s", describe)
 				}
-				gotJSON = result.resultJSON()
+				gotJSON = got
 			} else {
 				body := bytes.NewBuffer([]byte(`{}`))
 				resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/list-dataset-ids-restricted/invoke", body, nil)
@@ -2398,8 +2397,7 @@ func runListTableIdsWithRestrictionOpts(t *testing.T, allowedDatasetName, disall
 			var failed bool
 			if config.isMCP {
 				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "list-table-ids-restricted", map[string]any{"dataset": tc.dataset}, nil)
-				result := mcpToolResult{statusCode: statusCode, resp: mcpResp, err: err}
-				failed, errText, gotJSON = result.failed(), result.errorText(), result.resultJSON()
+				failed, errText, gotJSON, _ = parseMCPToolResponse(statusCode, mcpResp, err)
 			} else {
 				body := bytes.NewBuffer([]byte(fmt.Sprintf(`{"dataset":"%s"}`, tc.dataset)))
 				resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/list-table-ids-restricted/invoke", body, nil)
