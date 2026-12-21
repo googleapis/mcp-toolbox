@@ -1,6 +1,6 @@
 module langchan-quickstart
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/googleapis/mcp-toolbox-sdk-go/core v1.2.0

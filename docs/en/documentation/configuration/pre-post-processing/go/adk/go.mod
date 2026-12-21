@@ -1,6 +1,6 @@
 module example.com/adk-agent
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/googleapis/mcp-toolbox-sdk-go/tbadk v1.3.0
