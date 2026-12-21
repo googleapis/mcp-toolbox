@@ -104,6 +104,8 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
+	endpoint   string
+	httpClient *http.Client
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -155,19 +157,31 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	// Construct URL
 	projectID := source.GetProjectID()
-	caURL := fmt.Sprintf("%s/v1/projects/%s/locations/%s/dataAgents/%s", util.GetGDAEndpoint(), projectID, t.Cfg.Location, url.PathEscape(dataAgentId))
+	endpoint := t.endpoint
+	if endpoint == "" {
+		endpoint = util.GetGDAEndpoint()
+	}
+	caURL := fmt.Sprintf("%s/v1/projects/%s/locations/%s/dataAgents/%s", endpoint, projectID, t.Cfg.Location, url.PathEscape(dataAgentId))
+
+	apiClientHeader, tbErr := util.GDAAPIClientHeader(resourceType)
+	if tbErr != nil {
+		return nil, tbErr
+	}
 
 	req, err := http.NewRequest("GET", caURL, nil)
 	if err != nil {
 		return nil, util.NewClientServerError("failed to create request", http.StatusInternalServerError, err)
 	}
-	req.Header.Set("X-Goog-API-Client", util.GDAClientID)
+	req.Header.Set("X-Goog-API-Client", apiClientHeader)
 
-	client, err := util.NewGDAClient(ctx, option.WithTokenSource(tokenSource))
-	if err != nil {
-		return nil, util.NewClientServerError("failed to create GDA client", http.StatusInternalServerError, err)
+	client := t.httpClient
+	if client == nil {
+		client, err = util.NewGDAClient(ctx, option.WithTokenSource(tokenSource))
+		if err != nil {
+			return nil, util.NewClientServerError("failed to create GDA client", http.StatusInternalServerError, err)
+		}
+		client.Timeout = 30 * time.Second
 	}
-	client.Timeout = 30 * time.Second
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, util.NewClientServerError("failed to send request", http.StatusInternalServerError, err)
