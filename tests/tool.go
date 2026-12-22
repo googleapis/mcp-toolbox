@@ -4716,6 +4716,7 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 
 	if config.isMCP {
 		RunToolInvokeParametersTest(t, "list_all_locks", []byte(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)), "", opts...)
+		cancelLock()
 		// Wait for the lock goroutine to finish its sleep
 		wg.Wait()
 		return
@@ -4805,6 +4806,7 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 
 		})
 	}
+	cancelLock()
 	wg.Wait()
 }
 
