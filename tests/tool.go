@@ -1810,12 +1810,9 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 		suffix := strings.ReplaceAll(uuid.New().String(), "-", "")
 		grantorRole := "test_role_grantor_" + suffix
 		memberRole := "test_role_member_" + suffix
-		for _, role := range []string{grantorRole, memberRole} {
-			if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s NOLOGIN;", role)); err != nil {
-				t.Fatalf("unable to create role %s: %v", role, err)
-			}
-		}
-		// Runs after the schema is dropped, so the roles hold no privileges.
+		// Registered before the roles are created, so a role that was
+		// created is dropped even if creating the other one fails. Runs
+		// after the schema is dropped, so the roles hold no privileges.
 		defer func() {
 			cleanupCtx := context.WithoutCancel(ctx)
 			for _, role := range []string{memberRole, grantorRole} {
@@ -1824,6 +1821,11 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 				}
 			}
 		}()
+		for _, role := range []string{grantorRole, memberRole} {
+			if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s NOLOGIN;", role)); err != nil {
+				t.Fatalf("unable to create role %s: %v", role, err)
+			}
+		}
 
 		grantsSchemaName := "test_schema_grants_" + uniqueID
 		cleanupGrants := setupPostgresSchemas(t, ctx, pool, grantsSchemaName)
@@ -1852,6 +1854,9 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 		}
 		_, grantErr := conn.Exec(ctx, fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s;", grantsSchemaName, memberRole))
 		if _, err := conn.Exec(context.WithoutCancel(ctx), "RESET ROLE;"); err != nil {
+			// Close the connection so that the deferred Release destroys it
+			// instead of returning it to the pool with the role still set.
+			_ = conn.Conn().Close(context.WithoutCancel(ctx))
 			t.Fatalf("unable to reset role: %v", err)
 		}
 		if grantErr != nil {
