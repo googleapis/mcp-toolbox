@@ -1,6 +1,6 @@
 module github.com/googleapis/mcp-toolbox
 
-go 1.27.4
+go 1.27.5
 
 replace github.com/apache/thrift => github.com/apache/thrift v0.25.0
 

@@ -75,7 +75,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
 	}
 
-	agentIdParameter := parameters.NewStringParameter("agent_id", "The ID of the agent.", parameters.WithStringDefault(""))
+	agentIdParameter := parameters.NewStringParameter("agent_id", "The ID of the agent.")
 	params := parameters.Parameters{agentIdParameter}
 
 	return Tool{
@@ -133,14 +133,18 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if agentId == "" {
 		return nil, util.NewAgentError(fmt.Sprintf("%s operation: agent_id must be specified", t.Cfg.Type), nil)
 	}
-	resp, err := sdk.DeleteAgent(agentId, "", source.LookerApiSettings())
+	_, err = sdk.DeleteAgent(agentId, "", source.LookerApiSettings())
 	if err != nil {
 		if strings.Contains(err.Error(), "status=401") {
 			return nil, util.NewClientServerError("unauthorized error", http.StatusUnauthorized, err)
 		}
 		return nil, util.ProcessGeneralError(err)
 	}
-	return resp, nil
+	return map[string]any{
+		"status":   "deleted",
+		"agent_id": agentId,
+		"message":  fmt.Sprintf("Deleted agent %s", agentId),
+	}, nil
 
 }
 
