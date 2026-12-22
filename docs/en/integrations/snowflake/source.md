@@ -59,3 +59,11 @@ instead of hardcoding your secrets into the configuration file.
 | schema    |  string  |     true     | Name of the schema to use (e.g. "my_schema").                          |
 | warehouse |  string  |     false    | The virtual warehouse to use. Defaults to "COMPUTE_WH".                |
 | role      |  string  |     false    | The security role to use. Defaults to "ACCOUNTADMIN".                  |
+
+{{< notice warning >}}
+When `role` is not specified, this source defaults to `ACCOUNTADMIN`, which is
+**not secure by default**. This default is kept to avoid a breaking change for
+existing configurations. If you do not want to use `ACCOUNTADMIN`, explicitly
+set `role` (or the `SNOWFLAKE_ROLE` environment variable) to a least-privilege
+role.
+{{< /notice >}}
