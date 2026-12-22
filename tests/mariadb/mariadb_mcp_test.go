@@ -27,9 +27,11 @@ import (
 )
 
 func TestMariaDBMCPListTools(t *testing.T) {
-	sourceConfig := getMariaDBVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
+
+	useMariaDB(ctx, t)
+	sourceConfig := getMariaDBVars(t)
 
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
 	tableNameParam := "param_table_" + uniqueID
@@ -174,20 +176,28 @@ func TestMariaDBMCPListTools(t *testing.T) {
 }
 
 func TestMariaDBMCPCallTools(t *testing.T) {
-	sourceConfig := getMariaDBVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
+
+	useMariaDB(ctx, t)
+	sourceConfig := getMariaDBVars(t)
 
 	pool, err := initMariaDB(MariaDBHost, MariaDBPort, MariaDBUser, MariaDBPass, MariaDBDatabase)
 	if err != nil {
-		t.Fatalf("unable to create MySQL connection pool: %s", err)
+		t.Fatalf("unable to create MariaDB connection pool: %s", err)
 	}
-	t.Cleanup(func() { pool.Close() })
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("failed to close MariaDB connection pool: %v", err)
+		}
+	})
 
 	// Generate a unique ID for per-run table isolation
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
 	t.Cleanup(func() {
-		tests.CleanupMySQLTables(t, context.Background(), pool, uniqueID)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanupCancel()
+		tests.CleanupMySQLTables(t, cleanupCtx, pool, uniqueID)
 	})
 
 	// create table name with UUID
@@ -195,15 +205,18 @@ func TestMariaDBMCPCallTools(t *testing.T) {
 	tableNameAuth := "auth_table_" + uniqueID
 	tableNameTemplateParam := "template_param_table_" + uniqueID
 
+	registerMariaDBTableDrop(t, pool, tableNameParam)
+	registerMariaDBTableDrop(t, pool, tableNameAuth)
+	registerMariaDBTableDrop(t, pool, tableNameTemplateParam)
+	registerMariaDBTableDrop(t, pool, "t")
+
 	// set up data for param tool
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := tests.GetMySQLParamToolInfo(tableNameParam)
-	teardownTable1 := tests.SetupMySQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
-	t.Cleanup(func() { teardownTable1(t) })
+	_ = tests.SetupMySQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
 
 	// set up data for auth tool
 	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := tests.GetMySQLAuthToolInfo(tableNameAuth)
-	teardownTable2 := tests.SetupMySQLTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
-	t.Cleanup(func() { teardownTable2(t) })
+	_ = tests.SetupMySQLTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, MariaDBToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
