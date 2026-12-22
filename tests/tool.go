@@ -4568,35 +4568,30 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 		t.Logf("warning: unable to execute select: %v", err)
 	}
 
-	if config.isMCP {
-		RunToolInvokeParametersTest(t, "show_query_stats", []byte(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)), "", opts...)
-		return
-	}
-
 	invokeTcs := []struct {
 		name           string
-		requestBody    io.Reader
+		requestBody    string
 		wantStatusCode int
 		wantError      string
 	}{
 		{
 			name:           "list query stats with default limit",
-			requestBody:    bytes.NewBufferString(`{}`),
+			requestBody:    `{}`,
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list query stats with custom limit",
-			requestBody:    bytes.NewBufferString(`{"limit": 1}`),
+			requestBody:    `{"limit": 1}`,
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list query stats for specific database",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)),
+			requestBody:    fmt.Sprintf(`{"table_schema": "%s"}`, databaseName),
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list query stats with with schema other than connected schema, expected error",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_schema": "%s"}`, "some_random_db_name_foo_bar")),
+			requestBody:    fmt.Sprintf(`{"table_schema": "%s"}`, "some_random_db_name_foo_bar"),
 			wantStatusCode: http.StatusOK,
 			wantError:      "SCHEMA_MATCH_FAILED",
 		},
@@ -4604,38 +4599,33 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			const api = "http://127.0.0.1:5000/api/tool/show_query_stats/invoke"
-			resp, respBody := RunRequest(t, http.MethodPost, api, tc.requestBody, nil)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, tc.wantStatusCode, string(respBody))
+			var args map[string]any
+			if tc.requestBody != "" {
+				if err := json.Unmarshal([]byte(tc.requestBody), &args); err != nil {
+					t.Fatalf("failed to unmarshal request body: %v", err)
+				}
+			}
+
+			statusCode, resultString, mcpResp := invokeToolForResult(t, "show_query_stats", args, config.isMCP)
+			if statusCode != tc.wantStatusCode {
+				t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, tc.wantStatusCode, resultString)
 			}
 			if tc.wantStatusCode != http.StatusOK {
 				return
 			}
 
-			var bodyWrapper struct {
-				Result json.RawMessage `json:"result"`
-			}
-			if err := json.Unmarshal(respBody, &bodyWrapper); err != nil {
-				t.Fatalf("error decoding response wrapper: %v", err)
-			}
-
-			var resultString string
-			if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
-				resultString = string(bodyWrapper.Result)
-			}
-
 			if tc.wantError != "" {
-				var got map[string]any
-				if err := json.Unmarshal([]byte(resultString), &got); err != nil {
-					t.Fatalf("failed to unmarshal error result: %v, resultString: %s", err, resultString)
-				}
-				errVal, ok := got["error"].(string)
-				if !ok {
-					t.Fatalf("expected error key in response, got: %v", got)
-				}
-				if !strings.Contains(errVal, tc.wantError) {
-					t.Fatalf("expected error containing %q, got: %q", tc.wantError, errVal)
+				if config.isMCP {
+					AssertMCPError(t, mcpResp, tc.wantError)
+				} else {
+					var got map[string]any
+					if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+						t.Fatalf("failed to unmarshal error result: %v, resultString: %s", err, resultString)
+					}
+					errVal, ok := got["error"].(string)
+					if !ok || !strings.Contains(errVal, tc.wantError) {
+						t.Fatalf("expected error containing %q, got: %q", tc.wantError, errVal)
+					}
 				}
 				return
 			}
@@ -4645,7 +4635,7 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 				t.Fatalf("failed to unmarshal nested result string: %v, resultString: %s", err, resultString)
 			}
 
-			//verify if results have expected fields
+			// verify if results have expected fields
 			if len(got) > 0 {
 				requiredFields := []string{"db", "query", "execution_count", "total_latency_ms", "average_latency_ms", "max_latency_ms", "total_rows_sent", "total_rows_examined", "full_table_scan_count", "inefficient_index_used_count", "last_executed"}
 				for _, field := range requiredFields {
@@ -4654,7 +4644,6 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 					}
 				}
 			}
-
 		})
 	}
 }
