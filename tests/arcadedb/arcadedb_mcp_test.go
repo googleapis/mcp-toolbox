@@ -16,7 +16,6 @@ package arcadedb
 
 import (
 	"context"
-	"encoding/json"
 	"regexp"
 	"testing"
 	"time"
@@ -25,10 +24,10 @@ import (
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-// startArcadeDBMCPServer sets up an ArcadeDB instance, starts the toolbox
-// server with the ArcadeDB tools config and waits until it is ready to serve.
-func startArcadeDBMCPServer(t *testing.T, ctx context.Context) {
-	t.Helper()
+func TestArcadeDBMCPListTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancel)
+
 	setupArcadeDBInstance(ctx, t)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, getArcadeDBToolsConfig(t))
@@ -44,60 +43,8 @@ func startArcadeDBMCPServer(t *testing.T, ctx context.Context) {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
-}
 
-// mcpResultBody rebuilds the JSON array the REST endpoint returns from the MCP
-// content blocks. The MCP server emits one block per result row when a tool
-// returns a []any (ArcadeDB SQL), and a single block for other results
-// (ArcadeDB Cypher), so blocks are parsed and flattened into one array.
-func mcpResultBody(t *testing.T, resp *tests.MCPCallToolResponse) string {
-	t.Helper()
-	rows := []any{}
-	for _, content := range resp.Result.Content {
-		var item any
-		if err := json.Unmarshal([]byte(content.Text), &item); err != nil {
-			rows = append(rows, content.Text)
-			continue
-		}
-		if slice, ok := item.([]any); ok {
-			rows = append(rows, slice...)
-		} else {
-			rows = append(rows, item)
-		}
-	}
-	b, err := json.Marshal(rows)
-	if err != nil {
-		t.Fatalf("error marshaling MCP result: %v", err)
-	}
-	return string(b)
-}
-
-func TestArcadeDBMCPListTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	t.Cleanup(cancel)
-
-	startArcadeDBMCPServer(t, ctx)
-
-	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
-		tests.RunMCPToolsListMethod(t, getArcadeDBMCPExpectedTools())
-	})
-}
-
-func TestArcadeDBMCPCallTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	t.Cleanup(cancel)
-
-	startArcadeDBMCPServer(t, ctx)
-
-	t.Cleanup(func() { teardownFixtures(t) })
-	seedFixtures(t)
-
-	runArcadeDBInvokeTests(t, withMCPExec())
-}
-
-// getArcadeDBMCPExpectedTools returns the MCP manifests for the tools loaded by getArcadeDBToolsConfig.
-func getArcadeDBMCPExpectedTools() []tests.MCPToolManifest {
-	return []tests.MCPToolManifest{
+	expectedTools := []tests.MCPToolManifest{
 		{
 			Name:        "my-execute-cypher",
 			Description: "Execute Cypher against ArcadeDB.",
@@ -151,4 +98,34 @@ func getArcadeDBMCPExpectedTools() []tests.MCPToolManifest {
 			},
 		},
 	}
+
+	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
+		tests.RunMCPToolsListMethod(t, expectedTools)
+	})
+}
+
+func TestArcadeDBMCPCallTool(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancel)
+
+	setupArcadeDBInstance(ctx, t)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, getArcadeDBToolsConfig(t))
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelWait()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	t.Cleanup(func() { teardownFixtures(t) })
+	seedFixtures(t)
+
+	runArcadeDBInvokeTests(t, ctx, withMCPExec())
 }

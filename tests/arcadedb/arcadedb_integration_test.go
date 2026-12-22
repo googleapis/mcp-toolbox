@@ -340,7 +340,7 @@ func TestArcadeDBToolEndpoints(t *testing.T) {
 	}
 
 	// Invoke tests: end-to-end through the toolbox against the live ArcadeDB.
-	runArcadeDBInvokeTests(t)
+	runArcadeDBInvokeTests(t, ctx)
 }
 
 type arcadeDBExecConfig struct {
@@ -357,91 +357,19 @@ func withMCPExec() arcadeDBExecOption {
 
 // runArcadeDBInvokeTests runs the ArcadeDB tool invocation cases against either
 // the REST API (default) or the MCP endpoint (when withMCPExec is passed).
-func runArcadeDBInvokeTests(t *testing.T, opts ...arcadeDBExecOption) {
+func runArcadeDBInvokeTests(t *testing.T, ctx context.Context, opts ...arcadeDBExecOption) {
 	cfg := &arcadeDBExecConfig{}
 	for _, opt := range opts {
 		opt(cfg)
 	}
 
-	for _, tc := range getArcadeDBInvokeTestCases() {
-		t.Run(tc.name, func(t *testing.T) {
-			var got string
-			if cfg.isMCP {
-				statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
-				if err != nil {
-					t.Fatalf("native error executing %s: %s", tc.toolName, err)
-				}
-				if statusCode != http.StatusOK {
-					t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
-				}
-				if mcpResp.Error != nil {
-					t.Fatalf("%s returned JSON-RPC error: %v", tc.toolName, mcpResp.Error)
-				}
-
-				if tc.wantErr {
-					if !mcpResp.Result.IsError {
-						t.Fatalf("%s: expected an error result, got: %v", tc.toolName, mcpResp.Result)
-					}
-					var errText strings.Builder
-					for _, content := range mcpResp.Result.Content {
-						errText.WriteString(content.Text)
-					}
-					got = errText.String()
-				} else {
-					if mcpResp.Result.IsError {
-						t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
-					}
-					got = mcpResultBody(t, mcpResp)
-				}
-			} else {
-				api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
-				reqBytes, err := json.Marshal(tc.args)
-				if err != nil {
-					t.Fatalf("error marshaling request body: %s", err)
-				}
-				resp, err := http.Post(api, "application/json", bytes.NewBuffer(reqBytes))
-				if err != nil {
-					t.Fatalf("error when sending a request: %s", err)
-				}
-				defer resp.Body.Close()
-				if resp.StatusCode != http.StatusOK {
-					bodyBytes, _ := io.ReadAll(resp.Body)
-					t.Fatalf("response status code: got %d, want %d: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
-				}
-
-				var body map[string]any
-				if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-					t.Fatalf("error parsing response body: %v", err)
-				}
-				var ok bool
-				got, ok = body["result"].(string)
-				if !ok {
-					t.Fatalf("unable to find result in response body: %v", body)
-				}
-			}
-
-			if tc.validateFunc != nil {
-				tc.validateFunc(t, got)
-			}
-		})
-	}
-}
-
-// arcadeDBInvokeTestCase describes one tool invocation shared by the REST and
-// MCP ArcadeDB integration tests. wantErr marks invocations the tool is
-// expected to reject; the MCP test asserts these return an error result.
-type arcadeDBInvokeTestCase struct {
-	name         string
-	toolName     string
-	args         map[string]any
-	wantErr      bool
-	validateFunc func(t *testing.T, body string)
-}
-
-// getArcadeDBInvokeTestCases returns the tool invocations exercised by both the
-// REST and MCP ArcadeDB integration tests.
-func getArcadeDBInvokeTestCases() []arcadeDBInvokeTestCase {
-	return []arcadeDBInvokeTestCase{
+	invokeTcs := []struct {
+		name         string
+		toolName     string
+		args         map[string]any
+		wantErr      bool
+		validateFunc func(t *testing.T, body string)
+	}{
 		{
 			name:     "cypher: simple read",
 			toolName: "my-execute-cypher",
@@ -613,6 +541,93 @@ func getArcadeDBInvokeTestCases() []arcadeDBInvokeTestCase {
 				}
 			},
 		},
+	}
+
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			var got string
+			if cfg.isMCP {
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, nil)
+				if err != nil {
+					t.Fatalf("native error executing %s: %s", tc.toolName, err)
+				}
+				if statusCode != http.StatusOK {
+					t.Fatalf("expected status %d, got %d", http.StatusOK, statusCode)
+				}
+				if mcpResp.Error != nil {
+					t.Fatalf("%s returned JSON-RPC error: %v", tc.toolName, mcpResp.Error)
+				}
+
+				if tc.wantErr {
+					if !mcpResp.Result.IsError {
+						t.Fatalf("%s: expected an error result, got: %v", tc.toolName, mcpResp.Result)
+					}
+					var errText strings.Builder
+					for _, content := range mcpResp.Result.Content {
+						errText.WriteString(content.Text)
+					}
+					got = errText.String()
+				} else {
+					if mcpResp.Result.IsError {
+						t.Fatalf("%s returned error result: %v", tc.toolName, mcpResp.Result)
+					}
+					// Rebuild the JSON array returned by REST from MCP content blocks:
+					// ArcadeDB SQL emits one block per row while Cypher emits one array block.
+					rows := []any{}
+					for _, content := range mcpResp.Result.Content {
+						var item any
+						if err := json.Unmarshal([]byte(content.Text), &item); err != nil {
+							rows = append(rows, content.Text)
+							continue
+						}
+						if slice, ok := item.([]any); ok {
+							rows = append(rows, slice...)
+						} else {
+							rows = append(rows, item)
+						}
+					}
+					b, err := json.Marshal(rows)
+					if err != nil {
+						t.Fatalf("error marshaling MCP result: %v", err)
+					}
+					got = string(b)
+				}
+			} else {
+				api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
+				reqBytes, err := json.Marshal(tc.args)
+				if err != nil {
+					t.Fatalf("error marshaling request body: %s", err)
+				}
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, api, bytes.NewBuffer(reqBytes))
+				if err != nil {
+					t.Fatalf("error creating request: %s", err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("error when sending a request: %s", err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code: got %d, want %d: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
+				}
+
+				var body map[string]any
+				if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body: %v", body)
+				}
+			}
+
+			if tc.validateFunc != nil {
+				tc.validateFunc(t, got)
+			}
+		})
 	}
 }
 
