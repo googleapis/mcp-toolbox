@@ -191,4 +191,3 @@ func TestBuildNLPreflightConnConfig(t *testing.T) {
 		t.Fatalf("expected configured DialFunc to invoke provided dialer")
 	}
 }
-
