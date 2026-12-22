@@ -154,11 +154,11 @@ type mysqlTestOptions struct {
 
 func setupMySQLTest(t *testing.T, args ...string) mysqlTestFixture {
 	t.Helper()
-	
+
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	t.Cleanup(cancel)
 	useMySQL(ctx, t)
-	
+
 	sourceConfig := getMySQLVars(t)
 
 	pool, err := initMySQLConnectionPool(MySQLHost, MySQLPort, MySQLUser, MySQLPass, MySQLDatabase)
@@ -262,9 +262,9 @@ func runMySQLCallTests(t *testing.T, fixture mysqlTestFixture, options mysqlTest
 
 func TestMySQLToolEndpoints(t *testing.T) {
 	fixture := setupMySQLTest(t, "--enable-api")
-	
+
 	// Legacy /api has a generic GET tool endpoint
 	tests.RunToolGetTest(t)
-	
+
 	runMySQLCallTests(t, fixture, mysqlTestOptions{})
 }
