@@ -173,9 +173,7 @@ func setupMySQLTest(t *testing.T, args ...string) mysqlTestFixture {
 
 	// Generate a unique ID for per-run table isolation
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
-	t.Cleanup(func() {
-		tests.CleanupMySQLTables(t, context.Background(), pool, uniqueID)
-	})
+	tests.CleanupMySQLTables(t, ctx, pool, uniqueID)
 
 	// create table name with UUID
 	tableNameParam := "param_table_" + uniqueID

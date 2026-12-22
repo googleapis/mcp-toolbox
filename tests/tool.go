@@ -4557,20 +4557,11 @@ func RunMySQLGetQueryPlanTest(t *testing.T, ctx context.Context, pool *sql.DB, d
 }
 
 func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, databaseName string, opts ...ToolExecOption) {
-	config := &ToolExecConfig{}
-	for _, opt := range opts {
-		opt(config)
-	}
 
 	// Generating stats for query
 	selectStmt := "SELECT 1"
 	if _, err := pool.ExecContext(ctx, selectStmt); err != nil {
 		t.Logf("warning: unable to execute select: %v", err)
-	}
-
-	if config.isMCP {
-		RunToolInvokeParametersTest(t, "show_query_stats", []byte(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)), "", opts...)
-		return
 	}
 
 	invokeTcs := []struct {
@@ -4660,15 +4651,6 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 }
 
 func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, databaseName string, opts ...ToolExecOption) {
-	config := &ToolExecConfig{}
-	for _, opt := range opts {
-		opt(config)
-	}
-
-	if config.isMCP {
-		RunToolInvokeParametersTest(t, "list_all_locks", []byte(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)), "", opts...)
-		return
-	}
 
 	// Create table and lock the table for test
 	testTableName := "test_list_table_stats_" + strings.ReplaceAll(uuid.New().String(), "-", "")
