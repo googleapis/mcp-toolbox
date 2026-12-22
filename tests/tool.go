@@ -4714,38 +4714,30 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 	// Give it a moment to actually acquire the lock
 	time.Sleep(1 * time.Second)
 
-	if config.isMCP {
-		RunToolInvokeParametersTest(t, "list_all_locks", []byte(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)), "", opts...)
-		cancelLock()
-		// Wait for the lock goroutine to finish its sleep
-		wg.Wait()
-		return
-	}
-
 	invokeTcs := []struct {
 		name           string
-		requestBody    io.Reader
+		requestBody    string
 		wantStatusCode int
 		wantError      string
 	}{
 		{
 			name:           "list all locks with default limit",
-			requestBody:    bytes.NewBufferString(`{}`),
+			requestBody:    `{}`,
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list all locks with custom limit",
-			requestBody:    bytes.NewBufferString(`{"limit": 1}`),
+			requestBody:    `{"limit": 1}`,
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list all locks for specific database",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)),
+			requestBody:    fmt.Sprintf(`{"table_schema": "%s"}`, databaseName),
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list all locks with with schema other than connected schema, expected error",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_schema": "%s"}`, "some_random_db_name_foo_bar")),
+			requestBody:    fmt.Sprintf(`{"table_schema": "%s"}`, "some_random_db_name_foo_bar"),
 			wantStatusCode: http.StatusOK,
 			wantError:      "SCHEMA_MATCH_FAILED",
 		},
@@ -4753,38 +4745,33 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			const api = "http://127.0.0.1:5000/api/tool/list_all_locks/invoke"
-			resp, respBody := RunRequest(t, http.MethodPost, api, tc.requestBody, nil)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, tc.wantStatusCode, string(respBody))
+			var args map[string]any
+			if tc.requestBody != "" {
+				if err := json.Unmarshal([]byte(tc.requestBody), &args); err != nil {
+					t.Fatalf("failed to unmarshal request body: %v", err)
+				}
+			}
+
+			statusCode, resultString, mcpResp := invokeToolForResult(t, "list_all_locks", args, config.isMCP)
+			if statusCode != tc.wantStatusCode {
+				t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, tc.wantStatusCode, resultString)
 			}
 			if tc.wantStatusCode != http.StatusOK {
 				return
 			}
 
-			var bodyWrapper struct {
-				Result json.RawMessage `json:"result"`
-			}
-			if err := json.Unmarshal(respBody, &bodyWrapper); err != nil {
-				t.Fatalf("error decoding response wrapper: %v", err)
-			}
-
-			var resultString string
-			if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
-				resultString = string(bodyWrapper.Result)
-			}
-
 			if tc.wantError != "" {
-				var got map[string]any
-				if err := json.Unmarshal([]byte(resultString), &got); err != nil {
-					t.Fatalf("failed to unmarshal error result: %v, resultString: %s", err, resultString)
-				}
-				errVal, ok := got["error"].(string)
-				if !ok {
-					t.Fatalf("expected error key in response, got: %v", got)
-				}
-				if !strings.Contains(errVal, tc.wantError) {
-					t.Fatalf("expected error containing %q, got: %q", tc.wantError, errVal)
+				if config.isMCP {
+					AssertMCPError(t, mcpResp, tc.wantError)
+				} else {
+					var got map[string]any
+					if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+						t.Fatalf("failed to unmarshal error result: %v, resultString: %s", err, resultString)
+					}
+					errVal, ok := got["error"].(string)
+					if !ok || !strings.Contains(errVal, tc.wantError) {
+						t.Fatalf("expected error containing %q, got: %q", tc.wantError, errVal)
+					}
 				}
 				return
 			}
@@ -4794,7 +4781,7 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 				t.Fatalf("failed to unmarshal nested result string: %v, resultString: %s", err, resultString)
 			}
 
-			//verify if results have expected fields
+			// verify if results have expected fields
 			if len(got) > 0 {
 				requiredFields := []string{"thread_id", "process_id", "table_schema", "table_name", "lock_type", "lock_mode", "lock_status", "transaction_state", "current_operation", "query"}
 				for _, field := range requiredFields {
@@ -4803,7 +4790,6 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 					}
 				}
 			}
-
 		})
 	}
 	cancelLock()
