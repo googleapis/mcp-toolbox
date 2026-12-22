@@ -4665,11 +4665,6 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 		opt(config)
 	}
 
-	if config.isMCP {
-		RunToolInvokeParametersTest(t, "list_all_locks", []byte(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)), "", opts...)
-		return
-	}
-
 	// Create table and lock the table for test
 	testTableName := "test_list_table_stats_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	createTableStmt := fmt.Sprintf(`
@@ -4726,6 +4721,13 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 	}()
 	// Give it a moment to actually acquire the lock
 	time.Sleep(1 * time.Second)
+
+	if config.isMCP {
+		RunToolInvokeParametersTest(t, "list_all_locks", []byte(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)), "", opts...)
+		// Wait for the lock goroutine to finish its sleep
+		wg.Wait()
+		return
+	}
 
 	invokeTcs := []struct {
 		name           string
