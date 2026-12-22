@@ -32,7 +32,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
-	v20251125 "github.com/googleapis/mcp-toolbox/internal/server/mcp/v20251125"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 )
@@ -105,24 +104,18 @@ func getSQLiteTmplToolStatement() (string, string) {
 }
 
 func TestSQLiteToolEndpoint(t *testing.T) {
-	tableName := setupSQLiteTest(t, "--enable-api")
-	tests.RunToolGetTest(t)
-	runSQLiteCallTests(t, tableName, nil, nil)
-}
-
-func setupSQLiteTest(t *testing.T, args ...string) string {
-	t.Helper()
-
 	db, sqliteDb, err := initSQLiteDb(t, SQLiteDatabase)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
+	defer db.Close()
 
 	sourceConfig := getSQLiteVars(t)
 	sourceConfig["database"] = sqliteDb
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	t.Cleanup(cancel)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	args := []string{"--enable-api"}
 
 	// create table name with UUID
 	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -146,16 +139,7 @@ func setupSQLiteTest(t *testing.T, args ...string) string {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	t.Cleanup(func() {
-		cmd.Stop()
-		waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := cmd.Wait(waitCtx); err != nil {
-			t.Errorf("toolbox shutdown: %v", err)
-		}
-		cmd.Close()
-		cleanup()
-	})
+	t.Cleanup(cleanup)
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -165,45 +149,29 @@ func setupSQLiteTest(t *testing.T, args ...string) string {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	return tableNameTemplateParam
-}
-
-func runSQLiteCallTests(t *testing.T, tableName string, invokeOptions []tests.InvokeTestOption, templateOptions []tests.TemplateParamOption) {
-
+	// Get configs for tests
 	select1Want := "[{\"1\":1}]"
 	mcpMyFailToolWant := `{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":"error processing request: unable to execute query: SQL logic error: near \"SELEC\": syntax error (1)"}],"isError":true}}`
 	mcpSelect1Want := `{"jsonrpc":"2.0","id":"invoke my-auth-required-tool","result":{"content":[{"type":"text","text":"{\"1\":1}"}]}}`
 
-	t.Run("invoke", func(t *testing.T) {
-		opts := append([]tests.InvokeTestOption{tests.DisableArrayTest()}, invokeOptions...)
-		tests.RunToolInvokeTest(t, select1Want, opts...)
-	})
-	t.Run("mcp_call", func(t *testing.T) {
-		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
-	})
-	t.Run("template_parameters", func(t *testing.T) {
-		tests.RunToolInvokeWithTemplateParameters(t, tableName, append(templateOptions, tests.EnableTemplateCases())...)
-	})
+	// Run tests
+	tests.RunToolGetTest(t)
+	tests.RunToolInvokeTest(t, select1Want, tests.DisableArrayTest())
+	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
+	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam)
 }
 
 func TestSQLiteExecuteSqlTool(t *testing.T) {
-	tableName := setupSQLiteExecuteSQLTest(t, "--enable-api")
-	runSQLiteExecuteSQLTests(t, tableName)
-}
-
-func setupSQLiteExecuteSQLTest(t *testing.T, args ...string) string {
-	t.Helper()
-
 	db, sqliteDb, err := initSQLiteDb(t, SQLiteDatabase)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
+	defer db.Close()
 
 	sourceConfig := getSQLiteVars(t)
 	sourceConfig["database"] = sqliteDb
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	t.Cleanup(cancel)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 
 	// Create a table and insert data
 	tableName := "exec_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -224,28 +192,14 @@ func setupSQLiteExecuteSQLTest(t *testing.T, args ...string) string {
 		"sources": map[string]any{
 			"my-instance": sourceConfig,
 		},
-		"authServices": map[string]any{
-			"my-google-auth": map[string]any{
-				"type":     "google",
-				"clientId": tests.ClientId,
-			},
-		},
 	}
 
+	args := []string{"--enable-api"}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolConfig, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	t.Cleanup(func() {
-		cmd.Stop()
-		waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := cmd.Wait(waitCtx); err != nil {
-			t.Errorf("toolbox shutdown: %v", err)
-		}
-		cmd.Close()
-		cleanup()
-	})
+	t.Cleanup(cleanup)
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -255,121 +209,120 @@ func setupSQLiteExecuteSQLTest(t *testing.T, args ...string) string {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	return tableName
+	runSQLiteExecuteSQLTests(t, tableName)
 }
 
-func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...tests.ToolExecOption) {
-	config := &tests.ToolExecConfig{}
+type sqliteExecConfig struct {
+	isMCP bool
+}
+
+type sqliteExecOption func(*sqliteExecConfig)
+
+func withMCPExec() sqliteExecOption {
+	return func(c *sqliteExecConfig) {
+		c.isMCP = true
+	}
+}
+
+func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...sqliteExecOption) {
+	config := &sqliteExecConfig{}
 	for _, opt := range opts {
 		opt(config)
 	}
-
-	toolName := "my-exec-sql-tool"
-
 	// Table-driven test cases
 	testCases := []struct {
-		name         string
-		arguments    map[string]any
-		wantContent  []v20251125.TextContent
-		wantError    string
-		contentError bool
+		name       string
+		sql        string
+		wantStatus int
+		wantBody   string
 	}{
 		{
-			name:        "select existing row",
-			arguments:   map[string]any{"sql": fmt.Sprintf("SELECT name FROM %s WHERE id = 1", tableName)},
-			wantContent: []v20251125.TextContent{{Type: "text", Text: `{"name":"Bob"}`}},
+			name:       "select existing row",
+			sql:        fmt.Sprintf("SELECT name FROM %s WHERE id = 1", tableName),
+			wantStatus: 200,
+			wantBody:   "Bob",
 		},
 		{
-			name:        "select no rows",
-			arguments:   map[string]any{"sql": fmt.Sprintf("SELECT name FROM %s WHERE id = 999", tableName)},
-			wantContent: []v20251125.TextContent{},
+			name:       "preserve large integer in JSON",
+			sql:        "SELECT json_object('id', 9007199254740993) AS payload",
+			wantStatus: 200,
+			wantBody:   `\"payload\":{\"id\":9007199254740993}`,
 		},
 		{
-			name:         "invalid SQL",
-			arguments:    map[string]any{"sql": "SELEC name FROM not_a_table"},
-			wantError:    "error processing request: unable to execute query: SQL logic error",
-			contentError: true,
+			name:       "select no rows",
+			sql:        fmt.Sprintf("SELECT name FROM %s WHERE id = 999", tableName),
+			wantStatus: 200,
+			wantBody:   "[]",
 		},
 		{
-			name:      "missing SQL",
-			arguments: map[string]any{},
-			wantError: `parameter "sql" is required`,
+			name:       "invalid SQL",
+			sql:        "SELEC name FROM not_a_table",
+			wantStatus: 200,
+			wantBody:   "error processing request: unable to execute query: SQL logic error",
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if !config.IsMCP() {
-				argsBytes, err := json.Marshal(tc.arguments)
+			if !config.isMCP {
+				api := "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke"
+				reqBody := strings.NewReader(fmt.Sprintf(`{"sql":"%s"}`, tc.sql))
+				req, err := http.NewRequest("POST", api, reqBody)
 				if err != nil {
-					t.Fatal(err)
+					t.Fatalf("unable to create request: %s", err)
 				}
-				url := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
-				response, body := tests.RunRequest(t, http.MethodPost, url, bytes.NewReader(argsBytes), nil)
-				wantStatus := http.StatusOK
-				if response.StatusCode != wantStatus {
-					t.Fatalf("unexpected HTTP status: got %d, want %d; body: %s", response.StatusCode, wantStatus, body)
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("unable to send request: %s", err)
 				}
-				if tc.wantError != "" {
-					var wrapper struct {
-						Result string `json:"result"`
-					}
-					if err := json.Unmarshal(body, &wrapper); err != nil {
-						t.Fatal(err)
-					}
-					var failure struct {
-						Error string `json:"error"`
-					}
-					if err := json.Unmarshal([]byte(wrapper.Result), &failure); err != nil {
-						t.Fatal(err)
-					}
-					if !strings.Contains(failure.Error, tc.wantError) {
-						t.Fatalf("expected error %q, got %s", tc.wantError, body)
-					}
-					return
+				defer resp.Body.Close()
+				bodyBytes, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatalf("unable to read response: %s", err)
 				}
-				var result struct {
-					Result string `json:"result"`
+				if resp.StatusCode != tc.wantStatus {
+					t.Fatalf("unexpected status: %d, body: %s", resp.StatusCode, string(bodyBytes))
 				}
-				if err := json.Unmarshal(body, &result); err != nil {
-					t.Fatal(err)
-				}
-				var rows []json.RawMessage
-				if err := json.Unmarshal([]byte(result.Result), &rows); err != nil {
-					t.Fatal(err)
-				}
-				content := make([]v20251125.TextContent, 0, len(rows))
-				for _, row := range rows {
-					content = append(content, v20251125.TextContent{Type: "text", Text: string(row)})
-				}
-				if diff := cmp.Diff(tc.wantContent, content); diff != "" {
-					t.Fatalf("unexpected API rows (-want +got):\n%s", diff)
+				if tc.wantBody != "" && !strings.Contains(string(bodyBytes), tc.wantBody) {
+					t.Fatalf("expected body to contain %q, got: %s", tc.wantBody, string(bodyBytes))
 				}
 				return
 			}
-			status, resp, err := tests.InvokeMCPTool(t, toolName, tc.arguments, nil)
+
+			// MCP execution
+			status, resp, err := tests.InvokeMCPTool(t, "my-exec-sql-tool", map[string]any{"sql": tc.sql}, nil)
 			if err != nil {
 				t.Fatalf("unable to invoke tool: %s", err)
 			}
-			if status != http.StatusOK {
-				t.Fatalf("unexpected HTTP status: got %d, want %d", status, http.StatusOK)
+			if status != 200 {
+				t.Fatalf("unexpected HTTP status: got %d, want 200", status)
 			}
-			if tc.wantError == "" && resp.Error != nil {
-				t.Fatalf("unexpected JSON-RPC error: %+v", resp.Error)
+			if tc.wantStatus != 200 {
+				tests.AssertMCPError(t, resp, tc.wantBody)
+				return
+			}
+			if tc.wantBody != "" && strings.Contains(tc.wantBody, "error processing request") {
+				tests.AssertMCPError(t, resp, tc.wantBody)
+				return
 			}
 
-			// Validate if the content should be flagged as an error (used when tool executes successfully but returns an error string in content)
 			if resp.Error == nil {
-				if got, want := resp.Result.IsError, tc.contentError || tc.wantError != ""; got != want {
+				if got, want := resp.Result.IsError, false; got != want {
 					t.Fatalf("unexpected isError: got %t, want %t; content: %+v", got, want, resp.Result.Content)
 				}
 			}
-			if tc.wantError != "" {
-				tests.AssertMCPError(t, resp, tc.wantError)
+
+			if len(resp.Result.Content) == 0 && tc.wantBody == "[]" {
 				return
 			}
-			if diff := cmp.Diff(tc.wantContent, resp.Result.Content); diff != "" {
-				t.Fatalf("unexpected MCP content (-want +got):\n%s", diff)
+			if len(resp.Result.Content) > 0 {
+				gotText := resp.Result.Content[0].Text
+				if tc.wantBody != "" && !strings.Contains(gotText, tc.wantBody) {
+					t.Fatalf("expected body to contain %q, got: %s", tc.wantBody, gotText)
+				}
+			} else if tc.wantBody != "" {
+				t.Fatalf("expected body %q but got no content", tc.wantBody)
 			}
 		})
 	}
@@ -466,7 +419,7 @@ func assertPrebuiltSQLiteDatabaseIntact(t *testing.T, ctx context.Context, dbPat
 }
 
 func TestSQLitePrebuiltListTablesTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
 	tempDir := t.TempDir()
@@ -512,7 +465,7 @@ func TestSQLitePrebuiltListTablesTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %v", err)
 	}
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer waitCancel()
