@@ -29,13 +29,23 @@ func TestBigQueryDatasetFromResource(t *testing.T) {
 		wantDataset string
 		wantOK      bool
 	}{
-		{"table", "//bigquery.googleapis.com/projects/p/datasets/d/tables/t", "p", "d", true},
-		{"view", "//bigquery.googleapis.com/projects/p/datasets/d/tables/v", "p", "d", true},
-		{"dataset only", "//bigquery.googleapis.com/projects/p/datasets/d", "p", "d", true},
+		{"relative table", "projects/p/datasets/d/tables/t", "p", "d", true},
+		{"relative dataset only", "projects/p/datasets/d", "p", "d", true},
+		{"relative routine", "projects/p/datasets/d/routines/r", "p", "d", true},
+		{"relative model", "projects/p/datasets/d/models/m", "p", "d", true},
+		{"relative connection is not dataset-scoped", "projects/p/locations/us/connections/c", "", "", false},
+		{"relative project-level policy is not dataset-scoped", "projects/p/policies/pol", "", "", false},
+		{"relative project only", "projects/p", "", "", false},
+		{"relative empty project segment", "projects//datasets/d", "", "", false},
+		{"relative empty dataset segment", "projects/p/datasets/", "", "", false},
+		{"full table", "//bigquery.googleapis.com/projects/p/datasets/d/tables/t", "p", "d", true},
+		{"full view", "//bigquery.googleapis.com/projects/p/datasets/d/tables/v", "p", "d", true},
+		{"full dataset only", "//bigquery.googleapis.com/projects/p/datasets/d", "p", "d", true},
 		{"connection is not dataset-scoped", "//bigquery.googleapis.com/projects/p/connections/c", "", "", false},
 		{"project-level policy is not dataset-scoped", "//bigquery.googleapis.com/projects/p/policies/pol", "", "", false},
 		{"project only", "//bigquery.googleapis.com/projects/p", "", "", false},
 		{"non-bigquery resource", "//storage.googleapis.com/projects/p/buckets/b", "", "", false},
+		{"non-bigquery resource with datasets path", "//storage.googleapis.com/projects/p/datasets/d", "", "", false},
 		{"empty project segment", "//bigquery.googleapis.com/projects//datasets/d", "", "", false},
 		{"empty dataset segment", "//bigquery.googleapis.com/projects/p/datasets/", "", "", false},
 		{"empty", "", "", "", false},
@@ -166,13 +176,21 @@ func TestSearchCatalogParamsAllowedDatasets(t *testing.T) {
 }
 
 func TestFilterSearchCatalogByAllowedDatasets(t *testing.T) {
+	allowedRelative := searchcatalog.DataplexSearchResponse{
+		DisplayName: "orders",
+		Resource:    "projects/proj/datasets/allowed_ds/tables/orders",
+	}
 	allowed := bqSearchResult("proj", "allowed_ds", "customers")
+	forbiddenRelative := searchcatalog.DataplexSearchResponse{
+		DisplayName: "secrets",
+		Resource:    "projects/proj/datasets/secret_ds/tables/secrets",
+	}
 	forbidden := bqSearchResult("proj", "secret_ds", "customers")
 	connection := searchcatalog.DataplexSearchResponse{
 		DisplayName: "conn",
 		Resource:    "//bigquery.googleapis.com/projects/proj/connections/c",
 	}
-	all := []searchcatalog.DataplexSearchResponse{allowed, forbidden, connection}
+	all := []searchcatalog.DataplexSearchResponse{allowedRelative, allowed, forbiddenRelative, forbidden, connection}
 
 	tests := []struct {
 		name            string
@@ -190,7 +208,7 @@ func TestFilterSearchCatalogByAllowedDatasets(t *testing.T) {
 			name:            "allowlist keeps only the allowed dataset and drops non-dataset entries",
 			allowedDatasets: map[string]struct{}{"proj.allowed_ds": {}},
 			results:         all,
-			want:            []searchcatalog.DataplexSearchResponse{allowed},
+			want:            []searchcatalog.DataplexSearchResponse{allowedRelative, allowed},
 		},
 		{
 			name:            "allowlist drops everything when nothing matches",
