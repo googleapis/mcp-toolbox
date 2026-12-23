@@ -15,13 +15,18 @@
 package mysqllisttables_test
 
 import (
+	"context"
+	"database/sql"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	mysqllisttables "github.com/googleapis/mcp-toolbox/internal/tools/mysql/mysqllisttables"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
 func TestParseFromYamlMySQLListTables(t *testing.T) {
@@ -70,5 +75,63 @@ func TestParseFromYamlMySQLListTables(t *testing.T) {
 				t.Fatalf("incorrect parse: diff %v", diff)
 			}
 		})
+	}
+}
+
+type fakeMySQLSource struct {
+	gotQuery string
+	gotArgs  []any
+	resp     any
+	err      error
+}
+
+func (f *fakeMySQLSource) SourceType() string             { return "mysql" }
+func (f *fakeMySQLSource) ToConfig() sources.SourceConfig { return nil }
+func (f *fakeMySQLSource) IsReadOnly() bool               { return true }
+func (f *fakeMySQLSource) MySQLPool() *sql.DB             { return nil }
+func (f *fakeMySQLSource) RunSQL(_ context.Context, query string, args []any) (any, error) {
+	f.gotQuery = query
+	f.gotArgs = args
+	return f.resp, f.err
+}
+
+func TestInvokeIncludesSystemVersionedTables(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	cfg := mysqllisttables.Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "list_tables",
+			Description: "List MySQL/MariaDB tables",
+		},
+		Type:   "mysql-list-tables",
+		Source: "my-mysql",
+	}
+	tool, err := cfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+
+	wantResp := []any{map[string]any{"object_name": "prices"}}
+	src := &fakeMySQLSource{resp: wantResp}
+	params := parameters.ParamValues{
+		{Name: "table_names", Value: "prices"},
+		{Name: "output_format", Value: "simple"},
+	}
+
+	got, tbErr := tool.Invoke(ctx, src, params, "")
+	if tbErr != nil {
+		t.Fatalf("Invoke returned unexpected error: %v", tbErr)
+	}
+	if !strings.Contains(src.gotQuery, "T.TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')") {
+		t.Errorf("expected query to include both BASE TABLE and SYSTEM VERSIONED table types, got:\n%s", src.gotQuery)
+	}
+	if diff := cmp.Diff([]any{"prices", "simple"}, src.gotArgs); diff != "" {
+		t.Errorf("RunSQL args mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantResp, got); diff != "" {
+		t.Errorf("Invoke response mismatch (-want +got):\n%s", diff)
 	}
 }

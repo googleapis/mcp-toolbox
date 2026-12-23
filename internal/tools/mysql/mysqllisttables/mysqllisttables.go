@@ -177,7 +177,7 @@ const listTablesStatement = `
     WHERE
         T.TABLE_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
         AND (NULLIF(TRIM(@table_names), '') IS NULL OR FIND_IN_SET(T.TABLE_NAME, @table_names))
-        AND T.TABLE_TYPE = 'BASE TABLE'
+        AND T.TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')
     ORDER BY
         T.TABLE_SCHEMA, T.TABLE_NAME;
 `
