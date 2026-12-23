@@ -25,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/googleapis/mcp-toolbox/internal/sources"
+	"github.com/googleapis/mcp-toolbox/internal/util/orderedmap"
 )
 
 const SourceType string = "firebird"
@@ -127,15 +128,15 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 			return nil, fmt.Errorf("unable to parse row: %w", err)
 		}
 
-		vMap := make(map[string]any)
+		row := orderedmap.Row{}
 		for i, col := range cols {
 			if b, ok := values[i].([]byte); ok {
-				vMap[col] = string(b)
+				row.Add(col, string(b))
 			} else {
-				vMap[col] = values[i]
+				row.Add(col, values[i])
 			}
 		}
-		out = append(out, vMap)
+		out = append(out, row)
 	}
 
 	if err := rows.Err(); err != nil {
