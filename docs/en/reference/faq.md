@@ -27,12 +27,14 @@ that don't.
 
 ## How do I configure Google Cloud telemetry with ADC when running locally?
 
-If you run Toolbox with `--telemetry-gcp`, make sure Application Default Credentials are available via `GOOGLE_APPLICATION_CREDENTIALS` (or other ADC-compatible setup) and specify a project ID either by:
+If you run Toolbox with `--telemetry-gcp-otlp` (or the deprecated `--telemetry-gcp`), make sure Application Default Credentials are available via `GOOGLE_APPLICATION_CREDENTIALS` (or other ADC-compatible setup) and specify a project ID either by:
 
 - setting `--telemetry-gcp-project`, or
 - setting `GOOGLE_CLOUD_PROJECT` environment variable.
 
 This avoids "no project found" errors when exporting telemetry to Google Cloud.
+
+With `--telemetry-gcp-otlp`, metrics also need a location when Toolbox runs outside Google Cloud, for example `OTEL_RESOURCE_ATTRIBUTES=cloud.region=us-central1`. See [Telemetry](../documentation/monitoring/telemetry/index.md#google-cloud-telemetry-api-otlp) for the APIs and IAM roles it needs.
 
 ## Does Toolbox take contributions from external users?
 
