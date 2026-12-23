@@ -48,7 +48,9 @@ statement: |
       GROUP BY m.name
       HAVING COUNT(T.name) > 0
       UNION ALL
-      SELECT m.name, json_object('constraint_name', 'fk_' || m.name || '_' || F.id, 'constraint_type', 'FOREIGN KEY', 'constraint_columns', json_group_array(F."from"), 'foreign_key_referenced_table', F."table", 'foreign_key_referenced_columns', json_group_array(F."to"))
+      -- "to" is NULL when the FOREIGN KEY omits the parent columns (REFERENCES parent);
+      -- the key then refers to the parent's PRIMARY KEY, column seq + 1 in key order.
+      SELECT m.name, json_object('constraint_name', 'fk_' || m.name || '_' || F.id, 'constraint_type', 'FOREIGN KEY', 'constraint_columns', json_group_array(F."from"), 'foreign_key_referenced_table', F."table", 'foreign_key_referenced_columns', json_group_array(COALESCE(F."to", (SELECT P.name FROM pragma_table_info(F."table") AS P WHERE P.pk = F.seq + 1))))
       FROM sqlite_master AS m, pragma_foreign_key_list(m.name) AS F
       WHERE m.type = 'table'
       GROUP BY m.name, F.id
