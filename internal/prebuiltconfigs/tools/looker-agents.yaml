@@ -38,13 +38,13 @@ description: |
   instead.
 
   Returns summary fields (`id`, `name`, `description`, `sources`, `code_interpreter`,
-  `is_lookml`, `created_by_name`, `updated_at`) sorted by most recently created first.
+  `is_lookml`, `created_by_name`, `created_at`, `updated_at`) sorted by most recently created first.
   Use `get_agent` to retrieve full details such as instructions and golden queries.
 
   Parameters:
   - name (optional): Filter agents by name (supports `%` wildcard).
   - description (optional): Filter agents by description (supports `%` wildcard).
-  - limit (optional): Maximum number of agents to return (default `100`).
+  - limit (optional): Maximum number of agents to return (must be > 0, default `100`).
   - offset (optional): Number of agents to skip before returning (default `0`).
 ---
 kind: tool

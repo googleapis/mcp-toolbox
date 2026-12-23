@@ -255,6 +255,7 @@ func TestInvokeListAgentsProjectionAndFilters(t *testing.T) {
 				"code_interpreter": false,
 				"is_lookml": false,
 				"created_by_name": "Test User",
+				"created_at": "2026-12-01T00:00:00Z",
 				"updated_at": "2026-12-01T00:00:00Z"
 			}
 		]`))
@@ -305,7 +306,7 @@ func TestInvokeListAgentsProjectionAndFilters(t *testing.T) {
 		q := lastQuery
 		mu.Unlock()
 
-		wantFields := "id,name,description,sources,code_interpreter,is_lookml,created_by_name,updated_at"
+		wantFields := "id,name,description,sources,code_interpreter,is_lookml,created_by_name,created_at,updated_at"
 		if q.Get("fields") != wantFields {
 			t.Errorf("fields mismatch: got %q, want %q", q.Get("fields"), wantFields)
 		}
@@ -328,6 +329,9 @@ func TestInvokeListAgentsProjectionAndFilters(t *testing.T) {
 		}
 		if agents[0].Id == nil || *agents[0].Id != "agent-1" {
 			t.Errorf("unexpected agent id: %+v", agents[0])
+		}
+		if agents[0].CreatedAt == nil {
+			t.Errorf("expected created_at to be populated: %+v", agents[0])
 		}
 	})
 

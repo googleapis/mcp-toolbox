@@ -38,7 +38,7 @@ description: |
   List Looker agents with summary fields.
   - `name` (string): Optional. Filter agents by name (supports `%` wildcard).
   - `description` (string): Optional. Filter agents by description (supports `%` wildcard).
-  - `limit` (integer): Optional. Maximum number of agents to return. Default 100.
+  - `limit` (integer): Optional. Maximum number of agents to return (must be > 0). Default 100.
   - `offset` (integer): Optional. Number of agents to skip before returning. Default 0.
 ```
 

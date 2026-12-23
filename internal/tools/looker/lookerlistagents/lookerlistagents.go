@@ -32,7 +32,7 @@ import (
 
 const (
 	resourceType           string = "looker-list-agents"
-	defaultListAgentFields string = "id,name,description,sources,code_interpreter,is_lookml,created_by_name,updated_at"
+	defaultListAgentFields string = "id,name,description,sources,code_interpreter,is_lookml,created_by_name,created_at,updated_at"
 	defaultListAgentSort   string = "created_at desc"
 	defaultListAgentLimit  int    = 100
 )
@@ -82,7 +82,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 
 	nameParameter := parameters.NewStringParameter("name", "Optional. Filter agents by name (supports '%' wildcard).", parameters.WithStringDefault(""))
 	descriptionParameter := parameters.NewStringParameter("description", "Optional. Filter agents by description (supports '%' wildcard).", parameters.WithStringDefault(""))
-	limitParameter := parameters.NewIntParameter("limit", "Optional. Maximum number of agents to return. Default 100.", parameters.WithIntDefault(defaultListAgentLimit))
+	limitParameter := parameters.NewIntParameter("limit", "Optional. Maximum number of agents to return (must be greater than 0). Default 100.", parameters.WithIntDefault(defaultListAgentLimit))
 	offsetParameter := parameters.NewIntParameter("offset", "Optional. Number of agents to skip before returning. Default 0.", parameters.WithIntDefault(0))
 	allParameters := parameters.Parameters{
 		nameParameter,
