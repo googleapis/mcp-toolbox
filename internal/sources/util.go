@@ -110,6 +110,55 @@ func NormalizeValue(val any, oid uint32) any {
 	return val
 }
 
+// NestArray restores the dimensions of a multidimensional PostgreSQL array.
+// pgx decodes every array into a flat slice, so without this
+// ARRAY[[1,2],[3,4]] would be returned as [1,2,3,4]. val is the flat, already
+// normalized value and raw is the encoded value it was decoded from. Any value
+// that isn't an array with two or more dimensions is returned unchanged.
+func NestArray(m *pgtype.Map, oid uint32, format int16, raw []byte, val any) (any, error) {
+	flat, ok := val.([]any)
+	if !ok || raw == nil {
+		return val, nil
+	}
+	t, ok := m.TypeForOID(oid)
+	if !ok {
+		return val, nil
+	}
+	// A jsonb array is also a []any, but it already has its nesting.
+	if _, ok := t.Codec.(*pgtype.ArrayCodec); !ok {
+		return val, nil
+	}
+	var arr pgtype.Array[any]
+	if err := m.Scan(oid, format, raw, &arr); err != nil {
+		return nil, fmt.Errorf("unable to read array dimensions: %w", err)
+	}
+	if len(arr.Dims) < 2 {
+		return val, nil
+	}
+	size := 1
+	for _, d := range arr.Dims {
+		size *= int(d.Length)
+	}
+	if size == 0 || size != len(flat) {
+		return val, nil
+	}
+	return nestSlice(flat, arr.Dims), nil
+}
+
+// nestSlice splits flat, which is in row-major order, along dims.
+func nestSlice(flat []any, dims []pgtype.ArrayDimension) []any {
+	if len(dims) < 2 {
+		return flat
+	}
+	n := int(dims[0].Length)
+	size := len(flat) / n
+	out := make([]any, n)
+	for i := range out {
+		out[i] = nestSlice(flat[i*size:(i+1)*size], dims[1:])
+	}
+	return out
+}
+
 // textFormatOIDs are the PostgreSQL types (lseg, path, box, polygon, line,
 // circle and tid) whose pgx values are returned in text format.
 var textFormatOIDs = map[uint32]bool{601: true, 602: true, 603: true, 604: true, 628: true, 718: true, 27: true}
