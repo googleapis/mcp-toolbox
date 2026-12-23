@@ -318,8 +318,9 @@ func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...sqliteExec
 			}
 			if len(resp.Result.Content) > 0 {
 				gotText := resp.Result.Content[0].Text
-				if tc.wantBody != "" && !strings.Contains(gotText, tc.wantBody) {
-					t.Fatalf("expected body to contain %q, got: %s", tc.wantBody, gotText)
+				expectedMCPBody := strings.ReplaceAll(tc.wantBody, `\"`, `"`)
+				if tc.wantBody != "" && !strings.Contains(gotText, expectedMCPBody) {
+					t.Fatalf("expected body to contain %q, got: %s", expectedMCPBody, gotText)
 				}
 			} else if tc.wantBody != "" {
 				t.Fatalf("expected body %q but got no content", tc.wantBody)
