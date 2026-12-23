@@ -28,9 +28,11 @@ import (
 )
 
 func TestFirebirdMCPListTools(t *testing.T) {
-	sourceConfig := getFirebirdVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
+
+	useFirebird(ctx, t)
+	sourceConfig := getFirebirdVars(t)
 
 	shortUUID := strings.ReplaceAll(uuid.New().String(), "-", "")[:8]
 	tableNameParam := fmt.Sprintf("param_table_%s", shortUUID)
@@ -63,15 +65,17 @@ func TestFirebirdMCPListTools(t *testing.T) {
 }
 
 func TestFirebirdMCPCallTools(t *testing.T) {
-	sourceConfig := getFirebirdVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
+
+	useFirebird(ctx, t)
+	sourceConfig := getFirebirdVars(t)
 
 	db, err := initFirebirdConnection(FirebirdHost, FirebirdPort, FirebirdUser, FirebirdPass, FirebirdDatabase)
 	if err != nil {
 		t.Fatalf("unable to create firebird connection pool: %s", err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() { _ = db.Close() })
 
 	shortUUID := strings.ReplaceAll(uuid.New().String(), "-", "")[:8]
 	tableNameParam := fmt.Sprintf("param_table_%s", shortUUID)
@@ -79,12 +83,13 @@ func TestFirebirdMCPCallTools(t *testing.T) {
 	tableNameTemplateParam := fmt.Sprintf("template_param_table_%s", shortUUID)
 
 	createParamTableStmts, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getFirebirdParamToolInfo(tableNameParam)
-	teardownTable1 := setupFirebirdTable(t, ctx, db, createParamTableStmts, insertParamTableStmt, tableNameParam, paramTestParams)
-	t.Cleanup(func() { teardownTable1(t) })
+	setupFirebirdTable(t, ctx, db, createParamTableStmts, insertParamTableStmt, tableNameParam, paramTestParams)
 
 	createAuthTableStmts, insertAuthTableStmt, authToolStmt, authTestParams := getFirebirdAuthToolInfo(tableNameAuth)
-	teardownTable2 := setupFirebirdTable(t, ctx, db, createAuthTableStmts, insertAuthTableStmt, tableNameAuth, authTestParams)
-	t.Cleanup(func() { teardownTable2(t) })
+	setupFirebirdTable(t, ctx, db, createAuthTableStmts, insertAuthTableStmt, tableNameAuth, authTestParams)
+
+	registerFirebirdTableCleanup(t, db, "t")
+	registerFirebirdTableCleanup(t, db, tableNameTemplateParam)
 
 	toolsFile := getFirebirdToolsConfig(sourceConfig, FirebirdToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
 	toolsFile = addFirebirdExecuteSqlConfig(t, toolsFile)

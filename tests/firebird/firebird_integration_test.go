@@ -28,7 +28,11 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/googleapis/mcp-toolbox/tests"
+	"github.com/moby/moby/api/types/network"
 	_ "github.com/nakagami/firebirdsql"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/log"
+	"github.com/testcontainers/testcontainers-go/wait"
 )
 
 var (
@@ -40,6 +44,71 @@ var (
 	FirebirdUser       = os.Getenv("FIREBIRD_USER")
 	FirebirdPass       = os.Getenv("FIREBIRD_PASS")
 )
+
+const (
+	firebirdImage             = "firebirdsql/firebird:5"
+	firebirdContainerDatabase = "/var/lib/firebird/data/test_database.fdb"
+)
+
+func setupFirebirdContainer(ctx context.Context, t *testing.T) (host, port, user, pass, database string) {
+	t.Helper()
+
+	user = "testuser"
+	pass = strings.ReplaceAll(uuid.New().String(), "-", "")
+	rootPass := strings.ReplaceAll(uuid.New().String(), "-", "")
+	database = firebirdContainerDatabase
+	req := testcontainers.ContainerRequest{
+		Image:        firebirdImage,
+		ExposedPorts: []string{"3050/tcp"},
+		Env: map[string]string{
+			"FIREBIRD_ROOT_PASSWORD": rootPass,
+			"FIREBIRD_USER":          user,
+			"FIREBIRD_PASSWORD":      pass,
+			"FIREBIRD_DATABASE":      database,
+		},
+		WaitingFor: wait.ForAll(
+			wait.ForListeningPort("3050/tcp").WithStartupTimeout(3*time.Minute),
+			wait.ForLog("Starting Firebird TCP/IP server").WithStartupTimeout(3*time.Minute),
+			wait.ForSQL("3050/tcp", "firebirdsql", func(h string, p network.Port) string {
+				return fmt.Sprintf("%s:%s@%s:%s/%s", user, pass, h, p.Port(), database)
+			}).WithQuery("SELECT 1 FROM RDB$DATABASE").WithStartupTimeout(3*time.Minute),
+		).WithStartupTimeoutDefault(3 * time.Minute).WithDeadline(3 * time.Minute),
+	}
+
+	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: req,
+		Started:          true,
+		Logger:           log.TestLogger(t),
+	})
+	testcontainers.CleanupContainer(t, container)
+	if err != nil {
+		t.Fatalf("failed to start Firebird container: %s", err)
+	}
+
+	host, err = container.Host(ctx)
+	if err != nil {
+		t.Fatalf("failed to get Firebird container host: %s", err)
+	}
+	mappedPort, err := container.MappedPort(ctx, "3050/tcp")
+	if err != nil {
+		t.Fatalf("failed to get Firebird container mapped port: %s", err)
+	}
+	return host, mappedPort.Port(), user, pass, database
+}
+
+func useFirebird(ctx context.Context, t *testing.T) {
+	t.Helper()
+	if FirebirdHost != "" {
+		return
+	}
+	t.Logf("FIREBIRD_HOST not set; starting ephemeral %s container", firebirdImage)
+	host, port, user, pass, database := setupFirebirdContainer(ctx, t)
+	origHost, origPort, origUser, origPass, origDatabase := FirebirdHost, FirebirdPort, FirebirdUser, FirebirdPass, FirebirdDatabase
+	t.Cleanup(func() {
+		FirebirdHost, FirebirdPort, FirebirdUser, FirebirdPass, FirebirdDatabase = origHost, origPort, origUser, origPass, origDatabase
+	})
+	FirebirdHost, FirebirdPort, FirebirdUser, FirebirdPass, FirebirdDatabase = host, port, user, pass, database
+}
 
 func getFirebirdVars(t *testing.T) map[string]any {
 	switch "" {
@@ -82,9 +151,11 @@ func initFirebirdConnection(host, port, user, pass, dbname string) (*sql.DB, err
 }
 
 func TestFirebirdToolEndpoints(t *testing.T) {
-	sourceConfig := getFirebirdVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+
+	useFirebird(ctx, t)
+	sourceConfig := getFirebirdVars(t)
 
 	args := []string{"--enable-api"}
 
@@ -92,7 +163,7 @@ func TestFirebirdToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create firebird connection pool: %s", err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 
 	shortUUID := strings.ReplaceAll(uuid.New().String(), "-", "")[:8]
 	tableNameParam := fmt.Sprintf("param_table_%s", shortUUID)
@@ -100,12 +171,13 @@ func TestFirebirdToolEndpoints(t *testing.T) {
 	tableNameTemplateParam := fmt.Sprintf("template_param_table_%s", shortUUID)
 
 	createParamTableStmts, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getFirebirdParamToolInfo(tableNameParam)
-	teardownTable1 := setupFirebirdTable(t, ctx, db, createParamTableStmts, insertParamTableStmt, tableNameParam, paramTestParams)
-	defer teardownTable1(t)
+	setupFirebirdTable(t, ctx, db, createParamTableStmts, insertParamTableStmt, tableNameParam, paramTestParams)
 
 	createAuthTableStmts, insertAuthTableStmt, authToolStmt, authTestParams := getFirebirdAuthToolInfo(tableNameAuth)
-	teardownTable2 := setupFirebirdTable(t, ctx, db, createAuthTableStmts, insertAuthTableStmt, tableNameAuth, authTestParams)
-	defer teardownTable2(t)
+	setupFirebirdTable(t, ctx, db, createAuthTableStmts, insertAuthTableStmt, tableNameAuth, authTestParams)
+
+	registerFirebirdTableCleanup(t, db, "t")
+	registerFirebirdTableCleanup(t, db, tableNameTemplateParam)
 
 	toolsFile := getFirebirdToolsConfig(sourceConfig, FirebirdToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
 	toolsFile = addFirebirdExecuteSqlConfig(t, toolsFile)
@@ -116,7 +188,7 @@ func TestFirebirdToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelWait()
@@ -143,11 +215,58 @@ func TestFirebirdToolEndpoints(t *testing.T) {
 		tests.WithCreateColArray(templateParamCreateColArray))
 }
 
-func setupFirebirdTable(t *testing.T, ctx context.Context, db *sql.DB, createStatements []string, insertStatement, tableName string, params []any) func(*testing.T) {
+func isFirebirdNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errMsg := strings.ToLower(err.Error())
+	return strings.Contains(errMsg, "does not exist") ||
+		strings.Contains(errMsg, "not found") ||
+		strings.Contains(errMsg, "is not defined") ||
+		strings.Contains(errMsg, "unknown")
+}
+
+func dropFirebirdObject(t *testing.T, ctx context.Context, db *sql.DB, objType, query string) {
+	t.Helper()
+	if _, err := db.ExecContext(ctx, query); err != nil && !isFirebirdNotFoundError(err) {
+		t.Errorf("failed to drop %s (%s): %v", objType, query, err)
+	}
+}
+
+func registerFirebirdTableCleanup(t *testing.T, db *sql.DB, tableName string) {
+	t.Helper()
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		dropFirebirdObject(t, cleanupCtx, db, "table", fmt.Sprintf("DROP TABLE %s", tableName))
+	})
+}
+
+func setupFirebirdTable(t *testing.T, ctx context.Context, db *sql.DB, createStatements []string, insertStatement, tableName string, params []any) {
+	t.Helper()
 	err := db.PingContext(ctx)
 	if err != nil {
 		t.Fatalf("unable to connect to test database: %s", err)
 	}
+
+	// Register cleanup before creating objects so a partial setup failure never leaks.
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		dropObjects := []struct {
+			objType string
+			query   string
+		}{
+			{"trigger", fmt.Sprintf("DROP TRIGGER BI_%s_ID", tableName)},
+			{"table", fmt.Sprintf("DROP TABLE %s", tableName)},
+			{"generator", fmt.Sprintf("DROP GENERATOR GEN_%s_ID", tableName)},
+		}
+
+		for _, obj := range dropObjects {
+			dropFirebirdObject(t, cleanupCtx, db, obj.objType, obj.query)
+		}
+	})
 
 	for _, stmt := range createStatements {
 		_, err = db.ExecContext(ctx, stmt)
@@ -178,79 +297,6 @@ func setupFirebirdTable(t *testing.T, ctx context.Context, db *sql.DB, createSta
 			if err != nil {
 				t.Fatalf("unable to insert test data row with params %v: %v", batchParams, err)
 			}
-		}
-	}
-
-	return func(t *testing.T) {
-		// Close the main connection to free up resources
-		db.Close()
-
-		// Helper function to check if error indicates object doesn't exist
-		isNotFoundError := func(err error) bool {
-			if err == nil {
-				return false
-			}
-			errMsg := strings.ToLower(err.Error())
-			return strings.Contains(errMsg, "does not exist") ||
-				strings.Contains(errMsg, "not found") ||
-				strings.Contains(errMsg, "is not defined") ||
-				strings.Contains(errMsg, "unknown") ||
-				strings.Contains(errMsg, "invalid")
-		}
-
-		// Create dedicated cleanup connection with minimal configuration
-		createCleanupConnection := func() (*sql.DB, error) {
-			dsn := fmt.Sprintf("%s:%s@%s:%s/%s", FirebirdUser, FirebirdPass, FirebirdHost, FirebirdPort, FirebirdDatabase)
-
-			cleanupDb, err := sql.Open("firebirdsql", dsn)
-			if err != nil {
-				return nil, err
-			}
-
-			// Ultra minimal connection pool for cleanup only
-			cleanupDb.SetMaxOpenConns(1)
-			cleanupDb.SetMaxIdleConns(0)
-			cleanupDb.SetConnMaxLifetime(5 * time.Second)
-			cleanupDb.SetConnMaxIdleTime(1 * time.Second)
-
-			return cleanupDb, nil
-		}
-
-		// Drop each object with its own dedicated connection and aggressive timeout
-		dropObjects := []struct {
-			objType string
-			query   string
-		}{
-			{"trigger", fmt.Sprintf("DROP TRIGGER BI_%s_ID", tableName)},
-			{"table", fmt.Sprintf("DROP TABLE %s", tableName)},
-			{"generator", fmt.Sprintf("DROP GENERATOR GEN_%s_ID", tableName)},
-		}
-
-		for _, obj := range dropObjects {
-			cleanupDb, err := createCleanupConnection()
-			if err != nil {
-				t.Logf("Failed to create cleanup connection for %s: %s", obj.objType, err)
-				continue
-			}
-
-			// Use aggressive short timeout for each operation
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_, dropErr := cleanupDb.ExecContext(ctx, obj.query)
-			cancel()
-			cleanupDb.Close()
-
-			if dropErr == nil {
-				t.Logf("Successfully dropped %s", obj.objType)
-			} else if isNotFoundError(dropErr) {
-				t.Logf("%s does not exist, skipping", obj.objType)
-			} else if ctx.Err() == context.DeadlineExceeded {
-				t.Logf("Timeout dropping %s (3s limit exceeded) - continuing anyway", obj.objType)
-			} else {
-				t.Logf("Failed to drop %s: %s - continuing anyway", obj.objType, dropErr)
-			}
-
-			// Small delay between operations to reduce contention
-			time.Sleep(100 * time.Millisecond)
 		}
 	}
 }
