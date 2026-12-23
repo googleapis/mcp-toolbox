@@ -100,8 +100,12 @@ func setupDatalineageResources(t *testing.T, ctx context.Context, client *lineag
 			}
 			return
 		}
-		if err := op.Wait(cleanupCtx); err != nil {
-			t.Logf("Warning: Failed to wait for delete process %s: %v", processName, err)
+		if err := op.Wait(cleanupCtx); err != nil && status.Code(err) != codes.NotFound {
+			if op.Done() {
+				t.Errorf("Failed to delete process %s: %v", processName, err)
+			} else {
+				t.Logf("Warning: Failed to wait for delete process %s: %v", processName, err)
+			}
 		}
 	})
 
