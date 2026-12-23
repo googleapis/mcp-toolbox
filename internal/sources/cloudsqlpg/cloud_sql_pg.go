@@ -199,6 +199,7 @@ func initCloudSQLPgConnectionPool(ctx context.Context, tracer trace.Tracer, name
 	if err != nil {
 		return nil, fmt.Errorf("unable to parse connection uri: %w", err)
 	}
+	config.AfterConnect = sources.AfterConnectPostgres
 
 	// Create a new dialer with options
 	userAgent, err := util.UserAgentFromContext(ctx)

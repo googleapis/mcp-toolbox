@@ -162,6 +162,7 @@ func initPostgresConnectionPool(ctx context.Context, tracer trace.Tracer, name, 
 	if err != nil {
 		return nil, fmt.Errorf("unable to parse connection uri: %w", err)
 	}
+	config.AfterConnect = sources.AfterConnectPostgres
 
 	execMode, err := ParseQueryExecMode(queryExecMode)
 	if err != nil {
