@@ -1193,7 +1193,7 @@ func cleanupBatch(t *testing.T, client *dataproc.BatchControllerClient, batchNam
 	if batchName == "" {
 		return
 	}
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	batch, err := client.GetBatch(cleanupCtx, &dataprocpb.GetBatchRequest{Name: batchName})
