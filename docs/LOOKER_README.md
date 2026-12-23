@@ -9,7 +9,7 @@ An editor configured to use the Looker MCP server can use its AI capabilities to
 - **Explore Models** - Get models, explores, dimensions, measures, filters, and parameters
 - **Run Queries** - Execute Looker queries, generate SQL, and create query URLs
 - **Manage Dashboards** - Create, run, and modify dashboards
-- **Manage Looks** - Search for and run saved looks
+- **Manage Looks** - Search for, inspect, and run saved looks
 - **Health Checks** - Analyze instance health and performance
 
 ## Prerequisites
@@ -55,6 +55,7 @@ The Looker MCP server provides a wide range of tools. Here are some of the key c
 | `get_explore`           | Retrieves detailed metadata and filters for an explore.   |
 | `query`                 | Run a query against the LookML model.                     |
 | `query_sql`             | Generate the SQL that Looker would run.                   |
+| `get_look`              | Retrieves metadata and query definition for a saved look. |
 | `run_look`              | Runs a saved look.                                        |
 | `run_dashboard`         | Runs all tiles in a dashboard.                            |
 | `make_dashboard`        | Creates a new dashboard.                                  |
