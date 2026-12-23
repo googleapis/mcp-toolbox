@@ -378,6 +378,9 @@ func cleanupOldDataProducts(t *testing.T, ctx context.Context, client *dataplex.
 			}
 			if err := waitSlowlyForDeletion(ctx, op); err != nil {
 				t.Logf("Warning: Failed to wait for DeleteDataAsset %s: %v", assetName, err)
+				if op.Done() && grpcstatus.Code(err) != grpccodes.NotFound {
+					retryNestedResources = false
+				}
 			} else {
 				t.Logf("cleanupOldDataProducts: Successfully deleted asset %s", assetName)
 			}
