@@ -119,7 +119,7 @@ func TestFirestoreEmulatorToolEndpoints(t *testing.T) {
 	runFirestoreToolGetTest(t)
 	runFirestoreMCPToolCallMethod(t, docPath1, docPath2)
 	runFirestoreGetDocumentsTest(t, docPath1, docPath2)
-	runFirestoreQueryCollectionTest(t, testCollectionName, false)
+	runFirestoreQueryCollectionTest(t, testCollectionName, withoutAnalyzeQuery())
 	runFirestoreQueryTest(t, testCollectionName)
 	runFirestoreQuerySelectArrayTest(t, testCollectionName)
 	runFirestoreListCollectionsTest(t, testCollectionName, testSubCollectionName, docPath1)
