@@ -1488,6 +1488,22 @@ func runFHIRPatientSearchToolInvokeTest(t *testing.T, fhirStoreID string, patien
 			isErr:         false,
 		},
 		{
+			name:          "invoke my-fhir-patient-search-tool given and family name",
+			toolName:      "my-fhir-patient-search-tool",
+			requestHeader: map[string]string{},
+			args:          map[string]any{"storeID": fhirStoreID, "name": "john smith"},
+			want:          patientIDs[0],
+			isErr:         false,
+		},
+		{
+			name:          "invoke my-fhir-patient-search-tool name matches every word",
+			toolName:      "my-fhir-patient-search-tool",
+			requestHeader: map[string]string{},
+			args:          map[string]any{"storeID": fhirStoreID, "name": "jane smith"},
+			want:          `"total":0`,
+			isErr:         false,
+		},
+		{
 			name:          "invoke my-fhir-patient-search-tool match second patient only",
 			toolName:      "my-fhir-patient-search-tool",
 			requestHeader: map[string]string{},
