@@ -75,7 +75,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
 	}
 
-	agentIdParameter := parameters.NewStringParameter("agent_id", "The ID of the agent.", parameters.WithStringDefault(""))
+	agentIdParameter := parameters.NewStringParameter("agent_id", "The ID of the agent.")
 	params := parameters.Parameters{agentIdParameter}
 
 	return Tool{
@@ -131,7 +131,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 
 	if agentId == "" {
-		return nil, util.NewClientServerError(fmt.Sprintf("%s operation: agent_id must be specified", t.Cfg.Type), http.StatusBadRequest, nil)
+		return nil, util.NewAgentError(fmt.Sprintf("%s operation: agent_id must be specified", t.Cfg.Type), nil)
 	}
 	resp, err := sdk.GetAgent(agentId, "", source.LookerApiSettings())
 	if err != nil {
