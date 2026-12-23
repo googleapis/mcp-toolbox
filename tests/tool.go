@@ -4688,9 +4688,9 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 	// Generating stats for query
 	var wg sync.WaitGroup
 	wg.Add(1)
-	
+
 	lockCtx, cancelLock := context.WithCancel(ctx)
-	
+
 	go func() {
 		defer wg.Done()
 		tx, err := pool.BeginTx(lockCtx, nil)
