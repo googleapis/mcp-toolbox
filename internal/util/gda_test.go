@@ -20,10 +20,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"golang.org/x/oauth2"
 	"google.golang.org/api/option"
 )
 
@@ -119,6 +123,131 @@ func TestNewGDAClient(t *testing.T) {
 	}
 }
 
+func TestGDAAPIClientHeader(t *testing.T) {
+	t.Parallel()
+
+	valid := []string{
+		"a",
+		"Tool_1-a",
+		"conversational-analytics-list-accessible-data-agents",
+		strings.Repeat("a", 64),
+	}
+	for _, toolName := range valid {
+		t.Run("valid/"+toolName, func(t *testing.T) {
+			t.Parallel()
+			got, tbErr := GDAAPIClientHeader(toolName)
+			if tbErr != nil {
+				t.Fatalf("unexpected error for %q: %v", toolName, tbErr)
+			}
+			want := GDAClientID + " gda-tool/" + toolName
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name     string
+		toolName string
+	}{
+		{name: "empty", toolName: ""},
+		{name: "too_long", toolName: strings.Repeat("a", 65)},
+		{name: "space", toolName: "bad tool"},
+		{name: "trailing_newline", toolName: "bad\n"},
+		{name: "leading_newline", toolName: "\nbad"},
+		{name: "comma", toolName: "a,b"},
+		{name: "slash", toolName: "a/b"},
+		{name: "dot", toolName: "a.b"},
+		{name: "at_sign", toolName: "user@example.com"},
+		{name: "non_ascii", toolName: "tööl"},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, tbErr := GDAAPIClientHeader(tc.toolName)
+			if got != "" {
+				t.Fatalf("expected empty header, got %q", got)
+			}
+			var csErr *ClientServerError
+			if !errors.As(tbErr, &csErr) || csErr.Code != http.StatusInternalServerError {
+				t.Fatalf("expected 500 ClientServerError, got %T: %v", tbErr, tbErr)
+			}
+		})
+	}
+}
+
+func TestNewGDAClientPreservesAPIClientHeader(t *testing.T) {
+	t.Parallel()
+
+	const wantHeader = "GENAI_TOOLBOX gda-tool/test-tool"
+	tests := []struct {
+		name     string
+		opt      option.ClientOption
+		wantAuth string
+	}{
+		{
+			name: "without authentication",
+			opt:  option.WithoutAuthentication(),
+		},
+		{
+			name:     "with token source",
+			opt:      option.WithTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"})),
+			wantAuth: "Bearer test-token",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				mu         sync.Mutex
+				gotHeaders []string
+				gotAuth    string
+			)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				gotHeaders = append([]string(nil), r.Header.Values("X-Goog-API-Client")...)
+				gotAuth = r.Header.Get("Authorization")
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer ts.Close()
+
+			ctx := context.Background()
+			client, err := NewGDAClient(ctx, tc.opt)
+			if err != nil {
+				t.Fatalf("failed to create client: %v", err)
+			}
+
+			header, tbErr := GDAAPIClientHeader("test-tool")
+			if tbErr != nil {
+				t.Fatalf("unexpected header error: %v", tbErr)
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL, nil)
+			if err != nil {
+				t.Fatalf("failed to create request: %v", err)
+			}
+			req.Header.Set("X-Goog-API-Client", header)
+
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			resp.Body.Close()
+
+			mu.Lock()
+			defer mu.Unlock()
+			wantValues := []string{wantHeader}
+			if !slices.Equal(gotHeaders, wantValues) {
+				t.Fatalf("got X-Goog-API-Client values %q, want %q", gotHeaders, wantValues)
+			}
+			if tc.wantAuth != "" && gotAuth != tc.wantAuth {
+				t.Fatalf("got Authorization %q, want %q", gotAuth, tc.wantAuth)
+			}
+		})
+	}
+}
+
 func TestValidateGDAPathSegment(t *testing.T) {
 	t.Parallel()
 
@@ -153,13 +282,119 @@ func TestAwaitGDAOperation(t *testing.T) {
 			"name":        "projects/p1/locations/global/dataAgents/agent-1",
 			"displayName": "Agent 1",
 		}
-		res, err := AwaitGDAOperation(context.Background(), http.DefaultClient, "https://example.com", initial, "creation", 5*time.Millisecond, 50*time.Millisecond)
+		res, err := AwaitGDAOperation(context.Background(), http.DefaultClient, "https://example.com", initial, "creation", 5*time.Millisecond, 50*time.Millisecond, "conversational-analytics-create-data-agent")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		resMap, ok := res.(map[string]any)
 		if !ok || resMap["name"] != "projects/p1/locations/global/dataAgents/agent-1" {
 			t.Fatalf("unexpected result: %v", res)
+		}
+	})
+
+	t.Run("poll requests send tool-qualified X-Goog-API-Client header", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu         sync.Mutex
+			gotHeaders []string
+		)
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			gotHeaders = append(gotHeaders, r.Header.Get("X-Goog-API-Client"))
+			call := len(gotHeaders)
+			mu.Unlock()
+
+			w.WriteHeader(http.StatusOK)
+			if call == 1 {
+				_, _ = w.Write([]byte(`{"name":"projects/p1/locations/global/operations/op-1","done":false}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"name":"projects/p1/locations/global/operations/op-1","done":true,"response":{"name":"projects/p1/locations/global/dataAgents/agent-1"}}`))
+		}))
+		defer ts.Close()
+
+		initial := map[string]any{
+			"name": "projects/p1/locations/global/operations/op-1",
+			"done": false,
+		}
+		res, err := AwaitGDAOperation(context.Background(), ts.Client(), ts.URL, initial, "creation", 5*time.Millisecond, 500*time.Millisecond, "conversational-analytics-create-data-agent")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		resMap, ok := res.(map[string]any)
+		if !ok || resMap["name"] != "projects/p1/locations/global/dataAgents/agent-1" {
+			t.Fatalf("unexpected result: %v", res)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		want := []string{
+			"GENAI_TOOLBOX gda-tool/conversational-analytics-create-data-agent",
+			"GENAI_TOOLBOX gda-tool/conversational-analytics-create-data-agent",
+		}
+		if !slices.Equal(gotHeaders, want) {
+			t.Fatalf("got poll X-Goog-API-Client headers %q, want %q", gotHeaders, want)
+		}
+	})
+
+	t.Run("invalid tool name fails fast with zero HTTP requests", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name      string
+			toolName  string
+			initialOp map[string]any
+		}{
+			{
+				name:     "empty tool name on completed op",
+				toolName: "",
+				initialOp: map[string]any{
+					"done":     true,
+					"response": map[string]any{"name": "agent-1"},
+				},
+			},
+			{
+				name:     "bad tool name on completed op",
+				toolName: "bad tool",
+				initialOp: map[string]any{
+					"done":     true,
+					"response": map[string]any{"name": "agent-1"},
+				},
+			},
+			{
+				name:     "empty tool name on unfinished op",
+				toolName: "",
+				initialOp: map[string]any{
+					"name": "projects/p1/locations/global/operations/op-1",
+					"done": false,
+				},
+			},
+			{
+				name:     "bad tool name on unfinished op",
+				toolName: "bad tool",
+				initialOp: map[string]any{
+					"name": "projects/p1/locations/global/operations/op-1",
+					"done": false,
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var calls atomic.Int32
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer ts.Close()
+
+				_, err := AwaitGDAOperation(context.Background(), ts.Client(), ts.URL, tc.initialOp, "creation", 5*time.Millisecond, 100*time.Millisecond, tc.toolName)
+				var csErr *ClientServerError
+				if !errors.As(err, &csErr) || csErr.Code != http.StatusInternalServerError {
+					t.Fatalf("expected 500 ClientServerError, got %T: %v", err, err)
+				}
+				if got := calls.Load(); got != 0 {
+					t.Fatalf("expected 0 HTTP requests, got %d", got)
+				}
+			})
 		}
 	})
 
@@ -178,7 +413,7 @@ func TestAwaitGDAOperation(t *testing.T) {
 			"name": "projects/p1/locations/global/operations/op-ctx",
 			"done": false,
 		}
-		_, err := AwaitGDAOperation(ctx, ts.Client(), ts.URL, initial, "creation", 10*time.Millisecond, 5*time.Second)
+		_, err := AwaitGDAOperation(ctx, ts.Client(), ts.URL, initial, "creation", 10*time.Millisecond, 5*time.Second, "conversational-analytics-create-data-agent")
 		if err == nil || !strings.Contains(err.Error(), "context cancelled") {
 			t.Fatalf("expected context cancelled error, got: %v", err)
 		}
@@ -200,7 +435,7 @@ func TestAwaitGDAOperation(t *testing.T) {
 			"name": "projects/p1/locations/global/operations/op-403",
 			"done": false,
 		}
-		_, err := AwaitGDAOperation(context.Background(), ts.Client(), ts.URL, initial, "update", 5*time.Millisecond, 100*time.Millisecond)
+		_, err := AwaitGDAOperation(context.Background(), ts.Client(), ts.URL, initial, "update", 5*time.Millisecond, 100*time.Millisecond, "conversational-analytics-update-data-agent")
 		if err == nil || !strings.Contains(err.Error(), "polling failed with 403") {
 			t.Fatalf("expected 403 error, got: %v", err)
 		}
@@ -222,7 +457,7 @@ func TestAwaitGDAOperation(t *testing.T) {
 			"name": "projects/p1/locations/global/operations/op-bad-json",
 			"done": false,
 		}
-		_, err := AwaitGDAOperation(context.Background(), ts.Client(), ts.URL, initial, "deletion", 5*time.Millisecond, 100*time.Millisecond)
+		_, err := AwaitGDAOperation(context.Background(), ts.Client(), ts.URL, initial, "deletion", 5*time.Millisecond, 100*time.Millisecond, "conversational-analytics-delete-data-agent")
 		if err == nil || !strings.Contains(err.Error(), "error decoding operation poll response") {
 			t.Fatalf("expected malformed JSON error, got: %v", err)
 		}
