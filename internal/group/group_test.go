@@ -335,6 +335,44 @@ func TestGroup_ToolsetManifest(t *testing.T) {
 		t.Errorf("tool1 description = %q, want %q", manifest.ToolsManifest["tool1"].Description, "first tool")
 	}
 
+	// Tools with secure parameters are omitted from legacy ToolsetManifest.
+	secureTool := testutils.NewMockTool(
+		"secure-tool",
+		"tool with secure param",
+		"",
+		[]parameters.Parameter{
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:   "secret",
+					Type:   parameters.TypeString,
+					Desc:   "secret param",
+					Secure: true,
+				},
+			},
+		},
+		false,
+		false,
+	)
+	toolsWithSecure := map[string]tools.Tool{
+		"tool1":       toolsMap["tool1"],
+		"secure-tool": secureTool,
+	}
+	mgrWithSecure := primitives.NewPrimitiveManager(nil, nil, nil, toolsWithSecure, nil, nil, nil, nil)
+	gWithSecure := group.NewGroup(group.GroupConfig{
+		Name:      "mixed",
+		ToolNames: []string{"tool1", "secure-tool"},
+	})
+	mixedManifest, err := gWithSecure.ToolsetManifest("v1.2.3", mgrWithSecure)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, ok := mixedManifest.ToolsManifest["secure-tool"]; ok {
+		t.Errorf("expected secure-tool to be omitted from legacy ToolsetManifest, got %+v", mixedManifest.ToolsManifest)
+	}
+	if _, ok := mixedManifest.ToolsManifest["tool1"]; !ok {
+		t.Errorf("expected tool1 in ToolsetManifest, got %+v", mixedManifest.ToolsManifest)
+	}
+
 	// Missing tool error path.
 	missing := group.NewGroup(group.GroupConfig{Name: "g", ToolNames: []string{"nope"}})
 	if _, err := missing.ToolsetManifest("v1", mgr); err == nil {
