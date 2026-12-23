@@ -15,13 +15,48 @@
 package redis
 
 import (
+	"context"
+	"regexp"
 	"testing"
+	"time"
 
+	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
 func TestRedisMCPListTools(t *testing.T) {
-	setupRedisTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	t.Cleanup(cancel)
+
+	useRedis(ctx, t)
+	sourceConfig := getRedisVars(t)
+
+	client, err := initRedisClient(ctx, RedisAddress, RedisPass)
+	if err != nil {
+		t.Fatalf("unable to create Redis connection: %s", err)
+	}
+	t.Cleanup(func() { client.Close() })
+
+	// set up data for param tool
+	setupRedisDB(t, ctx, client)
+
+	// Write config into a file and pass it to command
+	toolsFile := tests.GetRedisValkeyToolsConfig(sourceConfig, RedisToolType)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
 	expectedTools := tests.GetBaseMCPExpectedTools()
 	for i := range expectedTools {
 		if expectedTools[i].Name == "my-array-tool" {
@@ -39,6 +74,52 @@ func TestRedisMCPListTools(t *testing.T) {
 }
 
 func TestRedisMCPCallTools(t *testing.T) {
-	setupRedisTest(t)
-	runRedisCallTests(t, tests.WithMCP())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	t.Cleanup(cancel)
+
+	useRedis(ctx, t)
+	sourceConfig := getRedisVars(t)
+
+	client, err := initRedisClient(ctx, RedisAddress, RedisPass)
+	if err != nil {
+		t.Fatalf("unable to create Redis connection: %s", err)
+	}
+	t.Cleanup(func() { client.Close() })
+
+	// set up data for param tool
+	setupRedisDB(t, ctx, client)
+
+	// Write config into a file and pass it to command
+	toolsFile := tests.GetRedisValkeyToolsConfig(sourceConfig, RedisToolType)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	select1Want, mcpMyFailToolWant, invokeParamWant, invokeIdNullWant, nullWant, mcpSelect1Want, mcpInvokeParamWant := tests.GetRedisValkeyWants()
+
+	t.Run("invoke", func(t *testing.T) {
+		tests.RunToolInvokeTest(t, select1Want, tests.WithMCP(),
+			tests.WithMyToolId3NameAliceWant(invokeParamWant),
+			tests.WithMyArrayToolWant(invokeParamWant),
+			tests.WithMyToolById4Want(invokeIdNullWant),
+			tests.WithNullWant(nullWant),
+		)
+	})
+	t.Run("mcp_call", func(t *testing.T) {
+		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want,
+			tests.WithMcpMyToolId3NameAliceWant(mcpInvokeParamWant),
+			tests.WithMcpMySecureToolWant(invokeParamWant),
+		)
+	})
 }
