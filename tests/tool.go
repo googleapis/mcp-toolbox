@@ -130,7 +130,12 @@ func RunToolGetTestByName(t *testing.T, name string, want map[string]any) {
 }
 
 // RunToolInvokeSimpleTest runs the tool invoke endpoint with no parameters
-func RunToolInvokeSimpleTest(t *testing.T, name string, simpleWant string) {
+func RunToolInvokeSimpleTest(t *testing.T, name string, simpleWant string, opts ...ToolExecOption) {
+	config := &ToolExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
+
 	// Test tool invoke endpoint
 	invokeTcs := []struct {
 		name          string
@@ -151,6 +156,39 @@ func RunToolInvokeSimpleTest(t *testing.T, name string, simpleWant string) {
 	}
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
+			if config.isMCP {
+				statusCode, mcpResp, err := InvokeMCPTool(t, name, map[string]any{}, tc.requestHeader)
+				if err != nil {
+					t.Fatalf("native error executing %s: %s", name, err)
+				}
+				if statusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("expected status 200, got %d", statusCode)
+				}
+				if mcpResp.Error != nil {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("%s returned JSON-RPC error: %v", name, mcpResp.Error)
+				}
+				if mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("%s returned error result: %v", name, mcpResp.Result)
+				}
+				gotBytes, err := json.Marshal(getMCPResultText(t, mcpResp))
+				if err != nil {
+					t.Fatalf("error marshaling MCP result: %v", err)
+				}
+				if !strings.Contains(string(gotBytes), tc.want) {
+					t.Fatalf("unexpected value: got %q, want %q", string(gotBytes), tc.want)
+				}
+				return
+			}
+
 			// Send Tool invocation request
 			resp, respBody := RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
 			if resp.StatusCode != http.StatusOK {
@@ -179,7 +217,12 @@ func RunToolInvokeSimpleTest(t *testing.T, name string, simpleWant string) {
 	}
 }
 
-func RunToolInvokeParametersTest(t *testing.T, name string, params []byte, simpleWant string) {
+func RunToolInvokeParametersTest(t *testing.T, name string, params []byte, simpleWant string, opts ...ToolExecOption) {
+	config := &ToolExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
+
 	// Test tool invoke endpoint
 	invokeTcs := []struct {
 		name          string
@@ -200,6 +243,48 @@ func RunToolInvokeParametersTest(t *testing.T, name string, params []byte, simpl
 	}
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
+			if config.isMCP {
+				var args map[string]any
+				if len(params) > 0 {
+					if err := json.Unmarshal(params, &args); err != nil {
+						t.Fatalf("error unmarshaling params: %v", err)
+					}
+				}
+				if args == nil {
+					args = map[string]any{}
+				}
+				statusCode, mcpResp, err := InvokeMCPTool(t, name, args, tc.requestHeader)
+				if err != nil {
+					t.Fatalf("native error executing %s: %s", name, err)
+				}
+				if statusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("expected status 200, got %d", statusCode)
+				}
+				if mcpResp.Error != nil {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("%s returned JSON-RPC error: %v", name, mcpResp.Error)
+				}
+				if mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("%s returned error result: %v", name, mcpResp.Result)
+				}
+				gotBytes, err := json.Marshal(getMCPResultText(t, mcpResp))
+				if err != nil {
+					t.Fatalf("error marshaling MCP result: %v", err)
+				}
+				if !strings.Contains(string(gotBytes), tc.want) {
+					t.Fatalf("unexpected value: got %q, want %q", string(gotBytes), tc.want)
+				}
+				return
+			}
+
 			// Send Tool invocation request
 			resp, respBody := RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
 			if resp.StatusCode != http.StatusOK {
