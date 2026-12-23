@@ -18,6 +18,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"strings"
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/contrib/detectors/gcp"
@@ -31,6 +34,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/oauth"
 )
 
@@ -113,13 +117,57 @@ func gcpOTLPResource(ctx context.Context, res *resource.Resource, telemetryGCPPr
 	return resource.Merge(resource.NewSchemaless(attrs...), res)
 }
 
-// gcpOTLPHeaders returns the gRPC metadata sent with every export request.
-// OTEL_EXPORTER_OTLP_HEADERS still applies on top of these.
-func gcpOTLPHeaders(telemetryGCPProject string) map[string]string {
+// gcpOTLPHeaders returns the gRPC metadata sent with every export request
+// for signal ("TRACES" or "METRICS").
+//
+// The exporters' WithHeaders replaces the headers they read from the
+// environment instead of merging with them, so the environment headers are
+// read here and kept: OTEL_EXPORTER_OTLP_<signal>_HEADERS, or
+// OTEL_EXPORTER_OTLP_HEADERS when that is unset, as the exporters do.
+// x-goog-user-project is added from telemetryGCPProject unless the
+// environment already sets it.
+func gcpOTLPHeaders(signal, telemetryGCPProject string) map[string]string {
+	headers := envOTLPHeaders(signal)
 	if telemetryGCPProject == "" {
+		return headers
+	}
+	for k := range headers {
+		if strings.EqualFold(k, gcpUserProjectHeader) {
+			return headers
+		}
+	}
+	if headers == nil {
+		headers = make(map[string]string, 1)
+	}
+	headers[gcpUserProjectHeader] = telemetryGCPProject
+	return headers
+}
+
+// envOTLPHeaders parses the OTLP header variables the way the OpenTelemetry
+// exporters do: comma-separated key=value pairs with URL-encoded values.
+// Malformed pairs are skipped.
+func envOTLPHeaders(signal string) map[string]string {
+	value := os.Getenv("OTEL_EXPORTER_OTLP_" + signal + "_HEADERS")
+	if value == "" {
+		value = os.Getenv("OTEL_EXPORTER_OTLP_HEADERS")
+	}
+	if value == "" {
 		return nil
 	}
-	return map[string]string{gcpUserProjectHeader: telemetryGCPProject}
+	headers := make(map[string]string)
+	for _, pair := range strings.Split(value, ",") {
+		k, v, ok := strings.Cut(pair, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			continue
+		}
+		decoded, err := url.PathUnescape(v)
+		if err != nil {
+			continue
+		}
+		headers[k] = strings.TrimSpace(decoded)
+	}
+	return headers
 }
 
 // gcpOTLPCredentials returns per-RPC credentials from Application Default
@@ -139,14 +187,20 @@ func newGCPOTLPTraceExporter(ctx context.Context, telemetryGCPProject string) (*
 	if err != nil {
 		return nil, err
 	}
+	return otlptracegrpc.New(ctx, gcpOTLPTraceOptions(credOpt, telemetryGCPProject)...)
+}
+
+func gcpOTLPTraceOptions(credOpt grpc.DialOption, telemetryGCPProject string) []otlptracegrpc.Option {
 	opts := []otlptracegrpc.Option{
 		otlptracegrpc.WithEndpoint(gcpOTLPEndpoint),
+		// Explicit, so OTEL_EXPORTER_OTLP_INSECURE cannot turn off the TLS the OAuth credentials need.
+		otlptracegrpc.WithTLSCredentials(credentials.NewTLS(nil)),
 		otlptracegrpc.WithDialOption(credOpt),
 	}
-	if headers := gcpOTLPHeaders(telemetryGCPProject); headers != nil {
+	if headers := gcpOTLPHeaders("TRACES", telemetryGCPProject); headers != nil {
 		opts = append(opts, otlptracegrpc.WithHeaders(headers))
 	}
-	return otlptracegrpc.New(ctx, opts...)
+	return opts
 }
 
 // newGCPOTLPMetricExporter creates an OTLP/gRPC metric exporter that sends
@@ -157,18 +211,24 @@ func newGCPOTLPMetricExporter(ctx context.Context, telemetryGCPProject string) (
 	if err != nil {
 		return nil, err
 	}
-	opts := []otlpmetricgrpc.Option{
-		otlpmetricgrpc.WithEndpoint(gcpOTLPEndpoint),
-		otlpmetricgrpc.WithDialOption(credOpt),
-	}
-	if headers := gcpOTLPHeaders(telemetryGCPProject); headers != nil {
-		opts = append(opts, otlpmetricgrpc.WithHeaders(headers))
-	}
-	exp, err := otlpmetricgrpc.New(ctx, opts...)
+	exp, err := otlpmetricgrpc.New(ctx, gcpOTLPMetricOptions(credOpt, telemetryGCPProject)...)
 	if err != nil {
 		return nil, err
 	}
 	return newPointLimitExporter(exp, gcpOTLPMaxPointsPerRequest), nil
+}
+
+func gcpOTLPMetricOptions(credOpt grpc.DialOption, telemetryGCPProject string) []otlpmetricgrpc.Option {
+	opts := []otlpmetricgrpc.Option{
+		otlpmetricgrpc.WithEndpoint(gcpOTLPEndpoint),
+		// Explicit, so OTEL_EXPORTER_OTLP_INSECURE cannot turn off the TLS the OAuth credentials need.
+		otlpmetricgrpc.WithTLSCredentials(credentials.NewTLS(nil)),
+		otlpmetricgrpc.WithDialOption(credOpt),
+	}
+	if headers := gcpOTLPHeaders("METRICS", telemetryGCPProject); headers != nil {
+		opts = append(opts, otlpmetricgrpc.WithHeaders(headers))
+	}
+	return opts
 }
 
 // pointLimitExporter wraps a metric.Exporter so that no single Export call
