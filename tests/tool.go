@@ -4668,12 +4668,12 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 	if _, err := pool.ExecContext(ctx, createTableStmt); err != nil {
 		t.Fatalf("unable to create test table: %s", err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		dropTableStmt := fmt.Sprintf("DROP TABLE IF EXISTS %s", testTableName)
 		if _, err := pool.ExecContext(ctx, dropTableStmt); err != nil {
 			t.Logf("warning: unable to drop test table: %v", err)
 		}
-	}()
+	})
 
 	// insert sample data
 	insertStmt := fmt.Sprintf(`
@@ -4688,26 +4688,25 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 	// Generating stats for query
 	var wg sync.WaitGroup
 	wg.Add(1)
+	
+	lockCtx, cancelLock := context.WithCancel(ctx)
+	
 	go func() {
 		defer wg.Done()
-		tx, err := pool.BeginTx(ctx, nil)
+		tx, err := pool.BeginTx(lockCtx, nil)
 		if err != nil {
-			t.Logf("warning: unable to begin transaction: %v", err)
 			return
 		}
 		defer func() {
-			if err := tx.Rollback(); err != nil {
-				t.Logf("warning: unable to rollback transaction: %v", err)
-			}
+			_ = tx.Rollback()
 		}()
 
 		selectStmt := fmt.Sprintf("SELECT * FROM %s WHERE id = 1 FOR UPDATE", testTableName)
-		if _, err := tx.ExecContext(ctx, selectStmt); err != nil {
-			t.Logf("warning: unable to execute select: %v", err)
+		if _, err := tx.ExecContext(lockCtx, selectStmt); err != nil {
 			return
 		}
-		// Hold the lock for a while to allow tests to run
-		time.Sleep(10 * time.Second)
+		// Hold the lock until the test cleans up and cancels lockCtx
+		<-lockCtx.Done()
 	}()
 	// Give it a moment to actually acquire the lock
 	time.Sleep(1 * time.Second)
@@ -4790,6 +4789,8 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 			}
 		})
 	}
+	// Important: release the lock immediately so the go routine finishes and we don't block
+	cancelLock()
 	wg.Wait()
 }
 
