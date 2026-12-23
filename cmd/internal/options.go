@@ -136,6 +136,8 @@ func (opts *ToolboxOptions) Setup(ctx context.Context) (context.Context, func(co
 
 	go opts.checkVersion(context.WithoutCancel(ctx))
 
+	opts.warnDeprecatedTelemetryGCP(ctx)
+
 	// Set up OpenTelemetry
 	otelShutdown, err := telemetry.SetupOTel(ctx, opts.Cfg.Version, opts.Cfg.TelemetryOTLP, opts.Cfg.TelemetryGCP, opts.Cfg.TelemetryGCPProject, opts.Cfg.TelemetryServiceName, opts.Cfg.TelemetryGCPOTLP)
 	if err != nil {
@@ -411,6 +413,16 @@ func (opts *ToolboxOptions) checkVersion(ctx context.Context) {
 
 // loadRestrictionsFromEnv reads the source and tool type restrictions from
 // TOOLBOX_ALLOWED_SOURCES and TOOLBOX_DISALLOWED_TOOLS into opts.Cfg.
+// warnDeprecatedTelemetryGCP logs a warning when the legacy --telemetry-gcp
+// exporter is in use. Its Google Cloud exporters are archived after
+// January 1, 2027.
+func (opts *ToolboxOptions) warnDeprecatedTelemetryGCP(ctx context.Context) {
+	if !opts.Cfg.TelemetryGCP {
+		return
+	}
+	opts.Logger.WarnContext(ctx, "--telemetry-gcp is deprecated and will be removed in Toolbox v2: use --telemetry-gcp-otlp instead. Its metrics are written under prometheus.googleapis.com/ instead of workload.googleapis.com/, so dashboards and alerts need updating; see https://mcp-toolbox.dev/documentation/monitoring/telemetry/")
+}
+
 func (opts *ToolboxOptions) loadRestrictionsFromEnv() {
 	if items := parseCommaSeparatedList(os.Getenv(allowedSourcesEnvVar)); len(items) > 0 {
 		opts.Cfg.AllowedSources = items
