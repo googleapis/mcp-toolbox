@@ -31,7 +31,6 @@ func TestFirebirdMCPListTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
 
-	useFirebird(ctx, t)
 	sourceConfig := getFirebirdVars(t)
 
 	shortUUID := strings.ReplaceAll(uuid.New().String(), "-", "")[:8]
@@ -68,7 +67,6 @@ func TestFirebirdMCPCallTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
 
-	useFirebird(ctx, t)
 	sourceConfig := getFirebirdVars(t)
 
 	db, err := initFirebirdConnection(FirebirdHost, FirebirdPort, FirebirdUser, FirebirdPass, FirebirdDatabase)

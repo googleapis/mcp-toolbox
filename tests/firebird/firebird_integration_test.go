@@ -17,6 +17,7 @@ package firebird
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -31,7 +32,6 @@ import (
 	"github.com/moby/moby/api/types/network"
 	_ "github.com/nakagami/firebirdsql"
 	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/log"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
@@ -43,16 +43,17 @@ var (
 	FirebirdPort       = os.Getenv("FIREBIRD_PORT")
 	FirebirdUser       = os.Getenv("FIREBIRD_USER")
 	FirebirdPass       = os.Getenv("FIREBIRD_PASS")
+
+	usingEphemeralFirebird bool
 )
 
 const (
 	firebirdImage             = "firebirdsql/firebird:5"
 	firebirdContainerDatabase = "/var/lib/firebird/data/test_database.fdb"
+	firebirdCleanupTimeout    = 5 * time.Second
 )
 
-func setupFirebirdContainer(ctx context.Context, t *testing.T) (host, port, user, pass, database string) {
-	t.Helper()
-
+func setupFirebirdContainer(ctx context.Context) (container testcontainers.Container, host, port, user, pass, database string, err error) {
 	user = "testuser"
 	pass = strings.ReplaceAll(uuid.New().String(), "-", "")
 	rootPass := strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -75,39 +76,56 @@ func setupFirebirdContainer(ctx context.Context, t *testing.T) (host, port, user
 		).WithStartupTimeoutDefault(3 * time.Minute).WithDeadline(3 * time.Minute),
 	}
 
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+	container, err = testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: req,
 		Started:          true,
-		Logger:           log.TestLogger(t),
 	})
-	testcontainers.CleanupContainer(t, container)
 	if err != nil {
-		t.Fatalf("failed to start Firebird container: %s", err)
+		return container, "", "", "", "", "", fmt.Errorf("failed to start Firebird container: %w", err)
 	}
 
 	host, err = container.Host(ctx)
 	if err != nil {
-		t.Fatalf("failed to get Firebird container host: %s", err)
+		return container, "", "", "", "", "", fmt.Errorf("failed to get Firebird container host: %w", err)
 	}
 	mappedPort, err := container.MappedPort(ctx, "3050/tcp")
 	if err != nil {
-		t.Fatalf("failed to get Firebird container mapped port: %s", err)
+		return container, "", "", "", "", "", fmt.Errorf("failed to get Firebird container mapped port: %w", err)
 	}
-	return host, mappedPort.Port(), user, pass, database
+	return container, host, mappedPort.Port(), user, pass, database, nil
 }
 
-func useFirebird(ctx context.Context, t *testing.T) {
-	t.Helper()
-	if FirebirdHost != "" {
-		return
+func TestMain(m *testing.M) {
+	var container testcontainers.Container
+	if FirebirdHost == "" {
+		fmt.Fprintf(os.Stderr, "FIREBIRD_HOST not set; starting ephemeral %s container\n", firebirdImage)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		var host, port, user, pass, database string
+		var err error
+		container, host, port, user, pass, database, err = setupFirebirdContainer(ctx)
+		cancel()
+		if err != nil {
+			if container != nil {
+				termCtx, termCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				_ = container.Terminate(termCtx)
+				termCancel()
+			}
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+		FirebirdHost, FirebirdPort, FirebirdUser, FirebirdPass, FirebirdDatabase = host, port, user, pass, database
+		usingEphemeralFirebird = true
 	}
-	t.Logf("FIREBIRD_HOST not set; starting ephemeral %s container", firebirdImage)
-	host, port, user, pass, database := setupFirebirdContainer(ctx, t)
-	origHost, origPort, origUser, origPass, origDatabase := FirebirdHost, FirebirdPort, FirebirdUser, FirebirdPass, FirebirdDatabase
-	t.Cleanup(func() {
-		FirebirdHost, FirebirdPort, FirebirdUser, FirebirdPass, FirebirdDatabase = origHost, origPort, origUser, origPass, origDatabase
-	})
-	FirebirdHost, FirebirdPort, FirebirdUser, FirebirdPass, FirebirdDatabase = host, port, user, pass, database
+
+	code := m.Run()
+	if container != nil {
+		termCtx, termCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := container.Terminate(termCtx); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to terminate Firebird container: %v\n", err)
+		}
+		termCancel()
+	}
+	os.Exit(code)
 }
 
 func getFirebirdVars(t *testing.T) map[string]any {
@@ -154,7 +172,6 @@ func TestFirebirdToolEndpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	useFirebird(ctx, t)
 	sourceConfig := getFirebirdVars(t)
 
 	args := []string{"--enable-api"}
@@ -226,19 +243,27 @@ func isFirebirdNotFoundError(err error) bool {
 		strings.Contains(errMsg, "unknown")
 }
 
-func dropFirebirdObject(t *testing.T, ctx context.Context, db *sql.DB, objType, query string) {
+func dropFirebirdObject(t *testing.T, db *sql.DB, objType, query string) {
 	t.Helper()
-	if _, err := db.ExecContext(ctx, query); err != nil && !isFirebirdNotFoundError(err) {
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), firebirdCleanupTimeout)
+	defer cancel()
+	if _, err := db.ExecContext(cleanupCtx, query); err != nil && !isFirebirdNotFoundError(err) {
+		// Firebird holds a metadata lock when toolbox's unclosed pool still has an idle connection.
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Logf("timeout dropping %s (%s): %v", objType, query, err)
+			return
+		}
 		t.Errorf("failed to drop %s (%s): %v", objType, query, err)
 	}
 }
 
 func registerFirebirdTableCleanup(t *testing.T, db *sql.DB, tableName string) {
 	t.Helper()
+	if usingEphemeralFirebird && tableName != "t" {
+		return
+	}
 	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		dropFirebirdObject(t, cleanupCtx, db, "table", fmt.Sprintf("DROP TABLE %s", tableName))
+		dropFirebirdObject(t, db, "table", fmt.Sprintf("DROP TABLE %s", tableName))
 	})
 }
 
@@ -249,24 +274,23 @@ func setupFirebirdTable(t *testing.T, ctx context.Context, db *sql.DB, createSta
 		t.Fatalf("unable to connect to test database: %s", err)
 	}
 
-	// Register cleanup before creating objects so a partial setup failure never leaks.
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+	// Register cleanup before creating objects when running against a persistent database.
+	if !usingEphemeralFirebird {
+		t.Cleanup(func() {
+			dropObjects := []struct {
+				objType string
+				query   string
+			}{
+				{"trigger", fmt.Sprintf("DROP TRIGGER BI_%s_ID", tableName)},
+				{"table", fmt.Sprintf("DROP TABLE %s", tableName)},
+				{"generator", fmt.Sprintf("DROP GENERATOR GEN_%s_ID", tableName)},
+			}
 
-		dropObjects := []struct {
-			objType string
-			query   string
-		}{
-			{"trigger", fmt.Sprintf("DROP TRIGGER BI_%s_ID", tableName)},
-			{"table", fmt.Sprintf("DROP TABLE %s", tableName)},
-			{"generator", fmt.Sprintf("DROP GENERATOR GEN_%s_ID", tableName)},
-		}
-
-		for _, obj := range dropObjects {
-			dropFirebirdObject(t, cleanupCtx, db, obj.objType, obj.query)
-		}
-	})
+			for _, obj := range dropObjects {
+				dropFirebirdObject(t, db, obj.objType, obj.query)
+			}
+		})
+	}
 
 	for _, stmt := range createStatements {
 		_, err = db.ExecContext(ctx, stmt)
