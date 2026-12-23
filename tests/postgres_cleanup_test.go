@@ -144,6 +144,31 @@ func TestShouldCleanupPostgresResource(t *testing.T) {
 			want:     false,
 		},
 		{
+			name:     "numeric prefix with non-hex backup suffix is not swept",
+			resource: "test_db_stats_2024_backup",
+			want:     false,
+		},
+		{
+			name:     "numeric prefix with non-hex name suffix is not swept",
+			resource: "test_user_123_alice",
+			want:     false,
+		},
+		{
+			name:     "empty hex suffix after timestamp underscore is not swept",
+			resource: fmt.Sprintf("test_db_stats_%d_", staleTS),
+			want:     false,
+		},
+		{
+			name:     "short hex suffix is not swept",
+			resource: fmt.Sprintf("test_db_stats_%d_a1b2c3d", staleTS),
+			want:     false,
+		},
+		{
+			name:     "uppercase hex suffix is not swept",
+			resource: fmt.Sprintf("test_db_stats_%d_A1B2C3D4", staleTS),
+			want:     false,
+		},
+		{
 			name:     "empty suffix after prefix is not swept",
 			resource: "test_db_stats_",
 			want:     false,

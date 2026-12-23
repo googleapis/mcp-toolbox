@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -2933,25 +2934,25 @@ func newTimestampedPostgresIdentifier(prefix string, now time.Time) string {
 	return fmt.Sprintf("%s%d_%s", prefix, now.Unix(), strings.ReplaceAll(uuid.NewString(), "-", "")[:8])
 }
 
+var postgresTimestampedSuffixPattern = regexp.MustCompile(`^([1-9][0-9]*)_[0-9a-f]{8}$`)
+
 // shouldCleanupPostgresResource reports whether a Postgres test resource name
-// matching one of prefixes carries a valid Unix timestamp older than
-// postgresOrphanedResourceTTL. Names without a parseable timestamp are skipped
-// so concurrently running pre-timestamp test suites are never disrupted.
+// matching one of prefixes carries the full generated identifier format
+// (<prefix><unix_seconds>_<8 lowercase hex characters>) with a timestamp older
+// than postgresOrphanedResourceTTL. Names that do not match this exact format
+// are skipped so unrelated or pre-timestamp resources on shared instances are
+// never disrupted.
 func shouldCleanupPostgresResource(name string, now time.Time, prefixes ...string) bool {
 	for _, prefix := range prefixes {
 		if !strings.HasPrefix(name, prefix) {
 			continue
 		}
 
-		suffix := strings.TrimPrefix(name, prefix)
-		if suffix == "" {
+		matches := postgresTimestampedSuffixPattern.FindStringSubmatch(strings.TrimPrefix(name, prefix))
+		if matches == nil {
 			return false
 		}
-		separator := strings.IndexByte(suffix, '_')
-		if separator < 0 {
-			return false
-		}
-		createdAt, err := strconv.ParseInt(suffix[:separator], 10, 64)
+		createdAt, err := strconv.ParseInt(matches[1], 10, 64)
 		if err != nil {
 			return false
 		}
@@ -3094,7 +3095,6 @@ func setUpDatabase(t *testing.T, ctx context.Context, pool *pgxpool.Pool, dbName
 
 	_, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD 'password';", quotedOwner))
 	if err != nil {
-		dropOwnerOnSetupErr()
 		t.Fatalf("failed to create %s: %v", dbOwner, err)
 	}
 	_, err = pool.Exec(ctx, fmt.Sprintf("GRANT %s TO current_user;", quotedOwner))
@@ -3134,17 +3134,12 @@ func setupPostgresRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (
 	quotedSuper := pgx.Identifier{superUser}.Sanitize()
 	quotedNormal := pgx.Identifier{normalUser}.Sanitize()
 
+	var createdRoles []string
 	dropRoles := func(cleanupCtx context.Context, reportErr func(format string, args ...any)) {
-		for _, role := range []struct {
-			name   string
-			quoted string
-		}{
-			{normalUser, quotedNormal},
-			{superUser, quotedSuper},
-			{adminUser, quotedAdmin},
-		} {
-			if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", role.quoted)); err != nil && reportErr != nil {
-				reportErr("failed to drop role %s: %v", role.name, err)
+		for i := len(createdRoles) - 1; i >= 0; i-- {
+			role := createdRoles[i]
+			if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", pgx.Identifier{role}.Sanitize())); err != nil && reportErr != nil {
+				reportErr("failed to drop role %s: %v", role, err)
 			}
 		}
 	}
@@ -3157,21 +3152,23 @@ func setupPostgresRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (
 
 	createAdminStmt := fmt.Sprintf("CREATE ROLE %s NOLOGIN;", quotedAdmin)
 	if _, err := pool.Exec(ctx, createAdminStmt); err != nil {
-		cleanupOnSetupErr()
 		t.Fatalf("unable to create role %s: %v", adminUser, err)
 	}
+	createdRoles = append(createdRoles, adminUser)
 
 	createSuperUserStmt := fmt.Sprintf("CREATE ROLE %s LOGIN CREATEDB;", quotedSuper)
 	if _, err := pool.Exec(ctx, createSuperUserStmt); err != nil {
 		cleanupOnSetupErr()
 		t.Fatalf("unable to create role %s: %v", superUser, err)
 	}
+	createdRoles = append(createdRoles, superUser)
 
 	createNormalUserStmt := fmt.Sprintf("CREATE ROLE %s LOGIN;", quotedNormal)
 	if _, err := pool.Exec(ctx, createNormalUserStmt); err != nil {
 		cleanupOnSetupErr()
 		t.Fatalf("unable to create role %s: %v", normalUser, err)
 	}
+	createdRoles = append(createdRoles, normalUser)
 
 	// Establish Relationships (Admin -> Superuser -> Normal)
 	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s;", quotedAdmin, quotedSuper)); err != nil {
