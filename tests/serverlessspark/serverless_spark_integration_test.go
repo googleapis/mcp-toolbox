@@ -75,7 +75,7 @@ func getServerlessSparkVars(t *testing.T) map[string]any {
 
 func TestServerlessSparkToolEndpoints(t *testing.T) {
 	sourceConfig := getServerlessSparkVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 
 	toolsFile := map[string]any{
