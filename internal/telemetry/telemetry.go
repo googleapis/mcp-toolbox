@@ -212,17 +212,24 @@ func newMeterProvider(ctx context.Context, r *resource.Resource, telemetryOTLP s
 		metricOpts = append(metricOpts, metric.WithResource(r))
 	}
 
-	// Configure custom histogram bucket boundaries for duration metrics as per MCP semantic conventions.
-	// Source: https://opentelemetry.io/docs/specs/semconv/gen-ai/mcp/#metric-mcpserversessionduration
-	durationBuckets := []float64{0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300}
+	metricOpts = append(metricOpts, metric.WithView(durationViews()...))
 
-	// Create views for duration histograms
-	durationHistogramNames := []string{
-		mcpOperationDurationName,
-		mcpSessionDurationName,
-		toolExecutionDurationName,
-	}
+	meterProvider := metric.NewMeterProvider(metricOpts...)
+	return meterProvider, nil
+}
 
+// Custom histogram bucket boundaries for duration metrics as per MCP semantic conventions.
+// Source: https://opentelemetry.io/docs/specs/semconv/gen-ai/mcp/#metric-mcpserversessionduration
+var durationBuckets = []float64{0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300}
+
+var durationHistogramNames = []string{
+	mcpOperationDurationName,
+	mcpSessionDurationName,
+	toolExecutionDurationName,
+}
+
+// durationViews applies durationBuckets to the duration histograms.
+func durationViews() []metric.View {
 	views := make([]metric.View, 0, len(durationHistogramNames))
 	for _, name := range durationHistogramNames {
 		views = append(views, metric.NewView(
@@ -234,10 +241,7 @@ func newMeterProvider(ctx context.Context, r *resource.Resource, telemetryOTLP s
 			},
 		))
 	}
-	metricOpts = append(metricOpts, metric.WithView(views...))
-
-	meterProvider := metric.NewMeterProvider(metricOpts...)
-	return meterProvider, nil
+	return views
 }
 
 func wrapGCPProjectHint(err error) error {
