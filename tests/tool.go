@@ -4654,9 +4654,6 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 		opt(config)
 	}
 
-	lockCtx, cancelLock := context.WithCancel(ctx)
-	defer cancelLock()
-
 	// Create table and lock the table for test
 	testTableName := "test_list_table_stats_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	createTableStmt := fmt.Sprintf(`
@@ -4692,7 +4689,7 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		tx, err := pool.BeginTx(lockCtx, nil)
+		tx, err := pool.BeginTx(ctx, nil)
 		if err != nil {
 			t.Logf("warning: unable to begin transaction: %v", err)
 			return
@@ -4704,12 +4701,12 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 		}()
 
 		selectStmt := fmt.Sprintf("SELECT * FROM %s WHERE id = 1 FOR UPDATE", testTableName)
-		if _, err := tx.ExecContext(lockCtx, selectStmt); err != nil {
+		if _, err := tx.ExecContext(ctx, selectStmt); err != nil {
 			t.Logf("warning: unable to execute select: %v", err)
 			return
 		}
 		// Hold the lock for a while to allow tests to run
-		<-lockCtx.Done()
+		time.Sleep(10 * time.Second)
 	}()
 	// Give it a moment to actually acquire the lock
 	time.Sleep(1 * time.Second)
@@ -4786,13 +4783,12 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 				requiredFields := []string{"thread_id", "process_id", "table_schema", "table_name", "lock_type", "lock_mode", "lock_status", "transaction_state", "current_operation", "query"}
 				for _, field := range requiredFields {
 					if _, ok := got[0][field]; !ok {
-						t.Errorf("missing expected field: %s in result: %v", field, got[0])
+						t.Errorf("missing expected field in result: %s", field)
 					}
 				}
 			}
 		})
 	}
-	cancelLock()
 	wg.Wait()
 }
 
