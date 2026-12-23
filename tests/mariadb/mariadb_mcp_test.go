@@ -237,4 +237,5 @@ func TestMariaDBMCPCallTools(t *testing.T) {
 	tests.RunMySQLListActiveQueriesTest(t, t.Context(), pool, tests.WithMCPExec())
 	tests.RunMySQLListTablesMissingUniqueIndexes(t, t.Context(), pool, MariaDBDatabase, tests.WithMCPExec())
 	tests.RunMySQLListTableFragmentationTest(t, MariaDBDatabase, tableNameParam, tableNameAuth, tests.WithMCPExec())
+	RunMariaDBSystemVersionedTablesTest(t, t.Context(), pool, MariaDBDatabase, withMCPExec())
 }
