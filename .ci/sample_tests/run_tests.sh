@@ -47,6 +47,7 @@ start_cloud_sql_proxy() {
   echo "Starting Cloud SQL Proxy..."
   wget -q "https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/v2.10.0/cloud-sql-proxy.linux.amd64" -O /usr/local/bin/cloud-sql-proxy
   chmod +x /usr/local/bin/cloud-sql-proxy
+  rm -f -- "$PROXY_LOG" && (umask 077 && : > "$PROXY_LOG")
   cloud-sql-proxy "${CLOUD_SQL_INSTANCE}" > "$PROXY_LOG" 2>&1 &
   PROXY_PID=$!
 
@@ -70,6 +71,7 @@ setup_toolbox() {
   unset TOOLS_YAML_CONTENT
   wget -q "https://storage.googleapis.com/mcp-toolbox-for-databases/v${VERSION}/linux/amd64/toolbox" -O "/toolbox"
   chmod +x "/toolbox"
+  rm -f -- "$TOOLBOX_LOG" && (umask 077 && : > "$TOOLBOX_LOG")
   /toolbox --tools-file "$TOOLBOX_YAML" --disable-reload > "$TOOLBOX_LOG" 2>&1 &
   TOOLBOX_PID=$!
   
@@ -131,6 +133,10 @@ run_clean_env() {
     return 1
   fi
 
+  if [ -n "${CLEAN_ENV_USER:-}" ]; then
+    env_args+=("USER=${CLEAN_ENV_USER}")
+  fi
+
   while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
     env_args+=("$1")
     shift
@@ -141,7 +147,11 @@ run_clean_env() {
   fi
   shift
 
-  env -i "${env_args[@]}" "$@"
+  if [ -n "${CLEAN_ENV_USER:-}" ]; then
+    runuser -u "$CLEAN_ENV_USER" -- env -i "${env_args[@]}" "$@"
+  else
+    env -i "${env_args[@]}" "$@"
+  fi
 }
 
 run_python_test() {
@@ -185,36 +195,67 @@ run_python_test() {
 run_js_test() {
   local dir=$1
   local name=$(basename "$dir")
+  local parent_dir=$(dirname "$dir")
   echo "--- Running JS Test: $name ---"
   (
-    cd "$dir" || exit 1
+    local work_dir
+    work_dir=$(mktemp -d) || exit 1
+    trap 'rm -rf -- "$work_dir"' EXIT
+
+    mkdir -p "$work_dir/.home/.npm" || exit 1
+    while IFS= read -r -d '' f; do
+      cp -P -- "$f" "$work_dir/" || exit 1
+    done < <(find "$parent_dir" -maxdepth 1 -type f -print0)
+    cp -rPT -- "$dir" "$work_dir/$name" || exit 1
+    rm -rf -- "$work_dir/$name/node_modules"
+
+    local CLEAN_ENV_USER=""
+    if [ "$(id -u)" -eq 0 ]; then
+      if ! command -v runuser >/dev/null 2>&1 || ! id -u node >/dev/null 2>&1; then
+        echo "ERROR: Cannot drop privileges for JS sample tests: runuser or node user unavailable." >&2
+        exit 1
+      fi
+      chown -hR -- node:node "$work_dir" || exit 1
+      chmod 700 -- "$work_dir" || exit 1
+      chmod -R u+rwX -- "$work_dir" || exit 1
+      CLEAN_ENV_USER="node"
+    fi
+
+    cd "$work_dir/$name" || exit 1
     if [ -f "package-lock.json" ]; then
       run_clean_env install \
+        "HOME=${work_dir}/.home" \
+        "npm_config_cache=${work_dir}/.home/.npm" \
         "npm_config_ignore_scripts=true" \
         -- npm ci -q --ignore-scripts || exit 1
     else
       run_clean_env install \
+        "HOME=${work_dir}/.home" \
+        "npm_config_cache=${work_dir}/.home/.npm" \
         "npm_config_ignore_scripts=true" \
         -- npm install -q --ignore-scripts || exit 1
     fi
     
-    cd .. || exit 1
+    cd "$work_dir" || exit 1
     # Looking for a JS test file in the parent directory
     local test_file=$(find . -maxdepth 1 -name "*test.js" | head -n 1)
     local rc=0
     if [ -n "$test_file" ]; then
         echo "Found native test: $test_file. Running node --test..."
         run_clean_env test \
+          "HOME=${work_dir}/.home" \
+          "npm_config_cache=${work_dir}/.home/.npm" \
           "npm_config_ignore_scripts=true" \
           "ORCH_NAME=${name}" \
           -- node --test "$test_file" || rc=$?
     else
         echo "No native test found. running agent directly..."
         run_clean_env test \
+          "HOME=${work_dir}/.home" \
+          "npm_config_cache=${work_dir}/.home/.npm" \
           "npm_config_ignore_scripts=true" \
           -- node "${name}/${AGENT_FILE_PATTERN}" || rc=$?
     fi
-    rm -rf "${name}/node_modules"
     exit "$rc"
   )
 }
