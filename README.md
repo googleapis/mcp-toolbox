@@ -92,6 +92,13 @@ You can use the Toolbox in any MCP-compatible IDE or client (e.g., Gemini CLI, G
     }
     ```
 
+    Install the same PostgreSQL prebuilt configuration with one click:
+
+    [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=flat-square&logo=visual-studio-code&logoColor=white)](https://insiders.vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522toolbox-postgres%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522%2540toolbox-sdk%252Fserver%2522%252C%2522--prebuilt%253Dpostgres%2522%252C%2522--stdio%2522%255D%257D)
+    [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](cursor://anysphere.cursor-deeplink/mcp/install?name=toolbox-postgres&config=eyJuYW1lIjoidG9vbGJveC1wb3N0Z3JlcyIsImNvbW1hbmQiOiJucHgiLCJhcmdzIjpbIi15IiwiQHRvb2xib3gtc2RrL3NlcnZlciIsIi0tcHJlYnVpbHQ9cG9zdGdyZXMiLCItLXN0ZGlvIl19)
+
+    After installation, set the required database environment variables in the new server configuration.
+
 2. Set the appropriate environment variables to connect, see the [Prebuilt Tools Reference](https://mcp-toolbox.dev/documentation/configuration/prebuilt-configs/).
 
 When you run Toolbox with a `--prebuilt=<database>` flag, you instantly get access to standard tools to interact with that database. You can also specify a specific toolset using the `--prebuilt=<database>/<toolset>` syntax (e.g., `--prebuilt=postgres/data` to only load SQL tools). 
