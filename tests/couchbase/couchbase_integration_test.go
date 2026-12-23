@@ -65,10 +65,9 @@ func initCouchbaseCluster(connectionString, username, password string) (*gocb.Cl
 	return cluster, nil
 }
 
-func setupCouchbaseTest(t *testing.T, args ...string) string {
-	t.Helper()
+func TestCouchbaseToolEndpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	t.Cleanup(cancel)
+	defer cancel()
 
 	// Start Couchbase Container
 	cbContainer, err := tccouchbase.Run(ctx, "couchbase/server:7.2.0",
@@ -94,11 +93,7 @@ func setupCouchbaseTest(t *testing.T, args ...string) string {
 	if err != nil {
 		t.Fatalf("unable to create Couchbase connection: %s", err)
 	}
-	t.Cleanup(func() {
-		if err := cluster.Close(nil); err != nil {
-			t.Errorf("failed to close Couchbase cluster: %v", err)
-		}
-	})
+	defer cluster.Close(nil)
 
 	sourceConfig := getCouchbaseVars(connectionString)
 	scopeName := "_default"
@@ -110,25 +105,26 @@ func setupCouchbaseTest(t *testing.T, args ...string) string {
 
 	paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getCouchbaseParamToolInfo(collectionNameParam)
 	teardown1 := setupCouchbaseCollection(t, ctx, cluster, defaultBucketName, scopeName, collectionNameParam, paramTestParams)
-	t.Cleanup(func() { teardown1(t) })
+	defer teardown1(t)
 
 	authToolStmt, authTestParams := getCouchbaseAuthToolInfo(collectionNameAuth)
 	teardown2 := setupCouchbaseCollection(t, ctx, cluster, defaultBucketName, scopeName, collectionNameAuth, authTestParams)
-	t.Cleanup(func() { teardown2(t) })
+	defer teardown2(t)
 
 	tmplSelectCombined, tmplSelectFilterCombined, tmplSelectAll, params3 := getCouchbaseTemplateParamToolInfo()
 	teardown3 := setupCouchbaseCollection(t, ctx, cluster, defaultBucketName, scopeName, collectionNameTemplateParam, params3)
-	t.Cleanup(func() { teardown3(t) })
+	defer teardown3(t)
 
 	// Configure Toolbox
 	toolsFile := tests.GetToolsConfig(sourceConfig, couchbaseToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
 	toolsFile = tests.AddTemplateParamConfig(t, toolsFile, couchbaseToolType, tmplSelectCombined, tmplSelectFilterCombined, tmplSelectAll)
 
+	args := []string{"--enable-api"}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization failed: %s", err)
 	}
-	t.Cleanup(cleanup)
+	defer cleanup()
 
 	// Wait for server
 	waitCtx, waitCancel := context.WithTimeout(ctx, 20*time.Second)
@@ -137,41 +133,27 @@ func setupCouchbaseTest(t *testing.T, args ...string) string {
 		t.Fatalf("toolbox didn't start: %s", err)
 	}
 
-	return collectionNameTemplateParam
-}
-
-func runCouchbaseCallTests(t *testing.T, collectionName string, invokeOptions []tests.InvokeTestOption, templateOptions []tests.TemplateParamOption) {
-	t.Helper()
+	// Assertions
 	select1Want := "[{\"$1\":1}]"
 	mcpMyFailToolWant := `{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":"error processing request: unable to execute query: parsing failure | {\"statement\":\"SELEC 1;\"`
 	mcpSelect1Want := `{"jsonrpc":"2.0","id":"invoke my-auth-required-tool","result":{"content":[{"type":"text","text":"{\"$1\":1}"}]}}`
 	tmplSelectId1Want := "[{\"age\":21,\"id\":1,\"name\":\"Alex\"}]"
 	selectAllWant := "[{\"age\":21,\"id\":1,\"name\":\"Alex\"},{\"age\":100,\"id\":2,\"name\":\"Alice\"}]"
 
-	t.Run("invoke", func(t *testing.T) {
-		tests.RunToolInvokeTest(t, select1Want, invokeOptions...)
-	})
-	t.Run("mcp_call", func(t *testing.T) {
+	t.Run("GeneralTests", func(t *testing.T) {
+		tests.RunToolGetTest(t)
+		tests.RunToolInvokeTest(t, select1Want)
 		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
 	})
-	t.Run("template_parameters", func(t *testing.T) {
-		opts := []tests.TemplateParamOption{
+
+	t.Run("TemplateTests", func(t *testing.T) {
+		tests.RunToolInvokeWithTemplateParameters(t, collectionNameTemplateParam,
 			tests.WithTmplSelectId1Want(tmplSelectId1Want),
 			tests.WithSelectAllWant(selectAllWant),
 			tests.DisableDdlTest(),
 			tests.DisableInsertTest(),
-		}
-		tests.RunToolInvokeWithTemplateParameters(t, collectionName, append(opts, templateOptions...)...)
+		)
 	})
-}
-
-func TestCouchbaseToolEndpoints(t *testing.T) {
-	collectionName := setupCouchbaseTest(t, "--enable-api")
-
-	t.Run("GeneralTests", func(t *testing.T) {
-		tests.RunToolGetTest(t)
-	})
-	runCouchbaseCallTests(t, collectionName, nil, nil)
 }
 
 // setupCouchbaseCollection creates a scope and collection and inserts test data
