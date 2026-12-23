@@ -209,7 +209,7 @@ func (s *stdioSession) Start(ctx context.Context) error {
 // readInputStream reads requests/notifications from MCP clients through stdin
 func (s *stdioSession) readInputStream(ctx context.Context) error {
 	sessionStart := time.Now()
-	ctx = util.WithUserAgent(ctx, s.server.version)
+	ctx = util.WithUserAgent(ctx, s.server.userAgentVersion)
 	ctx = util.WithSQLCommenterEnabled(ctx, s.server.sqlCommenterEnabled)
 
 	// Define attributes for session metrics
@@ -468,7 +468,7 @@ func sseHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	q.Set("sessionId", sessionId)
 	messageEndpoint := fmt.Sprintf("%s://%s/mcp%s?%s", proto, r.Host, toolsetURL, q.Encode())
-	s.logger.DebugContext(ctx, fmt.Sprintf("sending endpoint event: %s", messageEndpoint))
+	s.logger.DebugContext(ctx, fmt.Sprintf("sending endpoint event: %s://%s/mcp%s?[REDACTED]", proto, r.Host, toolsetURL))
 	fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", messageEndpoint)
 	flusher.Flush()
 
@@ -502,7 +502,7 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	ctx = util.WithLogger(ctx, s.logger)
-	ctx = util.WithUserAgent(ctx, s.version)
+	ctx = util.WithUserAgent(ctx, s.userAgentVersion)
 	ctx = util.WithSQLCommenterEnabled(ctx, s.sqlCommenterEnabled)
 
 	queryParams := r.URL.Query()

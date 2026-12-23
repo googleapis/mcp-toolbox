@@ -130,7 +130,12 @@ func RunToolGetTestByName(t *testing.T, name string, want map[string]any) {
 }
 
 // RunToolInvokeSimpleTest runs the tool invoke endpoint with no parameters
-func RunToolInvokeSimpleTest(t *testing.T, name string, simpleWant string) {
+func RunToolInvokeSimpleTest(t *testing.T, name string, simpleWant string, opts ...ToolExecOption) {
+	config := &ToolExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
+
 	// Test tool invoke endpoint
 	invokeTcs := []struct {
 		name          string
@@ -151,6 +156,39 @@ func RunToolInvokeSimpleTest(t *testing.T, name string, simpleWant string) {
 	}
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
+			if config.isMCP {
+				statusCode, mcpResp, err := InvokeMCPTool(t, name, map[string]any{}, tc.requestHeader)
+				if err != nil {
+					t.Fatalf("native error executing %s: %s", name, err)
+				}
+				if statusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("expected status 200, got %d", statusCode)
+				}
+				if mcpResp.Error != nil {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("%s returned JSON-RPC error: %v", name, mcpResp.Error)
+				}
+				if mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("%s returned error result: %v", name, mcpResp.Result)
+				}
+				gotBytes, err := json.Marshal(getMCPResultText(t, mcpResp))
+				if err != nil {
+					t.Fatalf("error marshaling MCP result: %v", err)
+				}
+				if !strings.Contains(string(gotBytes), tc.want) {
+					t.Fatalf("unexpected value: got %q, want %q", string(gotBytes), tc.want)
+				}
+				return
+			}
+
 			// Send Tool invocation request
 			resp, respBody := RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
 			if resp.StatusCode != http.StatusOK {
@@ -179,7 +217,12 @@ func RunToolInvokeSimpleTest(t *testing.T, name string, simpleWant string) {
 	}
 }
 
-func RunToolInvokeParametersTest(t *testing.T, name string, params []byte, simpleWant string) {
+func RunToolInvokeParametersTest(t *testing.T, name string, params []byte, simpleWant string, opts ...ToolExecOption) {
+	config := &ToolExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
+
 	// Test tool invoke endpoint
 	invokeTcs := []struct {
 		name          string
@@ -200,6 +243,48 @@ func RunToolInvokeParametersTest(t *testing.T, name string, params []byte, simpl
 	}
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
+			if config.isMCP {
+				var args map[string]any
+				if len(params) > 0 {
+					if err := json.Unmarshal(params, &args); err != nil {
+						t.Fatalf("error unmarshaling params: %v", err)
+					}
+				}
+				if args == nil {
+					args = map[string]any{}
+				}
+				statusCode, mcpResp, err := InvokeMCPTool(t, name, args, tc.requestHeader)
+				if err != nil {
+					t.Fatalf("native error executing %s: %s", name, err)
+				}
+				if statusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("expected status 200, got %d", statusCode)
+				}
+				if mcpResp.Error != nil {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("%s returned JSON-RPC error: %v", name, mcpResp.Error)
+				}
+				if mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("%s returned error result: %v", name, mcpResp.Result)
+				}
+				gotBytes, err := json.Marshal(getMCPResultText(t, mcpResp))
+				if err != nil {
+					t.Fatalf("error marshaling MCP result: %v", err)
+				}
+				if !strings.Contains(string(gotBytes), tc.want) {
+					t.Fatalf("unexpected value: got %q, want %q", string(gotBytes), tc.want)
+				}
+				return
+			}
+
 			// Send Tool invocation request
 			resp, respBody := RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
 			if resp.StatusCode != http.StatusOK {
@@ -1625,6 +1710,15 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 
 	wantSchema := map[string]any{"functions": float64(0), "grants": map[string]any{}, "owner": owner, "schema_name": schemaName, "tables": float64(0), "views": float64(0)}
 
+	// A schema whose only table is partitioned must report it in "tables".
+	partitionedSchemaName := "test_schema_partitioned_" + uniqueID
+	cleanupPartitioned := setupPostgresSchemas(t, ctx, pool, partitionedSchemaName)
+	defer cleanupPartitioned()
+	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE TABLE %s.measurements (id int) PARTITION BY RANGE (id)", partitionedSchemaName)); err != nil {
+		t.Fatalf("failed to create partitioned table: %v", err)
+	}
+	wantPartitionedSchema := map[string]any{"functions": float64(0), "grants": map[string]any{}, "owner": owner, "schema_name": partitionedSchemaName, "tables": float64(1), "views": float64(0)}
+
 	invokeTcs := []struct {
 		name           string
 		toolName       string
@@ -1655,6 +1749,13 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 			args:           map[string]any{"schema_name": schemaName, "limit": 1},
 			wantStatusCode: http.StatusOK,
 			want:           []map[string]any{wantSchema},
+		},
+		{
+			name:           "invoke list_schemas counts partitioned tables",
+			toolName:       "list_schemas",
+			args:           map[string]any{"schema_name": partitionedSchemaName},
+			wantStatusCode: http.StatusOK,
+			want:           []map[string]any{wantPartitionedSchema},
 		},
 		{
 			name:           "invoke list_schemas with non-existent schema",
@@ -3133,6 +3234,92 @@ func RunPostgresListRolesTest(t *testing.T, ctx context.Context, pool *pgxpool.P
 		}
 		if !strings.Contains(resultString, pgPrefixedRole) {
 			t.Errorf("expected role %q in the response, got: %s", pgPrefixedRole, resultString)
+		}
+	})
+
+	// Since PostgreSQL 16 the same membership can be granted by several
+	// grantors, and pg_auth_members stores one row per grantor. Each member
+	// must still be listed only once.
+	t.Run("list_roles lists a membership granted by two grantors once", func(t *testing.T) {
+		var serverVersion int
+		if err := pool.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&serverVersion); err != nil {
+			t.Fatalf("unable to read server_version_num: %v", err)
+		}
+		if serverVersion < 160000 {
+			t.Skip("a membership can have more than one grantor only on PostgreSQL 16 or later")
+		}
+
+		suffix := strings.ReplaceAll(uuid.New().String(), "-", "")
+		groupRole := "test_role_group_" + suffix
+		grantorRole := "test_role_grantor_" + suffix
+		memberRole := "test_role_member_" + suffix
+		for _, role := range []string{groupRole, grantorRole, memberRole} {
+			if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s NOLOGIN;", role)); err != nil {
+				t.Fatalf("unable to create role %s: %v", role, err)
+			}
+		}
+		defer func() {
+			cleanupCtx := context.WithoutCancel(ctx)
+			// Drop the member first: the grantor role cannot be dropped while
+			// a membership it granted still exists.
+			for _, role := range []string{memberRole, grantorRole, groupRole} {
+				if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", role)); err != nil {
+					t.Errorf("unable to drop role %s: %v", role, err)
+				}
+			}
+		}()
+
+		if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s WITH ADMIN OPTION;", groupRole, grantorRole)); err != nil {
+			t.Fatalf("unable to grant %s to %s: %v", groupRole, grantorRole, err)
+		}
+		if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s;", groupRole, memberRole)); err != nil {
+			t.Fatalf("unable to grant %s to %s: %v", groupRole, memberRole, err)
+		}
+		if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s GRANTED BY %s;", groupRole, memberRole, grantorRole)); err != nil {
+			t.Skipf("unable to grant %s to %s a second time with another grantor: %v", groupRole, memberRole, err)
+		}
+
+		statusCode, resultString, _ := invokeToolForResult(t, "list_roles", map[string]any{"role_name": suffix}, config.isMCP)
+		if statusCode != http.StatusOK {
+			t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, http.StatusOK, resultString)
+		}
+		var got []map[string]any
+		if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+			t.Fatalf("failed to unmarshal nested result string: %v, resultString: %s", err, resultString)
+		}
+
+		// Other roles (for example the role that created these roles) may
+		// also hold memberships, so check for duplicates and for the expected
+		// entries rather than for exact lists.
+		wantEntries := map[string]map[string]string{
+			groupRole:   {"direct_members": memberRole},
+			grantorRole: {"member_of": groupRole},
+			memberRole:  {"member_of": groupRole},
+		}
+		if len(got) != len(wantEntries) {
+			t.Fatalf("expected %d roles, got %d: %s", len(wantEntries), len(got), resultString)
+		}
+		for _, role := range got {
+			name, _ := role["role_name"].(string)
+			wantRole, ok := wantEntries[name]
+			if !ok {
+				t.Errorf("unexpected role %q in the response", name)
+				continue
+			}
+			for _, field := range []string{"direct_members", "member_of"} {
+				list, _ := role[field].([]any)
+				count := make(map[string]int)
+				for _, item := range list {
+					itemName, _ := item.(string)
+					count[itemName]++
+					if count[itemName] == 2 {
+						t.Errorf("role %q: %s lists %q more than once: %v", name, field, itemName, list)
+					}
+				}
+				if want, ok := wantRole[field]; ok && count[want] == 0 {
+					t.Errorf("role %q: %s does not contain %q: %v", name, field, want, list)
+				}
+			}
 		}
 	})
 }

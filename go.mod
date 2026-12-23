@@ -1,6 +1,6 @@
 module github.com/googleapis/mcp-toolbox
 
-go 1.27.4
+go 1.27.5
 
 replace github.com/apache/thrift => github.com/apache/thrift v0.25.0
 
@@ -19,6 +19,7 @@ require (
 	cloud.google.com/go/longrunning v1.5.0
 	cloud.google.com/go/monitoring v1.32.1
 	cloud.google.com/go/resourcemanager v1.18.1
+	cloud.google.com/go/secretmanager v1.22.0
 	cloud.google.com/go/spanner v1.96.2
 	cloud.google.com/go/storage v1.71.1
 	cloud.google.com/go/trace v1.18.1
@@ -54,6 +55,7 @@ require (
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/looker-open-source/sdk-codegen/go v0.26.24
 	github.com/microsoft/go-mssqldb v1.12.0
+	github.com/moby/moby/api v1.56.1
 	github.com/nakagami/firebirdsql v0.9.23
 	github.com/neo4j/neo4j-go-driver/v6 v6.4.0
 	github.com/redis/go-redis/v9 v9.24.1
@@ -220,7 +222,6 @@ require (
 	github.com/mattn/go-runewidth v0.0.24 // indirect
 	github.com/moby/docker-image-spec v1.3.1 // indirect
 	github.com/moby/go-archive v0.3.3 // indirect
-	github.com/moby/moby/api v1.56.1 // indirect
 	github.com/moby/moby/client v0.6.2 // indirect
 	github.com/moby/patternmatcher v0.6.1 // indirect
 	github.com/moby/sys/sequential v0.7.0 // indirect
