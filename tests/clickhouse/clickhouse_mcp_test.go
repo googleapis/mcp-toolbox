@@ -137,8 +137,9 @@ func TestClickHouseMCPCallTool(t *testing.T) {
 		tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 		tableNameAuth := "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 		tableNameTemplateParam := "template_param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+		tableNameExecSQL := "exec_sql_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 		t.Cleanup(func() { execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameTemplateParam)) })
-		t.Cleanup(func() { execClickHouseCleanup(t, pool, "DROP TABLE IF EXISTS t") })
+		t.Cleanup(func() { execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameExecSQL)) })
 
 		createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getClickHouseSQLParamToolInfo(tableNameParam)
 		teardownTable1 := setupClickHouseSQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
@@ -167,10 +168,10 @@ func TestClickHouseMCPCallTool(t *testing.T) {
 			t.Fatalf("toolbox didn't start successfully: %s", err)
 		}
 
-		select1Want, mcpSelect1Want, mcpMyFailToolWant, createTableStatement, nilIdWant := getClickHouseWants()
+		select1Want, mcpSelect1Want, mcpMyFailToolWant, createTableStatement, nilIdWant := getClickHouseWants(tableNameExecSQL)
 
 		tests.RunToolInvokeTest(t, select1Want, tests.WithMCP(), tests.WithMyToolById4Want(nilIdWant))
-		tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithMCPSql())
+		tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithExecuteTableName(tableNameExecSQL), tests.WithMCPSql())
 		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
 		tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithMCPTemplate())
 	})
