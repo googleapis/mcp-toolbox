@@ -15,13 +15,16 @@
 package mysqllisttablestats_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
+	mysqlds "github.com/googleapis/mcp-toolbox/internal/sources/mysql"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/tools/mysql/mysqllisttablestats"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
 func TestParseFromYamlMySQLListTableStats(t *testing.T) {
@@ -68,6 +71,62 @@ func TestParseFromYamlMySQLListTableStats(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Fatalf("incorrect parse: diff %v", diff)
+			}
+		})
+	}
+}
+
+func TestInvokeSchemaCheckUsesSourceDatabase(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	src := &mysqlds.Source{
+		Config: mysqlds.Config{Name: "m", Type: "mysql", Database: "db_a"},
+	}
+	tl, err := (mysqllisttablestats.Config{
+		ConfigBase: tools.ConfigBase{Name: "t", Description: "t"},
+		Type:       "mysql-list-table-stats",
+		Source:     "m",
+	}).Initialize(ctx)
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+
+	toolParams, err := tl.GetParameters(src)
+	if err != nil {
+		t.Fatalf("GetParameters failed: %v", err)
+	}
+	for _, p := range toolParams {
+		if p.GetName() == "connected_schema" {
+			t.Fatalf("connected_schema must not be exposed as a tool parameter")
+		}
+	}
+
+	cases := []struct {
+		name string
+		args map[string]any
+	}{
+		{
+			name: "mismatched table_schema is rejected",
+			args: map[string]any{"table_schema": "db_b"},
+		},
+		{
+			name: "extra connected_schema argument does not bypass schema check",
+			args: map[string]any{"table_schema": "db_b", "connected_schema": "db_b"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vals, err := parameters.ParseParams(toolParams, tc.args, nil)
+			if err != nil {
+				t.Fatalf("ParseParams failed: %v", err)
+			}
+			_, tbErr := tl.Invoke(ctx, src, vals, "")
+			if tbErr == nil || !strings.Contains(tbErr.Error(), "schema match failed") {
+				t.Fatalf("expected schema match error, got: %v", tbErr)
 			}
 		})
 	}

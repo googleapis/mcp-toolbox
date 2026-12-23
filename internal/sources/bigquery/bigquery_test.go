@@ -632,6 +632,36 @@ func TestNormalizeValue(t *testing.T) {
 			expected: "-1-2 -3 -4:5:6",
 		},
 		{
+			name:     "INTERVAL half second is padded to milliseconds",
+			input:    &bigqueryapi.IntervalValue{SubSecondNanos: 500000000},
+			expected: "0-0 0 0:0:0.500",
+		},
+		{
+			name:     "INTERVAL hundredths are padded to milliseconds",
+			input:    &bigqueryapi.IntervalValue{SubSecondNanos: 120000000},
+			expected: "0-0 0 0:0:0.120",
+		},
+		{
+			name:     "INTERVAL microseconds keep 6 digits",
+			input:    &bigqueryapi.IntervalValue{SubSecondNanos: 123456000},
+			expected: "0-0 0 0:0:0.123456",
+		},
+		{
+			name:     "INTERVAL below a millisecond is padded to microseconds",
+			input:    &bigqueryapi.IntervalValue{SubSecondNanos: 500000},
+			expected: "0-0 0 0:0:0.000500",
+		},
+		{
+			name:     "INTERVAL one microsecond",
+			input:    &bigqueryapi.IntervalValue{SubSecondNanos: 1000},
+			expected: "0-0 0 0:0:0.000001",
+		},
+		{
+			name:     "INTERVAL whole seconds have no fraction",
+			input:    &bigqueryapi.IntervalValue{Seconds: 1},
+			expected: "0-0 0 0:0:1",
+		},
+		{
 			name:     "non-canonical INTERVAL is canonicalized",
 			input:    &bigqueryapi.IntervalValue{Months: 14, Minutes: 90},
 			expected: "1-2 0 1:30:0",
