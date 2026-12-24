@@ -28,11 +28,11 @@ import (
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-func RunWaitTool(t *testing.T) {
+func TestWaitToolEndpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	args := []string{"--port", "5001"}
+	args := []string{"--enable-api", "--port", "5001"}
 
 	toolsFile := map[string]any{
 		"tools": map[string]any{
@@ -62,20 +62,18 @@ func RunWaitTool(t *testing.T) {
 		api         string
 		requestBody io.Reader
 		want        string
-		isErr       bool
 	}{
 		{
 			name:        "invoke my-wait-for-tool",
 			api:         "http://127.0.0.1:5001/api/tool/my-wait-for-tool/invoke",
 			requestBody: bytes.NewBuffer([]byte(`{"duration": "1s"}`)),
-			want:        `["Wait for 1s completed successfully."]`,
-			isErr:       false,
+			want:        `"Wait for 1s completed successfully."`,
 		},
 		{
 			name:        "invoke my-wait-for-tool with invalid duration",
 			api:         "http://127.0.0.1:5001/api/tool/my-wait-for-tool/invoke",
 			requestBody: bytes.NewBuffer([]byte(`{"duration": "invalid"}`)),
-			isErr:       true,
+			want:        `{"error":"invalid duration format: time: invalid duration \"invalid\""}`,
 		},
 	}
 	for _, tc := range invokeTcs {
@@ -92,9 +90,6 @@ func RunWaitTool(t *testing.T) {
 			defer resp.Body.Close()
 
 			if resp.StatusCode != http.StatusOK {
-				if tc.isErr {
-					return
-				}
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
