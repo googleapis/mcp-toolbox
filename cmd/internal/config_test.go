@@ -797,6 +797,62 @@ tools:
 `,
 		},
 		{
+			desc: "keep documents after a commented out document",
+			in: `
+kind: tool
+name: first_tool
+type: wait
+---
+# kind: tool
+# name: disabled_tool
+# type: wait
+---
+kind: tool
+name: last_tool
+type: wait`,
+			want: `
+kind: tool
+name: first_tool
+type: wait
+---
+kind: tool
+name: last_tool
+type: wait
+`,
+		},
+		{
+			desc: "keep documents after consecutive separators",
+			in: `
+tools:
+    first_tool:
+        kind: wait
+---
+
+--- # last tool
+tools:
+    last_tool:
+        kind: wait`,
+			want: `
+kind: tool
+name: first_tool
+type: wait
+---
+kind: tool
+name: last_tool
+type: wait
+`,
+		},
+		{
+			desc: "keep documents after an empty document with CRLF line endings",
+			in:   "kind: tool\r\nname: first_tool\r\ntype: wait\r\n---\r\n\r\n---\r\nkind: tool\r\nname: last_tool\r\ntype: wait\r\n",
+			want: "kind: tool\nname: first_tool\ntype: wait\n---\nkind: tool\nname: last_tool\ntype: wait\n",
+		},
+		{
+			desc: "keep file with bare CR line endings",
+			in:   "# header\r---\r---\r{kind: tool, name: last_tool, type: wait}\n",
+			want: "# header\r---\r---\r{kind: tool, name: last_tool, type: wait}\n",
+		},
+		{
 			desc: "convert flat toolset to group with kind not first",
 			in: `
 tools:
