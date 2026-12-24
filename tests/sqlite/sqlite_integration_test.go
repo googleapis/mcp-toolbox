@@ -139,7 +139,7 @@ func TestSQLiteToolEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -199,7 +199,7 @@ func TestSQLiteExecuteSqlTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -209,6 +209,26 @@ func TestSQLiteExecuteSqlTool(t *testing.T) {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
+	runSQLiteExecuteSQLTests(t, tableName)
+}
+
+type sqliteExecConfig struct {
+	isMCP bool
+}
+
+type sqliteExecOption func(*sqliteExecConfig)
+
+func withMCPExec() sqliteExecOption {
+	return func(c *sqliteExecConfig) {
+		c.isMCP = true
+	}
+}
+
+func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...sqliteExecOption) {
+	config := &sqliteExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
 	// Table-driven test cases
 	testCases := []struct {
 		name       string
@@ -244,27 +264,66 @@ func TestSQLiteExecuteSqlTool(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			api := "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke"
-			reqBody := strings.NewReader(fmt.Sprintf(`{"sql":"%s"}`, tc.sql))
-			req, err := http.NewRequest("POST", api, reqBody)
+			if !config.isMCP {
+				api := "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke"
+				reqBody := strings.NewReader(fmt.Sprintf(`{"sql":"%s"}`, tc.sql))
+				req, err := http.NewRequest("POST", api, reqBody)
+				if err != nil {
+					t.Fatalf("unable to create request: %s", err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("unable to send request: %s", err)
+				}
+				defer resp.Body.Close()
+				bodyBytes, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatalf("unable to read response: %s", err)
+				}
+				if resp.StatusCode != tc.wantStatus {
+					t.Fatalf("unexpected status: %d, body: %s", resp.StatusCode, string(bodyBytes))
+				}
+				if tc.wantBody != "" && !strings.Contains(string(bodyBytes), tc.wantBody) {
+					t.Fatalf("expected body to contain %q, got: %s", tc.wantBody, string(bodyBytes))
+				}
+				return
+			}
+
+			// MCP execution
+			status, resp, err := tests.InvokeMCPTool(t, "my-exec-sql-tool", map[string]any{"sql": tc.sql}, nil)
 			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
+				t.Fatalf("unable to invoke tool: %s", err)
 			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
+			if status != 200 {
+				t.Fatalf("unexpected HTTP status: got %d, want 200", status)
 			}
-			defer resp.Body.Close()
-			bodyBytes, err := io.ReadAll(resp.Body)
-			if err != nil {
-				t.Fatalf("unable to read response: %s", err)
+			if tc.wantStatus != 200 {
+				tests.AssertMCPError(t, resp, tc.wantBody)
+				return
 			}
-			if resp.StatusCode != tc.wantStatus {
-				t.Fatalf("unexpected status: %d, body: %s", resp.StatusCode, string(bodyBytes))
+			if tc.wantBody != "" && strings.Contains(tc.wantBody, "error processing request") {
+				tests.AssertMCPError(t, resp, tc.wantBody)
+				return
 			}
-			if tc.wantBody != "" && !strings.Contains(string(bodyBytes), tc.wantBody) {
-				t.Fatalf("expected body to contain %q, got: %s", tc.wantBody, string(bodyBytes))
+
+			if resp.Error == nil {
+				if got, want := resp.Result.IsError, false; got != want {
+					t.Fatalf("unexpected isError: got %t, want %t; content: %+v", got, want, resp.Result.Content)
+				}
+			}
+
+			if len(resp.Result.Content) == 0 && tc.wantBody == "[]" {
+				return
+			}
+			if len(resp.Result.Content) > 0 {
+				gotText := resp.Result.Content[0].Text
+				expectedMCPBody := strings.ReplaceAll(tc.wantBody, `\"`, `"`)
+				if tc.wantBody != "" && !strings.Contains(gotText, expectedMCPBody) {
+					t.Fatalf("expected body to contain %q, got: %s", expectedMCPBody, gotText)
+				}
+			} else if tc.wantBody != "" {
+				t.Fatalf("expected body %q but got no content", tc.wantBody)
 			}
 		})
 	}
@@ -407,7 +466,7 @@ func TestSQLitePrebuiltListTablesTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %v", err)
 	}
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer waitCancel()
