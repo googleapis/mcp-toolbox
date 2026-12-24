@@ -1082,6 +1082,42 @@ func TestNormalizeFieldValue(t *testing.T) {
 			want: `[{"id":1,"name":"x"},{"id":2,"name":"y"}]`,
 		},
 		{
+			name: "empty ARRAY of STRUCT",
+			field: &bigqueryapi.FieldSchema{
+				Name:     "arr",
+				Type:     bigqueryapi.RecordFieldType,
+				Repeated: true,
+				Schema: bigqueryapi.Schema{
+					{Name: "id", Type: bigqueryapi.IntegerFieldType},
+					{Name: "name", Type: bigqueryapi.StringFieldType},
+				},
+			},
+			input: []bigqueryapi.Value{},
+			want:  `[]`,
+		},
+		{
+			name: "empty ARRAY of STRUCT as a typed nil slice",
+			field: &bigqueryapi.FieldSchema{
+				Name:     "arr",
+				Type:     bigqueryapi.RecordFieldType,
+				Repeated: true,
+				Schema: bigqueryapi.Schema{
+					{Name: "id", Type: bigqueryapi.IntegerFieldType},
+					{Name: "name", Type: bigqueryapi.StringFieldType},
+				},
+			},
+			// The BigQuery client returns an empty repeated record as
+			// ([]bigqueryapi.Value)(nil), not an empty non-nil slice.
+			input: ([]bigqueryapi.Value)(nil),
+			want:  `[]`,
+		},
+		{
+			name:  "STRUCT with a NULL field",
+			field: structAB,
+			input: []bigqueryapi.Value{nil, "x"},
+			want:  `{"a":null,"b":"x"}`,
+		},
+		{
 			name: "STRUCT containing an ARRAY and a NUMERIC",
 			field: &bigqueryapi.FieldSchema{
 				Name: "s",
