@@ -32,6 +32,14 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/googleapis/mcp-toolbox/tests"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/log"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+const (
+	// clickHouseImage is the image used for the ephemeral test container.
+	clickHouseImage = "clickhouse/clickhouse-server:25.7.8.71"
 )
 
 var (
@@ -48,11 +56,11 @@ var (
 func getClickHouseVars(t *testing.T) map[string]any {
 	switch "" {
 	case ClickHouseHost:
-		t.Skip("'CLICKHOUSE_HOST' not set")
+		t.Fatal("'CLICKHOUSE_HOST' not set")
 	case ClickHousePort:
-		t.Skip("'CLICKHOUSE_PORT' not set")
+		t.Fatal("'CLICKHOUSE_PORT' not set")
 	case ClickHouseUser:
-		t.Skip("'CLICKHOUSE_USER' not set")
+		t.Fatal("'CLICKHOUSE_USER' not set")
 	}
 
 	// Set defaults for optional parameters
@@ -101,10 +109,89 @@ func initClickHouseConnectionPool(host, port, user, pass, dbname, protocol strin
 	return pool, nil
 }
 
-func TestClickHouse(t *testing.T) {
-	sourceConfig := getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+// execClickHouseCleanup runs a teardown DDL statement with a fresh bounded
+// context so cleanup still executes and reports errors even if the test's own
+// context has expired.
+func execClickHouseCleanup(t *testing.T, pool *sql.DB, query string) {
+	t.Helper()
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	if _, err := pool.ExecContext(cleanupCtx, query); err != nil {
+		t.Errorf("ClickHouse cleanup failed (%s): %v", query, err)
+	}
+}
+
+// setupClickHouseContainer starts an ephemeral ClickHouse container and
+// returns its connection parameters.
+func setupClickHouseContainer(ctx context.Context, t *testing.T) (host, port, user, pass, database, protocol string) {
+	t.Helper()
+
+	user = "default"
+	pass = strings.ReplaceAll(uuid.New().String(), "-", "")
+	database = "default"
+	protocol = "http"
+
+	req := testcontainers.ContainerRequest{
+		Image:        clickHouseImage,
+		ExposedPorts: []string{"8123/tcp"},
+		Env: map[string]string{
+			"CLICKHOUSE_PASSWORD":                  pass,
+			"CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT": "1",
+		},
+		WaitingFor: wait.ForHTTP("/ping").WithPort("8123/tcp").WithStartupTimeout(120 * time.Second),
+	}
+
+	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: req,
+		Started:          true,
+		Logger:           log.TestLogger(t),
+	})
+	testcontainers.CleanupContainer(t, container)
+	if err != nil {
+		t.Fatalf("failed to start ClickHouse container: %s", err)
+	}
+
+	host, err = container.Host(ctx)
+	if err != nil {
+		t.Fatalf("failed to get ClickHouse container host: %s", err)
+	}
+
+	mappedPort, err := container.MappedPort(ctx, "8123/tcp")
+	if err != nil {
+		t.Fatalf("failed to get ClickHouse container mapped port 8123: %s", err)
+	}
+
+	return host, mappedPort.Port(), user, pass, database, protocol
+}
+
+// setupClickHouseInstance points the suite at a ClickHouse instance. It
+// defaults to an ephemeral container; the CLICKHOUSE_* environment variables
+// take precedence when pointing the suite at an external instance. The
+// package-level connection variables are restored on cleanup so each test gets
+// its own container.
+func setupClickHouseInstance(ctx context.Context, t *testing.T) {
+	t.Helper()
+	if ClickHouseHost != "" {
+		return
+	}
+	t.Logf("CLICKHOUSE_HOST not set; starting ephemeral %s container", clickHouseImage)
+	host, port, user, pass, database, protocol := setupClickHouseContainer(ctx, t)
+	origHost, origPort, origUser, origPass := ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass
+	origDatabase, origProtocol := ClickHouseDatabase, ClickHouseProtocol
+	t.Cleanup(func() {
+		ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass = origHost, origPort, origUser, origPass
+		ClickHouseDatabase, ClickHouseProtocol = origDatabase, origProtocol
+	})
+	ClickHouseHost, ClickHousePort = host, port
+	ClickHouseUser, ClickHousePass = user, pass
+	ClickHouseDatabase, ClickHouseProtocol = database, protocol
+}
+
+func TestClickHouse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	sourceConfig := getClickHouseVars(t)
 
 	args := []string{"--enable-api"}
 
@@ -117,6 +204,9 @@ func TestClickHouse(t *testing.T) {
 	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	tableNameAuth := "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	tableNameTemplateParam := "template_param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	tableNameExecSQL := "exec_sql_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameTemplateParam))
+	defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameExecSQL))
 
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getClickHouseSQLParamToolInfo(tableNameParam)
 	teardownTable1 := setupClickHouseSQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
@@ -146,12 +236,12 @@ func TestClickHouse(t *testing.T) {
 	}
 
 	// Get configs for tests
-	select1Want, mcpSelect1Want, mcpMyFailToolWant, createTableStatement, nilIdWant := getClickHouseWants()
+	select1Want, mcpSelect1Want, mcpMyFailToolWant, createTableStatement, nilIdWant := getClickHouseWants(tableNameExecSQL)
 
 	// Run tests
 	tests.RunToolGetTest(t)
 	tests.RunToolInvokeTest(t, select1Want, tests.WithMyToolById4Want(nilIdWant))
-	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want)
+	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithExecuteTableName(tableNameExecSQL))
 	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam)
 }
@@ -264,9 +354,10 @@ func addClickHouseTemplateParamConfig(t *testing.T, config map[string]any, toolT
 }
 
 func TestClickHouseBasicConnection(t *testing.T) {
-	sourceConfig := getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	sourceConfig := getClickHouseVars(t)
 
 	args := []string{"--enable-api"}
 
@@ -336,11 +427,11 @@ func TestClickHouseBasicConnection(t *testing.T) {
 	t.Logf("✅ ClickHouse basic connection test completed successfully")
 }
 
-func getClickHouseWants() (string, string, string, string, string) {
+func getClickHouseWants(tableName string) (string, string, string, string, string) {
 	select1Want := "[{\"1\":1}]"
 	mcpSelect1Want := `{"jsonrpc":"2.0","id":"invoke my-auth-required-tool","result":{"content":[{"type":"text","text":"{\"1\":1}"}]}}`
-	mcpMyFailToolWant := `{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":"error processing request: unable to execute query: sendQuery: [HTTP 400] code: 62, message: Syntax error: failed at position 1 (SELEC): SELEC 1;. Expected one of: Query, Query with output, EXPLAIN, EXPLAIN, SELECT query, possibly with UNION, list of union elements, SELECT query, subquery, possibly with UNION, SELECT subquery, SELECT query, WITH, FROM, SELECT, SHOW CREATE QUOTA query, SHOW CREATE, SHOW [FULL] [TEMPORARY] TABLES|DATABASES|CLUSTERS|CLUSTER|MERGES 'name' [[NOT] [I]LIKE 'str'] [LIMIT expr], SHOW, SHOW COLUMNS query, SHOW ENGINES query, SHOW ENGINES, SHOW FUNCTIONS query, SHOW FUNCTIONS, SHOW INDEXES query, SHOW SETTING query, SHOW SETTING, EXISTS or SHOW CREATE query, EXISTS, DESCRIBE FILESYSTEM CACHE query, DESCRIBE, DESC, DESCRIBE query, SHOW PROCESSLIST query, SHOW PROCESSLIST, CREATE TABLE or ATTACH TABLE query, CREATE, ATTACH, REPLACE, CREATE DATABASE query, CREATE VIEW query, CREATE DICTIONARY, CREATE LIVE VIEW query, CREATE WINDOW VIEW query, ALTER query, ALTER TABLE, ALTER TEMPORARY TABLE, ALTER DATABASE, RENAME query, RENAME DATABASE, RENAME TABLE, EXCHANGE TABLES, RENAME DICTIONARY, EXCHANGE DICTIONARIES, RENAME, DROP query, DROP, DETACH, TRUNCATE, UNDROP query, UNDROP, CHECK ALL TABLES, CHECK TABLE, KILL QUERY query, KILL, OPTIMIZE query, OPTIMIZE TABLE, WATCH query, WATCH, SHOW ACCESS query, SHOW ACCESS, ShowAccessEntitiesQuery, SHOW GRANTS query, SHOW GRANTS, SHOW PRIVILEGES query, SHOW PRIVILEGES, BACKUP or RESTORE query, BACKUP, RESTORE, INSERT query, INSERT INTO, USE query, USE, SET ROLE or SET DEFAULT ROLE query, SET ROLE DEFAULT, SET ROLE, SET DEFAULT ROLE, SET query, SET, SYSTEM query, SYSTEM, CREATE USER or ALTER USER query, ALTER USER, CREATE USER, CREATE ROLE or ALTER ROLE query, ALTER ROLE, CREATE ROLE, CREATE QUOTA or ALTER QUOTA query, ALTER QUOTA, CREATE QUOTA, CREATE ROW POLICY or ALTER ROW POLICY query, ALTER POLICY, ALTER ROW POLICY, CREATE POLICY, CREATE ROW POLICY, CREATE SETTINGS PROFILE or ALTER SETTINGS PROFILE query, ALTER SETTINGS PROFILE, ALTER PROFILE, CREATE SETTINGS PROFILE, CREATE PROFILE, CREATE FUNCTION query, DROP FUNCTION query, CREATE WORKLOAD query, DROP WORKLOAD query, CREATE RESOURCE query, DROP RESOURCE query, CREATE NAMED COLLECTION, DROP NAMED COLLECTION query, Alter NAMED COLLECTION query, ALTER, CREATE INDEX query, DROP INDEX query, DROP access entity query, MOVE access entity query, MOVE, GRANT or REVOKE query, REVOKE, GRANT, CHECK GRANT, CHECK GRANT, EXTERNAL DDL query, EXTERNAL DDL FROM, TCL query, BEGIN TRANSACTION, START TRANSACTION, COMMIT, ROLLBACK, SET TRANSACTION SNAPSHOT, Delete query, DELETE, Update query, UPDATE. (SYNTAX_ERROR) (version 25.7.5.34 (official build))"}],"isError":true}}`
-	createTableStatement := `"CREATE TABLE t (id UInt32, name String) ENGINE = Memory"`
+	mcpMyFailToolWant := `{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":"error processing request: unable to execute query: sendQuery: [HTTP 400] code: 62, message: Syntax error: failed at position 1 (SELEC): SELEC 1;. Expected one of: Query, Query with output, EXPLAIN, EXPLAIN, SELECT query, possibly with UNION, list of union elements, SELECT query, subquery, possibly with UNION, SELECT subquery, SELECT query, WITH, FROM, SELECT, SHOW CREATE QUOTA query, SHOW CREATE, SHOW [FULL] [TEMPORARY] TABLES|DATABASES|CLUSTERS|CLUSTER|MERGES 'name' [[NOT] [I]LIKE 'str'] [LIMIT expr], SHOW, SHOW COLUMNS query, SHOW ENGINES query, SHOW ENGINES, SHOW FUNCTIONS query, SHOW FUNCTIONS, SHOW INDEXES query, SHOW SETTING query, SHOW SETTING, EXISTS or SHOW CREATE query, EXISTS, DESCRIBE FILESYSTEM CACHE query, DESCRIBE, DESC, DESCRIBE query, SHOW PROCESSLIST query, SHOW PROCESSLIST, CREATE TABLE or ATTACH TABLE query, CREATE, ATTACH, REPLACE, CREATE DATABASE query, CREATE VIEW query, CREATE DICTIONARY, CREATE LIVE VIEW query, CREATE WINDOW VIEW query, ALTER query, ALTER TABLE, ALTER TEMPORARY TABLE, ALTER DATABASE, RENAME query, RENAME DATABASE, RENAME TABLE, EXCHANGE TABLES, RENAME DICTIONARY, EXCHANGE DICTIONARIES, RENAME, DROP query, DROP, DETACH, TRUNCATE, UNDROP query, UNDROP, CHECK ALL TABLES, CHECK TABLE, KILL QUERY query, KILL, OPTIMIZE query, OPTIMIZE TABLE, WATCH query, WATCH, SHOW ACCESS query, SHOW ACCESS, ShowAccessEntitiesQuery, SHOW GRANTS query, SHOW GRANTS, SHOW PRIVILEGES query, SHOW PRIVILEGES, BACKUP or RESTORE query, BACKUP, RESTORE, INSERT query, INSERT INTO, USE query, USE, SET ROLE or SET DEFAULT ROLE query, SET ROLE DEFAULT, SET ROLE, SET DEFAULT ROLE, SET query, SET, SYSTEM query, SYSTEM, CREATE USER or ALTER USER query, ALTER USER, CREATE USER, CREATE ROLE or ALTER ROLE query, ALTER ROLE, CREATE ROLE, CREATE QUOTA or ALTER QUOTA query, ALTER QUOTA, CREATE QUOTA, CREATE ROW POLICY or ALTER ROW POLICY query, ALTER POLICY, ALTER ROW POLICY, CREATE POLICY, CREATE ROW POLICY, CREATE SETTINGS PROFILE or ALTER SETTINGS PROFILE query, ALTER SETTINGS PROFILE, ALTER PROFILE, CREATE SETTINGS PROFILE, CREATE PROFILE, CREATE FUNCTION query, DROP FUNCTION query, CREATE WORKLOAD query, DROP WORKLOAD query, CREATE RESOURCE query, DROP RESOURCE query, CREATE NAMED COLLECTION, DROP NAMED COLLECTION query, Alter NAMED COLLECTION query, ALTER, CREATE INDEX query, DROP INDEX query, DROP access entity query, MOVE access entity query, MOVE, GRANT or REVOKE query, REVOKE, GRANT, CHECK GRANT, CHECK GRANT, EXTERNAL DDL query, EXTERNAL DDL FROM, TCL query, BEGIN TRANSACTION, START TRANSACTION, COMMIT, ROLLBACK, SET TRANSACTION SNAPSHOT, Delete query, DELETE, Update query, UPDATE. (SYNTAX_ERROR)`
+	createTableStatement := fmt.Sprintf(`"CREATE TABLE %s (id UInt32, name String) ENGINE = Memory"`, tableName)
 	nullWant := `[{"id":4,"name":""}]`
 	return select1Want, mcpSelect1Want, mcpMyFailToolWant, createTableStatement, nullWant
 }
@@ -366,9 +457,10 @@ func runClickHouseSQLToolTest(t *testing.T, opts ...clickHouseExecOption) {
 	for _, opt := range opts {
 		opt(cfg)
 	}
-	_ = getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	_ = getClickHouseVars(t)
 
 	pool, err := initClickHouseConnectionPool(ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass, ClickHouseDatabase, ClickHouseProtocol)
 	if err != nil {
@@ -390,9 +482,7 @@ func runClickHouseSQLToolTest(t *testing.T, opts ...clickHouseExecOption) {
 	if err != nil {
 		t.Fatalf("Failed to create test table: %v", err)
 	}
-	defer func() {
-		_, _ = pool.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
-	}()
+	defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
 
 	insertSQL := fmt.Sprintf("INSERT INTO %s (id, name, age) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?)", tableName)
 	_, err = pool.ExecContext(ctx, insertSQL, 1, "Alice", 25, 2, "Bob", 30, 3, "Charlie", 35)
@@ -561,9 +651,10 @@ func runClickHouseExecuteSQLToolTest(t *testing.T, opts ...clickHouseExecOption)
 	for _, opt := range opts {
 		opt(cfg)
 	}
-	_ = getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	_ = getClickHouseVars(t)
 
 	pool, err := initClickHouseConnectionPool(ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass, ClickHouseDatabase, ClickHouseProtocol)
 	if err != nil {
@@ -572,6 +663,7 @@ func runClickHouseExecuteSQLToolTest(t *testing.T, opts ...clickHouseExecOption)
 	defer pool.Close()
 
 	tableName := "test_exec_sql_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
 
 	toolsFile := map[string]any{
 		"sources": map[string]any{
@@ -724,9 +816,10 @@ func runClickHouseEdgeCasesTest(t *testing.T, opts ...clickHouseExecOption) {
 	for _, opt := range opts {
 		opt(cfg)
 	}
-	_ = getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	_ = getClickHouseVars(t)
 
 	pool, err := initClickHouseConnectionPool(ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass, ClickHouseDatabase, ClickHouseProtocol)
 	if err != nil {
@@ -844,9 +937,7 @@ func runClickHouseEdgeCasesTest(t *testing.T, opts ...clickHouseExecOption) {
 		if err != nil {
 			t.Fatalf("Failed to create table: %v", err)
 		}
-		defer func() {
-			_, _ = pool.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
-		}()
+		defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
 
 		// Insert null value
 		insertSQL := fmt.Sprintf("INSERT INTO %s (id, nullable_field) VALUES (1, NULL), (2, 'not null')", tableName)
@@ -1010,15 +1101,12 @@ func setupClickHouseSQLTable(t *testing.T, ctx context.Context, pool *sql.DB, cr
 	// Insert test data
 	_, err = pool.ExecContext(ctx, insertStatement, params...)
 	if err != nil {
+		execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
 		t.Fatalf("unable to insert test data: %s", err)
 	}
 
 	return func(t *testing.T) {
-		// tear down test
-		_, err = pool.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s", tableName))
-		if err != nil {
-			t.Errorf("Teardown failed: %s", err)
-		}
+		execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
 	}
 }
 
@@ -1031,9 +1119,10 @@ func runClickHouseListDatabasesToolTest(t *testing.T, opts ...clickHouseExecOpti
 	for _, opt := range opts {
 		opt(cfg)
 	}
-	_ = getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	_ = getClickHouseVars(t)
 
 	pool, err := initClickHouseConnectionPool(ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass, ClickHouseDatabase, ClickHouseProtocol)
 	if err != nil {
@@ -1047,9 +1136,7 @@ func runClickHouseListDatabasesToolTest(t *testing.T, opts ...clickHouseExecOpti
 	if err != nil {
 		t.Fatalf("Failed to create test database: %v", err)
 	}
-	defer func() {
-		_, _ = pool.ExecContext(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS %s", testDBName))
-	}()
+	defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP DATABASE IF EXISTS %s", testDBName))
 
 	toolsFile := map[string]any{
 		"sources": map[string]any{
@@ -1159,9 +1246,10 @@ func runClickHouseListTablesToolTest(t *testing.T, opts ...clickHouseExecOption)
 	for _, opt := range opts {
 		opt(cfg)
 	}
-	_ = getClickHouseVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	_ = getClickHouseVars(t)
 
 	pool, err := initClickHouseConnectionPool(ClickHouseHost, ClickHousePort, ClickHouseUser, ClickHousePass, ClickHouseDatabase, ClickHouseProtocol)
 	if err != nil {
@@ -1175,9 +1263,7 @@ func runClickHouseListTablesToolTest(t *testing.T, opts ...clickHouseExecOption)
 	if err != nil {
 		t.Fatalf("Failed to create test database: %v", err)
 	}
-	defer func() {
-		_, _ = pool.ExecContext(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS %s", testDBName))
-	}()
+	defer execClickHouseCleanup(t, pool, fmt.Sprintf("DROP DATABASE IF EXISTS %s", testDBName))
 
 	// Create test tables in the test database
 	testTable1 := "test_table_1"
@@ -1325,18 +1411,16 @@ func runClickHouseListTablesToolTest(t *testing.T, opts ...clickHouseExecOption)
 
 // TestClickHouseSQLToolWithEmbedding verifies that the clickhouse-sql tool can
 // embed a string parameter via an embedding model and store/query an
-// Array(Float32) column. Skips when ClickHouse infra is not configured;
-// requires API_KEY (gemini) when it is.
+// Array(Float32) column. Starts an ephemeral ClickHouse container when
+// CLICKHOUSE_HOST is unset; requires API_KEY (gemini).
 func TestClickHouseSQLToolWithEmbedding(t *testing.T) {
-	// Skip if ClickHouse infra isn't configured (matches the rest of this
-	// suite). If it is, a missing API_KEY is a real misconfiguration (e.g. the
-	// CI secret was dropped) — fail loudly rather than skip silently.
-	sourceConfig := getClickHouseVars(t)
 	if os.Getenv("API_KEY") == "" {
 		t.Fatal("'API_KEY' not set; required for the embedding integration test")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	setupClickHouseInstance(ctx, t)
+	sourceConfig := getClickHouseVars(t)
 
 	args := []string{"--enable-api"}
 
@@ -1394,9 +1478,7 @@ func setupClickHouseVectorTable(t *testing.T, ctx context.Context, pool *sql.DB)
 	}
 
 	return tableName, func(t *testing.T) {
-		if _, err := pool.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName)); err != nil {
-			t.Errorf("failed to drop table %s: %v", tableName, err)
-		}
+		execClickHouseCleanup(t, pool, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName))
 	}
 }
 
