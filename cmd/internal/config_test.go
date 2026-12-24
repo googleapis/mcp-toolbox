@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -2815,6 +2816,95 @@ func TestMergeLookerPrebuiltConfigs(t *testing.T) {
 			if _, ok := merged.Groups[grp]; !ok {
 				t.Errorf("expected group %q in merged config", grp)
 			}
+		}
+	})
+}
+
+// TestPrebuiltLookerDevModeDescription checks that the looker-dev dev_mode
+// description documents the parameter the tool accepts, and that the example on
+// the tool's docs page uses the same description
+// (https://github.com/googleapis/mcp-toolbox/issues/4850).
+func TestPrebuiltLookerDevModeDescription(t *testing.T) {
+	t.Setenv("LOOKER_BASE_URL", "https://looker.example.com")
+	t.Setenv("LOOKER_CLIENT_ID", "your_client_id")
+	t.Setenv("LOOKER_CLIENT_SECRET", "your_client_secret")
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	raw, err := prebuiltconfigs.Get("looker-dev")
+	if err != nil {
+		t.Fatalf("failed to load prebuilt config: %v", err)
+	}
+	parser := ConfigParser{}
+	configFile, err := parser.ParseConfig(ctx, raw)
+	if err != nil {
+		t.Fatalf("failed to parse prebuilt config: %v", err)
+	}
+	toolCfg, ok := configFile.Tools["dev_mode"]
+	if !ok {
+		t.Fatalf("tool %q not found in prebuilt config", "dev_mode")
+	}
+	tool, err := toolCfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("failed to initialize tool: %v", err)
+	}
+	manifest, err := tool.Manifest(nil)
+	if err != nil {
+		t.Fatalf("failed to get manifest: %v", err)
+	}
+
+	desc := tool.GetDescription()
+
+	// Parameters are documented as "- name (required|optional): ...".
+	documented := make(map[string]bool)
+	for _, m := range regexp.MustCompile(`(?m)^\s*- (\w+) \((required|optional)\):`).FindAllStringSubmatch(desc, -1) {
+		documented[m[1]] = m[2] == "required"
+	}
+	accepted := make(map[string]bool)
+	for _, p := range manifest.Parameters {
+		accepted[p.Name] = p.Required
+		if p.Default != nil && !strings.Contains(desc, fmt.Sprintf("Defaults to `%v`", p.Default)) {
+			t.Errorf("description does not state the default of %q (want \"Defaults to `%v`\"):\n%s", p.Name, p.Default, desc)
+		}
+	}
+	if diff := cmp.Diff(accepted, documented); diff != "" {
+		t.Errorf("description does not match the tool's parameters (-accepted +documented, true means required):\n%s\ndescription:\n%s", diff, desc)
+	}
+
+	// The tool switches to the "dev" workspace for true and "production" for false.
+	for value, mode := range map[string]string{"true": "development mode", "false": "production mode"} {
+		m := regexp.MustCompile("(?m)^\\s*- `" + value + "`: (.+)$").FindStringSubmatch(desc)
+		if m == nil || !strings.Contains(strings.ToLower(m[1]), mode) {
+			t.Errorf("description must say that `%s` switches to %s:\n%s", value, mode, desc)
+		}
+	}
+
+	t.Run("docs example uses the prebuilt description", func(t *testing.T) {
+		docPath := filepath.Join("..", "..", "docs", "en", "integrations", "looker", "tools", "looker-dev-mode.md")
+		doc, err := os.ReadFile(docPath)
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", docPath, err)
+		}
+		example := regexp.MustCompile("(?s)```yaml\n(.*?\n)```").FindStringSubmatch(strings.ReplaceAll(string(doc), "\r\n", "\n"))
+		if example == nil {
+			t.Fatalf("no yaml example found in %s", docPath)
+		}
+		_, _, _, docTools, _, _, _, _, err := server.UnmarshalPrimitiveConfig(ctx, []byte(example[1]))
+		if err != nil {
+			t.Fatalf("failed to parse the docs example: %v", err)
+		}
+		docToolCfg, ok := docTools["dev_mode"]
+		if !ok {
+			t.Fatalf("tool %q not found in the docs example", "dev_mode")
+		}
+		docTool, err := docToolCfg.Initialize(ctx)
+		if err != nil {
+			t.Fatalf("failed to initialize the docs example tool: %v", err)
+		}
+		if diff := cmp.Diff(desc, docTool.GetDescription()); diff != "" {
+			t.Errorf("docs example description differs from the looker-dev prebuilt (-prebuilt +docs):\n%s", diff)
 		}
 	})
 }

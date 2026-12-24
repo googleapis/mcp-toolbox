@@ -93,9 +93,10 @@ description: |
   Development Mode enables making and testing changes to LookML projects.
 
   Parameters:
-  - enable (required): A boolean value.
+  - devMode (optional): A boolean value. Defaults to `true`.
     - `true`: Switches the current session to Development Mode.
     - `false`: Switches the current session to Production Mode.
+  Always pass `devMode` explicitly. If it is omitted, the session switches to Development Mode.
 ---
 kind: tool
 name: get_projects
