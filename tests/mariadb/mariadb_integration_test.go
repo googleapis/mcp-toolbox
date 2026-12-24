@@ -386,6 +386,18 @@ func RunMariaDBSystemVersionedTablesTest(t *testing.T, ctx context.Context, pool
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")[:8]
 	keyTable := "versioned_key_table_" + uniqueID
 	noKeyTable := "versioned_no_key_table_" + uniqueID
+	// CleanupMySQLTables only drops tables of type 'BASE TABLE'. Register the
+	// cleanup before creating the tables, so that a failed create does not
+	// leave the other table behind.
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for _, table := range []string{keyTable, noKeyTable} {
+			if _, err := pool.ExecContext(cleanupCtx, "DROP TABLE IF EXISTS "+table); err != nil {
+				t.Errorf("failed to drop table %s: %v", table, err)
+			}
+		}
+	})
 	for _, stmt := range []string{
 		fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, name VARCHAR(255)) WITH SYSTEM VERSIONING", keyTable),
 		fmt.Sprintf("CREATE TABLE %s (id INT, name VARCHAR(255)) WITH SYSTEM VERSIONING", noKeyTable),
@@ -394,14 +406,6 @@ func RunMariaDBSystemVersionedTablesTest(t *testing.T, ctx context.Context, pool
 			t.Fatalf("failed executing %s: %v", stmt, err)
 		}
 	}
-	// CleanupMySQLTables only drops tables of type 'BASE TABLE'.
-	t.Cleanup(func() {
-		for _, table := range []string{keyTable, noKeyTable} {
-			if _, err := pool.ExecContext(context.WithoutCancel(ctx), "DROP TABLE IF EXISTS "+table); err != nil {
-				t.Errorf("failed to drop table %s: %v", table, err)
-			}
-		}
-	})
 
 	// invoke returns the rows a tool call produced.
 	invoke := func(t *testing.T, toolName string, arguments map[string]any) []map[string]any {
