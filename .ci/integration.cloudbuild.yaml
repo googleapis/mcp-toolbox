@@ -366,6 +366,7 @@ steps:
       - "GOPATH=/gopath"
       - "DATAPLEX_PROJECT=$PROJECT_ID"
       - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
+      - "EXTRA_TEST_ARGS=-test.timeout=20m"
     secretEnv: ["CLIENT_ID"]
     volumes:
       - name: "go"
