@@ -81,10 +81,15 @@ func getDatabaseInsightsToolsConfig() map[string]any {
 	}
 }
 
-func TestDatabaseInsightsToolEndpoints(t *testing.T) {
+func requireDatabaseInsightsEnv(t *testing.T) {
+	t.Helper()
 	if Project == "" || Region == "" || Cluster == "" || Instance == "" {
-		t.Skip("Skipping Database Insights integration test: DATABASE_INSIGHTS_* environment variables not set")
+		t.Fatal("DATABASE_INSIGHTS_PROJECT, DATABASE_INSIGHTS_REGION, DATABASE_INSIGHTS_CLUSTER, and DATABASE_INSIGHTS_INSTANCE environment variables must be set")
 	}
+}
+
+func TestDatabaseInsightsToolEndpoints(t *testing.T) {
+	requireDatabaseInsightsEnv(t)
 	vars := getDatabaseInsightsVars()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -96,7 +101,7 @@ func TestDatabaseInsightsToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %v", err)
 	}
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 20*time.Second)
 	defer cancelWait()
