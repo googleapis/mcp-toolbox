@@ -29,6 +29,8 @@ import (
 func startNeo4jMCPServer(t *testing.T, ctx context.Context) {
 	t.Helper()
 
+	setupNeo4jInstance(ctx, t)
+
 	cmd, cleanup, err := tests.StartCmd(ctx, getNeo4jToolsConfig(t))
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
@@ -45,7 +47,7 @@ func startNeo4jMCPServer(t *testing.T, ctx context.Context) {
 }
 
 func TestNeo4jMCPListTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	startNeo4jMCPServer(t, ctx)
@@ -56,7 +58,7 @@ func TestNeo4jMCPListTools(t *testing.T) {
 }
 
 func TestNeo4jMCPCallTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	startNeo4jMCPServer(t, ctx)
