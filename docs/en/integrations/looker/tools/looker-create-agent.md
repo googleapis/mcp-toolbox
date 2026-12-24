@@ -15,6 +15,7 @@ The `looker-create-agent` tool allows LLMs to create a Looker Agent using the Lo
   "name": "looker-create-agent",
   "parameters": {
     "name": "My Agent",
+    "description": "Answers questions about my explore.",
     "instructions": "You are a helpful assistant.",
     "sources": [{"model": "my_model", "explore": "my_explore"}],
     "code_interpreter": true
@@ -35,10 +36,10 @@ type: looker-create-agent
 source: my-looker-instance
 description: |
   Create a new Looker agent.
-  - `name` (string): The name of the agent.
-  - `description` (string): The description of the agent.
-  - `instructions` (string): The instructions (system prompt) for the agent.
-  - `sources` (array): Optional. A list of JSON-encoded data sources for the agent (e.g., `[{"model": "my_model", "explore": "my_explore"}]`).
+  - `name` (string): Required. The name of the agent.
+  - `description` (string): Required. The description of the agent.
+  - `sources` (array): Required. A list of data source objects for the agent (e.g., `[{"model": "my_model", "explore": "my_explore"}]`).
+  - `instructions` (string): Optional. The instructions (system prompt) for the agent.
   - `code_interpreter` (boolean): Optional. Enables Code Interpreter for this Agent.
 ```
 
