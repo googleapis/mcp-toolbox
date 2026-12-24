@@ -112,24 +112,25 @@ func TestWaitToolEndpoints(t *testing.T) {
 		t: t,
 	}
 	server := httptest.NewServer(h)
-	defer server.Close()
+	t.Cleanup(server.Close)
 
 	serverURL, err := url.Parse(server.URL)
 	if err != nil {
 		t.Fatalf("failed to parse server URL: %v", err)
 	}
 
+	// Swaps the process-global http.DefaultClient transport, so this test must
+	// not run with t.Parallel.
 	originalTransport := http.DefaultClient.Transport
-	if originalTransport == nil {
-		originalTransport = http.DefaultTransport
+	t.Cleanup(func() { http.DefaultClient.Transport = originalTransport })
+	baseTransport := originalTransport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
 	}
 	http.DefaultClient.Transport = &waitForOperationTransport{
-		transport: originalTransport,
+		transport: baseTransport,
 		url:       serverURL,
 	}
-	t.Cleanup(func() {
-		http.DefaultClient.Transport = originalTransport
-	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()

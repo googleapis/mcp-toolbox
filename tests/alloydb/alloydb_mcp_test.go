@@ -24,7 +24,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -64,6 +64,39 @@ func getAlloyDBVars(t *testing.T) map[string]string {
 		"cluster":  AlloyDBCluster,
 		"instance": AlloyDBInstance,
 		"user":     AlloyDBUser,
+	}
+}
+
+// validateResourceNames checks a list result against the requested scope rather
+// than an exact snapshot of the shared test project. When neither wantPrefix
+// nor wantContains is set, got must be empty (guarding negative test cases).
+// Otherwise every name must start with wantPrefix and every name in
+// wantContains must be present.
+func validateResourceNames(got []string, wantPrefix string, wantContains []string) []string {
+	if wantPrefix == "" && len(wantContains) == 0 {
+		if len(got) != 0 {
+			return []string{fmt.Sprintf("expected no resources, got %v", got)}
+		}
+		return nil
+	}
+	var errs []string
+	for _, name := range got {
+		if !strings.HasPrefix(name, wantPrefix) {
+			errs = append(errs, fmt.Sprintf("resource %q is outside the requested scope %q", name, wantPrefix))
+		}
+	}
+	for _, want := range wantContains {
+		if !slices.Contains(got, want) {
+			errs = append(errs, fmt.Sprintf("resource %q not found in %v", want, got))
+		}
+	}
+	return errs
+}
+
+func assertResourceNames(t *testing.T, got []string, wantPrefix string, wantContains []string) {
+	t.Helper()
+	for _, errMsg := range validateResourceNames(got, wantPrefix, wantContains) {
+		t.Error(errMsg)
 	}
 }
 
@@ -278,21 +311,14 @@ func runAlloyDBListClustersMCPTest(t *testing.T, vars map[string]string) {
 		} `json:"clusters"`
 	}
 
-	wantForSpecificLocation := []string{
-		fmt.Sprintf("projects/%s/locations/us-central1/clusters/alloydb-ai-nl-testing", vars["project"]),
-		fmt.Sprintf("projects/%s/locations/us-central1/clusters/alloydb-pg-testing", vars["project"]),
-	}
-
-	wantForAllLocations := []string{
-		fmt.Sprintf("projects/%s/locations/us-central1/clusters/alloydb-ai-nl-testing", vars["project"]),
-		fmt.Sprintf("projects/%s/locations/us-central1/clusters/alloydb-pg-testing", vars["project"]),
-		fmt.Sprintf("projects/%s/locations/us-east4/clusters/alloydb-private-pg-testing", vars["project"]),
-		fmt.Sprintf("projects/%s/locations/us-east4/clusters/colab-testing", vars["project"]),
-	}
+	// Only the test's own cluster is asserted by name; other clusters in the
+	// shared project only have to fall inside the requested scope.
+	ownCluster := fmt.Sprintf("projects/%s/locations/%s/clusters/%s", vars["project"], vars["location"], vars["cluster"])
 
 	invokeTcs := []struct {
 		name           string
 		args           map[string]any
+		wantPrefix     string
 		want           []string
 		wantContentErr string
 		expectError    bool
@@ -301,13 +327,15 @@ func runAlloyDBListClustersMCPTest(t *testing.T, vars map[string]string) {
 		{
 			name:           "list clusters for all locations",
 			args:           map[string]any{"project": vars["project"], "location": "-"},
-			want:           wantForAllLocations,
+			wantPrefix:     fmt.Sprintf("projects/%s/locations/", vars["project"]),
+			want:           []string{ownCluster},
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list clusters specific location",
-			args:           map[string]any{"project": vars["project"], "location": "us-central1"},
-			want:           wantForSpecificLocation,
+			args:           map[string]any{"project": vars["project"], "location": vars["location"]},
+			wantPrefix:     fmt.Sprintf("projects/%s/locations/%s/clusters/", vars["project"], vars["location"]),
+			want:           []string{ownCluster},
 			wantStatusCode: http.StatusOK,
 		},
 		{
@@ -368,18 +396,9 @@ func runAlloyDBListClustersMCPTest(t *testing.T, vars map[string]string) {
 
 				var got []string
 				for _, cluster := range clustersData.Clusters {
-					if strings.HasSuffix(cluster.Name, "/clusters/eval-test-cluster") {
-						continue
-					}
 					got = append(got, cluster.Name)
 				}
-
-				sort.Strings(got)
-				sort.Strings(tc.want)
-
-				if !reflect.DeepEqual(got, tc.want) {
-					t.Errorf("cluster list mismatch:\n got: %v\nwant: %v", got, tc.want)
-				}
+				assertResourceNames(t, got, tc.wantPrefix, tc.want)
 			}
 		})
 	}
@@ -392,25 +411,14 @@ func runAlloyDBListInstancesMCPTest(t *testing.T, vars map[string]string) {
 		} `json:"instances"`
 	}
 
-	wantForSpecificClusterAndLocation := []string{
-		fmt.Sprintf("projects/%s/locations/%s/clusters/%s/instances/%s", vars["project"], vars["location"], vars["cluster"], vars["instance"]),
-	}
-
-	wantForAllClustersSpecificLocation := []string{
-		fmt.Sprintf("projects/%s/locations/%s/clusters/alloydb-ai-nl-testing/instances/alloydb-ai-nl-testing-instance", vars["project"], vars["location"]),
-		fmt.Sprintf("projects/%s/locations/%s/clusters/alloydb-pg-testing/instances/alloydb-pg-testing-instance", vars["project"], vars["location"]),
-	}
-
-	wantForAllClustersAllLocations := []string{
-		fmt.Sprintf("projects/%s/locations/us-central1/clusters/alloydb-ai-nl-testing/instances/alloydb-ai-nl-testing-instance", vars["project"]),
-		fmt.Sprintf("projects/%s/locations/us-central1/clusters/alloydb-pg-testing/instances/alloydb-pg-testing-instance", vars["project"]),
-		fmt.Sprintf("projects/%s/locations/us-east4/clusters/alloydb-private-pg-testing/instances/alloydb-private-pg-testing-instance", vars["project"]),
-		fmt.Sprintf("projects/%s/locations/us-east4/clusters/colab-testing/instances/colab-testing-primary", vars["project"]),
-	}
+	// Only the test's own instance is asserted by name; other instances in the
+	// shared project only have to fall inside the requested scope.
+	ownInstance := fmt.Sprintf("projects/%s/locations/%s/clusters/%s/instances/%s", vars["project"], vars["location"], vars["cluster"], vars["instance"])
 
 	invokeTcs := []struct {
 		name           string
 		args           map[string]any
+		wantPrefix     string
 		want           []string
 		wantContentErr string
 		expectError    bool
@@ -419,19 +427,22 @@ func runAlloyDBListInstancesMCPTest(t *testing.T, vars map[string]string) {
 		{
 			name:           "list instances for a specific cluster and location",
 			args:           map[string]any{"project": vars["project"], "location": vars["location"], "cluster": vars["cluster"]},
-			want:           wantForSpecificClusterAndLocation,
+			wantPrefix:     fmt.Sprintf("projects/%s/locations/%s/clusters/%s/instances/", vars["project"], vars["location"], vars["cluster"]),
+			want:           []string{ownInstance},
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list instances for all clusters and specific location",
 			args:           map[string]any{"project": vars["project"], "location": vars["location"], "cluster": "-"},
-			want:           wantForAllClustersSpecificLocation,
+			wantPrefix:     fmt.Sprintf("projects/%s/locations/%s/clusters/", vars["project"], vars["location"]),
+			want:           []string{ownInstance},
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list instances for all clusters and all locations",
 			args:           map[string]any{"project": vars["project"], "location": "-", "cluster": "-"},
-			want:           wantForAllClustersAllLocations,
+			wantPrefix:     fmt.Sprintf("projects/%s/locations/", vars["project"]),
+			want:           []string{ownInstance},
 			wantStatusCode: http.StatusOK,
 		},
 		{
@@ -486,18 +497,9 @@ func runAlloyDBListInstancesMCPTest(t *testing.T, vars map[string]string) {
 
 				var got []string
 				for _, instance := range instancesData.Instances {
-					if strings.Contains(instance.Name, "/clusters/eval-test-cluster/") || strings.HasSuffix(instance.Name, "/instances/eval-test-instance") {
-						continue
-					}
 					got = append(got, instance.Name)
 				}
-
-				sort.Strings(got)
-				sort.Strings(tc.want)
-
-				if !reflect.DeepEqual(got, tc.want) {
-					t.Errorf("instance list mismatch:\n got: %v\nwant: %v", got, tc.want)
-				}
+				assertResourceNames(t, got, tc.wantPrefix, tc.want)
 			}
 		})
 	}
@@ -951,24 +953,33 @@ func (h *mockAlloyDBHandlerMCP) ServeHTTP(w http.ResponseWriter, r *http.Request
 func setupTestServerMCP(t *testing.T, idParam string) func() {
 	handler := &mockAlloyDBHandlerMCP{t: t, idParam: idParam}
 	server := httptest.NewServer(handler)
+	// Registered before anything that can t.Fatal so the server never leaks.
+	t.Cleanup(server.Close)
 
 	serverURL, err := url.Parse(server.URL)
 	if err != nil {
 		t.Fatalf("failed to parse server URL: %v", err)
 	}
 
+	// Swaps the process-global http.DefaultClient transport, so tests using
+	// this helper must not run with t.Parallel.
 	originalTransport := http.DefaultClient.Transport
-	if originalTransport == nil {
-		originalTransport = http.DefaultTransport
+	t.Cleanup(func() { http.DefaultClient.Transport = originalTransport })
+	baseTransport := originalTransport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
 	}
 	http.DefaultClient.Transport = &mockAlloyDBTransportMCP{
-		transport: originalTransport,
+		transport: baseTransport,
 		url:       serverURL,
 	}
 
+	// Callers may still defer the returned func for early cleanup; t.Cleanup
+	// above guarantees teardown even if they don't. Restore transport before
+	// closing the server to match LIFO cleanup order; server.Close is idempotent.
 	return func() {
-		server.Close()
 		http.DefaultClient.Transport = originalTransport
+		server.Close()
 	}
 }
 
