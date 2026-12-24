@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"text/template" // NOLINT: renders URL paths, not YAML
 
 	yaml "github.com/goccy/go-yaml"
@@ -28,6 +29,8 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 )
 
 const resourceType string = "http"
@@ -54,17 +57,18 @@ type compatibleSource interface {
 }
 
 type Config struct {
-	tools.ConfigBase `yaml:",inline"`
-	Type             string                `yaml:"type" validate:"required"`
-	Source           string                `yaml:"source" validate:"required"`
-	Path             string                `yaml:"path" validate:"required"`
-	Method           tools.HTTPMethod      `yaml:"method" validate:"required"`
-	Headers          map[string]string     `yaml:"headers"`
-	RequestBody      string                `yaml:"requestBody"`
-	PathParams       parameters.Parameters `yaml:"pathParams"`
-	QueryParams      parameters.Parameters `yaml:"queryParams"`
-	BodyParams       parameters.Parameters `yaml:"bodyParams"`
-	HeaderParams     parameters.Parameters `yaml:"headerParams"`
+	tools.ConfigBase      `yaml:",inline"`
+	Type                  string                `yaml:"type" validate:"required"`
+	Source                string                `yaml:"source" validate:"required"`
+	Path                  string                `yaml:"path" validate:"required"`
+	Method                tools.HTTPMethod      `yaml:"method" validate:"required"`
+	Headers               map[string]string     `yaml:"headers"`
+	RequestBody           string                `yaml:"requestBody"`
+	PathParams            parameters.Parameters `yaml:"pathParams"`
+	QueryParams           parameters.Parameters `yaml:"queryParams"`
+	BodyParams            parameters.Parameters `yaml:"bodyParams"`
+	HeaderParams          parameters.Parameters `yaml:"headerParams"`
+	SendGoogleAccessToken bool                  `yaml:"sendGoogleAccessToken"`
 }
 
 // validate interface
@@ -81,6 +85,11 @@ func (cfg Config) GetSourceName() string {
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if cfg.Description == "" {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
+	}
+
+	var googleAccessTokenProvider *adcTokenProvider
+	if cfg.SendGoogleAccessToken {
+		googleAccessTokenProvider = &adcTokenProvider{}
 	}
 
 	// Create a slice for all parameters
@@ -107,6 +116,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 			tools.Manifest{Description: cfg.Description, Parameters: paramManifest, AuthRequired: cfg.AuthRequired},
 			allParameters,
 		),
+		googleAccessTokenProvider: googleAccessTokenProvider,
 	}, nil
 }
 
@@ -115,6 +125,7 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
+	googleAccessTokenProvider *adcTokenProvider
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -306,6 +317,108 @@ func getHeaders(headerParams parameters.Parameters, defaultHeaders map[string]st
 	return allHeaders, nil
 }
 
+type adcTokenProvider struct {
+	mu         sync.Mutex
+	token      *oauth2.Token
+	refreshing chan struct{}
+}
+
+func (p *adcTokenProvider) Token(ctx context.Context) (*oauth2.Token, error) {
+	if p == nil {
+		return nil, fmt.Errorf("google ADC token provider is not initialized")
+	}
+	if ctx == nil {
+		return nil, fmt.Errorf("google ADC token provider invocation context is not initialized")
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		p.mu.Lock()
+		if p.token.Valid() {
+			token := p.token
+			p.mu.Unlock()
+			return token, nil
+		}
+		if done := p.refreshing; done != nil {
+			p.mu.Unlock()
+			// Waiting for another invocation must respect this caller's deadline.
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-done:
+				continue
+			}
+		}
+		done := make(chan struct{})
+		p.refreshing = done
+		p.mu.Unlock()
+
+		// OAuth sources retain their creation context. Cache only the token so
+		// every refresh uses the active invocation, not a finished request.
+		return p.refresh(ctx, done)
+	}
+}
+
+func (p *adcTokenProvider) refresh(ctx context.Context, done chan struct{}) (token *oauth2.Token, err error) {
+	// Release waiters even if credential discovery or token retrieval panics.
+	defer func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if err == nil && token != nil {
+			p.token = token
+		}
+		p.refreshing = nil
+		close(done)
+	}()
+	return fetchGoogleAccessToken(ctx)
+}
+
+// ADC errors can include local paths or provider response details. Keep the
+// cause for errors.Is and errors.As without including it in client responses.
+type adcError struct {
+	message string
+	cause   error
+}
+
+func (e *adcError) Error() string { return e.message }
+func (e *adcError) Unwrap() error { return e.cause }
+
+func fetchGoogleAccessToken(ctx context.Context) (*oauth2.Token, error) {
+	credentials, err := google.FindDefaultCredentials(ctx, sources.CloudPlatformScope)
+	if err != nil {
+		return nil, &adcError{message: "unable to initialize Google ADC", cause: err}
+	}
+	if credentials.TokenSource == nil {
+		return nil, fmt.Errorf("google ADC did not provide a token source")
+	}
+	token, err := credentials.TokenSource.Token()
+	if err != nil {
+		return nil, &adcError{message: "unable to get Google access token from ADC", cause: err}
+	}
+	if !token.Valid() {
+		return nil, fmt.Errorf("google ADC returned an invalid or expired access token")
+	}
+	return token, nil
+}
+
+func setGoogleAccessToken(
+	ctx context.Context,
+	req *http.Request,
+	tokenProvider *adcTokenProvider,
+) error {
+	token, err := tokenProvider.Token(ctx)
+	if err != nil {
+		return err
+	}
+	if !token.Valid() {
+		return fmt.Errorf("google ADC returned an invalid or expired access token")
+	}
+	req.Header.Set("Authorization", "Bearer "+token.AccessToken)
+	return nil
+}
+
 func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.ParamValues, accessToken tools.AccessToken) (any, util.ToolboxError) {
 	source, ok := s.(compatibleSource)
 	if !ok {
@@ -342,6 +455,11 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	// Set request headers
 	for k, v := range allHeaders {
 		req.Header.Set(k, v)
+	}
+	if t.Cfg.SendGoogleAccessToken {
+		if err := setGoogleAccessToken(ctx, req, t.googleAccessTokenProvider); err != nil {
+			return nil, util.NewClientServerError("error authenticating HTTP request with Google ADC", http.StatusInternalServerError, err)
+		}
 	}
 
 	resp, err := source.RunRequest(ctx, req)
