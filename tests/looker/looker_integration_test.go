@@ -421,7 +421,16 @@ func TestLooker(t *testing.T) {
 			"get_models": map[string]any{
 				"description":  "Simple tool to test end to end functionality.",
 				"authRequired": []any{},
-				"parameters":   []any{},
+				"parameters": []any{
+					map[string]any{
+						"authServices": []any{},
+						"description":  "Whether to include Looker self-service models (such as models created from CSV/Excel uploads, Google Sheets, database tables, or Visual Modeling). Defaults to false.",
+						"name":         "show_selfservice_models",
+						"required":     false,
+						"type":         "boolean",
+						"default":      false,
+					},
+				},
 			},
 		},
 	)
@@ -2999,7 +3008,7 @@ func TestLooker(t *testing.T) {
 	wantResult = fmt.Sprintf("agent_%s", randstr)
 	tests.RunToolInvokeParametersTest(t, "update_agent", []byte(fmt.Sprintf(`{"agent_id": "%s", "sources": [{"model": "system__activity", "explore": "history"}]}`, agentId)), wantResult)
 
-	wantResult = ""
+	wantResult = fmt.Sprintf("Deleted agent %s", agentId)
 	tests.RunToolInvokeParametersTest(t, "delete_agent", []byte(fmt.Sprintf(`{"agent_id": "%s"}`, agentId)), wantResult)
 
 	runConversationalAnalytics(t, "system__activity", "content_usage")
