@@ -133,7 +133,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		}
 		row := orderedmap.Row{}
 		for i, f := range fields {
-			row.Add(f.Name, v[i])
+			row.Add(f.Name, sources.NormalizeValue(v[i], f.DataTypeOID))
 		}
 		out = append(out, row)
 	}
