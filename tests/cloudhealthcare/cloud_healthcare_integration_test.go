@@ -1459,6 +1459,22 @@ func runFHIRPatientSearchToolInvokeTest(t *testing.T, fhirStoreID string, patien
 			isErr:         false,
 		},
 		{
+			name:          "invoke my-fhir-patient-search-tool given and family name",
+			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-search-tool/invoke",
+			requestHeader: map[string]string{},
+			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "name":"john smith"}`)),
+			want:          patientIDs[0],
+			isErr:         false,
+		},
+		{
+			name:          "invoke my-fhir-patient-search-tool name matches every word",
+			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-search-tool/invoke",
+			requestHeader: map[string]string{},
+			requestBody:   bytes.NewBuffer([]byte(`{"storeID":"` + fhirStoreID + `", "name":"jane smith"}`)),
+			want:          `"total":0`,
+			isErr:         false,
+		},
+		{
 			name:          "invoke my-fhir-patient-search-tool match second patient only",
 			api:           "http://127.0.0.1:5000/api/tool/my-fhir-patient-search-tool/invoke",
 			requestHeader: map[string]string{},
