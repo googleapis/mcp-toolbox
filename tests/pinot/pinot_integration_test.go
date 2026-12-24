@@ -98,8 +98,15 @@ func waitForBaseballStats(ctx context.Context, t *testing.T) {
 	t.Helper()
 	body := []byte(`{"sql": "SELECT COUNT(*) FROM baseballStats"}`)
 	var last string
-	for ctx.Err() == nil {
-		resp, err := http.Post(PinotBrokerURL+"/query/sql", "application/json", bytes.NewReader(body))
+	for {
+		// The request carries ctx, so a stalled call can't outlive the
+		// test's timeout.
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, PinotBrokerURL+"/query/sql", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("failed to build the readiness request: %s", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
 		if err == nil {
 			raw, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
@@ -110,9 +117,12 @@ func waitForBaseballStats(ctx context.Context, t *testing.T) {
 		} else {
 			last = err.Error()
 		}
-		time.Sleep(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			t.Fatalf("baseballStats was not loaded in time; last response: %s", last)
+		case <-time.After(2 * time.Second):
+		}
 	}
-	t.Fatalf("baseballStats was not loaded in time; last response: %s", last)
 }
 
 func getPinotToolsConfig() map[string]any {
