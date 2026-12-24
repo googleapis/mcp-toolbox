@@ -234,6 +234,13 @@ func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser
 		logger.InfoContext(ctx, logMsg)
 		logger.WarnContext(ctx, "These prebuilt configs are intended for 'build-time' use cases, where agents are helping trusted developers build things. They are not secure enough for 'run time' use cases, where the agent will be talking to potentially untrusted developers.")
 
+		// Group the requested toolsets by prebuilt config, so that several
+		// toolsets of one prebuilt config (e.g. "mysql/data,mysql/monitor") are
+		// loaded as one config instead of as separate configs whose shared
+		// tools would collide when merged.
+		var prebuiltOrder, seenConfigNames []string
+		requestedToolsets := make(map[string][]string)
+		loadWholeConfig := make(map[string]bool)
 		for _, configName := range opts.PrebuiltConfigs {
 			if !strings.Contains(configName, "/") {
 				for _, sep := range []string{".", ":", "@"} {
@@ -248,8 +255,25 @@ func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser
 				}
 			}
 
-			sourceName, toolsetName, _ := strings.Cut(configName, "/")
+			if slices.Contains(seenConfigNames, configName) {
+				errMsg := fmt.Errorf("resource conflicts detected: prebuilt configuration '%s' is specified more than once", configName)
+				logger.ErrorContext(ctx, errMsg.Error())
+				return isCustomConfigured, errMsg
+			}
+			seenConfigNames = append(seenConfigNames, configName)
 
+			sourceName, toolsetName, _ := strings.Cut(configName, "/")
+			if _, seen := requestedToolsets[sourceName]; !seen && !loadWholeConfig[sourceName] {
+				prebuiltOrder = append(prebuiltOrder, sourceName)
+			}
+			if toolsetName == "" {
+				loadWholeConfig[sourceName] = true
+			} else {
+				requestedToolsets[sourceName] = append(requestedToolsets[sourceName], toolsetName)
+			}
+		}
+
+		for _, sourceName := range prebuiltOrder {
 			buf, err := prebuiltconfigs.Get(sourceName)
 			if err != nil {
 				logger.ErrorContext(ctx, err.Error())
@@ -259,42 +283,47 @@ func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser
 			// Parse into Config struct
 			parsed, err := parser.ParseConfig(ctx, buf)
 			if err != nil {
-				errMsg := fmt.Errorf("unable to parse prebuilt tool configuration for '%s': %w", configName, err)
+				errMsg := fmt.Errorf("unable to parse prebuilt tool configuration for '%s': %w", sourceName, err)
 				logger.ErrorContext(ctx, errMsg.Error())
 				return isCustomConfigured, errMsg
 			}
 
-			if toolsetName != "" {
-				// Legacy toolsets are folded into groups at unmarshal, so the named
-				// toolset resolves as a group.
-				targetGroup, exists := parsed.Groups[toolsetName]
-				if !exists {
-					var available []string
-					for k := range parsed.Groups {
-						if k == "" {
-							continue
-						}
-						available = append(available, k)
-					}
-					slices.Sort(available)
-					errMsg := fmt.Errorf("toolset '%s' not found in prebuilt configuration '%s'. Available toolsets: %s", toolsetName, sourceName, strings.Join(available, ", "))
-					logger.ErrorContext(ctx, errMsg.Error())
-					return isCustomConfigured, errMsg
-				}
-
-				// Filter tools to only include those in the target group
+			// Every requested toolset must exist, even when the whole config is
+			// also requested and no filtering is needed.
+			if toolsetNames := requestedToolsets[sourceName]; len(toolsetNames) > 0 {
 				filteredTools := make(server.ToolConfigs)
-				for _, tName := range targetGroup.ToolNames {
-					if tCfg, tExists := parsed.Tools[tName]; tExists {
-						filteredTools[tName] = tCfg
-					}
-				}
-				parsed.Tools = filteredTools
-
-				// Filter groups to only include the target group
 				filteredGroups := make(server.GroupConfigs)
-				filteredGroups[toolsetName] = targetGroup
-				parsed.Groups = filteredGroups
+				for _, toolsetName := range toolsetNames {
+					// Legacy toolsets are folded into groups at unmarshal, so the
+					// named toolset resolves as a group.
+					targetGroup, exists := parsed.Groups[toolsetName]
+					if !exists {
+						var available []string
+						for k := range parsed.Groups {
+							if k == "" {
+								continue
+							}
+							available = append(available, k)
+						}
+						slices.Sort(available)
+						errMsg := fmt.Errorf("toolset '%s' not found in prebuilt configuration '%s'. Available toolsets: %s", toolsetName, sourceName, strings.Join(available, ", "))
+						logger.ErrorContext(ctx, errMsg.Error())
+						return isCustomConfigured, errMsg
+					}
+
+					// Keep only the tools of the requested toolsets
+					for _, tName := range targetGroup.ToolNames {
+						if tCfg, tExists := parsed.Tools[tName]; tExists {
+							filteredTools[tName] = tCfg
+						}
+					}
+					filteredGroups[toolsetName] = targetGroup
+				}
+				// Loading the whole config already includes every toolset of it.
+				if !loadWholeConfig[sourceName] {
+					parsed.Tools = filteredTools
+					parsed.Groups = filteredGroups
+				}
 			}
 
 			allConfigs = append(allConfigs, parsed)
