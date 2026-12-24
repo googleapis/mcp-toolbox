@@ -15,13 +15,17 @@
 package mysqlshowquerystats_test
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
+	mysqlds "github.com/googleapis/mcp-toolbox/internal/sources/mysql"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	mysqlshowquerystats "github.com/googleapis/mcp-toolbox/internal/tools/mysql/mysqlshowquerystats"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
 func TestParseFromYamlMySQLShowQueryStats(t *testing.T) {
@@ -68,6 +72,72 @@ func TestParseFromYamlMySQLShowQueryStats(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Fatalf("incorrect parse: diff %v", diff)
+			}
+		})
+	}
+}
+
+type fakeMySQLSource struct {
+	*mysqlds.Source
+}
+
+func (fakeMySQLSource) PerformanceSchemaEnabled(context.Context) (bool, error) {
+	return true, nil
+}
+
+func TestInvokeSchemaCheckUsesSourceDatabase(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	src := fakeMySQLSource{
+		Source: &mysqlds.Source{
+			Config: mysqlds.Config{Name: "m", Type: "mysql", Database: "db_a"},
+		},
+	}
+	tl, err := (mysqlshowquerystats.Config{
+		ConfigBase: tools.ConfigBase{Name: "t", Description: "t"},
+		Type:       "mysql-show-query-stats",
+		Source:     "m",
+	}).Initialize(ctx)
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+
+	toolParams, err := tl.GetParameters(src)
+	if err != nil {
+		t.Fatalf("GetParameters failed: %v", err)
+	}
+	for _, p := range toolParams {
+		if p.GetName() == "connected_schema" {
+			t.Fatalf("connected_schema must not be exposed as a tool parameter")
+		}
+	}
+
+	cases := []struct {
+		name string
+		args map[string]any
+	}{
+		{
+			name: "mismatched table_schema is rejected",
+			args: map[string]any{"table_schema": "db_b"},
+		},
+		{
+			name: "extra connected_schema argument does not bypass schema check",
+			args: map[string]any{"table_schema": "db_b", "connected_schema": "db_b"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vals, err := parameters.ParseParams(toolParams, tc.args, nil)
+			if err != nil {
+				t.Fatalf("ParseParams failed: %v", err)
+			}
+			_, tbErr := tl.Invoke(ctx, src, vals, "")
+			if tbErr == nil || !strings.Contains(tbErr.Error(), "SCHEMA_MATCH_FAILED") {
+				t.Fatalf("expected schema match error, got: %v", tbErr)
 			}
 		})
 	}
