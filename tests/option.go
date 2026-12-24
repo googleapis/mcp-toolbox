@@ -195,6 +195,13 @@ func WithSelect1Statement(s string) ExecuteSqlOption {
 	}
 }
 
+// WithExecuteTableName sets the trusted, test-generated table identifier used in execute-sql tests.
+func WithExecuteTableName(name string) ExecuteSqlOption {
+	return func(c *ExecuteSqlTestConfig) {
+		c.tableName = name
+	}
+}
+
 // WithMCPSql enables the MCP routing for ExecuteSql tests
 func WithMCPSql() ExecuteSqlOption {
 	return func(c *ExecuteSqlTestConfig) {
