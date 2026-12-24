@@ -42,11 +42,10 @@ func TestCloudStorageMCPListTools(t *testing.T) {
 		}
 	})
 
-	bucketName := "toolbox-it-" + strings.ReplaceAll(uuid.New().String(), "-", "")[:20]
+	bucketName := testBucketPrefix + strings.ReplaceAll(uuid.New().String(), "-", "")[:20]
 	t.Logf("Using test bucket %q", bucketName)
 
-	teardown := setupCloudStorageTestData(t, ctx, client, CloudStorageProject, bucketName)
-	t.Cleanup(func() { teardown(t) })
+	setupCloudStorageTestData(t, ctx, client, CloudStorageProject, bucketName)
 
 	configuredDownloadDir := t.TempDir()
 	toolsFile := getCloudStorageToolsConfig(sourceConfig, bucketName, configuredDownloadDir)
@@ -534,11 +533,10 @@ func TestCloudStorageMCPCallTool(t *testing.T) {
 		}
 	})
 
-	bucketName := "toolbox-it-" + strings.ReplaceAll(uuid.New().String(), "-", "")[:20]
+	bucketName := testBucketPrefix + strings.ReplaceAll(uuid.New().String(), "-", "")[:20]
 	t.Logf("Using test bucket %q", bucketName)
 
-	teardown := setupCloudStorageTestData(t, ctx, client, CloudStorageProject, bucketName)
-	t.Cleanup(func() { teardown(t) })
+	setupCloudStorageTestData(t, ctx, client, CloudStorageProject, bucketName)
 
 	configuredDownloadDir := t.TempDir()
 	toolsFile := getCloudStorageToolsConfig(sourceConfig, bucketName, configuredDownloadDir)
@@ -562,8 +560,8 @@ func TestCloudStorageMCPCallTool(t *testing.T) {
 	runCloudStorageListBucketsTest(t, bucketName, withMCPExec())
 	runCloudStorageGetObjectMetadataTest(t, bucketName, withMCPExec())
 	runCloudStorageConfiguredParamsTest(ctx, t, client, bucketName, configuredDownloadDir, withMCPExec())
-	bucketToolName := "toolbox-it-bucket-" + strings.ReplaceAll(uuid.New().String(), "-", "")[:17]
-	t.Cleanup(func() { cleanupGCSBucket(context.Background(), t, client, bucketToolName) })
+	bucketToolName := testBucketPrefix + "bucket-" + strings.ReplaceAll(uuid.New().String(), "-", "")[:17]
+	registerGCSBucketCleanup(t, client, bucketToolName)
 	runCloudStorageCreateBucketTest(ctx, t, client, bucketToolName, withMCPExec())
 	runCloudStorageGetBucketMetadataTest(t, bucketToolName, withMCPExec())
 	runCloudStorageGetBucketIAMPolicyTest(t, bucketToolName, withMCPExec())
