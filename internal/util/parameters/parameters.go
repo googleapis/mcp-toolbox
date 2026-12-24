@@ -318,6 +318,11 @@ func EmbedParams(ctx context.Context, ps Parameters, paramValues ParamValues, pM
 			continue
 		}
 
+		// An optional parameter that was left out has no value to embed.
+		if paramValues[i].Value == nil && !p.GetRequired() {
+			continue
+		}
+
 		// Get parameter's value to be embedded
 		valueStr, ok := paramValues[i].Value.(string)
 		if !ok {
