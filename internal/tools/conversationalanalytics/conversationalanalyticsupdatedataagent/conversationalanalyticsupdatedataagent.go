@@ -62,6 +62,10 @@ func (cfg Config) ToolConfigType() string {
 	return toolType
 }
 
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if cfg.Description == "" {
 		return nil, fmt.Errorf("description is required for %q tool", toolType)
@@ -107,10 +111,6 @@ type Tool struct {
 	httpClient   *http.Client
 	pollInterval time.Duration
 	pollTimeout  time.Duration
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ValidateSource(source sources.Source) error {
@@ -214,12 +214,12 @@ func updateDataAgent(
 		url.QueryEscape(normalizedMask),
 	)
 
-	result, tbErr := conversationalanalytics.DoGDARequest(ctx, client, http.MethodPatch, caURL, agentConfigBytes)
+	result, tbErr := conversationalanalytics.DoGDARequest(ctx, client, http.MethodPatch, caURL, agentConfigBytes, toolType)
 	if tbErr != nil {
 		return nil, tbErr
 	}
 
-	return util.AwaitGDAOperation(ctx, client, endpoint, result, "update", pollInterval, pollTimeout)
+	return util.AwaitGDAOperation(ctx, client, endpoint, result, "update", pollInterval, pollTimeout, toolType)
 }
 
 func (t Tool) RequiresClientAuthorization(s sources.Source) (bool, error) {
