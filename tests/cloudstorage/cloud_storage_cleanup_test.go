@@ -44,27 +44,57 @@ func TestShouldSweepGCSBucket(t *testing.T) {
 		want       bool
 	}{
 		{
-			name:       "stale test bucket is swept",
-			bucketName: "toolbox-it-stale-bucket",
+			name:       "stale default test bucket is swept",
+			bucketName: "toolbox-it-0123456789abcdef0123",
+			created:    staleTime,
+			want:       true,
+		},
+		{
+			name:       "stale bucket-tool test bucket is swept",
+			bucketName: "toolbox-it-bucket-0123456789abcdef0",
+			created:    staleTime,
+			want:       true,
+		},
+		{
+			name:       "stale cfg test bucket is swept",
+			bucketName: "toolbox-it-cfg-0123456789abcdef0",
+			created:    staleTime,
+			want:       true,
+		},
+		{
+			name:       "stale emu test bucket is swept",
+			bucketName: "toolbox-it-emu-0123456789abcdef",
+			created:    staleTime,
+			want:       true,
+		},
+		{
+			name:       "stale emu-bkt test bucket is swept",
+			bucketName: "toolbox-it-emu-bkt-0123456789abcdef",
 			created:    staleTime,
 			want:       true,
 		},
 		{
 			name:       "fresh test bucket is kept",
-			bucketName: "toolbox-it-fresh-bucket",
+			bucketName: "toolbox-it-0123456789abcdef0123",
 			created:    freshTime,
 			want:       false,
 		},
 		{
 			name:       "exact TTL boundary is kept",
-			bucketName: "toolbox-it-boundary-bucket",
+			bucketName: "toolbox-it-0123456789abcdef0123",
 			created:    exactBoundary,
 			want:       false,
 		},
 		{
 			name:       "zero creation timestamp is kept",
-			bucketName: "toolbox-it-zero-created",
+			bucketName: "toolbox-it-0123456789abcdef0123",
 			created:    time.Time{},
+			want:       false,
+		},
+		{
+			name:       "prefix-sharing non-generated bucket is never swept",
+			bucketName: "toolbox-it-archive",
+			created:    staleTime,
 			want:       false,
 		},
 		{
@@ -350,21 +380,25 @@ func TestSweepOrphanedGCSBucketsWithClient(t *testing.T) {
 	srv := newFakeGCSAdminServer(t)
 	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
 
-	srv.buckets["toolbox-it-stale-1"] = &fakeGCSBucket{
+	srv.buckets["toolbox-it-0123456789abcdef0123"] = &fakeGCSBucket{
 		created: now.Add(-4 * time.Hour),
 		objects: map[string]bool{"a.txt": true, "b.txt": true},
 	}
-	srv.buckets["toolbox-it-stale-2"] = &fakeGCSBucket{
+	srv.buckets["toolbox-it-bucket-0123456789abcdef0"] = &fakeGCSBucket{
 		created: now.Add(-5 * time.Hour),
 		objects: map[string]bool{},
 	}
-	srv.buckets["toolbox-it-fresh"] = &fakeGCSBucket{
+	srv.buckets["toolbox-it-fedcba9876543210fedc"] = &fakeGCSBucket{
 		created: now.Add(-30 * time.Minute),
 		objects: map[string]bool{"keep.txt": true},
 	}
-	srv.buckets["toolbox-it-zero-created"] = &fakeGCSBucket{
+	srv.buckets["toolbox-it-00000000000000000000"] = &fakeGCSBucket{
 		created: time.Time{},
 		objects: map[string]bool{},
+	}
+	srv.buckets["toolbox-it-archive"] = &fakeGCSBucket{
+		created: now.Add(-48 * time.Hour),
+		objects: map[string]bool{"archive.txt": true},
 	}
 	srv.buckets["unrelated-prod-bucket"] = &fakeGCSBucket{
 		created: now.Add(-48 * time.Hour),
@@ -376,12 +410,12 @@ func TestSweepOrphanedGCSBucketsWithClient(t *testing.T) {
 
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	for _, swept := range []string{"toolbox-it-stale-1", "toolbox-it-stale-2"} {
+	for _, swept := range []string{"toolbox-it-0123456789abcdef0123", "toolbox-it-bucket-0123456789abcdef0"} {
 		if _, exists := srv.buckets[swept]; exists {
 			t.Errorf("expected stale bucket %q to be swept", swept)
 		}
 	}
-	for _, kept := range []string{"toolbox-it-fresh", "toolbox-it-zero-created", "unrelated-prod-bucket"} {
+	for _, kept := range []string{"toolbox-it-fedcba9876543210fedc", "toolbox-it-00000000000000000000", "toolbox-it-archive", "unrelated-prod-bucket"} {
 		if _, exists := srv.buckets[kept]; !exists {
 			t.Errorf("expected bucket %q to be preserved", kept)
 		}

@@ -43,6 +43,11 @@ import (
 var (
 	CloudStorageSourceType = "cloud-storage"
 	CloudStorageProject    = os.Getenv("CLOUD_STORAGE_PROJECT")
+
+	// testBucketNamePattern matches the full generated bucket names created by
+	// tests in this package so the sweeper never deletes unrelated buckets that
+	// happen to share testBucketPrefix (for example, "toolbox-it-archive").
+	testBucketNamePattern = regexp.MustCompile(`^toolbox-it-(?:[0-9a-f]{20}|(?:bucket|cfg)-[0-9a-f]{17}|emu-(?:bkt-)?[0-9a-f]{16})$`)
 )
 
 const (
@@ -84,7 +89,7 @@ func TestMain(m *testing.M) {
 }
 
 func shouldSweepGCSBucket(bucketName string, created, now time.Time) bool {
-	if !strings.HasPrefix(bucketName, testBucketPrefix) {
+	if !testBucketNamePattern.MatchString(bucketName) {
 		return false
 	}
 	if created.IsZero() {
