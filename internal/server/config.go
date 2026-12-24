@@ -98,6 +98,13 @@ type ServerConfig struct {
 	AllowedOrigins []string
 	// Specifies a list of hosts permitted to access this server.
 	AllowedHosts []string
+	// AllowedSources lists the source types Toolbox may load. It is populated
+	// from TOOLBOX_ALLOWED_SOURCES; there is no flag. Empty means every source
+	// type is allowed.
+	AllowedSources []string
+	// DisallowedTools lists the tool types Toolbox must not load. It is
+	// populated from TOOLBOX_DISALLOWED_TOOLS; there is no flag.
+	DisallowedTools []string
 	// UserAgentMetadata specifies additional metadata to append to the User-Agent string.
 	UserAgentMetadata []string
 	// PollInterval sets the polling frequency for configuration file updates.
@@ -554,39 +561,44 @@ func UnmarshalYAMLToolConfig(ctx context.Context, name string, r map[string]any)
 	}
 
 	// validify parameter references
-	if rawParams, ok := r["parameters"]; ok {
-		if paramsList, ok := rawParams.([]any); ok {
-			// Turn params into a map
-			validParamNames := make(map[string]bool)
-			for _, rawP := range paramsList {
-				if pMap, ok := rawP.(map[string]any); ok {
-					if pName, ok := pMap["name"].(string); ok && pName != "" {
-						validParamNames[pName] = true
-					}
-				}
+	// A tool parses parameters and templateParameters as one list, so a
+	// reference can point to a parameter in either.
+	var paramsList []any
+	for _, field := range []string{"parameters", "templateParameters"} {
+		if fieldParams, ok := r[field].([]any); ok {
+			paramsList = append(paramsList, fieldParams...)
+		}
+	}
+
+	// Turn params into a map
+	validParamNames := make(map[string]bool)
+	for _, rawP := range paramsList {
+		if pMap, ok := rawP.(map[string]any); ok {
+			if pName, ok := pMap["name"].(string); ok && pName != "" {
+				validParamNames[pName] = true
+			}
+		}
+	}
+
+	// Validate references
+	for i, rawP := range paramsList {
+		pMap, ok := rawP.(map[string]any)
+		if !ok {
+			continue
+		}
+
+		pName, _ := pMap["name"].(string)
+		refName, _ := pMap["valueFromParam"].(string)
+
+		if refName != "" {
+			// Check if the referenced parameter exists
+			if !validParamNames[refName] {
+				return nil, fmt.Errorf("tool %q config error: parameter %q (index %d) references '%q' in the 'valueFromParam' field, which is not a defined parameter", name, pName, i, refName)
 			}
 
-			// Validate references
-			for i, rawP := range paramsList {
-				pMap, ok := rawP.(map[string]any)
-				if !ok {
-					continue
-				}
-
-				pName, _ := pMap["name"].(string)
-				refName, _ := pMap["valueFromParam"].(string)
-
-				if refName != "" {
-					// Check if the referenced parameter exists
-					if !validParamNames[refName] {
-						return nil, fmt.Errorf("tool %q config error: parameter %q (index %d) references '%q' in the 'valueFromParam' field, which is not a defined parameter", name, pName, i, refName)
-					}
-
-					// Check for self-reference
-					if refName == pName {
-						return nil, fmt.Errorf("tool %q config error: parameter %q cannot copy value from itself", name, pName)
-					}
-				}
+			// Check for self-reference
+			if refName == pName {
+				return nil, fmt.Errorf("tool %q config error: parameter %q cannot copy value from itself", name, pName)
 			}
 		}
 	}

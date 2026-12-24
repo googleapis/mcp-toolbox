@@ -58,10 +58,16 @@ type ConfigParser struct {
 	// "") so required string fields still pass validation. The served path leaves
 	// this false so missing config still fails fast.
 	AllowMissingEnvVars bool
+
+	// secretClientFactory overrides the Secret Manager client factory in tests.
+	// When nil, the real client is used.
+	secretClientFactory secretManagerClientFactory
 }
 
 // parseEnv replaces environment variables ${ENV_NAME} with their values.
-// also support ${ENV_NAME:default_value}.
+// A set-but-empty value ("") is treated the same as unset: ${ENV_NAME} errors,
+// ${ENV_NAME:default_value} falls back to default_value, and ${ENV_NAME:}
+// resolves to "".
 func (p *ConfigParser) parseEnv(input string) (string, error) {
 	re := regexp.MustCompile(`\$\{(\w+)(:([^}]*))?\}`)
 
@@ -127,7 +133,10 @@ func (p *ConfigParser) parseEnv(input string) (string, error) {
 			p.requiredEnvVars = append(p.requiredEnvVars, variableName)
 		}
 
-		if value, found := os.LookupEnv(variableName); found {
+		value, found := os.LookupEnv(variableName)
+		// Treat set-but-empty env vars the same as unset: fall back to the default
+		// if provided (${VAR:default} or ${VAR:}), otherwise error for required ${VAR}.
+		if found && value != "" {
 			p.EnvVars[variableName] = value
 			output.WriteString(value)
 		} else if defaultProvided {
@@ -139,7 +148,11 @@ func (p *ConfigParser) parseEnv(input string) (string, error) {
 				output.WriteString(variableName)
 			} else if !seenMissing[variableName] {
 				seenMissing[variableName] = true
-				missing = append(missing, fmt.Sprintf("%q (line %d, column %d)", variableName, line, column))
+				if found {
+					missing = append(missing, fmt.Sprintf("%q (set but empty, line %d, column %d)", variableName, line, column))
+				} else {
+					missing = append(missing, fmt.Sprintf("%q (line %d, column %d)", variableName, line, column))
+				}
 			}
 		}
 
@@ -182,10 +195,25 @@ func (p *ConfigParser) ParseConfig(ctx context.Context, raw []byte) (Config, err
 		return config, fmt.Errorf("error converting config file: %s", err)
 	}
 
-	// Parse contents
+	// Parse and validate the config before fetching any secrets, so that
+	// config errors (which can quote YAML lines) never contain secret values.
 	config.Sources, config.AuthServices, config.EmbeddingModels, config.Tools, config.Prompts, config.Resources, config.ResourceTemplates, config.Groups, err = server.UnmarshalPrimitiveConfig(ctx, raw)
 	if err != nil {
 		return config, err
+	}
+
+	resolved, err := p.resolveSecretRefsInYAML(ctx, raw)
+	if err != nil {
+		return config, fmt.Errorf("error resolving secret references: %w", err)
+	}
+	if resolved == nil {
+		return config, nil
+	}
+
+	config.Sources, config.AuthServices, config.EmbeddingModels, config.Tools, config.Prompts, config.Resources, config.ResourceTemplates, config.Groups, err = server.UnmarshalPrimitiveConfig(ctx, resolved)
+	if err != nil {
+		// Do not include err: it can quote YAML lines that contain secret values.
+		return Config{}, fmt.Errorf("error parsing config after resolving secret references")
 	}
 	return config, nil
 }

@@ -17,6 +17,7 @@ package sources
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +34,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -66,7 +68,88 @@ func NormalizeValue(val any, oid uint32) any {
 			return strs
 		}
 	}
+	// Geometric types other than point, and tid, are decoded by pgx into
+	// pgtype structs without a MarshalJSON method, which encoding/json would
+	// otherwise return as their Go fields (e.g. {"P":[{"X":1,"Y":2}],"Valid":true}).
+	// Return them in PostgreSQL's text format instead.
+	if textFormatOIDs[oid] {
+		return pgValueToText(val)
+	}
+	if textFormatArrayOIDs[oid] {
+		if arr, ok := val.([]any); ok {
+			strs := make([]any, len(arr))
+			for i, item := range arr {
+				strs[i] = pgValueToText(item)
+			}
+			return strs
+		}
+	}
+	// 1560 is the OID for bit and 1562 for varbit in PostgreSQL. pgx decodes
+	// them into pgtype.Bits, which has no JSON encoding of its own, so without
+	// this B'1010' would be returned as {"Bytes":"oA==","Len":4,"Valid":true}.
+	// Return the bit string instead, e.g. "1010".
+	if oid == 1560 || oid == 1562 {
+		if s, ok := pgBitsText(val); ok {
+			return s
+		}
+	}
+	// 1561 (_bit) and 1563 (_varbit) are the corresponding array OIDs.
+	if oid == 1561 || oid == 1563 {
+		if arr, ok := val.([]any); ok {
+			strs := make([]any, len(arr))
+			for i, item := range arr {
+				if s, ok := pgBitsText(item); ok {
+					strs[i] = s
+				} else {
+					strs[i] = item
+				}
+			}
+			return strs
+		}
+	}
 	return val
+}
+
+// textFormatOIDs are the PostgreSQL types (lseg, path, box, polygon, line,
+// circle and tid) whose pgx values are returned in text format.
+var textFormatOIDs = map[uint32]bool{601: true, 602: true, 603: true, 604: true, 628: true, 718: true, 27: true}
+
+// textFormatArrayOIDs are the array types of textFormatOIDs.
+var textFormatArrayOIDs = map[uint32]bool{1018: true, 1019: true, 1020: true, 1027: true, 629: true, 719: true, 1010: true}
+
+// pgValueToText converts a pgx geometric or tid value to its PostgreSQL text
+// format. Any other value, including nil, is returned unchanged.
+func pgValueToText(val any) any {
+	switch val.(type) {
+	case pgtype.Lseg, pgtype.Path, pgtype.Box, pgtype.Polygon, pgtype.Line, pgtype.Circle, pgtype.TID:
+		text, err := val.(driver.Valuer).Value()
+		if err != nil {
+			return val
+		}
+		return text
+	default:
+		return val
+	}
+}
+
+// pgBitsText returns the PostgreSQL text form of a bit or varbit value decoded
+// by pgx (e.g. "1010"). It reports false if val is not a valid pgtype.Bits
+// (e.g. nil for NULL) or if its Len is negative or longer than its Bytes.
+func pgBitsText(val any) (string, bool) {
+	b, ok := val.(pgtype.Bits)
+	if !ok || !b.Valid || b.Len < 0 || int(b.Len) > len(b.Bytes)*8 {
+		return "", false
+	}
+	var sb strings.Builder
+	sb.Grow(int(b.Len))
+	for i := 0; i < int(b.Len); i++ {
+		if b.Bytes[i/8]&(0x80>>(i%8)) != 0 {
+			sb.WriteByte('1')
+		} else {
+			sb.WriteByte('0')
+		}
+	}
+	return sb.String(), true
 }
 
 // GetCloudSQLDialOpts retrieve dial options with the right ip type and user agent for cloud sql

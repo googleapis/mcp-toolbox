@@ -123,7 +123,7 @@ type Source struct {
 }
 
 func (s *Source) IsReadOnly() bool {
-	return false
+	return s.IsReadOnlyMode()
 }
 
 func (s *Source) SourceType() string {
