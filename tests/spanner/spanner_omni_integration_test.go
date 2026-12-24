@@ -459,7 +459,7 @@ func setupSpannerGraph(t *testing.T, ctx context.Context, adminClient *database.
 
 // setupSpannerVectorTable creates a vector table in Spanner for semantic search testing
 func setupSpannerVectorTable(t *testing.T, ctx context.Context, adminClient *database.DatabaseAdminClient, dbString string) (string, func(*testing.T)) {
-	tableName := newSpannerTestResourceName("vector_table")
+	tableName := newSpannerTestObjectName("vector_table", time.Now())
 	createStatement := fmt.Sprintf(`CREATE TABLE %s (
 		id INT64,
 		content STRING(MAX),
