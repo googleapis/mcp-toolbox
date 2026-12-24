@@ -20,8 +20,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -151,6 +153,65 @@ func TestLoadConfig(t *testing.T) {
 						t.Errorf("unexpected error message:\ngot:  %q\nwant: %q", err.Error(), tc.wantErr)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestLoadConfigToolsetsOfOnePrebuilt(t *testing.T) {
+	t.Setenv("POSTGRES_HOST", "localhost")
+	t.Setenv("POSTGRES_PORT", "5432")
+	t.Setenv("POSTGRES_DATABASE", "mock")
+	t.Setenv("POSTGRES_USER", "mock")
+	t.Setenv("POSTGRES_PASSWORD", "mock")
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	loadTools := func(t *testing.T, prebuiltConfigs ...string) ([]string, []string) {
+		t.Helper()
+		opts := &ToolboxOptions{PrebuiltConfigs: prebuiltConfigs}
+		if _, err := opts.LoadConfig(ctx, &ConfigParser{}); err != nil {
+			t.Fatalf("unexpected error loading %v: %v", prebuiltConfigs, err)
+		}
+		return slices.Sorted(maps.Keys(opts.Cfg.ToolConfigs)), slices.Sorted(maps.Keys(opts.Cfg.GroupConfigs))
+	}
+
+	allTools, allGroups := loadTools(t, "postgres")
+	healthTools, _ := loadTools(t, "postgres/health")
+	viewConfigTools, _ := loadTools(t, "postgres/view-config")
+	healthAndViewConfigTools := slices.Compact(slices.Sorted(slices.Values(slices.Concat(healthTools, viewConfigTools))))
+
+	tcs := []struct {
+		desc            string
+		prebuiltConfigs []string
+		wantTools       []string
+		wantGroups      []string
+	}{
+		{
+			// health and view-config both contain database_overview and list_pg_settings.
+			desc:            "toolsets sharing tools",
+			prebuiltConfigs: []string{"postgres/health", "postgres/view-config"},
+			wantTools:       healthAndViewConfigTools,
+			wantGroups:      []string{"health", "view-config"},
+		},
+		{
+			desc:            "whole config and one of its toolsets",
+			prebuiltConfigs: []string{"postgres", "postgres/health"},
+			wantTools:       allTools,
+			wantGroups:      allGroups,
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			gotTools, gotGroups := loadTools(t, tc.prebuiltConfigs...)
+			if diff := cmp.Diff(tc.wantTools, gotTools); diff != "" {
+				t.Errorf("unexpected tools (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantGroups, gotGroups); diff != "" {
+				t.Errorf("unexpected groups (-want +got):\n%s", diff)
 			}
 		})
 	}
