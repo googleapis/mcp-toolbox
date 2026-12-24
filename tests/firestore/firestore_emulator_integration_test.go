@@ -72,8 +72,10 @@ func setupFirestoreEmulator(ctx context.Context, t *testing.T) string {
 
 // TestFirestoreEmulatorToolEndpoints runs document CRUD, query, and
 // list-collections tools against the Firestore emulator without cloud
-// credentials. Firebase Rules tools and Query Explain (analyzeQuery) require
-// real Cloud Firestore and remain covered by TestFirestoreToolEndpoints.
+// credentials. Emulator mode (FIRESTORE_EMULATOR_HOST set) disables the Firebase
+// Rules tools (firestore-get-rules / firestore-validate-rules) because the
+// emulator has no Rules API; those tools and Query Explain (analyzeQuery)
+// require real Cloud Firestore and remain covered by TestFirestoreToolEndpoints.
 func TestFirestoreEmulatorToolEndpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -129,6 +131,10 @@ func TestFirestoreEmulatorToolEndpoints(t *testing.T) {
 	runFirestoreRulesUnavailableOnEmulatorTest(t)
 }
 
+// runFirestoreRulesUnavailableOnEmulatorTest verifies that emulator mode
+// disables the Firebase Rules tools (firestore-get-rules and
+// firestore-validate-rules) with a clear error instead of panicking or
+// attempting unauthenticated production API calls.
 func runFirestoreRulesUnavailableOnEmulatorTest(t *testing.T) {
 	t.Run("get rules on emulator returns clear unavailable error", func(t *testing.T) {
 		req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:5000/api/tool/firestore-get-rules/invoke", strings.NewReader(`{}`))

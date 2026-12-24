@@ -62,6 +62,26 @@ func TestShouldSweepFirestoreCollection(t *testing.T) {
 			want:           false,
 		},
 		{
+			name:           "non-hex archive suffix is kept",
+			collectionName: "test_collection_2024_archive",
+			want:           false,
+		},
+		{
+			name:           "short hex suffix is kept",
+			collectionName: fmt.Sprintf("test_collection_%d_abcdef012345678", staleUnix),
+			want:           false,
+		},
+		{
+			name:           "long hex suffix is kept",
+			collectionName: fmt.Sprintf("test_collection_%d_abcdef01234567890", staleUnix),
+			want:           false,
+		},
+		{
+			name:           "uppercase hex suffix is kept",
+			collectionName: fmt.Sprintf("test_collection_%d_ABCDEF0123456789", staleUnix),
+			want:           false,
+		},
+		{
 			name:           "non-test collection is never swept",
 			collectionName: "users",
 			want:           false,
@@ -75,6 +95,14 @@ func TestShouldSweepFirestoreCollection(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("newFirestoreTestCollectionName matches sweep format", func(t *testing.T) {
+		generated := newFirestoreTestCollectionName()
+		future := time.Now().Add(orphanedCollectionTTL + time.Minute)
+		if !shouldSweepFirestoreCollection(generated, future) {
+			t.Errorf("shouldSweepFirestoreCollection(%q, future) = false, want true", generated)
+		}
+	})
 }
 
 func TestIsFirestoreNotFound(t *testing.T) {

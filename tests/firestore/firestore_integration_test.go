@@ -54,6 +54,15 @@ const (
 	firestoreEmulatorHostEnv = "FIRESTORE_EMULATOR_HOST"
 )
 
+var testCollectionNamePattern = regexp.MustCompile(`^` + testCollectionPrefix + `([0-9]+)_[0-9a-f]{16}$`)
+
+// newFirestoreTestCollectionName generates a timestamped collection name
+// (`test_collection_<unix_ts>_<16-hex-uuid>`) so TestMain can sweep collections
+// leaked by interrupted runs while keeping concurrent runs isolated.
+func newFirestoreTestCollectionName() string {
+	return fmt.Sprintf("%s%d_%s", testCollectionPrefix, time.Now().Unix(), strings.ReplaceAll(uuid.New().String(), "-", "")[:16])
+}
+
 func TestMain(m *testing.M) {
 	if FirestoreProject != "" && os.Getenv(firestoreEmulatorHostEnv) == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -64,15 +73,11 @@ func TestMain(m *testing.M) {
 }
 
 func shouldSweepFirestoreCollection(name string, now time.Time) bool {
-	if !strings.HasPrefix(name, testCollectionPrefix) {
+	matches := testCollectionNamePattern.FindStringSubmatch(name)
+	if len(matches) != 2 {
 		return false
 	}
-	suffix := strings.TrimPrefix(name, testCollectionPrefix)
-	sep := strings.IndexByte(suffix, '_')
-	if sep <= 0 {
-		return false
-	}
-	createdAt, err := strconv.ParseInt(suffix[:sep], 10, 64)
+	createdAt, err := strconv.ParseInt(matches[1], 10, 64)
 	if err != nil || createdAt <= 0 {
 		return false
 	}
@@ -155,9 +160,7 @@ func TestFirestoreToolEndpoints(t *testing.T) {
 
 	client := newFirestoreTestClient(t, FirestoreProject, FirestoreDatabase)
 
-	// Embed Unix timestamp + UUID so TestMain can sweep collections leaked by
-	// interrupted runs while keeping concurrent runs isolated.
-	testCollectionName := fmt.Sprintf("%s%d_%s", testCollectionPrefix, time.Now().Unix(), strings.ReplaceAll(uuid.New().String(), "-", "")[:16])
+	testCollectionName := newFirestoreTestCollectionName()
 	testSubCollectionName := fmt.Sprintf("test_subcollection_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 	testDocID1 := fmt.Sprintf("doc_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 	testDocID2 := fmt.Sprintf("doc_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))

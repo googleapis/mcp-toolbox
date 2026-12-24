@@ -88,8 +88,10 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 		return nil, err
 	}
 
-	// Skip creating the Firebase Rules client in emulator mode: the emulator has
-	// no Rules API, and creating the Rules client requires ADC.
+	// Skip creating the Firebase Rules client in emulator mode
+	// (FIRESTORE_EMULATOR_HOST set): the emulator has no Rules API, and creating
+	// the Rules client requires ADC. This disables the Firebase Rules tools
+	// (firestore-get-rules and firestore-validate-rules) in emulator mode.
 	var rulesClient *firebaserules.Service
 	if os.Getenv(firestoreEmulatorHostEnv) == "" {
 		rulesClient, err = initFirebaseRulesConnection(ctx, r.Project)
@@ -136,6 +138,9 @@ func (s *Source) FirebaseRulesClient() *firebaserules.Service {
 	return s.RulesClient
 }
 
+// rulesClient returns the Firebase Rules service client, or
+// errRulesUnavailableOnEmulator when running in emulator mode (which disables
+// the firestore-get-rules and firestore-validate-rules tools).
 func (s *Source) rulesClient() (*firebaserules.Service, error) {
 	if s.RulesClient == nil {
 		return nil, errRulesUnavailableOnEmulator
