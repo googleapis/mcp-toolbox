@@ -38,7 +38,7 @@ description: |
   - title_text: The header title text for `'text'` tiles.
   - subtitle_text: The subtitle text displayed below the title.
   - body_text: The text, Markdown, HTML, or Slate JSON body content for `'text'` tiles.
-  - rich_content_json: A JSON string containing properties for rich text (Slate) elements (e.g., `'{"format":"slate"}'`).
+  - rich_content_json: A JSON string containing properties for rich text (Slate) elements (e.g., `'{"format":"slate"}'`) or Data App extension query manifests (e.g., `'{"data_app_queries_version": 1, "data_app_queries": [...]}'`).
   - note_text: Note text attached to the tile.
   - note_display: Where the note appears on the tile (`'above'`, `'below'`, or `'hover'`).
   - note_state: The display state of the note (`'expanded'` or `'collapsed'`).
