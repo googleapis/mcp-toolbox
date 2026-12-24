@@ -259,7 +259,9 @@ func dropFirebirdObject(t *testing.T, db *sql.DB, objType, query string) {
 
 func registerFirebirdTableCleanup(t *testing.T, db *sql.DB, tableName string) {
 	t.Helper()
-	if usingEphemeralFirebird && tableName != "t" {
+	// In the shared ephemeral container, only the fixed-name "t" table needs cleanup
+	// between tests; on an external database, only drop uniquely named tables owned by this run.
+	if usingEphemeralFirebird != (tableName == "t") {
 		return
 	}
 	t.Cleanup(func() {
