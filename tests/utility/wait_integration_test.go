@@ -62,21 +62,18 @@ func TestWaitToolEndpoints(t *testing.T) {
 		api         string
 		requestBody io.Reader
 		want        string
-		isErr       bool
 	}{
 		{
 			name:        "invoke my-wait-for-tool",
 			api:         "http://127.0.0.1:5001/api/tool/my-wait-for-tool/invoke",
 			requestBody: bytes.NewBuffer([]byte(`{"duration": "1s"}`)),
 			want:        `"Wait for 1s completed successfully."`,
-			isErr:       false,
 		},
 		{
 			name:        "invoke my-wait-for-tool with invalid duration",
 			api:         "http://127.0.0.1:5001/api/tool/my-wait-for-tool/invoke",
 			requestBody: bytes.NewBuffer([]byte(`{"duration": "invalid"}`)),
 			want:        `{"error":"invalid duration format: time: invalid duration \"invalid\""}`,
-			isErr:       true,
 		},
 	}
 	for _, tc := range invokeTcs {
@@ -93,9 +90,6 @@ func TestWaitToolEndpoints(t *testing.T) {
 			defer resp.Body.Close()
 
 			if resp.StatusCode != http.StatusOK {
-				if tc.isErr {
-					return
-				}
 				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
