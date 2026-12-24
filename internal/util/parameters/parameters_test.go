@@ -21,14 +21,17 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/goccy/go-yaml"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
@@ -698,6 +701,8 @@ func TestAuthParametersMarshal(t *testing.T) {
 func TestParametersParse(t *testing.T) {
 	intValue := 2
 	floatValue := 1.5
+	defaultValue := "public"
+	notRequired := false
 	tcs := []struct {
 		name   string
 		params parameters.Parameters
@@ -823,6 +828,15 @@ func TestParametersParse(t *testing.T) {
 			},
 			in: map[string]any{
 				"my_string": "foo",
+			},
+		},
+		{
+			name: "string excluded regex across newlines",
+			params: parameters.Parameters{
+				parameters.NewStringParameter("my_string", "this param is a string", parameters.WithStringExcludedValues([]any{".*pg_authid.*"})),
+			},
+			in: map[string]any{
+				"my_string": "SELECT *\nFROM pg_authid",
 			},
 		},
 		{
@@ -1471,6 +1485,38 @@ func TestParametersParse(t *testing.T) {
 				parameters.ParamValue{Name: "my_string", Value: "hello world"},
 			},
 		},
+		{
+			name: "valueFromParam uses default when source is empty",
+			params: parameters.Parameters{
+				parameters.NewStringParameter("my_string", "this param is a string", parameters.WithStringRequired(false)),
+				&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "my_copy", Type: parameters.TypeString, Desc: "copy of my_string", ValueFromParam: "my_string"}, Default: &defaultValue},
+			},
+			in: map[string]any{},
+			want: parameters.ParamValues{
+				parameters.ParamValue{Name: "my_string", Value: nil},
+				parameters.ParamValue{Name: "my_copy", Value: "public"},
+			},
+		},
+		{
+			name: "valueFromParam required when source is empty",
+			params: parameters.Parameters{
+				parameters.NewStringParameter("my_string", "this param is a string", parameters.WithStringRequired(false)),
+				&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "my_copy", Type: parameters.TypeString, Desc: "copy of my_string", ValueFromParam: "my_string"}},
+			},
+			in: map[string]any{},
+		},
+		{
+			name: "valueFromParam not required when source is empty",
+			params: parameters.Parameters{
+				parameters.NewStringParameter("my_string", "this param is a string", parameters.WithStringRequired(false)),
+				&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "my_copy", Type: parameters.TypeString, Desc: "copy of my_string", ValueFromParam: "my_string", Required: &notRequired}},
+			},
+			in: map[string]any{},
+			want: parameters.ParamValues{
+				parameters.ParamValue{Name: "my_string", Value: nil},
+				parameters.ParamValue{Name: "my_copy", Value: nil},
+			},
+		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1526,6 +1572,94 @@ func TestParametersParse(t *testing.T) {
 			t.Errorf("ParseParams allowed explicit nil for required parameter, expected error")
 		}
 	})
+}
+
+// YAML decodes integers to uint64 or int64, while integer and float parameters
+// parse request values to int and float64.
+func TestParametersParseYAMLNumericValues(t *testing.T) {
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	var params parameters.Parameters
+	err = yaml.UnmarshalContext(ctx, []byte(`
+- name: allowed_int
+  type: integer
+  description: this param is an int
+  required: false
+  allowedValues: [1, -2]
+- name: excluded_int
+  type: integer
+  description: this param is an int
+  required: false
+  excludedValues: [0, -1]
+- name: excluded_float
+  type: float
+  description: this param is a float
+  required: false
+  excludedValues: [0, -1, 2.5]
+`), &params)
+	if err != nil {
+		t.Fatalf("unable to unmarshal: %s", err)
+	}
+	tcs := []struct {
+		name    string
+		in      map[string]any
+		wantErr bool
+	}{
+		{name: "int allowed", in: map[string]any{"allowed_int": 1}},
+		{name: "negative int allowed", in: map[string]any{"allowed_int": -2}},
+		{name: "int not allowed", in: map[string]any{"allowed_int": 2}, wantErr: true},
+		{name: "int excluded", in: map[string]any{"excluded_int": 0}, wantErr: true},
+		{name: "negative int excluded", in: map[string]any{"excluded_int": -1}, wantErr: true},
+		{name: "int not excluded", in: map[string]any{"excluded_int": 1}},
+		{name: "float excluded by integer", in: map[string]any{"excluded_float": 0.0}, wantErr: true},
+		{name: "float excluded by negative integer", in: map[string]any{"excluded_float": -1.0}, wantErr: true},
+		{name: "float excluded", in: map[string]any{"excluded_float": 2.5}, wantErr: true},
+		{name: "float not excluded", in: map[string]any{"excluded_float": 1.5}},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parameters.ParseParams(params, tc.in, nil)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Fatalf("ParseParams() error = %v, wantErr %t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestMatchStringOrRegex(t *testing.T) {
+	tcs := []struct {
+		name   string
+		input  any
+		target any
+		want   bool
+	}{
+		{name: "int and uint64", input: 1, target: uint64(1), want: true},
+		{name: "int and int64", input: -1, target: int64(-1), want: true},
+		{name: "uint64 and int", input: uint64(1), target: 1, want: true},
+		{name: "uint64 and uint32", input: uint64(1), target: uint32(1), want: true},
+		{name: "int and whole float64", input: 1, target: 1.0, want: true},
+		{name: "float64 and uint64", input: 1.0, target: uint64(1), want: true},
+		{name: "float64 and int64", input: -1.0, target: int64(-1), want: true},
+		{name: "different ints", input: 1, target: uint64(2), want: false},
+		{name: "negative int and large uint64", input: -1, target: uint64(math.MaxUint64), want: false},
+		{name: "large uint64 and negative int", input: uint64(math.MaxUint64), target: -1, want: false},
+		{name: "large ints one apart", input: int64(1<<53 + 1), target: uint64(1 << 53), want: false},
+		{name: "int and fractional float64", input: 2, target: 2.5, want: false},
+		{name: "int and bool", input: 1, target: true, want: false},
+		{name: "string and int", input: "1", target: uint64(1), want: false},
+		{name: "int and regex", input: 10, target: `\d{2}`, want: true},
+		{name: "string and regex", input: "foo", target: "f.*", want: true},
+		{name: "regex does not match across newlines", input: "foo\nbar", target: "f.*", want: false},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parameters.MatchStringOrRegex(tc.input, tc.target); got != tc.want {
+				t.Fatalf("MatchStringOrRegex(%#v, %#v) = %t, want %t", tc.input, tc.target, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestParseTypeErrorReportsValue(t *testing.T) {
@@ -1589,7 +1723,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"my_string": "hello world",
 			},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": "hello"}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_string", Value: "hello"}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_string", Value: "hello", Secure: true}},
 		},
 		{
 			name: "not string",
@@ -1610,7 +1744,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"my_int": 100,
 			},
 			claimsMap: map[string]map[string]any{"other-auth-service": {"other_auth_field": 120}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_int", Value: 120}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_int", Value: 120, Secure: true}},
 		},
 		{
 			name: "not int",
@@ -1631,7 +1765,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"my_float": 1.5,
 			},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": 2.1}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_float", Value: 2.1}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_float", Value: 2.1, Secure: true}},
 		},
 		{
 			name: "not float",
@@ -1652,7 +1786,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"my_bool": true,
 			},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": false}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_bool", Value: false}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_bool", Value: false, Secure: true}},
 		},
 		{
 			name: "not bool",
@@ -1673,7 +1807,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"username": "Violet",
 			},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": "Alice"}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "username", Value: "Alice"}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "username", Value: "Alice", Secure: true}},
 		},
 		{
 			name: "expect claim error",
@@ -1692,7 +1826,7 @@ func TestAuthParametersParse(t *testing.T) {
 			},
 			in:        map[string]any{"my_map": map[string]any{"key1": "val1"}},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": map[string]any{"authed_key": "authed_val"}}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_map", Value: map[string]any{"authed_key": "authed_val"}}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_map", Value: map[string]any{"authed_key": "authed_val"}, Secure: true}},
 		},
 		{
 			name: "valueFromParam copies claim, not request argument",
@@ -1703,8 +1837,8 @@ func TestAuthParametersParse(t *testing.T) {
 			in:        map[string]any{"my_string": "hello world"},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": "hello"}},
 			want: parameters.ParamValues{
-				parameters.ParamValue{Name: "my_string", Value: "hello"},
-				parameters.ParamValue{Name: "my_copy", Value: "hello"},
+				parameters.ParamValue{Name: "my_string", Value: "hello", Secure: true},
+				parameters.ParamValue{Name: "my_copy", Value: "hello", Secure: true},
 			},
 		},
 	}
@@ -1738,6 +1872,165 @@ func TestAuthParametersParse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAuthIntParameterJWTFloat64Claims(t *testing.T) {
+	key := []byte("test-signing-key")
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub":       "u1",
+		"tenant_id": 42,
+		"org_ids":   []int{1, 2, 3},
+		"quotas":    map[string]int{"reads": 100, "writes": 10},
+	}).SignedString(key)
+	if err != nil {
+		t.Fatalf("failed to sign JWT: %v", err)
+	}
+	tok, err := jwt.Parse(signed, func(*jwt.Token) (any, error) {
+		return key, nil
+	})
+	if err != nil {
+		t.Fatalf("failed to parse JWT: %v", err)
+	}
+	claims, ok := tok.Claims.(jwt.MapClaims)
+	if !ok {
+		t.Fatalf("expected jwt.MapClaims, got %T", tok.Claims)
+	}
+	if _, isFloat := claims["tenant_id"].(float64); !isFloat {
+		t.Fatalf("expected JWT numeric claim to decode as float64, got %T", claims["tenant_id"])
+	}
+
+	ps := parameters.Parameters{
+		parameters.NewIntParameter("tenant_id", "tenant", parameters.WithIntAuth([]parameters.ParamAuthService{{Name: "my-auth", Field: "tenant_id"}})),
+		parameters.NewArrayParameter("org_ids", "orgs", parameters.NewIntParameter("org_id", "org"), parameters.WithArrayAuth([]parameters.ParamAuthService{{Name: "my-auth", Field: "org_ids"}})),
+		parameters.NewMapParameter("quotas", "quotas", "integer", parameters.WithMapAuth([]parameters.ParamAuthService{{Name: "my-auth", Field: "quotas"}})),
+	}
+	got, err := parameters.ParseParams(ps, map[string]any{}, map[string]map[string]any{"my-auth": claims})
+	if err != nil {
+		t.Fatalf("ParseParams() unexpected error: %v", err)
+	}
+	want := parameters.ParamValues{
+		{Name: "tenant_id", Value: 42, Secure: true},
+		{Name: "org_ids", Value: []any{1, 2, 3}, Secure: true},
+		{Name: "quotas", Value: map[string]any{"reads": 100, "writes": 10}, Secure: true},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("ParseParams() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestIntParameterParseFloat64(t *testing.T) {
+	authServices := []parameters.ParamAuthService{{Name: "my-auth", Field: "claim_val"}}
+	minIntFloat := float64(math.MinInt)
+	maxExactIntFloat := math.Nextafter(-minIntFloat, 0)
+	belowMinIntFloat := math.Nextafter(minIntFloat, math.Inf(-1))
+
+	t.Run("accepts integral float64 values", func(t *testing.T) {
+		tcs := []struct {
+			name string
+			in   float64
+			want int
+		}{
+			{name: "positive", in: 42.0, want: 42},
+			{name: "zero", in: 0.0, want: 0},
+			{name: "negative zero", in: math.Copysign(0, -1), want: 0},
+			{name: "negative", in: -7.0, want: -7},
+			{name: "max safe JS integer 2^53", in: float64(1 << 53), want: 1 << 53},
+			{name: "min int boundary", in: minIntFloat, want: math.MinInt},
+			{name: "largest float64 below 2^63", in: maxExactIntFloat, want: int(maxExactIntFloat)},
+		}
+		for _, tc := range tcs {
+			t.Run(tc.name, func(t *testing.T) {
+				ps := parameters.Parameters{
+					parameters.NewIntParameter("val", "int param", parameters.WithIntAuth(authServices)),
+				}
+				got, err := parameters.ParseParams(ps, map[string]any{}, map[string]map[string]any{
+					"my-auth": {"claim_val": tc.in},
+				})
+				if err != nil {
+					t.Fatalf("ParseParams(%v) unexpected error: %v", tc.in, err)
+				}
+				want := parameters.ParamValues{{Name: "val", Value: tc.want, Secure: true}}
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Fatalf("ParseParams(%v) mismatch (-want +got):\n%s", tc.in, diff)
+				}
+			})
+		}
+	})
+
+	t.Run("accepts float64 array claims for int array parameter", func(t *testing.T) {
+		ps := parameters.Parameters{
+			parameters.NewArrayParameter(
+				"ids",
+				"int array param",
+				parameters.NewIntParameter("id", "int item"),
+				parameters.WithArrayAuth(authServices),
+			),
+		}
+		got, err := parameters.ParseParams(ps, map[string]any{}, map[string]map[string]any{
+			"my-auth": {"claim_val": []any{float64(1), float64(2), float64(-3), float64(0)}},
+		})
+		if err != nil {
+			t.Fatalf("ParseParams() unexpected error: %v", err)
+		}
+		want := parameters.ParamValues{{Name: "ids", Value: []any{1, 2, -3, 0}, Secure: true}}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("ParseParams() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("enforces int constraints on integral float64 claims", func(t *testing.T) {
+		minVal := 10
+		maxVal := 50
+		p := parameters.NewIntParameter(
+			"val",
+			"constrained int",
+			parameters.WithIntMinValue(&minVal),
+			parameters.WithIntMaxValue(&maxVal),
+			parameters.WithIntExcludedValues([]any{25}),
+		)
+		if got, err := p.Parse(float64(42)); err != nil || got != 42 {
+			t.Fatalf("Parse(42.0) = (%v, %v), want (42, nil)", got, err)
+		}
+		if _, err := p.Parse(float64(5)); err == nil {
+			t.Fatalf("Parse(5.0) expected minValue error, got nil")
+		}
+		if _, err := p.Parse(float64(60)); err == nil {
+			t.Fatalf("Parse(60.0) expected maxValue error, got nil")
+		}
+		if _, err := p.Parse(float64(25)); err == nil {
+			t.Fatalf("Parse(25.0) expected excludedValue error, got nil")
+		}
+	})
+
+	t.Run("rejects non-integral, non-finite, and out-of-range float64 values", func(t *testing.T) {
+		tcs := []struct {
+			name string
+			in   float64
+		}{
+			{name: "positive fractional", in: 42.5},
+			{name: "negative fractional", in: -0.1},
+			{name: "NaN", in: math.NaN()},
+			{name: "positive infinity", in: math.Inf(1)},
+			{name: "negative infinity", in: math.Inf(-1)},
+			{name: "exact 2^63 overflow", in: -minIntFloat},
+			{name: "below min int overflow", in: belowMinIntFloat},
+			{name: "large positive overflow", in: 1e20},
+			{name: "large negative overflow", in: -1e20},
+		}
+		p := parameters.NewIntParameter("val", "int param")
+		for _, tc := range tcs {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := p.Parse(tc.in)
+				if err == nil {
+					t.Fatalf("Parse(%v) = %v, want ParseTypeError", tc.in, got)
+				}
+				var typeErr *parameters.ParseTypeError
+				if !errors.As(err, &typeErr) {
+					t.Fatalf("Parse(%v) error = %T (%v), want *parameters.ParseTypeError", tc.in, err, err)
+				}
+			})
+		}
+	})
 }
 
 func TestParamValues(t *testing.T) {
@@ -3213,6 +3506,194 @@ func TestSecureParametersNeverLeakSecretsInErrors(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), secret) {
 			t.Fatalf("ParseParams() leaked secret in valueFromParam failure: %q", err.Error())
+		}
+	})
+
+	t.Run("ParseParams required valueFromParam with missing secure source returns SecureParamError", func(t *testing.T) {
+		notRequired := false
+		ps := parameters.Parameters{
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{Name: "src_secret", Type: parameters.TypeString, Desc: "d", Required: &notRequired, Secure: true},
+			},
+			&parameters.StringParameter{
+				CommonParameter: parameters.CommonParameter{
+					Name:           "dst_copy",
+					Type:           parameters.TypeString,
+					Desc:           "d",
+					ValueFromParam: "src_secret",
+				},
+			},
+		}
+		_, err := parameters.ParseParams(ps, map[string]any{}, nil)
+		var secErr *parameters.SecureParamError
+		if !errors.As(err, &secErr) {
+			t.Fatalf("ParseParams() error = %T (%v), want *SecureParamError", err, err)
+		}
+		if !strings.Contains(err.Error(), "value is required") {
+			t.Fatalf("ParseParams() error = %q, want 'value is required'", err.Error())
+		}
+	})
+}
+
+func TestAuthAndTransitiveParamRedaction(t *testing.T) {
+	authSvc := []parameters.ParamAuthService{{Name: "oidc", Field: "sub"}}
+
+	t.Run("authServices parameter values are marked Secure and redacted", func(t *testing.T) {
+		const secretClaim = "secret-tenant-sub-999"
+		ps := parameters.Parameters{
+			parameters.NewStringParameter("tenant_id", "d", parameters.WithStringAuth(authSvc)),
+			parameters.NewStringParameter("visible", "d"),
+		}
+		got, err := parameters.ParseParams(
+			ps,
+			map[string]any{"visible": "public-ok"},
+			map[string]map[string]any{"oidc": {"sub": secretClaim}},
+		)
+		if err != nil {
+			t.Fatalf("ParseParams() unexpected error: %v", err)
+		}
+		if formatted := fmt.Sprintf("%s", got); strings.Contains(formatted, secretClaim) || !strings.Contains(formatted, "[REDACTED]") || !strings.Contains(formatted, "public-ok") {
+			t.Fatalf("unexpected formatted ParamValues: %s", formatted)
+		}
+	})
+
+	t.Run("authServices parse failure returns 401 ClientServerError without leaking claim", func(t *testing.T) {
+		const secretClaim = "secret-disallowed-claim-777"
+		tcs := []struct {
+			name   string
+			params parameters.Parameters
+			claim  any
+		}{
+			{
+				name: "type mismatch",
+				params: parameters.Parameters{
+					parameters.NewIntParameter("tenant_num", "d", parameters.WithIntAuth(authSvc)),
+				},
+				claim: secretClaim,
+			},
+			{
+				name: "disallowed value",
+				params: parameters.Parameters{
+					parameters.NewStringParameter("tenant_id", "d", parameters.WithStringAuth(authSvc), parameters.WithStringAllowedValues([]any{"tenant-a"})),
+				},
+				claim: secretClaim,
+			},
+			{
+				name: "array element type mismatch",
+				params: parameters.Parameters{
+					parameters.NewArrayParameter("tenant_ids", "d", parameters.NewIntParameter("item", "d"), parameters.WithArrayAuth(authSvc)),
+				},
+				claim: []any{secretClaim},
+			},
+			{
+				name: "map value type mismatch",
+				params: parameters.Parameters{
+					parameters.NewMapParameter("tenant_meta", "d", parameters.TypeInt, parameters.WithMapAuth(authSvc)),
+				},
+				claim: map[string]any{secretClaim: "bad"},
+			},
+			{
+				name: "valueFromParam copy from authServices",
+				params: parameters.Parameters{
+					parameters.NewStringParameter("tenant_id", "d", parameters.WithStringAuth(authSvc)),
+					&parameters.StringParameter{
+						CommonParameter: parameters.CommonParameter{
+							Name:           "tenant_copy",
+							Type:           parameters.TypeString,
+							Desc:           "d",
+							ValueFromParam: "tenant_id",
+							AllowedValues:  []any{"tenant-a"},
+						},
+					},
+				},
+				claim: secretClaim,
+			},
+		}
+		for _, tc := range tcs {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := parameters.ParseParams(tc.params, map[string]any{}, map[string]map[string]any{"oidc": {"sub": tc.claim}})
+				if err == nil {
+					t.Fatalf("ParseParams() expected error, got nil")
+				}
+				var csErr *util.ClientServerError
+				if !errors.As(err, &csErr) || csErr.Code != http.StatusUnauthorized {
+					t.Fatalf("ParseParams() error = %T (%v), want 401 *util.ClientServerError", err, err)
+				}
+				if strings.Contains(err.Error(), secretClaim) {
+					t.Fatalf("ParseParams() leaked secret claim %q: %q", secretClaim, err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("transitive valueFromParam sensitivity handles reverse order, cycles, and precedence", func(t *testing.T) {
+		// Reverse-declared chains (leaf before mid before root) plus a plain
+		// source that takes precedence over authServices when valueFromParam is set.
+		ps := parameters.Parameters{
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "leaf_copy", Type: parameters.TypeString, Desc: "d", ValueFromParam: "mid_copy"}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "mid_copy", Type: parameters.TypeString, Desc: "d", ValueFromParam: "root_secret"}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "root_secret", Type: parameters.TypeString, Desc: "d", Secure: true}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "auth_leaf", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_mid"}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "auth_mid", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_root"}},
+			parameters.NewStringParameter("auth_root", "d", parameters.WithStringAuth(authSvc)),
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "plain_override", Type: parameters.TypeString, Desc: "d", ValueFromParam: "plain", AuthServices: authSvc}},
+			parameters.NewStringParameter("plain", "d"),
+		}
+		wantSensitive := map[string]bool{
+			"leaf_copy": true, "mid_copy": true, "root_secret": true,
+			"auth_leaf": true, "auth_mid": true, "auth_root": true,
+			"plain_override": false, "plain": false,
+		}
+		for _, p := range ps {
+			if got := parameters.IsSensitiveParam(ps, p); got != wantSensitive[p.GetName()] {
+				t.Errorf("IsSensitiveParam(%q) = %v, want %v", p.GetName(), got, wantSensitive[p.GetName()])
+			}
+		}
+
+		// Cycles must terminate cleanly without hanging.
+		cyclic := parameters.Parameters{
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "a", Type: parameters.TypeString, Desc: "d", ValueFromParam: "b"}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "b", Type: parameters.TypeString, Desc: "d", ValueFromParam: "a"}},
+		}
+		if parameters.IsSensitiveParam(cyclic, cyclic[0]) {
+			t.Errorf("cyclic non-sensitive params reported sensitive = true")
+		}
+
+		gotGet, err := parameters.GetParams(ps, map[string]any{
+			"root_secret": "s1", "mid_copy": "s1", "leaf_copy": "s1",
+			"auth_root": "s2", "auth_mid": "s2", "auth_leaf": "s2",
+			"plain_override": "ok", "plain": "ok",
+		})
+		if err != nil {
+			t.Fatalf("GetParams() unexpected error: %v", err)
+		}
+		for _, pv := range gotGet {
+			if pv.Secure != wantSensitive[pv.Name] {
+				t.Errorf("GetParams() %q Secure = %v, want %v", pv.Name, pv.Secure, wantSensitive[pv.Name])
+			}
+		}
+
+		// 1-hop ParseParams propagates Secure for both secure and authServices sources.
+		oneHop := parameters.Parameters{
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "root_secret", Type: parameters.TypeString, Desc: "d", Secure: true}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "copy_secret", Type: parameters.TypeString, Desc: "d", ValueFromParam: "root_secret"}},
+			parameters.NewStringParameter("auth_root", "d", parameters.WithStringAuth(authSvc)),
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "copy_auth", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_root"}},
+			parameters.NewStringParameter("plain", "d"),
+		}
+		gotParse, err := parameters.ParseParams(
+			oneHop,
+			map[string]any{"root_secret": "s1", "plain": "ok"},
+			map[string]map[string]any{"oidc": {"sub": "s2"}},
+		)
+		if err != nil {
+			t.Fatalf("ParseParams() unexpected error: %v", err)
+		}
+		for _, pv := range gotParse {
+			want := pv.Name != "plain"
+			if pv.Secure != want {
+				t.Errorf("ParseParams() %q Secure = %v, want %v", pv.Name, pv.Secure, want)
+			}
 		}
 	})
 }
