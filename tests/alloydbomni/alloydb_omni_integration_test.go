@@ -61,6 +61,7 @@ func setupAlloyDBContainer(ctx context.Context, t *testing.T) (string, string, f
 
 	req := testcontainers.ContainerRequest{
 		Image:        "google/alloydbomni:16.9.0-ubi9", // Pinning version for stability
+		Cmd:          []string{"-c", "google_columnar_engine.enabled=on", "-c", "google_columnar_engine.memory_size_in_mb=128"},
 		ExposedPorts: []string{"5432/tcp"},
 		Env: map[string]string{
 			"POSTGRES_PASSWORD": AlloyDBPass,
