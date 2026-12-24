@@ -288,8 +288,9 @@ func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser
 				return isCustomConfigured, errMsg
 			}
 
-			// Loading the whole config already includes every toolset of it.
-			if toolsetNames := requestedToolsets[sourceName]; !loadWholeConfig[sourceName] && len(toolsetNames) > 0 {
+			// Every requested toolset must exist, even when the whole config is
+			// also requested and no filtering is needed.
+			if toolsetNames := requestedToolsets[sourceName]; len(toolsetNames) > 0 {
 				filteredTools := make(server.ToolConfigs)
 				filteredGroups := make(server.GroupConfigs)
 				for _, toolsetName := range toolsetNames {
@@ -318,8 +319,11 @@ func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser
 					}
 					filteredGroups[toolsetName] = targetGroup
 				}
-				parsed.Tools = filteredTools
-				parsed.Groups = filteredGroups
+				// Loading the whole config already includes every toolset of it.
+				if !loadWholeConfig[sourceName] {
+					parsed.Tools = filteredTools
+					parsed.Groups = filteredGroups
+				}
 			}
 
 			allConfigs = append(allConfigs, parsed)

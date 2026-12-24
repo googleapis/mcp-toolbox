@@ -215,6 +215,17 @@ func TestLoadConfigToolsetsOfOnePrebuilt(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("whole config and an unknown toolset", func(t *testing.T) {
+		opts := &ToolboxOptions{PrebuiltConfigs: []string{"postgres", "postgres/invalid-toolset"}}
+		_, err := opts.LoadConfig(ctx, &ConfigParser{})
+		if err == nil {
+			t.Fatal("expected an error for an unknown toolset, got nil")
+		}
+		if want := "toolset 'invalid-toolset' not found in prebuilt configuration 'postgres'"; !strings.Contains(err.Error(), want) {
+			t.Errorf("unexpected error: got %q, want it to contain %q", err, want)
+		}
+	})
 }
 
 func TestCheckVersion(t *testing.T) {
