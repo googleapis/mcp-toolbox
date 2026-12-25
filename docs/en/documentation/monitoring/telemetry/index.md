@@ -427,7 +427,8 @@ follows:
 
 - Headers from `OTEL_EXPORTER_OTLP_HEADERS` (or the `_TRACES_` and `_METRICS_`
   variants) are sent along with `x-goog-user-project`. Setting
-  `x-goog-user-project` there overrides the project for that header.
+  `x-goog-user-project` there overrides the project for that header. Pairs
+  that gRPC would reject, such as a name with spaces or quotes, are skipped.
 - `OTEL_EXPORTER_OTLP_ENDPOINT` is ignored: Toolbox always sends to
   `telemetry.googleapis.com:443`.
 - `OTEL_EXPORTER_OTLP_INSECURE` is ignored, because the Telemetry API only

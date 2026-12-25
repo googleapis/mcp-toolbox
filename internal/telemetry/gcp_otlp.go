@@ -165,9 +165,31 @@ func envOTLPHeaders(signal string) map[string]string {
 		if err != nil {
 			continue
 		}
-		headers[k] = strings.TrimSpace(decoded)
+		decoded = strings.TrimSpace(decoded)
+		// gRPC fails every export when one header is invalid, so drop it here.
+		if !validGRPCHeader(k, decoded) {
+			continue
+		}
+		headers[k] = decoded
 	}
 	return headers
+}
+
+// validGRPCHeader applies the checks gRPC runs on outgoing metadata.
+func validGRPCHeader(key, value string) bool {
+	key = strings.ToLower(key)
+	if strings.TrimLeft(key, "abcdefghijklmnopqrstuvwxyz0123456789-_.") != "" {
+		return false
+	}
+	if strings.HasSuffix(key, "-bin") {
+		return true
+	}
+	for _, c := range value {
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // gcpOTLPCredentials returns per-RPC credentials from Application Default

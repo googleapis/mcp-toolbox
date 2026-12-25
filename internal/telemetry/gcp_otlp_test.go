@@ -81,6 +81,12 @@ func TestGCPOTLPHeaders(t *testing.T) {
 			envHeaders: "no-equals,=empty-key,x-team=core",
 			want:       map[string]string{"x-goog-user-project": "my-project", "x-team": "core"},
 		},
+		{
+			desc:       "pairs gRPC rejects are skipped",
+			project:    "my-project",
+			envHeaders: `x"bad=1,x!bang=2,x team=3,x-newline=a%0Ab,X-Team=core`,
+			want:       map[string]string{"x-goog-user-project": "my-project", "X-Team": "core"},
+		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
