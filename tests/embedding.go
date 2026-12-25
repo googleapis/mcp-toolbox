@@ -99,7 +99,13 @@ func AddSemanticSearchConfig(t *testing.T, config map[string]any, toolKind, inse
 
 // RunSemanticSearchToolInvokeTest runs the insert_docs and search_docs tools
 // via both HTTP and MCP endpoints and verifies the output.
-func RunSemanticSearchToolInvokeTest(t *testing.T, insertWant, mcpInsertWant, searchWant string) {
+// Pass WithMCPExec() to run only the MCP test cases.
+func RunSemanticSearchToolInvokeTest(t *testing.T, insertWant, mcpInsertWant, searchWant string, opts ...ToolExecOption) {
+	config := &ToolExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
+
 	// Initialize MCP session once for the MCP test cases
 	sessionId := RunInitialize(t, "2024-11-05")
 
@@ -165,6 +171,9 @@ func RunSemanticSearchToolInvokeTest(t *testing.T, insertWant, mcpInsertWant, se
 	}
 
 	for _, tc := range tcs {
+		if config.isMCP && !tc.isMcp {
+			continue
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			var bodyReader io.Reader
 			headers := map[string]string{}
@@ -194,14 +203,24 @@ func RunSemanticSearchToolInvokeTest(t *testing.T, insertWant, mcpInsertWant, se
 			var got string
 			if tc.isMcp {
 				var mcpResp struct {
+					Error  any `json:"error"`
 					Result struct {
 						Content []struct {
 							Text string `json:"text"`
 						} `json:"content"`
+						IsError bool `json:"isError"`
 					} `json:"result"`
 				}
 				if err := json.Unmarshal(respBody, &mcpResp); err != nil {
 					t.Fatalf("error parsing mcp response: %s", err)
+				}
+				if config.isMCP {
+					if mcpResp.Error != nil {
+						t.Fatalf("unexpected mcp error: %v (body: %s)", mcpResp.Error, string(respBody))
+					}
+					if mcpResp.Result.IsError {
+						t.Fatalf("mcp tool returned error result: %s", string(respBody))
+					}
 				}
 				if len(mcpResp.Result.Content) > 0 {
 					got = mcpResp.Result.Content[0].Text
