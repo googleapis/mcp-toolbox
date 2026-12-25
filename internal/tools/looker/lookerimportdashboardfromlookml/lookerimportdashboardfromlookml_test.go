@@ -235,8 +235,9 @@ func TestInvokeSuccess(t *testing.T) {
 		case "/api/4.0/dashboards/lookml":
 			_ = json.NewDecoder(r.Body).Decode(&receivedBody)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":  "42",
-				"url": "/dashboards/42",
+				"id":   "42",
+				"slug": "AbCdEfGhIjKlMnOpQrSt12",
+				"url":  "/dashboards/AbCdEfGhIjKlMnOpQrSt12",
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -275,17 +276,37 @@ func TestInvokeSuccess(t *testing.T) {
 		t.Errorf("expected folder_id to be omitted when folder is empty, got %v", receivedBody["folder_id"])
 	}
 	want := map[string]any{
-		"id":  "42",
-		"url": "https://looker.example.com/dashboards/42",
+		"id":   "42",
+		"slug": "AbCdEfGhIjKlMnOpQrSt12",
+		"url":  "https://looker.example.com/dashboards/AbCdEfGhIjKlMnOpQrSt12",
 	}
 	if diff := cmp.Diff(want, res); diff != "" {
 		t.Errorf("unexpected response diff: %s", diff)
 	}
 
-	// Case 2: folder specified -> folder_id should be sent in request body
+	// Case 2: folder specified + valid 22-char preferred_slug + valid multi-tab LookML
 	receivedBody = nil
+	validMultiTab := `- dashboard: test_dash
+  title: Test Dash
+  preferred_slug: AbCdEfGhIjKlMnOpQrSt12
+  layout: newspaper
+  tabs:
+  - name: ''
+    label: Overview
+  - name: details
+    label: Details
+  elements:
+  - name: t1
+    type: text
+    body_text: hello
+    tab_name: ''
+  - name: t2
+    type: text
+    body_text: world
+    tab_name: details
+`
 	_, invokeErr = tool.Invoke(ctx, mockSrc, parameters.ParamValues{
-		{Name: "lookml", Value: "- dashboard: test_dash\n  title: Test Dash\n"},
+		{Name: "lookml", Value: validMultiTab},
 		{Name: "folder", Value: "99"},
 	}, "")
 	if invokeErr != nil {

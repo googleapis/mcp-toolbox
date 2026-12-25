@@ -763,7 +763,7 @@ name: get_dashboards
 type: looker-get-dashboards
 source: looker-source
 description: |
-  This tool searches for saved dashboards in a Looker instance. It returns a list of JSON objects, each representing a dashboard, including its id, title, description, and certification_metadata (when certified or revoked).
+  This tool searches for saved dashboards in a Looker instance. It returns a list of JSON objects, each representing a dashboard, including its id, slug (when available), title, description, and certification_metadata (when certified or revoked).
 
   Search Parameters:
   - title (optional): Filter by dashboard title (supports wildcards).
@@ -823,19 +823,43 @@ type: looker-import-dashboard-from-lookml
 source: looker-source
 description: |
   This tool imports a LookML dashboard YAML definition to create or overwrite a
-  user-defined dashboard in Looker.
+  user-defined dashboard in Looker in a single call.
 
-  If a dashboard already exists with the YAML-defined `preferred_slug`, it will
-  be overwritten. Otherwise, a new dashboard will be created.
+  In-Place Overwrite & `preferred_slug` Rules:
+  - When creating a NEW dashboard, OMIT `preferred_slug` (never use top-level `slug:`).
+    Looker auto-generates and returns a valid 22-character alphanumeric `slug`.
+  - To overwrite an existing dashboard in-place (preserving its `id`), include
+    `preferred_slug: <returned_22_char_slug>` in the YAML (must strictly match `^[A-Za-z0-9]{22}$`,
+    no hyphens or underscores).
+
+  LookML Dashboard YAML Structure:
+  - Must be a YAML list starting with `- dashboard: <snake_case_name>`, `title:`,
+    `layout: newspaper`, and `preferred_viewer: dashboards-next`.
+  - 24-column grid: set non-overlapping `row:`, `col:`, `width:`, `height:` on every element
+    (`col + width <= 24`, e.g. full-width banner `width: 24`, 3 KPIs `width: 8` at `col: 0, 8, 16`,
+    side-by-side charts `width: 12` at `col: 0, 12`).
+  - Filters & bindings: define top-level `filters:` (`name`, `title`, `type: field_filter`,
+    `model`, `explore`, `field`, `default_value`) and bind every query tile via
+    `listen: {<filter_name>: <view.field>}`.
+  - Multi-tab dashboards: declare top-level `tabs:` using `name` (internal ID, `''` for default tab)
+    and `label` (display title), and set matching `tab_name:` on every element:
+      tabs:
+      - name: ''
+        label: Executive Overview
+      - name: details
+        label: Details
+  - Common element `type` values: `text` (with `title_text`, `subtitle_text`, `body_text`),
+    `single_value`, `looker_line`, `looker_area`, `looker_column`, `looker_bar`,
+    `looker_pie`, and `looker_grid`. Use YAML booleans (`true`/`false`), not `yes`/`no`.
 
   Required Parameters:
-  - lookml (required): Valid LookML dashboard YAML string defining the dashboard, filters, and elements.
+  - lookml (required): Valid LookML dashboard YAML string defining the dashboard, filters, tabs, and elements.
 
   Optional Parameters:
-  - folder (optional): Destination folder ID. If omitted, new dashboards are placed in the user's personal folder and overwritten dashboards remain in their existing folder.
+  - folder (optional): Destination folder ID. If omitted, new dashboards are placed in the user's personal folder (for service accounts without a personal folder, specify a folder ID such as `"1"` for the Shared folder) and overwritten dashboards remain in their existing folder.
 
   Output:
-  A JSON object containing a link (`url`) to the imported dashboard and its unique `id`.
+  A JSON object containing the dashboard's `id`, its 22-character `slug` (for future in-place updates via `preferred_slug`), and a link (`url`).
 ---
 kind: tool
 name: add_dashboard_element
@@ -938,7 +962,7 @@ type: looker-get-dashboard
 source: looker-source
 description: |
   This tool retrieves the JSON design of a Looker dashboard by its ID.
-  The output is trimmed to essential fields (including certification_metadata), excluding alerts and scheduled plans,
+  The output is trimmed to essential fields (including `slug` and `certification_metadata`), excluding alerts and scheduled plans,
   making it suitable for replicating or analyzing the dashboard structure.
 
   Parameters:
