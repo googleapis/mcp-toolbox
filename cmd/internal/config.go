@@ -328,6 +328,9 @@ func blankEmptyDocSeparators(raw []byte) []byte {
 			}
 			content = bytes.Trim(after, " \t\r\n")
 			emptyDoc = true
+		} else if after, ok := bytes.CutPrefix(line, []byte("...")); ok && (len(after) == 0 || bytes.ContainsAny(after[:1], " \t\r\n")) {
+			// The `...` that ends a document is not content.
+			content = bytes.Trim(after, " \t\r\n")
 		}
 		if len(content) > 0 && content[0] != '#' {
 			emptyDoc = false

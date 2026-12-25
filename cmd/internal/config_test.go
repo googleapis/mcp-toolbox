@@ -843,6 +843,34 @@ type: wait
 `,
 		},
 		{
+			desc: "keep documents after empty documents with an end marker",
+			in: `
+kind: tool
+name: first_tool
+type: wait
+---
+# kind: tool
+# name: disabled_tool
+# type: wait
+...
+---
+... # end
+---
+kind: tool
+name: last_tool
+type: wait
+...`,
+			want: `
+kind: tool
+name: first_tool
+type: wait
+---
+kind: tool
+name: last_tool
+type: wait
+`,
+		},
+		{
 			desc: "keep documents after an empty document with CRLF line endings",
 			in:   "kind: tool\r\nname: first_tool\r\ntype: wait\r\n---\r\n\r\n---\r\nkind: tool\r\nname: last_tool\r\ntype: wait\r\n",
 			want: "kind: tool\nname: first_tool\ntype: wait\n---\nkind: tool\nname: last_tool\ntype: wait\n",
