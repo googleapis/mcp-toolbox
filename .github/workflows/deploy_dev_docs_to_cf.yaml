@@ -14,8 +14,7 @@
 
 name: "CF: Deploy Dev Docs"
 
-permissions:
-  contents: write
+permissions: {}
 
 on:
   push:
@@ -33,6 +32,8 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-26.04
+    permissions:
+      contents: write # push built dev docs to the cloudflare-pages branch
     defaults:
       run:
         working-directory: .hugo

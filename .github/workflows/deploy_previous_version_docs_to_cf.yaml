@@ -14,6 +14,8 @@
 
 name: "CF: Deploy Previous Version Docs"
 
+permissions: {}
+
 on:
   workflow_dispatch:
     inputs:
@@ -26,7 +28,7 @@ jobs:
   build_and_deploy:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write # deploy backported version docs to the cloudflare-pages branch
 
     steps:
       - name: Checkout main branch (for latest templates and theme)

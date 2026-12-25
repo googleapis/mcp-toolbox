@@ -22,7 +22,7 @@ on:
       - ".github/**"
       - "!.github/workflows/lint.yaml"
 
-permissions: read-all
+permissions: {}
 
 jobs:
   lint:
