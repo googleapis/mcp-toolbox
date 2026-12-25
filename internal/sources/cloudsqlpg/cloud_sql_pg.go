@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 
 	"cloud.google.com/go/cloudsqlconn"
 	"github.com/goccy/go-yaml"
@@ -144,6 +145,12 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 	return out, nil
 }
 
+// quoteDSNValue quotes v for a libpq keyword/value connection string, so
+// that spaces, quotes, and backslashes in v stay part of the value.
+func quoteDSNValue(v string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(v) + "'"
+}
+
 func getConnectionConfig(ctx context.Context, user, pass, dbname string, readOnly bool) (string, bool, error) {
 	userAgent, err := util.UserAgentFromContext(ctx)
 	if err != nil {
@@ -154,7 +161,7 @@ func getConnectionConfig(ctx context.Context, user, pass, dbname string, readOnl
 	var dsn string
 	// If username and password both provided, use password authentication
 	if user != "" && pass != "" {
-		dsn = fmt.Sprintf("user=%s password=%s dbname=%s sslmode=disable application_name=%s", user, pass, dbname, userAgent)
+		dsn = fmt.Sprintf("user=%s password=%s dbname=%s sslmode=disable application_name=%s", quoteDSNValue(user), quoteDSNValue(pass), quoteDSNValue(dbname), quoteDSNValue(userAgent))
 		useIAM = false
 	} else if user == "" {
 		// If username is empty, fetch email from ADC
@@ -168,10 +175,10 @@ func getConnectionConfig(ctx context.Context, user, pass, dbname string, readOnl
 			return "", useIAM, fmt.Errorf("error getting email from ADC: %v", err)
 		}
 		user = email
-		dsn = fmt.Sprintf("user=%s dbname=%s sslmode=disable application_name=%s", user, dbname, userAgent)
+		dsn = fmt.Sprintf("user=%s dbname=%s sslmode=disable application_name=%s", quoteDSNValue(user), quoteDSNValue(dbname), quoteDSNValue(userAgent))
 	} else {
 		// Construct IAM connection string with username
-		dsn = fmt.Sprintf("user=%s dbname=%s sslmode=disable application_name=%s", user, dbname, userAgent)
+		dsn = fmt.Sprintf("user=%s dbname=%s sslmode=disable application_name=%s", quoteDSNValue(user), quoteDSNValue(dbname), quoteDSNValue(userAgent))
 	}
 
 	if readOnly {
