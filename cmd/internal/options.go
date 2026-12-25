@@ -136,8 +136,10 @@ func (opts *ToolboxOptions) Setup(ctx context.Context) (context.Context, func(co
 
 	go opts.checkVersion(context.WithoutCancel(ctx))
 
+	opts.warnDeprecatedTelemetryGCP(ctx)
+
 	// Set up OpenTelemetry
-	otelShutdown, err := telemetry.SetupOTel(ctx, opts.Cfg.Version, opts.Cfg.TelemetryOTLP, opts.Cfg.TelemetryGCP, opts.Cfg.TelemetryGCPProject, opts.Cfg.TelemetryServiceName)
+	otelShutdown, err := telemetry.SetupOTel(ctx, opts.Cfg.Version, opts.Cfg.TelemetryOTLP, opts.Cfg.TelemetryGCP, opts.Cfg.TelemetryGCPProject, opts.Cfg.TelemetryServiceName, opts.Cfg.TelemetryGCPOTLP)
 	if err != nil {
 		errMsg := fmt.Errorf("error setting up OpenTelemetry: %w", err)
 		logger.ErrorContext(ctx, errMsg.Error())
@@ -407,6 +409,16 @@ func (opts *ToolboxOptions) checkVersion(ctx context.Context) {
 	if semver.Compare(latest, current) > 0 {
 		opts.Logger.InfoContext(ctx, fmt.Sprintf("A newer version of MCP Toolbox is available: (%s -> %s). Visit https://github.com/googleapis/mcp-toolbox/releases to view the latest release.", current, latest))
 	}
+}
+
+// warnDeprecatedTelemetryGCP logs a warning when the legacy --telemetry-gcp
+// exporter is in use. Its Google Cloud exporters are archived after
+// January 1, 2027.
+func (opts *ToolboxOptions) warnDeprecatedTelemetryGCP(ctx context.Context) {
+	if !opts.Cfg.TelemetryGCP {
+		return
+	}
+	opts.Logger.WarnContext(ctx, "--telemetry-gcp is deprecated and will be removed in Toolbox v2: use --telemetry-gcp-otlp instead. Its metrics are written under prometheus.googleapis.com/ instead of workload.googleapis.com/, so dashboards and alerts need updating; see https://mcp-toolbox.dev/documentation/monitoring/telemetry/")
 }
 
 // loadRestrictionsFromEnv reads the source and tool type restrictions from

@@ -326,6 +326,14 @@ proxy to collect and export data to the telemetry backend of user's choice.
 
 #### Google Cloud Exporter
 
+{{< notice warning >}}
+`--telemetry-gcp` is deprecated and will be removed in Toolbox v2. The Google
+Cloud exporters it uses are archived after January 1, 2027. Use
+[`--telemetry-gcp-otlp`](#google-cloud-telemetry-api-otlp) instead, and see
+[Migrating from the Google Cloud Exporter](#migrating-from-the-google-cloud-exporter) before you
+switch. Toolbox logs a warning at startup while `--telemetry-gcp` is set.
+{{< /notice >}}
+
 The Google Cloud Exporter directly exports telemetry to Google Cloud Monitoring.
 It utilizes the [GCP Metric Exporter][gcp-metric-exporter] and [GCP Trace
 Exporter][gcp-trace-exporter].
@@ -375,6 +383,81 @@ trace-export errors while your dashboards look healthy, the missing role is
 typically lands in first.
 {{< /notice >}}
 
+#### Google Cloud Telemetry API (OTLP)
+
+The `--telemetry-gcp-otlp` flag exports traces and metrics to the [Google Cloud
+Telemetry API][telemetry-api] (`telemetry.googleapis.com`) over OTLP/gRPC,
+authenticated with Application Default Credentials. It replaces the Google
+Cloud Exporter above, and the two flags can't be used together.
+
+The Telemetry, Cloud Monitoring and Cloud Trace APIs need to be enabled. The
+identity Toolbox runs as needs, on the telemetry project:
+
+| **role**                                                                   | **for**                                   |
+|----------------------------------------------------------------------------|-------------------------------------------|
+| `roles/telemetry.writer`                                                   | Traces and metrics                        |
+| or both `roles/telemetry.tracesWriter` and `roles/monitoring.metricWriter` | Traces and metrics, granted separately    |
+| `roles/serviceusage.serviceUsageConsumer`                                  | Using the project as the quota project    |
+
+```bash
+gcloud projects add-iam-policy-binding PROJECT_ID \
+    --member="serviceAccount:SERVICE_ACCOUNT_EMAIL" \
+    --role="roles/telemetry.writer"
+```
+
+The project from `--telemetry-gcp-project` (or `GOOGLE_CLOUD_PROJECT`) is sent
+as the `x-goog-user-project` header, which makes it the quota and billing
+project for export requests. That is why the identity needs
+`roles/serviceusage.serviceUsageConsumer` on it.
+
+Metrics are written to the `prometheus_target` monitored resource, which needs
+a location. On Google Cloud (Compute Engine, GKE, Cloud Run) Toolbox detects
+it. Elsewhere, set a region, or Toolbox will refuse to start:
+
+```bash
+export OTEL_RESOURCE_ATTRIBUTES=cloud.region=us-central1
+```
+
+Toolbox also sets `gcp.project_id` from `--telemetry-gcp-project` (or
+`GOOGLE_CLOUD_PROJECT`, then the Application Default Credentials project) and a
+random `service.instance.id` per process, unless `OTEL_RESOURCE_ATTRIBUTES`
+already provides them.
+
+The OpenTelemetry exporter environment variables interact with this flag as
+follows:
+
+- Headers from `OTEL_EXPORTER_OTLP_HEADERS` (or the `_TRACES_` and `_METRICS_`
+  variants) are sent along with `x-goog-user-project`. Setting
+  `x-goog-user-project` there overrides the project for that header. Pairs
+  that gRPC would reject, such as a name with spaces or quotes, are skipped.
+- `OTEL_EXPORTER_OTLP_ENDPOINT` is ignored: Toolbox always sends to
+  `telemetry.googleapis.com:443`.
+- `OTEL_EXPORTER_OTLP_INSECURE` is ignored, because the Telemetry API only
+  accepts TLS. The certificate variables (`OTEL_EXPORTER_OTLP_CERTIFICATE`,
+  `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` and `OTEL_EXPORTER_OTLP_CLIENT_KEY`)
+  are ignored too: the server certificate is checked against the system's
+  root certificates.
+
+To process telemetry before it reaches Google Cloud, for example to batch,
+filter or send it to several backends, use `--telemetry-otlp` with an
+OpenTelemetry [Collector](#collector) instead, and configure the Collector to
+export to the Telemetry API.
+
+##### Migrating from the Google Cloud Exporter
+
+- **Metric names change.** `--telemetry-gcp` writes metrics under
+  `workload.googleapis.com/`. Over OTLP they are written under
+  `prometheus.googleapis.com/`, so dashboards and alerting policies built on
+  the old names need updating.
+- **APIs and roles change.** Enable the Telemetry API and grant the roles in
+  the table above. The `roles/cloudtrace.agent` role that `--telemetry-gcp`
+  needs isn't required for the Telemetry API.
+- **The flags are exclusive.** `--telemetry-gcp` and `--telemetry-gcp-otlp`
+  can't be set together, so switching is a single flag change.
+
+[telemetry-api]:
+    https://docs.cloud.google.com/stackdriver/docs/reference/telemetry/overview
+
 #### OTLP Exporter
 
 This implementation uses the default OTLP Exporter over HTTP for
@@ -399,8 +482,9 @@ The following flags are used to determine Toolbox's telemetry configuration:
 
 | **flag**                   | **type** | **description**                                                                                                                                                                                           |
 |----------------------------|----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `--telemetry-gcp`          | bool     | Enable exporting directly to Google Cloud Monitoring. Default is `false`.                                                                                                                                 |
-| `--telemetry-gcp-project`  | string   | Google Cloud project ID used for `--telemetry-gcp`. If unset, Toolbox falls back to `GOOGLE_CLOUD_PROJECT` when available.                                                                              |
+| `--telemetry-gcp`          | bool     | Enable exporting directly to Google Cloud Monitoring. Default is `false`. Deprecated: use `--telemetry-gcp-otlp`. Cannot be used with `--telemetry-gcp-otlp`.                                            |
+| `--telemetry-gcp-otlp`     | bool     | Enable exporting traces and metrics to the Google Cloud Telemetry API over OTLP/gRPC. Default is `false`. Cannot be used with `--telemetry-gcp`.                                                         |
+| `--telemetry-gcp-project`  | string   | Google Cloud project ID used for `--telemetry-gcp` and `--telemetry-gcp-otlp`. If unset, Toolbox falls back to `GOOGLE_CLOUD_PROJECT` when available.                                                   |
 | `--telemetry-otlp`         | string   | Enable exporting using OpenTelemetry Protocol (OTLP) to the specified endpoint (e.g. "127.0.0.1:4318"). To pass an insecure endpoint here, set environment variable `OTEL_EXPORTER_OTLP_INSECURE=true`. |
 | `--telemetry-service-name` | string   | Sets the value of the `service.name` resource attribute. Default is `toolbox`.                                                                                                                            |
 | `--sql-commenter`          | bool     | Enable prepending [SQLCommenter](../sql_commenter.md)-format comments to executed SQL statements. Default is `false`.                                                                                       |
@@ -430,6 +514,15 @@ If `--telemetry-gcp-project` is not set, Toolbox uses `GOOGLE_CLOUD_PROJECT` whe
 
 See [Google Cloud Exporter](#google-cloud-exporter) for the APIs and IAM roles
 `--telemetry-gcp` requires.
+
+To export to the Google Cloud Telemetry API over OTLP instead:
+
+```bash
+./toolbox --telemetry-gcp-otlp --telemetry-gcp-project="my-project-id"
+```
+
+See [Google Cloud Telemetry API (OTLP)](#google-cloud-telemetry-api-otlp) for
+what `--telemetry-gcp-otlp` requires.
 
 To enable OTLP Exporter, provide Collector endpoint:
 

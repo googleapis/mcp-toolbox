@@ -36,7 +36,7 @@ import (
 
 // setupOTelSDK bootstraps the OpenTelemetry pipeline.
 // If it does not return an error, make sure to call shutdown for proper cleanup.
-func SetupOTel(ctx context.Context, versionString, telemetryOTLP string, telemetryGCP bool, telemetryGCPProject, telemetryServiceName string) (shutdown func(context.Context) error, err error) {
+func SetupOTel(ctx context.Context, versionString, telemetryOTLP string, telemetryGCP bool, telemetryGCPProject, telemetryServiceName string, telemetryGCPOTLP bool) (shutdown func(context.Context) error, err error) {
 	if telemetryGCPProject == "" {
 		telemetryGCPProject = os.Getenv("GOOGLE_CLOUD_PROJECT")
 	}
@@ -69,8 +69,16 @@ func SetupOTel(ctx context.Context, versionString, telemetryOTLP string, telemet
 		handleErr(errMsg)
 		return
 	}
+	if telemetryGCPOTLP {
+		res, err = gcpOTLPResource(ctx, res, telemetryGCPProject)
+		if err != nil {
+			errMsg := fmt.Errorf("unable to set up resource: %w", err)
+			handleErr(errMsg)
+			return
+		}
+	}
 
-	tracerProvider, err := newTracerProvider(ctx, res, telemetryOTLP, telemetryGCP, telemetryGCPProject)
+	tracerProvider, err := newTracerProvider(ctx, res, telemetryOTLP, telemetryGCP, telemetryGCPOTLP, telemetryGCPProject)
 	if err != nil {
 		errMsg := fmt.Errorf("unable to set up trace provider: %w", err)
 		handleErr(errMsg)
@@ -79,7 +87,7 @@ func SetupOTel(ctx context.Context, versionString, telemetryOTLP string, telemet
 	shutdownFuncs = append(shutdownFuncs, tracerProvider.Shutdown)
 	otel.SetTracerProvider(tracerProvider)
 
-	meterProvider, err := newMeterProvider(ctx, res, telemetryOTLP, telemetryGCP, telemetryGCPProject)
+	meterProvider, err := newMeterProvider(ctx, res, telemetryOTLP, telemetryGCP, telemetryGCPOTLP, telemetryGCPProject)
 	if err != nil {
 		errMsg := fmt.Errorf("unable to set up meter provider: %w", err)
 		handleErr(errMsg)
@@ -119,7 +127,7 @@ func newResource(ctx context.Context, versionString string, telemetryServiceName
 
 // newTracerProvider creates TracerProvider.
 // TracerProvider is a factory for Tracers and is responsible for creating spans.
-func newTracerProvider(ctx context.Context, r *resource.Resource, telemetryOTLP string, telemetryGCP bool, telemetryGCPProject string) (*tracesdk.TracerProvider, error) {
+func newTracerProvider(ctx context.Context, r *resource.Resource, telemetryOTLP string, telemetryGCP, telemetryGCPOTLP bool, telemetryGCPProject string) (*tracesdk.TracerProvider, error) {
 	traceOpts := []tracesdk.TracerProviderOption{}
 	if telemetryOTLP != "" {
 		// otlptracehttp provides an OTLP span exporter using HTTP with protobuf payloads.
@@ -136,6 +144,13 @@ func newTracerProvider(ctx context.Context, r *resource.Resource, telemetryOTLP 
 			return nil, wrapGCPProjectHint(err)
 		}
 		traceOpts = append(traceOpts, tracesdk.WithBatcher(gcpExporter))
+	}
+	if telemetryGCPOTLP {
+		gcpOTLPExporter, err := newGCPOTLPTraceExporter(ctx, telemetryGCPProject)
+		if err != nil {
+			return nil, err
+		}
+		traceOpts = append(traceOpts, tracesdk.WithBatcher(gcpOTLPExporter))
 	}
 	traceOpts = append(traceOpts, tracesdk.WithResource(r))
 
@@ -167,7 +182,7 @@ func gcpMetricExporterOpts(telemetryGCPProject string, extraClientOpts ...option
 
 // newMeterProvider creates MeterProvider.
 // MeterProvider is a factory for Meters, and is responsible for creating metrics.
-func newMeterProvider(ctx context.Context, r *resource.Resource, telemetryOTLP string, telemetryGCP bool, telemetryGCPProject string) (*metric.MeterProvider, error) {
+func newMeterProvider(ctx context.Context, r *resource.Resource, telemetryOTLP string, telemetryGCP, telemetryGCPOTLP bool, telemetryGCPProject string) (*metric.MeterProvider, error) {
 	metricOpts := []metric.Option{}
 	if telemetryOTLP != "" {
 		// otlpmetrichttp provides an OTLP metrics exporter using HTTP with protobuf payloads.
@@ -185,18 +200,36 @@ func newMeterProvider(ctx context.Context, r *resource.Resource, telemetryOTLP s
 		}
 		metricOpts = append(metricOpts, metric.WithReader(metric.NewPeriodicReader(gcpExporter)))
 	}
-
-	// Configure custom histogram bucket boundaries for duration metrics as per MCP semantic conventions.
-	// Source: https://opentelemetry.io/docs/specs/semconv/gen-ai/mcp/#metric-mcpserversessionduration
-	durationBuckets := []float64{0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300}
-
-	// Create views for duration histograms
-	durationHistogramNames := []string{
-		mcpOperationDurationName,
-		mcpSessionDurationName,
-		toolExecutionDurationName,
+	if telemetryGCPOTLP {
+		gcpOTLPExporter, err := newGCPOTLPMetricExporter(ctx, telemetryGCPProject)
+		if err != nil {
+			return nil, err
+		}
+		metricOpts = append(metricOpts, metric.WithReader(metric.NewPeriodicReader(gcpOTLPExporter)))
+		// The Telemetry API rejects metrics without the gcp.project_id
+		// resource attribute. The resource applies to every reader, so
+		// --telemetry-otlp metrics get it too when both flags are set.
+		metricOpts = append(metricOpts, metric.WithResource(r))
 	}
 
+	metricOpts = append(metricOpts, metric.WithView(durationViews()...))
+
+	meterProvider := metric.NewMeterProvider(metricOpts...)
+	return meterProvider, nil
+}
+
+// Custom histogram bucket boundaries for duration metrics as per MCP semantic conventions.
+// Source: https://opentelemetry.io/docs/specs/semconv/gen-ai/mcp/#metric-mcpserversessionduration
+var durationBuckets = []float64{0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300}
+
+var durationHistogramNames = []string{
+	mcpOperationDurationName,
+	mcpSessionDurationName,
+	toolExecutionDurationName,
+}
+
+// durationViews applies durationBuckets to the duration histograms.
+func durationViews() []metric.View {
 	views := make([]metric.View, 0, len(durationHistogramNames))
 	for _, name := range durationHistogramNames {
 		views = append(views, metric.NewView(
@@ -208,10 +241,7 @@ func newMeterProvider(ctx context.Context, r *resource.Resource, telemetryOTLP s
 			},
 		))
 	}
-	metricOpts = append(metricOpts, metric.WithView(views...))
-
-	meterProvider := metric.NewMeterProvider(metricOpts...)
-	return meterProvider, nil
+	return views
 }
 
 func wrapGCPProjectHint(err error) error {

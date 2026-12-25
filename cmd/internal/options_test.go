@@ -305,3 +305,38 @@ func TestLoadRestrictionsFromEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestWarnDeprecatedTelemetryGCP(t *testing.T) {
+	tcs := []struct {
+		desc     string
+		cfg      server.ServerConfig
+		wantWarn bool
+	}{
+		{desc: "--telemetry-gcp", cfg: server.ServerConfig{TelemetryGCP: true}, wantWarn: true},
+		{desc: "--telemetry-gcp-otlp", cfg: server.ServerConfig{TelemetryGCPOTLP: true}},
+		{desc: "no telemetry flag"},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			buf := new(bytes.Buffer)
+			logger, err := log.NewLogger("standard", "DEBUG", buf, buf)
+			if err != nil {
+				t.Fatalf("failed to create test logger: %v", err)
+			}
+			opts := &ToolboxOptions{Logger: logger, Cfg: tc.cfg}
+
+			opts.warnDeprecatedTelemetryGCP(context.Background())
+			output := buf.String()
+
+			if !tc.wantWarn {
+				if output != "" {
+					t.Errorf("expected no log, but got: %s", output)
+				}
+				return
+			}
+			if !strings.Contains(output, "WARN") || !strings.Contains(output, "--telemetry-gcp is deprecated") || !strings.Contains(output, "--telemetry-gcp-otlp") {
+				t.Errorf("expected a WARN log pointing to --telemetry-gcp-otlp, but got: %s", output)
+			}
+		})
+	}
+}
