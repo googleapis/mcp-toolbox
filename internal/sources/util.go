@@ -137,6 +137,9 @@ func NestArray(m *pgtype.Map, oid uint32, format int16, raw []byte, val any) (an
 	}
 	size := 1
 	for _, d := range arr.Dims {
+		if d.Length <= 0 {
+			return val, nil
+		}
 		size *= int(d.Length)
 	}
 	if size == 0 || size != len(flat) {
