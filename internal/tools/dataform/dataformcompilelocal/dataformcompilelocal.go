@@ -71,7 +71,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	return Tool{
 		BaseTool: tools.NewBaseTool(
 			cfg,
-			tools.GetAnnotationsOrDefault(cfg.Annotations, tools.NewReadOnlyAnnotations),
+			tools.GetAnnotationsOrDefault(cfg.Annotations, tools.NewDestructiveAnnotations),
 			tools.Manifest{Description: cfg.Description, Parameters: paramManifest, AuthRequired: cfg.AuthRequired},
 			allParameters,
 		),
@@ -98,6 +98,13 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	projectDir, ok := paramsMap["project_dir"].(string)
 	if !ok || projectDir == "" {
 		return nil, util.NewAgentError("error casting 'project_dir' to string or invalid value", nil)
+	}
+
+	// Reject values that the Dataform CLI would parse as flags. A "--"
+	// separator is not an option: the CLI then ignores the directory and
+	// compiles its working directory instead.
+	if strings.HasPrefix(projectDir, "-") {
+		return nil, util.NewAgentError(fmt.Sprintf("invalid 'project_dir' parameter %q: must not start with '-' (prefix relative paths with './')", projectDir), nil)
 	}
 
 	cmd := exec.CommandContext(ctx, "dataform", "compile", projectDir, "--json")
