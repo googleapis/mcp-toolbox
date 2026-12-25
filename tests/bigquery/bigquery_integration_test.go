@@ -1319,6 +1319,14 @@ func runBigQueryExecuteSqlToolInvokeTest(t *testing.T, select1Want, invokeParamW
 			isErr:         false,
 		},
 		{
+			name:          "invoke my-exec-sql-tool with RANGE values",
+			api:           "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke",
+			requestHeader: map[string]string{},
+			requestBody:   bytes.NewBuffer([]byte(`{"sql":"SELECT RANGE(DATE '2024-01-01', NULL) AS r_date, RANGE(TIMESTAMP '2024-01-01 00:00:00 UTC', TIMESTAMP '2024-01-02 06:30:00 UTC') AS r_ts, RANGE(DATETIME '2024-01-01 12:00:00', NULL) AS r_dt, CAST(NULL AS RANGE<DATE>) AS r_null"}`)),
+			want:          `[{"r_date":"[2024-01-01, UNBOUNDED)","r_ts":"[2024-01-01T00:00:00Z, 2024-01-02T06:30:00Z)","r_dt":"[2024-01-01T12:00:00, UNBOUNDED)","r_null":null}]`,
+			isErr:         false,
+		},
+		{
 			name:          "invoke my-exec-sql-tool create table",
 			api:           "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke",
 			requestHeader: map[string]string{},

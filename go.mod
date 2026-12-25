@@ -5,6 +5,7 @@ go 1.27.5
 replace github.com/apache/thrift => github.com/apache/thrift v0.25.0
 
 require (
+	cloud.google.com/go v0.123.0
 	cloud.google.com/go/alloydbconn v1.20.0
 	cloud.google.com/go/bigquery v1.86.4
 	cloud.google.com/go/bigtable v1.58.2
@@ -97,7 +98,6 @@ replace github.com/gocql/gocql => github.com/scylladb/gocql v1.20.0
 
 require (
 	cel.dev/expr v0.25.3 // indirect
-	cloud.google.com/go v0.123.0 // indirect
 	cloud.google.com/go/alloydb v1.29.0 // indirect
 	cloud.google.com/go/auth v0.24.4 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
