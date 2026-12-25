@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	yaml "github.com/goccy/go-yaml"
 	"github.com/goccy/go-yaml/ast"
@@ -109,6 +110,9 @@ type ServerConfig struct {
 	UserAgentMetadata []string
 	// PollInterval sets the polling frequency for configuration file updates.
 	PollInterval int
+	// ShutdownTimeout is how long the HTTP server waits for open connections
+	// to finish during graceful shutdown before it gives up.
+	ShutdownTimeout time.Duration
 	// HttpMaxRequestBytes caps MCP HTTP request bodies. Zero uses the default.
 	HttpMaxRequestBytes int64
 	// EnableDraftSpecs allow users to opt-in and test upcoming draft MCP specs.
