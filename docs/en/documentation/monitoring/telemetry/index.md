@@ -432,7 +432,10 @@ follows:
 - `OTEL_EXPORTER_OTLP_ENDPOINT` is ignored: Toolbox always sends to
   `telemetry.googleapis.com:443`.
 - `OTEL_EXPORTER_OTLP_INSECURE` is ignored, because the Telemetry API only
-  accepts TLS.
+  accepts TLS. The certificate variables (`OTEL_EXPORTER_OTLP_CERTIFICATE`,
+  `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` and `OTEL_EXPORTER_OTLP_CLIENT_KEY`)
+  are ignored too: the server certificate is checked against the system's
+  root certificates.
 
 To process telemetry before it reaches Google Cloud, for example to batch,
 filter or send it to several backends, use `--telemetry-otlp` with an
