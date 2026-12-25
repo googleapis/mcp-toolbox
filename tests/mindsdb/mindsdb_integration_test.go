@@ -291,6 +291,8 @@ func TestMindsDBToolEndpoints(t *testing.T) {
 		tests.RunToolInvokeParametersTest(t, "my-exec-sql-tool", []byte(`{"sql": "SELECT 1"}`), select1Want)
 		tests.RunToolInvokeParametersTest(t, "my-exec-sql-tool", []byte(`{"sql": "SELECT 1+1 as result"}`), "[{\"result\":2}]")
 		tests.RunToolInvokeParametersTest(t, "my-exec-sql-tool", []byte(`{"sql": "SELECT 'hello' as greeting"}`), "[{\"greeting\":\"hello\"}]")
+		// Columns must come back in SELECT order, not sorted by name.
+		tests.RunToolInvokeParametersTest(t, "my-exec-sql-tool", []byte(`{"sql": "SELECT 2 AS b, 1 AS a"}`), `[{"b":2,"a":1}]`)
 	})
 
 	t.Run("mindsdb_sql_tests", func(t *testing.T) {

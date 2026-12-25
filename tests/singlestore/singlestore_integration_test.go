@@ -384,6 +384,8 @@ func TestSingleStoreToolEndpoints(t *testing.T) {
 	tests.RunToolInvokeTest(t, select1Want, tests.DisableArrayTest())
 	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
 	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want)
+	// Columns must come back in SELECT order, not sorted by name.
+	tests.RunToolInvokeParametersTest(t, "my-exec-sql-tool", []byte(`{"sql": "SELECT 2 AS b, 1 AS a"}`), `[{"b":2,"a":1}]`)
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam)
 
 	// Create table for semantic search. The drop is registered first so a
