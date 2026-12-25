@@ -418,9 +418,10 @@ it. Elsewhere, set a region, or Toolbox will refuse to start:
 export OTEL_RESOURCE_ATTRIBUTES=cloud.region=us-central1
 ```
 
-Toolbox also sets `gcp.project_id` from `--telemetry-gcp-project` and a random
-`service.instance.id` per process, unless `OTEL_RESOURCE_ATTRIBUTES` already
-provides them.
+Toolbox also sets `gcp.project_id` from `--telemetry-gcp-project` (or
+`GOOGLE_CLOUD_PROJECT`, then the Application Default Credentials project) and a
+random `service.instance.id` per process, unless `OTEL_RESOURCE_ATTRIBUTES`
+already provides them.
 
 The OpenTelemetry exporter environment variables interact with this flag as
 follows:
