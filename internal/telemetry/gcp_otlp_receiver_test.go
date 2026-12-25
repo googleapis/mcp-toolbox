@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
 	metricscollector "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -48,6 +49,22 @@ func (r *otlpTraceReceiver) Export(_ context.Context, req *tracecollector.Export
 		}
 	}
 	return &tracecollector.ExportTraceServiceResponse{}, nil
+}
+
+// newLocalGCPOTLPTraceExporter builds the --telemetry-gcp-otlp trace exporter,
+// pointed at addr without TLS or OAuth.
+func newLocalGCPOTLPTraceExporter(t *testing.T, addr string) *otlptrace.Exporter {
+	t.Helper()
+	opts := append(gcpOTLPTraceOptions(grpc.EmptyDialOption{}, "my-project"),
+		otlptracegrpc.WithEndpoint(addr),
+		otlptracegrpc.WithTLSCredentials(insecure.NewCredentials()),
+		otlptracegrpc.WithRetry(otlptracegrpc.RetryConfig{Enabled: false}),
+	)
+	exp, err := otlptracegrpc.New(t.Context(), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return exp
 }
 
 // Check the incoming metadata on both services, including duplicate values.
@@ -89,19 +106,10 @@ func TestGCPOTLPTraceAndMetricExport(t *testing.T) {
 			defer server.Stop()
 			addr := lis.Addr().String()
 
-			opts := append(gcpOTLPTraceOptions(grpc.EmptyDialOption{}, "my-project"),
-				otlptracegrpc.WithEndpoint(addr),
-				otlptracegrpc.WithTLSCredentials(insecure.NewCredentials()),
-				otlptracegrpc.WithRetry(otlptracegrpc.RetryConfig{Enabled: false}),
-			)
-			exp, err := otlptracegrpc.New(ctx, opts...)
-			if err != nil {
-				t.Fatal(err)
-			}
 			tp := tracesdk.NewTracerProvider(
 				tracesdk.WithSampler(tracesdk.AlwaysSample()),
 				// Keep the single span pending until Shutdown.
-				tracesdk.WithBatcher(exp, tracesdk.WithBatchTimeout(time.Hour), tracesdk.WithMaxExportBatchSize(2)),
+				tracesdk.WithBatcher(newLocalGCPOTLPTraceExporter(t, addr), tracesdk.WithBatchTimeout(time.Hour), tracesdk.WithMaxExportBatchSize(2)),
 			)
 			_, span := tp.Tracer(TracerName).Start(ctx, "toolbox.test.span")
 			traceID := span.SpanContext().TraceID()
