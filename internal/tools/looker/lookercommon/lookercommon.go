@@ -17,9 +17,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -288,16 +291,69 @@ func EscapeFiltersForUnquotedParameters(wq *v4.WriteQuery, unquotedNames map[str
 	}
 }
 
+// ExtractDynamicFieldNames extracts trimmed custom dimension, custom measure,
+// and table calculation names from a serialized Looker dynamic_fields JSON
+// array, skipping malformed or non-object entries.
+func ExtractDynamicFieldNames(dynamicFieldsJSON *string) []string {
+	if dynamicFieldsJSON == nil || strings.TrimSpace(*dynamicFieldsJSON) == "" {
+		return nil
+	}
+	var parsed []any
+	if err := json.Unmarshal([]byte(*dynamicFieldsJSON), &parsed); err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(parsed))
+	for _, raw := range parsed {
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, key := range []string{"table_calculation", "dimension", "measure"} {
+			if name, ok := entry[key].(string); ok && strings.TrimSpace(name) != "" {
+				names = append(names, strings.TrimSpace(name))
+			}
+		}
+	}
+	return names
+}
+
 // resolveUnquotedParameterNames fetches the parameter metadata for the explore
 // targeted by wq and returns the set of fully-qualified parameter names whose
-// LookML type is `unquoted`. Returns an empty map (and no error) when the
-// WriteQuery has no model/view set or no filters at all — the caller has
-// nothing to escape in either case.
+// LookML type is `unquoted`. When wq.Filters contains keys without a dot (`.`)
+// that include an underscore (`_`) and do not match an already-known query or
+// dynamic field name, it also requests dimension/measure/filter names as a
+// temporary workaround to resolve underscored keys until the upstream issue
+// causing dot replacement in filter names (e.g., in Vertex OpenAPI tool
+// calling) is fixed.
 func resolveUnquotedParameterNames(ctx context.Context, sdk *v4.LookerSDK, wq *v4.WriteQuery, opts *rtl.ApiSettings) (map[string]bool, error) {
 	if wq == nil || wq.Filters == nil || len(*wq.Filters) == 0 || wq.Model == "" || wq.View == "" {
 		return map[string]bool{}, nil
 	}
+	queryFields := make(map[string]bool)
+	var knownFields []string
+	if wq.Fields != nil {
+		for _, f := range *wq.Fields {
+			if trimmed := strings.TrimSpace(f); trimmed != "" {
+				queryFields[trimmed] = true
+				knownFields = append(knownFields, trimmed)
+			}
+		}
+	}
+	for _, dynName := range ExtractDynamicFieldNames(wq.DynamicFields) {
+		queryFields[dynName] = true
+		knownFields = append(knownFields, dynName)
+	}
+	hasDotlessKey := false
+	for k := range *wq.Filters {
+		if !strings.Contains(k, ".") && strings.Contains(k, "_") && !queryFields[k] {
+			hasDotlessKey = true
+			break
+		}
+	}
 	fields := ParametersFields
+	if hasDotlessKey {
+		fields = "fields(dimensions(name),measures(name),filters(name),parameters(name,type))"
+	}
 	req := v4.RequestLookmlModelExplore{
 		LookmlModelName: wq.Model,
 		ExploreName:     wq.View,
@@ -305,10 +361,46 @@ func resolveUnquotedParameterNames(ctx context.Context, sdk *v4.LookerSDK, wq *v
 	}
 	resp, err := sdk.LookmlModelExplore(req, opts)
 	if err != nil {
+		// When explore metadata lookup fails (for example, caller lacks explore
+		// read permission), still apply heuristic dotless-key normalization so
+		// Vertex OpenAPI dot-replacement workarounds continue to function.
+		if hasDotlessKey {
+			hints := []string{wq.View}
+			if wq.Pivots != nil {
+				hints = append(hints, *wq.Pivots...)
+			}
+			if wq.Sorts != nil {
+				hints = append(hints, *wq.Sorts...)
+			}
+			*wq.Filters = NormalizeFilterKeys(*wq.Filters, knownFields, hints...)
+		}
 		return nil, err
 	}
 	out := map[string]bool{}
-	if resp.Fields == nil || resp.Fields.Parameters == nil {
+	if resp.Fields == nil {
+		return out, nil
+	}
+	if hasDotlessKey {
+		exploreFieldNames := append([]string(nil), knownFields...)
+		for _, slicePtr := range []*[]v4.LookmlModelExploreField{
+			resp.Fields.Dimensions,
+			resp.Fields.Measures,
+			resp.Fields.Filters,
+			resp.Fields.Parameters,
+		} {
+			if slicePtr == nil {
+				continue
+			}
+			for _, f := range *slicePtr {
+				if f.Name != nil && *f.Name != "" {
+					exploreFieldNames = append(exploreFieldNames, *f.Name)
+				}
+			}
+		}
+		normalized := NormalizeFilterKeys(*wq.Filters, exploreFieldNames, wq.View)
+		*wq.Filters = normalized
+	}
+	if resp.Fields.Parameters == nil {
 		return out, nil
 	}
 	for _, p := range *resp.Fields.Parameters {
@@ -337,6 +429,237 @@ func EscapeUnquotedParameterFilters(ctx context.Context, sdk *v4.LookerSDK, wq *
 	return nil
 }
 
+// stripWrappingQuotesAndBrackets iteratively removes matching outer single or
+// double quotes (and, for filter keys where stripBrackets is true, matching
+// outer square brackets). Stripping quotes prevents extra quotes from breaking
+// LookML `type: unquoted` parameters substituted bare via `{% parameter %}`;
+// brackets are only stripped on keys so bracketed filter expressions stay
+// intact in values.
+func stripWrappingQuotesAndBrackets(s string, stripBrackets bool) string {
+	for len(s) >= 2 {
+		if (s[0] == '\'' || s[0] == '"') && s[0] == s[len(s)-1] {
+			inner := s[1 : len(s)-1]
+			if !strings.ContainsRune(inner, rune(s[0])) {
+				s = inner
+				continue
+			}
+		}
+		if stripBrackets && s[0] == '[' && s[len(s)-1] == ']' {
+			inner := s[1 : len(s)-1]
+			if !strings.ContainsAny(inner, "[]") {
+				s = inner
+				continue
+			}
+		}
+		break
+	}
+	return s
+}
+
+// NormalizeFilterKeys strips wrapping quotes/brackets from filter keys and
+// string values, and temporarily works around upstream MCP client tool-calling
+// layers (such as Vertex OpenAPI) that replace dots with underscores in map
+// keys by rewriting dotless underscored filter keys (e.g.,
+// "order_items_created_date" -> "order_items.created_date" or
+// "users_state" -> "users.state") until that dot-replacement issue is fixed.
+func NormalizeFilterKeys(filters map[string]any, fields []string, hints ...string) map[string]any {
+	return normalizeFilterKeys(filters, fields, hints, true)
+}
+
+func normalizeFilterKeys(filters map[string]any, fields []string, hints []string, allowHeuristic bool) map[string]any {
+	if filters == nil {
+		return nil
+	}
+
+	var knownFields []string
+	exactDotlessFields := make(map[string]bool)
+	viewPrefixSet := make(map[string]bool)
+	addCandidate := func(raw string, isField bool) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		token := strings.Fields(raw)[0]
+		token = stripWrappingQuotesAndBrackets(token, true)
+		if dotIdx := strings.IndexByte(token, '.'); dotIdx > 0 {
+			knownFields = append(knownFields, token)
+			viewPrefixSet[token[:dotIdx]] = true
+		} else if token != "" {
+			if isField {
+				exactDotlessFields[token] = true
+			} else {
+				viewPrefixSet[token] = true
+			}
+		}
+	}
+	for _, f := range fields {
+		addCandidate(f, true)
+	}
+	for _, h := range hints {
+		addCandidate(h, false)
+	}
+
+	viewPrefixes := make([]string, 0, len(viewPrefixSet))
+	for vp := range viewPrefixSet {
+		viewPrefixes = append(viewPrefixes, vp)
+	}
+	sort.Slice(viewPrefixes, func(i, j int) bool {
+		if len(viewPrefixes[i]) != len(viewPrefixes[j]) {
+			return len(viewPrefixes[i]) > len(viewPrefixes[j])
+		}
+		return viewPrefixes[i] < viewPrefixes[j]
+	})
+
+	processed := make(map[string]any, len(filters))
+	canonicalAssigned := make(map[string]bool, len(filters))
+	for _, k := range slices.Sorted(maps.Keys(filters)) {
+		v := filters[k]
+		newKey := stripWrappingQuotesAndBrackets(k, true)
+		if !exactDotlessFields[newKey] && !strings.Contains(newKey, ".") && strings.Contains(newKey, "_") {
+			matched := false
+			for _, vf := range knownFields {
+				if strings.ReplaceAll(vf, ".", "_") == newKey {
+					newKey = vf
+					matched = true
+					break
+				}
+			}
+			if allowHeuristic {
+				if !matched {
+					for _, vp := range viewPrefixes {
+						prefix := vp + "_"
+						if strings.HasPrefix(newKey, prefix) && len(newKey) > len(prefix) {
+							newKey = vp + "." + newKey[len(prefix):]
+							matched = true
+							break
+						}
+					}
+				}
+				if !matched && strings.Count(newKey, "_") == 1 {
+					newKey = strings.Replace(newKey, "_", ".", 1)
+				}
+			}
+		}
+
+		newVal := v
+		if s, ok := v.(string); ok {
+			newVal = stripWrappingQuotesAndBrackets(s, false)
+		}
+		isCanonical := newKey == k && strings.Contains(k, ".")
+		if canonicalAssigned[newKey] && !isCanonical {
+			continue
+		}
+		processed[newKey] = newVal
+		if isCanonical {
+			canonicalAssigned[newKey] = true
+		}
+	}
+	return processed
+}
+
+// EnsurePivotsInFields validates that every pivot field not already present in
+// fields is formatted as "view.field" and ensures each pivot field is included
+// in fields (preserving dotless custom/dynamic field pivots already listed in
+// fields).
+func EnsurePivotsInFields(fields, pivots []string) ([]string, error) {
+	if len(pivots) == 0 {
+		return fields, nil
+	}
+	fieldSet := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		fieldSet[f] = true
+	}
+	out := append([]string(nil), fields...)
+	for _, p := range pivots {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		if fieldSet[trimmed] {
+			continue
+		}
+		if !strings.Contains(trimmed, ".") {
+			return nil, fmt.Errorf("invalid pivot field %q: pivot fields must be in 'view.field' format and included in fields", trimmed)
+		}
+		out = append(out, trimmed)
+		fieldSet[trimmed] = true
+	}
+	return out, nil
+}
+
+// ExtractFatalDetailErrorMessage returns the first fatal error message from a
+// Looker json_detail response's "errors" array, or an empty string if none is
+// present. When dataRows is non-empty, only entries explicitly marked
+// `"fatal": true` are treated as fatal so non-fatal warnings without a `fatal`
+// flag do not discard valid result rows.
+func ExtractFatalDetailErrorMessage(detailResp map[string]any) string {
+	rawErrs, ok := detailResp["errors"].([]any)
+	if !ok {
+		return ""
+	}
+	dataRows, _ := detailResp["data"].([]any)
+	hasRows := len(dataRows) > 0
+	for _, e := range rawErrs {
+		errMap, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		fatal, hasFatal := errMap["fatal"].(bool)
+		if hasFatal && !fatal {
+			continue
+		}
+		if hasRows && !fatal {
+			continue
+		}
+		msg, _ := errMap["message"].(string)
+		if strings.TrimSpace(msg) == "" {
+			msg, _ = errMap["message_details"].(string)
+		}
+		if msg = strings.TrimSpace(msg); msg != "" {
+			return msg
+		}
+	}
+	return ""
+}
+
+// ValidatePivotsInDetailResponse checks a Looker json_detail response when
+// pivots were requested. If Looker silently dropped any requested pivot field
+// (omitting it from fields.pivots) or returned a fatal query error in
+// json_detail, an actionable error is returned so the caller/agent can correct
+// the pivot field.
+func ValidatePivotsInDetailResponse(requestedPivots []string, detailResp map[string]any) error {
+	if len(requestedPivots) == 0 || detailResp == nil {
+		return nil
+	}
+	if msg := ExtractFatalDetailErrorMessage(detailResp); msg != "" {
+		return fmt.Errorf("error running pivoted query: %s", msg)
+	}
+	fieldsMap, ok := detailResp["fields"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	rawFieldPivots, hasFieldPivots := fieldsMap["pivots"]
+	if !hasFieldPivots {
+		return nil
+	}
+	pivotSlice, _ := rawFieldPivots.([]any)
+	activePivotFields := make(map[string]bool, len(pivotSlice))
+	for _, item := range pivotSlice {
+		if m, ok := item.(map[string]any); ok {
+			if name, _ := m["name"].(string); name != "" {
+				activePivotFields[name] = true
+			}
+		}
+	}
+	for _, reqPivot := range requestedPivots {
+		reqPivot = strings.TrimSpace(reqPivot)
+		if reqPivot != "" && !activePivotFields[reqPivot] {
+			return fmt.Errorf("invalid pivot field %q: Looker ignored the pivot because the field does not exist in this explore or cannot be pivoted; use get_dimensions to verify valid dimension names", reqPivot)
+		}
+	}
+	return nil
+}
+
 func ProcessQueryArgs(ctx context.Context, params parameters.ParamValues) (*v4.WriteQuery, error) {
 	logger, err := util.LoggerFromContext(ctx)
 	if err != nil {
@@ -346,12 +669,14 @@ func ProcessQueryArgs(ctx context.Context, params parameters.ParamValues) (*v4.W
 	logger.DebugContext(ctx, "params = ", params)
 	paramsMap := params.AsMap()
 
-	model, ok := paramsMap["model"].(string)
-	if !ok || model == "" {
+	modelName, ok := paramsMap["model"].(string)
+	modelName = strings.TrimSpace(modelName)
+	if !ok || modelName == "" {
 		return nil, fmt.Errorf("'model' must be a non-empty string")
 	}
-	explore, ok := paramsMap["explore"].(string)
-	if !ok || explore == "" {
+	exploreName, ok := paramsMap["explore"].(string)
+	exploreName = strings.TrimSpace(exploreName)
+	if !ok || exploreName == "" {
 		return nil, fmt.Errorf("'explore' must be a non-empty string")
 	}
 	fieldsRaw, ok := paramsMap["fields"].([]any)
@@ -363,42 +688,82 @@ func ProcessQueryArgs(ctx context.Context, params parameters.ParamValues) (*v4.W
 		return nil, fmt.Errorf("can't convert fields to array of strings: %s", err)
 	}
 	fields := f.([]string)
-	filters, _ := paramsMap["filters"].(map[string]any)
-	// Strip a single layer of wrapping quotes from keys and string values.
-	// Values matter for LookML `type: unquoted` parameters, where Looker
-	// substitutes the value bare into SQL via {% parameter %}. Build a new map
-	// rather than mutating during iteration, and avoid comparing `any` values
-	// directly (non-comparable dynamic types like slices would panic).
-	processedFilters := make(map[string]any, len(filters))
-	for k, v := range filters {
-		newKey := k
-		if len(k) >= 2 && (k[0] == '\'' || k[0] == '"') && k[0] == k[len(k)-1] {
-			newKey = k[1 : len(k)-1]
+	var pivots []string
+	if rawPivots, ok := paramsMap["pivots"].([]any); ok {
+		p, err := parameters.ConvertAnySliceToTyped(rawPivots, "string")
+		if err != nil {
+			return nil, fmt.Errorf("can't convert pivots to array of strings: %s", err)
 		}
-		newVal := v
-		if s, ok := v.(string); ok && len(s) >= 2 &&
-			(s[0] == '\'' || s[0] == '"') && s[0] == s[len(s)-1] {
-			newVal = s[1 : len(s)-1]
+		pivots = p.([]string)
+	}
+	fields, err = EnsurePivotsInFields(fields, pivots)
+	if err != nil {
+		return nil, err
+	}
+	var sorts []string
+	if rawSorts, ok := paramsMap["sorts"].([]any); ok {
+		s, err := parameters.ConvertAnySliceToTyped(rawSorts, "string")
+		if err != nil {
+			return nil, fmt.Errorf("can't convert sorts to array of strings: %s", err)
 		}
-		processedFilters[newKey] = newVal
+		sorts = s.([]string)
 	}
-	filters = processedFilters
-	p, err := parameters.ConvertAnySliceToTyped(paramsMap["pivots"].([]any), "string")
-	if err != nil {
-		return nil, fmt.Errorf("can't convert pivots to array of strings: %s", err)
+
+	var dynamicFieldsPtr *string
+	if val, ok := paramsMap["dynamic_fields"]; ok && val != nil {
+		sliceVal, ok := val.([]any)
+		if !ok {
+			return nil, fmt.Errorf("'dynamic_fields' must be an array, got %T", val)
+		}
+		if len(sliceVal) > 0 {
+			jsonBytes, err := json.Marshal(sliceVal)
+			if err != nil {
+				return nil, fmt.Errorf("error marshaling dynamic_fields: %w", err)
+			}
+			jsonStr := string(jsonBytes)
+			dynamicFieldsPtr = &jsonStr
+		}
 	}
-	pivots := p.([]string)
-	s, err := parameters.ConvertAnySliceToTyped(paramsMap["sorts"].([]any), "string")
-	if err != nil {
-		return nil, fmt.Errorf("can't convert sorts to array of strings: %s", err)
+
+	rawFilters := map[string]any{}
+	if val, ok := paramsMap["filters"]; ok && val != nil {
+		fMap, ok := val.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("'filters' must be a map, got %T", val)
+		}
+		rawFilters = fMap
 	}
-	sorts := s.([]string)
-	limit := fmt.Sprintf("%v", paramsMap["limit"].(int))
+	knownFilterFields := append(slices.Clone(fields), ExtractDynamicFieldNames(dynamicFieldsPtr)...)
+	hints := make([]string, 0, 1+len(pivots)+len(sorts))
+	hints = append(hints, exploreName)
+	hints = append(hints, pivots...)
+	hints = append(hints, sorts...)
+	// Resolve exact field/dynamic-field matches and strip quotes/brackets here;
+	// defer heuristic dotless-key rewriting until EscapeUnquotedParameterFilters
+	// inspects explore metadata so joined views (e.g. order_items on explore
+	// order) and filter-only custom fields are not prematurely mangled.
+	filters := normalizeFilterKeys(rawFilters, knownFilterFields, hints, false)
+	limit := "500"
+	if val, ok := paramsMap["limit"]; ok && val != nil {
+		l, ok := val.(int)
+		if !ok {
+			return nil, fmt.Errorf("'limit' must be an integer, got %T", val)
+		}
+		if l == 0 || l < -1 {
+			return nil, fmt.Errorf("'limit' must be a positive integer or -1, got %d", l)
+		}
+		limit = fmt.Sprintf("%d", l)
+	}
 
 	var tz string
-	if paramsMap["tz"] != nil {
-		tz = paramsMap["tz"].(string)
-	} else {
+	if val, ok := paramsMap["tz"]; ok && val != nil {
+		tzStr, ok := val.(string)
+		if !ok {
+			return nil, fmt.Errorf("'tz' must be a string, got %T", val)
+		}
+		tz = strings.TrimSpace(tzStr)
+	}
+	if tz == "" {
 		tzname, err := tzlocal.RuntimeTZ()
 		if err != nil {
 			logger.ErrorContext(ctx, fmt.Sprintf("Error getting local timezone: %s", err))
@@ -409,28 +774,18 @@ func ProcessQueryArgs(ctx context.Context, params parameters.ParamValues) (*v4.W
 
 	var filterExpressionPtr *string
 	if val, ok := paramsMap["filter_expression"]; ok && val != nil {
-		if strVal, ok := val.(string); ok {
-			filterExpressionPtr = &strVal
-		} else {
+		strVal, ok := val.(string)
+		if !ok {
 			return nil, fmt.Errorf("'filter_expression' must be a string, got %T", val)
 		}
-	}
-
-	var dynamicFieldsPtr *string
-	if val, ok := paramsMap["dynamic_fields"]; ok && val != nil {
-		if sliceVal, ok := val.([]any); ok && len(sliceVal) > 0 {
-			jsonBytes, err := json.Marshal(sliceVal)
-			if err != nil {
-				return nil, fmt.Errorf("error marshaling dynamic_fields: %w", err)
-			}
-			jsonStr := string(jsonBytes)
-			dynamicFieldsPtr = &jsonStr
+		if trimmed := strings.TrimSpace(strVal); trimmed != "" {
+			filterExpressionPtr = &trimmed
 		}
 	}
 
 	wq := v4.WriteQuery{
-		Model:            model,
-		View:             explore,
+		Model:            modelName,
+		View:             exploreName,
 		Fields:           &fields,
 		Pivots:           &pivots,
 		Filters:          &filters,
@@ -592,10 +947,7 @@ func BuildWriteDashboardElement(ctx context.Context, sdk *v4.LookerSDK, dashboar
 
 	qresp, err := sdk.CreateQuery(*wq, "id", opts)
 	if err != nil {
-		if strings.Contains(err.Error(), "status=401") {
-			return v4.WriteDashboardElement{}, util.NewClientServerError("unauthorized error", http.StatusUnauthorized, err)
-		}
-		return v4.WriteDashboardElement{}, util.ProcessGeneralError(err)
+		return v4.WriteDashboardElement{}, ProcessLookerAPIError(err)
 	}
 
 	dashFilters := []any{}
@@ -836,10 +1188,6 @@ func RunSavedQuery(ctx context.Context, l *v4.LookerSDK, queryId string, format 
 		}
 	}
 	err := l.AuthSession.Do(&result, "GET", "/4.0", path, queryParams, nil, options)
-	if err != nil {
-		// Also try POST if GET failed
-		err = l.AuthSession.Do(&result, "POST", "/4.0", path, queryParams, nil, options)
-	}
 	return result, err
 }
 
@@ -1142,24 +1490,139 @@ func UpdateDataAppExtension(l *v4.LookerSDK, id string, dashboardId string, req 
 //     bearing on the rows returned.
 //
 // The caller may override individual fields afterwards, for example a Limit
-// supplied as a tool parameter.
+// supplied as a tool parameter. Mutable slice and map fields are deep-cloned so
+// caller overrides never mutate the source Query.
 func WriteQueryFromSavedQuery(q v4.Query) v4.WriteQuery {
+	cloneStrings := func(in *[]string) *[]string {
+		if in == nil {
+			return nil
+		}
+		cloned := slices.Clone(*in)
+		return &cloned
+	}
+	var filtersPtr *map[string]any
+	if q.Filters != nil {
+		cloned := cloneJSONMap(*q.Filters)
+		filtersPtr = &cloned
+	}
+	var visConfigPtr *map[string]any
+	if q.VisConfig != nil {
+		cloned := cloneJSONMap(*q.VisConfig)
+		visConfigPtr = &cloned
+	}
 	return v4.WriteQuery{
 		Model:            q.Model,
 		View:             q.View,
-		Fields:           q.Fields,
-		Pivots:           q.Pivots,
-		FillFields:       q.FillFields,
-		Filters:          q.Filters,
+		Fields:           cloneStrings(q.Fields),
+		Pivots:           cloneStrings(q.Pivots),
+		FillFields:       cloneStrings(q.FillFields),
+		Filters:          filtersPtr,
 		FilterExpression: q.FilterExpression,
-		Sorts:            q.Sorts,
+		Sorts:            cloneStrings(q.Sorts),
 		Limit:            q.Limit,
 		ColumnLimit:      q.ColumnLimit,
 		Total:            q.Total,
 		RowTotal:         q.RowTotal,
-		Subtotals:        q.Subtotals,
-		VisConfig:        q.VisConfig,
+		Subtotals:        cloneStrings(q.Subtotals),
+		VisConfig:        visConfigPtr,
 		DynamicFields:    q.DynamicFields,
 		QueryTimezone:    q.QueryTimezone,
 	}
+}
+
+// ExtractLookerErrorMessage extracts a human-readable error message from a
+// Looker Go SDK HTTP error containing an embedded JSON error object
+// (e.g., `response error. status=400 Bad Request. error={"message":"..."}`).
+// If no human-readable message can be extracted (or if the message is an internal
+// marker like "Sinatra::NotFound"), the original error is returned unchanged.
+func ExtractLookerErrorMessage(err error) error {
+	if err == nil {
+		return nil
+	}
+	raw := err.Error()
+	var startIdx int
+	if errPrefixIdx := strings.Index(raw, "error={"); errPrefixIdx != -1 {
+		startIdx = errPrefixIdx + len("error=")
+	} else {
+		startIdx = strings.Index(raw, "{")
+	}
+	endIdx := strings.LastIndex(raw, "}")
+	if startIdx == -1 || endIdx <= startIdx {
+		return err
+	}
+
+	var parsed struct {
+		Message string `json:"message"`
+		Errors  []struct {
+			Message        string `json:"message"`
+			MessageDetails string `json:"message_details"`
+		} `json:"errors"`
+	}
+	if jsonErr := json.Unmarshal([]byte(raw[startIdx:endIdx+1]), &parsed); jsonErr != nil {
+		return err
+	}
+
+	var parts []string
+	seen := make(map[string]bool)
+	addPart := func(s string) {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" || strings.EqualFold(trimmed, "Sinatra::NotFound") || seen[trimmed] {
+			return
+		}
+		seen[trimmed] = true
+		parts = append(parts, trimmed)
+	}
+
+	addPart(parsed.Message)
+	for _, item := range parsed.Errors {
+		if strings.TrimSpace(item.Message) != "" {
+			addPart(item.Message)
+		} else {
+			addPart(item.MessageDetails)
+		}
+	}
+
+	if len(parts) == 0 {
+		return err
+	}
+
+	return fmt.Errorf("%s", strings.Join(parts, ": "))
+}
+
+// ProcessLookerAPIError maps a Looker SDK HTTP error to a ToolboxError,
+// preserving HTTP 401/403/429 ClientServerError classifications from the raw
+// error while extracting human-readable Looker JSON error messages.
+func ProcessLookerAPIError(err error) util.ToolboxError {
+	if err == nil {
+		return nil
+	}
+	extracted := ExtractLookerErrorMessage(err)
+	if strings.Contains(err.Error(), "status=401") {
+		return util.NewClientServerError("unauthorized error", http.StatusUnauthorized, extracted)
+	}
+	if generalErr := util.ProcessGeneralError(err); generalErr != nil {
+		if csErr, ok := generalErr.(*util.ClientServerError); ok {
+			return util.NewClientServerError(csErr.Msg, csErr.Code, extracted)
+		}
+	}
+	return util.ProcessGeneralError(extracted)
+}
+
+// MaxMCPPayloadBytes is the maximum serialized JSON byte size for an MCP App
+// tool response (900 KB) so responses stay safely under MCP host limits
+// (such as Claude Desktop's 1 MB tool result cap).
+const MaxMCPPayloadBytes = 900 * 1024
+
+// ExceedsMCPPayloadLimit checks whether the JSON-serialized form of payload
+// exceeds maxBytes (defaulting to MaxMCPPayloadBytes when maxBytes <= 0).
+// Fails closed (returns true) if payload cannot be marshaled to JSON.
+func ExceedsMCPPayloadLimit(payload any, maxBytes int) (int, bool) {
+	if maxBytes <= 0 {
+		maxBytes = MaxMCPPayloadBytes
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return 0, true
+	}
+	return len(rawBytes), len(rawBytes) > maxBytes
 }
