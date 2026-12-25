@@ -19,13 +19,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/googleapis/mcp-toolbox/internal/group"
@@ -34,9 +37,11 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/resources"
 	"github.com/googleapis/mcp-toolbox/internal/server/mcp/jsonrpc"
 	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/telemetry"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
@@ -188,6 +193,9 @@ func TestMcpEndpointWithoutInitialized(t *testing.T) {
 						map[string]any{
 							"name":        "unauthorized_tool",
 							"inputSchema": basicInputSchema,
+							"_meta": map[string]any{
+								"toolbox/authInvoke": []any{"mock-auth-service"},
+							},
 						},
 						map[string]any{
 							"name":        "require_client_auth_tool",
@@ -592,7 +600,7 @@ func TestMcpEndpoint(t *testing.T) {
 				},
 			},
 
-			invalidMethods: []string{"server/discover", "groups/list", "groups/get"},
+			invalidMethods: []string{"server/discover", "groups/list", "groups/get", "skills/list", "skills/get"},
 		},
 		{
 			name:     "version 2025-03-26",
@@ -611,7 +619,7 @@ func TestMcpEndpoint(t *testing.T) {
 					"serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
 				},
 			},
-			invalidMethods: []string{"server/discover", "groups/list", "groups/get"},
+			invalidMethods: []string{"server/discover", "groups/list", "groups/get", "skills/list", "skills/get"},
 		},
 		{
 			name:      "version 2025-06-18",
@@ -631,7 +639,7 @@ func TestMcpEndpoint(t *testing.T) {
 					"serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
 				},
 			},
-			invalidMethods: []string{"server/discover", "groups/list", "groups/get"},
+			invalidMethods: []string{"server/discover", "groups/list", "groups/get", "skills/list", "skills/get"},
 		},
 		{
 			name:      "version 2025-11-25",
@@ -651,7 +659,7 @@ func TestMcpEndpoint(t *testing.T) {
 					"serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
 				},
 			},
-			invalidMethods: []string{"server/discover", "groups/list", "groups/get"},
+			invalidMethods: []string{"server/discover", "groups/list", "groups/get", "skills/list", "skills/get"},
 		},
 		{
 			name:           "version 2026-07-28",
@@ -689,6 +697,9 @@ func TestMcpEndpoint(t *testing.T) {
 						map[string]any{
 							"name":        "unauthorized_tool",
 							"inputSchema": basicInputSchema,
+							"_meta": map[string]any{
+								"com.google.cloud/authInvoke": []any{"mock-auth-service"},
+							},
 						},
 						map[string]any{
 							"name":        "require_client_auth_tool",
@@ -857,6 +868,9 @@ func TestMcpEndpoint(t *testing.T) {
 						map[string]any{
 							"name":        "unauthorized_tool",
 							"inputSchema": basicInputSchema,
+							"_meta": map[string]any{
+								"com.google.cloud/authInvoke": []any{"mock-auth-service"},
+							},
 						},
 						map[string]any{
 							"name":        "require_client_auth_tool",
@@ -1046,10 +1060,13 @@ func TestMcpEndpoint(t *testing.T) {
 						"result": map[string]any{
 							"resultType":        "complete",
 							"supportedVersions": []any{"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"},
+							"ttlMs":             300000.0,
+							"cacheScope":        "public",
 							"capabilities": map[string]any{
 								"extensions": map[string]any{
-									"com.google.cloud/toolbox.v1": map[string]any{},
-									"io.modelcontextprotocol/ui":  map[string]any{},
+									"com.google.cloud/toolbox.v1":    map[string]any{},
+									"io.modelcontextprotocol/ui":     map[string]any{},
+									"io.modelcontextprotocol/skills": map[string]any{},
 								},
 								"tools":     map[string]any{"listChanged": false},
 								"prompts":   map[string]any{"listChanged": false},
@@ -1094,6 +1111,9 @@ func TestMcpEndpoint(t *testing.T) {
 								map[string]any{
 									"name":        "unauthorized_tool",
 									"inputSchema": basicInputSchema,
+									"_meta": map[string]any{
+										"toolbox/authInvoke": []any{"mock-auth-service"},
+									},
 								},
 								map[string]any{
 									"name":        "require_client_auth_tool",
@@ -1425,6 +1445,9 @@ func TestMcpEndpoint(t *testing.T) {
 								map[string]any{
 									"name":        "unauthorized_tool",
 									"inputSchema": basicInputSchema,
+									"_meta": map[string]any{
+										"toolbox/authInvoke": []any{"mock-auth-service"},
+									},
 								},
 								map[string]any{
 									"name":        "require_client_auth_tool",
@@ -2142,11 +2165,12 @@ func TestSseEndpoint(t *testing.T) {
 	connection := "keep-alive"
 
 	testCases := []struct {
-		name   string
-		server *httptest.Server
-		path   string
-		proto  string
-		event  string
+		name     string
+		server   *httptest.Server
+		path     string
+		proto    string
+		event    string
+		unwanted string
 	}{
 		{
 			name:   "basic",
@@ -2186,6 +2210,28 @@ func TestSseEndpoint(t *testing.T) {
 			path:   "/sse",
 			event:  fmt.Sprintf("event: endpoint\ndata: https://127.0.0.1:%s/mcp?sessionId=", tlsPort),
 		},
+		{
+			name:     "toolset name is path escaped",
+			server:   ts,
+			path:     "/a%0Aevent:%20endpoint%0Adata:%20x/sse",
+			event:    fmt.Sprintf("event: endpoint\ndata: http://127.0.0.1:%s/mcp/a%%0Aevent:%%20endpoint%%0Adata:%%20x?sessionId=", tsPort),
+			unwanted: "\nevent: endpoint\ndata: x",
+		},
+		{
+			name:     "invalid forwarded proto is ignored",
+			server:   ts,
+			path:     "/sse",
+			proto:    "https://attacker.example/?",
+			event:    fmt.Sprintf("event: endpoint\ndata: http://127.0.0.1:%s/mcp?sessionId=", tsPort),
+			unwanted: "attacker.example",
+		},
+		{
+			name:   "forwarded http proto does not downgrade tls",
+			server: tls,
+			path:   "/sse",
+			proto:  "http",
+			event:  fmt.Sprintf("event: endpoint\ndata: https://127.0.0.1:%s/mcp?sessionId=", tlsPort),
+		},
 	}
 
 	for _, tc := range testCases {
@@ -2214,6 +2260,9 @@ func TestSseEndpoint(t *testing.T) {
 			endpointEvent := string(buffer[:n])
 			if !strings.Contains(endpointEvent, tc.event) {
 				t.Fatalf("unexpected event: got %s, want to contain %s", endpointEvent, tc.event)
+			}
+			if tc.unwanted != "" && strings.Contains(endpointEvent, tc.unwanted) {
+				t.Fatalf("unexpected event: got %s, must not contain %s", endpointEvent, tc.unwanted)
 			}
 		})
 	}
@@ -2295,6 +2344,46 @@ func TestSseHandlerWriterWithoutFlusher(t *testing.T) {
 
 	if w.status != http.StatusInternalServerError {
 		t.Fatalf("expected status %d for a writer without a flusher, got %d", http.StatusInternalServerError, w.status)
+	}
+}
+
+func TestSseEndpointDebugLogRedactsQueryParams(t *testing.T) {
+	const secretQueryVal = "super-secret-url-param-value"
+	var outBuf, errBuf syncBuffer
+	debugLogger, err := log.NewStdLogger(&outBuf, &errBuf, "debug")
+	if err != nil {
+		t.Fatalf("unable to initialize debug logger: %s", err)
+	}
+
+	r, shutdown := setUpServer(t, "mcp", nil, nil, nil, nil, nil, func(s *Server) {
+		s.logger = debugLogger
+	})
+	defer shutdown()
+	ts := runServer(r, false)
+	defer ts.Close()
+
+	resp, err := ts.Client().Get(ts.URL + "/sse?tenant_secret=" + secretQueryVal)
+	if err != nil {
+		t.Fatalf("unexpected error requesting /sse: %s", err)
+	}
+	defer resp.Body.Close()
+
+	buf := make([]byte, 4096)
+	n, err := resp.Body.Read(buf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("unexpected error reading SSE endpoint event: %s", err)
+	}
+	sseEvent := string(buf[:n])
+	if !strings.Contains(sseEvent, "event: endpoint\n") || !strings.Contains(sseEvent, "tenant_secret="+secretQueryVal) {
+		t.Fatalf("SSE endpoint event missing expected URL query param: %q", sseEvent)
+	}
+
+	logs := outBuf.String() + errBuf.String()
+	if !strings.Contains(logs, "sending endpoint event:") || !strings.Contains(logs, "?[REDACTED]") {
+		t.Errorf("expected redacted endpoint event in debug logs, got: %q", logs)
+	}
+	if strings.Contains(logs, secretQueryVal) {
+		t.Errorf("debug logs leaked query param value %q: %q", secretQueryVal, logs)
 	}
 }
 
@@ -2382,6 +2471,48 @@ func TestStdioSession(t *testing.T) {
 	want := fmt.Sprintf(`"%s"`, write) + "\n"
 	if read != want {
 		t.Fatalf("unexpected read: got %s, want %s", read, want)
+	}
+}
+
+// notifyingReader closes started on its first Read.
+type notifyingReader struct {
+	r       io.Reader
+	once    sync.Once
+	started chan struct{}
+}
+
+func (n *notifyingReader) Read(p []byte) (int, error) {
+	n.once.Do(func() { close(n.started) })
+	return n.r.Read(p)
+}
+
+// TestStdioSessionReadLineAfterCancel checks that a line arriving after readLine
+// returned on a cancelled context doesn't panic the reading goroutine.
+func TestStdioSessionReadLineAfterCancel(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		pr, pw := io.Pipe()
+		reader := &notifyingReader{r: pr, started: make(chan struct{})}
+		session := &stdioSession{reader: bufio.NewReader(reader)}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := make(chan error, 1)
+		go func() {
+			_, err := session.readLine(ctx)
+			errc <- err
+		}()
+
+		// Cancel only once the reading goroutine is blocked in ReadString.
+		<-reader.started
+		cancel()
+		if err := <-errc; !errors.Is(err, context.Canceled) {
+			t.Fatalf("readLine() error = %v, want %v", err, context.Canceled)
+		}
+
+		// Hand the still-blocked goroutine a line. Write returns once it has been read.
+		if _, err := pw.Write([]byte("{}\n")); err != nil {
+			t.Fatalf("error writing into pipe: %s", err)
+		}
+		pw.Close()
 	}
 }
 
@@ -2635,5 +2766,241 @@ func TestMcpScopingByGroup(t *testing.T) {
 				t.Fatalf("unexpected response: got %#v, want %#v", gotResources, wantResources)
 			}
 		})
+	}
+}
+
+// TestMcpSkillsMethods drives skills/list and skills/get over HTTP. Digests are
+// asserted by shape rather than value, because they are recomputed per call and
+// a literal would pin the fixture's bytes rather than the behaviour.
+func TestMcpSkillsMethods(t *testing.T) {
+	skillURI := "skill://analytics-guide/SKILL.md"
+	refURI := "skill://analytics-guide/references/queries.md"
+	resourcesMap := map[string]resources.Resource{
+		"guide": testutils.NewMockTextResource("guide", skillURI,
+			"---\nname: analytics-guide\ndescription: Query the warehouse\n---\n\n# analytics-guide\n"),
+		"queries": testutils.NewMockTextResource("queries", refURI, "# Common queries\n"),
+	}
+	// Tools only exist so the default group does: SetUpPrimitives builds no
+	// groups without them, and the request path resolves a group before
+	// dispatch.
+	mockTools := []testutils.MockTool{testutils.MockTool1, testutils.MockTool2}
+	toolsMap, promptsMap, _, resourceTemplatesMap, groups := testutils.SetUpPrimitives(t, mockTools, nil, nil, nil)
+	// Skills read their files through the default group, which server startup
+	// seeds with every non-UI resource.
+	defaultCfg := groups[""].GroupConfig
+	defaultCfg.ResourceNames = []string{"guide", "queries"}
+	groups[""] = group.NewGroup(defaultCfg)
+	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups)
+	defer shutdown()
+	ts := runServer(r, false)
+	defer ts.Close()
+
+	meta := map[string]any{
+		"io.modelcontextprotocol/protocolVersion": protocolVersion20260728,
+		"io.modelcontextprotocol/clientInfo": map[string]any{
+			"version": "client-temp-version",
+			"name":    "client-name",
+		},
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{
+			"extensions": map[string]any{"io.modelcontextprotocol/skills": map[string]any{}},
+		},
+	}
+
+	call := func(t *testing.T, method string, params map[string]any, mcpName string) map[string]any {
+		t.Helper()
+		body := map[string]any{"jsonrpc": "2.0", "id": "skills-req", "method": method, "params": params}
+		reqMarshal, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("unexpected error during marshaling of body: %s", err)
+		}
+		header := map[string]string{
+			"Mcp-Protocol-Version": protocolVersion20260728,
+			"Mcp-Method":           method,
+		}
+		if mcpName != "" {
+			header["Mcp-Name"] = mcpName
+		}
+		_, respBody, err := runRequest(ts, http.MethodPost, "/", bytes.NewBuffer(reqMarshal), header)
+		if err != nil {
+			t.Fatalf("unexpected error during request: %s", err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(respBody, &got); err != nil {
+			t.Fatalf("unexpected error unmarshalling body: %s", err)
+		}
+		return got
+	}
+
+	t.Run("skills/list", func(t *testing.T) {
+		got := call(t, "skills/list", map[string]any{"_meta": meta}, "")
+		result, ok := got["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("no result in %#v", got)
+		}
+		if result["resultType"] != "complete" {
+			t.Errorf("resultType = %v, want complete", result["resultType"])
+		}
+		// The extension requires both on every skills/list result.
+		if result["ttlMs"] != float64(300000) || result["cacheScope"] != "public" {
+			t.Errorf("ttlMs/cacheScope = %v/%v, want 300000/public", result["ttlMs"], result["cacheScope"])
+		}
+		list, ok := result["skills"].([]any)
+		if !ok || len(list) != 1 {
+			t.Fatalf("skills = %#v, want exactly one skill", result["skills"])
+		}
+		entry := list[0].(map[string]any)
+		if entry["uri"] != skillURI {
+			t.Errorf("uri = %v, want %q", entry["uri"], skillURI)
+		}
+		fm := entry["frontmatter"].(map[string]any)
+		if fm["name"] != "analytics-guide" || fm["description"] != "Query the warehouse" {
+			t.Errorf("frontmatter = %#v, want the SKILL.md values", fm)
+		}
+		refs := entry["resources"].([]any)
+		if len(refs) != 2 {
+			t.Fatalf("got %d refs, want 2", len(refs))
+		}
+		wantRefURIs := []string{skillURI, refURI}
+		for i, raw := range refs {
+			ref := raw.(map[string]any)
+			if ref["uri"] != wantRefURIs[i] {
+				t.Errorf("ref %d uri = %v, want %q", i, ref["uri"], wantRefURIs[i])
+			}
+			digest, _ := ref["digest"].(string)
+			if !strings.HasPrefix(digest, "sha256:") || len(digest) != len("sha256:")+64 {
+				t.Errorf("ref %d digest = %q, want sha256: and 64 hex characters", i, digest)
+			}
+			if _, ok := ref["size"].(float64); !ok {
+				t.Errorf("ref %d has no numeric size: %#v", i, ref["size"])
+			}
+		}
+	})
+
+	t.Run("skills/get returns one skill", func(t *testing.T) {
+		got := call(t, "skills/get", map[string]any{"uri": skillURI, "_meta": meta}, skillURI)
+		result, ok := got["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("no result in %#v", got)
+		}
+		skill := result["skill"].(map[string]any)
+		if skill["uri"] != skillURI {
+			t.Errorf("uri = %v, want %q", skill["uri"], skillURI)
+		}
+		// The extension requires both on skills/get too.
+		if result["ttlMs"] != float64(300000) || result["cacheScope"] != "public" {
+			t.Errorf("ttlMs/cacheScope = %v/%v, want 300000/public", result["ttlMs"], result["cacheScope"])
+		}
+	})
+
+	t.Run("skills/get on an unknown uri", func(t *testing.T) {
+		unknown := "skill://nope/SKILL.md"
+		got := call(t, "skills/get", map[string]any{"uri": unknown, "_meta": meta}, unknown)
+		want := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "skills-req",
+			"error": map[string]any{
+				"code":    float64(-32602),
+				"message": "unknown skill: " + unknown,
+			},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("unexpected response: got %#v, want %#v", got, want)
+		}
+	})
+}
+
+func TestFormatUserAgentVersion(t *testing.T) {
+	tests := []struct {
+		name     string
+		metadata []string
+		want     string
+	}{
+		{name: "no metadata", metadata: nil, want: "1.0.0"},
+		{name: "single token", metadata: []string{"plugin-geminicli"}, want: "1.0.0+plugin-geminicli"},
+		{name: "multiple tokens", metadata: []string{"foo", "bar"}, want: "1.0.0+foo+bar"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatUserAgentVersion("1.0.0", tc.metadata); got != tc.want {
+				t.Errorf("formatUserAgentVersion() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+type userAgentCaptureTool struct {
+	testutils.MockTool
+	ua string
+}
+
+func (u *userAgentCaptureTool) Invoke(ctx context.Context, _ sources.Source, _ parameters.ParamValues, _ tools.AccessToken) (any, util.ToolboxError) {
+	ua, err := util.UserAgentFromContext(ctx)
+	if err != nil {
+		return nil, util.NewClientServerError(err.Error(), http.StatusInternalServerError, err)
+	}
+	u.ua = ua
+	return []any{ua}, nil
+}
+
+func TestUserAgentMetadataInMCPRequests(t *testing.T) {
+	testLogger, err := log.NewStdLogger(io.Discard, io.Discard, "error")
+	if err != nil {
+		t.Fatalf("unable to initialize logger: %v", err)
+	}
+	instrumentation, err := telemetry.CreateTelemetryInstrumentation(testutils.MockVersionString)
+	if err != nil {
+		t.Fatalf("unable to create instrumentation: %v", err)
+	}
+	ctx := util.WithInstrumentation(util.WithLogger(context.Background(), testLogger), instrumentation)
+
+	srv, err := NewServer(ctx, ServerConfig{
+		Version:           testutils.MockVersionString,
+		UserAgentMetadata: []string{"foo", "bar"},
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	if srv.version != testutils.MockVersionString {
+		t.Errorf("srv.version = %q, want %q", srv.version, testutils.MockVersionString)
+	}
+
+	capture := &userAgentCaptureTool{
+		MockTool: testutils.NewMockTool("ua_tool", "captures request user agent", "", nil, false, false),
+	}
+	toolsMap := map[string]tools.Tool{"ua_tool": capture}
+	defaultGroup, err := group.GroupConfig{Name: "", ToolNames: []string{"ua_tool"}}.Initialize(toolsMap, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("failed to initialize default group: %v", err)
+	}
+	srv.PrimitiveMgr = primitives.NewPrimitiveManager(
+		nil, nil, nil,
+		toolsMap,
+		nil, nil, nil,
+		map[string]group.Group{"": defaultGroup},
+	)
+
+	const callBody = `{"jsonrpc":"2.0","id":"ua-call","method":"tools/call","params":{"name":"ua_tool","arguments":{}}}`
+	const wantUA = "genai-toolbox/" + testutils.MockVersionString + "+foo+bar"
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(callBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("MCP-Protocol-Version", protocolVersion20250618)
+	rec := httptest.NewRecorder()
+	httpHandler(srv, rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("httpHandler status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if capture.ua != wantUA {
+		t.Errorf("HTTP MCP User-Agent = %q, want %q", capture.ua, wantUA)
+	}
+
+	capture.ua = ""
+	var out bytes.Buffer
+	if err := NewStdioSession(srv, strings.NewReader(callBody+"\n"), &out).Start(ctx); err != nil {
+		t.Fatalf("stdio.Start failed: %v", err)
+	}
+	if capture.ua != wantUA {
+		t.Errorf("stdio MCP User-Agent = %q, want %q (out: %s)", capture.ua, wantUA, out.String())
 	}
 }

@@ -88,15 +88,22 @@ func (cfg Config) Initialize() (auth.AuthService, error) {
 		introspectionURL = cfg.IntrospectionEndpoint
 	}
 
-	// Create the keyfunc to fetch and cache the JWKS in the background
-	kf, err := keyfunc.NewDefault([]string{jwksURL})
+	// Create the keyfunc to fetch and cache the JWKS in the background using
+	// the hardened HTTP client instead of http.DefaultClient.
+	kfCtx, cancel := context.WithCancel(context.Background())
+	kf, err := keyfunc.NewDefaultOverrideCtx(kfCtx, []string{jwksURL}, keyfunc.Override{
+		Client:      httpClient,
+		HTTPTimeout: httpClient.Timeout,
+	})
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("failed to create keyfunc from JWKS URL %s: %w", jwksURL, err)
 	}
 
 	a := &AuthService{
 		Config:           cfg,
 		kf:               kf,
+		cancel:           cancel,
 		client:           httpClient,
 		introspectionURL: introspectionURL,
 		issuer:           issuer,
@@ -185,9 +192,17 @@ var _ auth.MCPAuthService = AuthService{}
 type AuthService struct {
 	Config
 	kf               keyfunc.Keyfunc
+	cancel           context.CancelFunc
 	client           *http.Client
 	introspectionURL string
 	issuer           string
+}
+
+// Close cancels the background JWKS refresh goroutine.
+func (a *AuthService) Close() {
+	if a.cancel != nil {
+		a.cancel()
+	}
 }
 
 // Returns the auth service type
@@ -240,6 +255,18 @@ func (a AuthService) GetClaimsFromHeader(ctx context.Context, h http.Header) (ma
 	claims, ok := token.Claims.(jwt.MapClaims)
 	if !ok {
 		return nil, fmt.Errorf("invalid JWT claims format")
+	}
+
+	// Validate 'iss' (issuer) claim
+	iss, err := claims.GetIssuer()
+	if err != nil {
+		return nil, fmt.Errorf("could not parse issuer from token: %w", err)
+	}
+	if iss == "" {
+		return nil, fmt.Errorf("missing issuer claim in token")
+	}
+	if iss != a.issuer {
+		return nil, fmt.Errorf("issuer validation failed: expected %s, got %s", a.issuer, iss)
 	}
 
 	// Validate 'aud' (audience) claim

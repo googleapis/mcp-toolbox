@@ -4,21 +4,14 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Toolbox UI</title>
-    <link rel="stylesheet" href="/ui/css/style.css">
+    <link rel="stylesheet" href="/ui/css/style.css?v=2">
 </head>
 <body>
     <div id="navbar-container" data-active-nav=""></div>
     <div id="main-content-container"></div>
 
-    <script src="/ui/js/navbar.js"></script>
-    <script src="/ui/js/mainContent.js"></script>
-    <script>
-        document.addEventListener('DOMContentLoaded', () => {
-            const navbarContainer = document.getElementById('navbar-container');
-            const activeNav = navbarContainer.getAttribute('data-active-nav');
-            renderNavbar('navbar-container', activeNav);
-            renderMainContent('main-content-container', 'homepage-info', getHomepageInstructions())
-        });
-    </script>
+    <script src="/ui/js/navbar.js?v=2"></script>
+    <script src="/ui/js/mainContent.js?v=2"></script>
+    <script src="/ui/js/bootstrap.js?v=2"></script>
 </body>
 </html>

@@ -30,7 +30,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.41.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	"google.golang.org/api/option"
 )
 
 // setupOTelSDK bootstraps the OpenTelemetry pipeline.
@@ -94,14 +95,17 @@ func SetupOTel(ctx context.Context, versionString, telemetryOTLP string, telemet
 // Resource represents the entity producing telemetry.
 func newResource(ctx context.Context, versionString string, telemetryServiceName string) (*resource.Resource, error) {
 	// Ensure default SDK resources and the required service name are set.
+	// Omit resource.WithSchemaURL so the built-in SDK detectors supply the
+	// SDK's native SchemaURL; hardcoding semconv.SchemaURL causes
+	// resource.ErrSchemaURLConflict whenever go.opentelemetry.io/otel/sdk
+	// advances its internal semconv schema version ahead of the import.
 	r, err := resource.New(
 		ctx,
 		resource.WithFromEnv(),      // Discover and provide attributes from OTEL_RESOURCE_ATTRIBUTES and OTEL_SERVICE_NAME environment variables.
 		resource.WithTelemetrySDK(), // Discover and provide information about the OTel SDK used.
 		resource.WithOS(),           // Discover and provide OS information.
 		resource.WithContainer(),    // Discover and provide container information.
-		resource.WithHost(),         //Discover and provide host information.
-		resource.WithSchemaURL(semconv.SchemaURL), // Set the schema url.
+		resource.WithHost(),         // Discover and provide host information.
 		resource.WithAttributes( // Add other custom resource attributes.
 			semconv.ServiceName(telemetryServiceName),
 			semconv.ServiceVersion(versionString),
@@ -127,11 +131,7 @@ func newTracerProvider(ctx context.Context, r *resource.Resource, telemetryOTLP 
 		traceOpts = append(traceOpts, tracesdk.WithBatcher(otlpExporter))
 	}
 	if telemetryGCP {
-		gcpExporterOpts := []texporter.Option{}
-		if telemetryGCPProject != "" {
-			gcpExporterOpts = append(gcpExporterOpts, texporter.WithProjectID(telemetryGCPProject))
-		}
-		gcpExporter, err := texporter.New(gcpExporterOpts...)
+		gcpExporter, err := texporter.New(gcpTraceExporterOpts(telemetryGCPProject)...)
 		if err != nil {
 			return nil, wrapGCPProjectHint(err)
 		}
@@ -141,6 +141,28 @@ func newTracerProvider(ctx context.Context, r *resource.Resource, telemetryOTLP 
 
 	traceProvider := tracesdk.NewTracerProvider(traceOpts...)
 	return traceProvider, nil
+}
+
+func gcpTraceExporterOpts(telemetryGCPProject string, extraClientOpts ...option.ClientOption) []texporter.Option {
+	clientOpts := append([]option.ClientOption{option.WithTelemetryDisabled()}, extraClientOpts...)
+	gcpExporterOpts := []texporter.Option{
+		texporter.WithTraceClientOptions(clientOpts),
+	}
+	if telemetryGCPProject != "" {
+		gcpExporterOpts = append(gcpExporterOpts, texporter.WithProjectID(telemetryGCPProject))
+	}
+	return gcpExporterOpts
+}
+
+func gcpMetricExporterOpts(telemetryGCPProject string, extraClientOpts ...option.ClientOption) []mexporter.Option {
+	clientOpts := append([]option.ClientOption{option.WithTelemetryDisabled()}, extraClientOpts...)
+	gcpExporterOpts := []mexporter.Option{
+		mexporter.WithMonitoringClientOptions(clientOpts...),
+	}
+	if telemetryGCPProject != "" {
+		gcpExporterOpts = append(gcpExporterOpts, mexporter.WithProjectID(telemetryGCPProject))
+	}
+	return gcpExporterOpts
 }
 
 // newMeterProvider creates MeterProvider.
@@ -157,11 +179,7 @@ func newMeterProvider(ctx context.Context, r *resource.Resource, telemetryOTLP s
 		metricOpts = append(metricOpts, metric.WithReader(metric.NewPeriodicReader(otlpExporter)))
 	}
 	if telemetryGCP {
-		gcpExporterOpts := []mexporter.Option{}
-		if telemetryGCPProject != "" {
-			gcpExporterOpts = append(gcpExporterOpts, mexporter.WithProjectID(telemetryGCPProject))
-		}
-		gcpExporter, err := mexporter.New(gcpExporterOpts...)
+		gcpExporter, err := mexporter.New(gcpMetricExporterOpts(telemetryGCPProject)...)
 		if err != nil {
 			return nil, wrapGCPProjectHint(err)
 		}
