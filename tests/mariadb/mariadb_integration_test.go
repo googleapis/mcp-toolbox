@@ -150,6 +150,7 @@ func TestMySQLToolEndpoints(t *testing.T) {
 	tests.RunMySQLListActiveQueriesTest(t, ctx, pool)
 	tests.RunMySQLListTablesMissingUniqueIndexes(t, ctx, pool, MariaDBDatabase)
 	tests.RunMySQLListTableFragmentationTest(t, MariaDBDatabase, tableNameParam, tableNameAuth)
+	RunMariaDBSystemVersionedTablesTest(t, ctx, pool, MariaDBDatabase)
 }
 
 type mariaDBExecConfig struct {
@@ -371,6 +372,146 @@ func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNa
 			}
 		})
 	}
+}
+
+// RunMariaDBSystemVersionedTablesTest checks that mysql-list-tables and
+// mysql-list-tables-missing-unique-indexes cover system-versioned tables, which
+// MariaDB reports with TABLE_TYPE 'SYSTEM VERSIONED' instead of 'BASE TABLE'.
+func RunMariaDBSystemVersionedTablesTest(t *testing.T, ctx context.Context, pool *sql.DB, databaseName string, options ...mariaDBExecOption) {
+	config := &mariaDBExecConfig{}
+	for _, opt := range options {
+		opt(config)
+	}
+
+	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")[:8]
+	keyTable := "versioned_key_table_" + uniqueID
+	noKeyTable := "versioned_no_key_table_" + uniqueID
+	// CleanupMySQLTables only drops tables of type 'BASE TABLE'. Register the
+	// cleanup before creating the tables, so that a failed create does not
+	// leave the other table behind.
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for _, table := range []string{keyTable, noKeyTable} {
+			if _, err := pool.ExecContext(cleanupCtx, "DROP TABLE IF EXISTS "+table); err != nil {
+				t.Errorf("failed to drop table %s: %v", table, err)
+			}
+		}
+	})
+	for _, stmt := range []string{
+		fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, name VARCHAR(255)) WITH SYSTEM VERSIONING", keyTable),
+		fmt.Sprintf("CREATE TABLE %s (id INT, name VARCHAR(255)) WITH SYSTEM VERSIONING", noKeyTable),
+	} {
+		if _, err := pool.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("failed executing %s: %v", stmt, err)
+		}
+	}
+
+	// invoke returns the rows a tool call produced.
+	invoke := func(t *testing.T, toolName string, arguments map[string]any) []map[string]any {
+		t.Helper()
+		rows := []map[string]any{}
+		if config.isMCP {
+			status, response, err := tests.InvokeMCPTool(t, toolName, arguments, nil)
+			if err != nil {
+				t.Fatalf("%s request failed: %v", toolName, err)
+			}
+			if status != http.StatusOK {
+				t.Fatalf("wrong status code: got %d, want %d", status, http.StatusOK)
+			}
+			if response.Error != nil || response.Result.IsError {
+				t.Fatalf("%s returned an error: %+v", toolName, response)
+			}
+			for _, content := range response.Result.Content {
+				var row map[string]any
+				if err := json.Unmarshal([]byte(content.Text), &row); err != nil {
+					t.Fatalf("failed to decode %s content %q: %v", toolName, content.Text, err)
+				}
+				rows = append(rows, row)
+			}
+			return rows
+		}
+		args, err := json.Marshal(arguments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
+		response, body := tests.RunRequest(t, http.MethodPost, api, bytes.NewReader(args), nil)
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("wrong status code: got %d, want %d; body: %s", response.StatusCode, http.StatusOK, body)
+		}
+		var wrapper struct {
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.Unmarshal(body, &wrapper); err != nil {
+			t.Fatal(err)
+		}
+		var result string
+		if err := json.Unmarshal(wrapper.Result, &result); err != nil {
+			result = string(wrapper.Result)
+		}
+		if result == "null" {
+			return rows
+		}
+		if err := json.Unmarshal([]byte(result), &rows); err != nil {
+			t.Fatalf("failed to decode %s result %q: %v", toolName, result, err)
+		}
+		return rows
+	}
+
+	// names returns the values of a column, limited to the tables of this test.
+	names := func(rows []map[string]any, column string) []string {
+		got := []string{}
+		for _, row := range rows {
+			if name, _ := row[column].(string); name == keyTable || name == noKeyTable {
+				got = append(got, name)
+			}
+		}
+		return got
+	}
+	sortNames := cmpopts.SortSlices(func(a, b string) bool { return a < b })
+
+	t.Run("list_tables lists system-versioned tables", func(t *testing.T) {
+		rows := invoke(t, "list_tables", map[string]any{"output_format": "simple"})
+		if diff := cmp.Diff([]string{keyTable, noKeyTable}, names(rows, "object_name"), sortNames); diff != "" {
+			t.Errorf("unexpected tables (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("list_tables describes a system-versioned table by name", func(t *testing.T) {
+		rows := invoke(t, "list_tables", map[string]any{"table_names": keyTable})
+		if len(rows) != 1 {
+			t.Fatalf("got %d tables, want 1: %v", len(rows), rows)
+		}
+		var details struct {
+			ObjectName string `json:"object_name"`
+			ObjectType string `json:"object_type"`
+			Columns    []struct {
+				ColumnName string `json:"column_name"`
+			} `json:"columns"`
+		}
+		objectDetails, _ := rows[0]["object_details"].(string)
+		if err := json.Unmarshal([]byte(objectDetails), &details); err != nil {
+			t.Fatalf("failed to unmarshal object_details %q: %v", objectDetails, err)
+		}
+		columns := []string{}
+		for _, c := range details.Columns {
+			columns = append(columns, c.ColumnName)
+		}
+		if details.ObjectName != keyTable || details.ObjectType != "TABLE" {
+			t.Errorf("got object %q of type %q, want %q of type TABLE", details.ObjectName, details.ObjectType, keyTable)
+		}
+		if diff := cmp.Diff([]string{"id", "name"}, columns, sortNames); diff != "" {
+			t.Errorf("unexpected columns (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("list_tables_missing_unique_indexes reports a system-versioned table without a key", func(t *testing.T) {
+		rows := invoke(t, "list_tables_missing_unique_indexes", map[string]any{"table_schema": databaseName, "limit": 10000})
+		if diff := cmp.Diff([]string{noKeyTable}, names(rows, "table_name")); diff != "" {
+			t.Errorf("unexpected tables (-want +got):\n%s", diff)
+		}
+	})
 }
 
 // GetMariaDBWants return the expected wants for mariaDB
