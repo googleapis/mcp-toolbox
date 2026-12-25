@@ -1629,10 +1629,8 @@ steps:
     entrypoint: /bin/bash
     env:
       - "GOPATH=/gopath"
-      - "MARIADB_DATABASE=$_MARIADB_DATABASE"
-      - "MARIADB_PORT=$_MARIADB_PORT"
       - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
-    secretEnv: ["MARIADB_USER", "MARIADB_PASS", "MARIADB_HOST", "CLIENT_ID"]
+    secretEnv: ["CLIENT_ID"]
     volumes:
       - name: "go"
         path: "/gopath"
@@ -1771,12 +1769,6 @@ availableSecrets:
       env: SNOWFLAKE_USER
     - versionName: projects/$PROJECT_ID/secrets/snowflake_pass/versions/latest
       env: SNOWFLAKE_PASSWORD
-    - versionName: projects/$PROJECT_ID/secrets/mariadb_user/versions/latest
-      env: MARIADB_USER
-    - versionName: projects/$PROJECT_ID/secrets/mariadb_pass/versions/latest
-      env: MARIADB_PASS
-    - versionName: projects/$PROJECT_ID/secrets/mariadb_host/versions/latest
-      env: MARIADB_HOST
 
 options:
   logging: CLOUD_LOGGING_ONLY
@@ -1819,8 +1811,6 @@ substitutions:
   _COCKROACHDB_HOST: 127.0.0.1
   _COCKROACHDB_PORT: "26257"
   _COCKROACHDB_USER: "root"
-  _MARIADB_PORT: "3307"
-  _MARIADB_DATABASE: test_database
   _SNOWFLAKE_DATABASE: "test"
   _SNOWFLAKE_SCHEMA: "PUBLIC"
   _DATAPROC_CLUSTER: "dataproc-testing-cluster"
