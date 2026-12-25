@@ -141,6 +141,9 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 		}
 		sourcesMap[name] = s
 	}
+	if err := checkClientOAuthSources(ctx, cfg, sourcesMap, l); err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
 	sourceNames := make([]string, 0, len(sourcesMap))
 	for name := range sourcesMap {
 		sourceNames = append(sourceNames, name)
@@ -453,6 +456,15 @@ func initializeTools(ctx context.Context, cfg ServerConfig, sourcesMap map[strin
 				err = t.ValidateSource(src)
 				if err != nil {
 					return nil, err
+				}
+				if cfg.DisableClientOAuth {
+					clientAuth, err := t.RequiresClientAuthorization(src)
+					if err != nil {
+						return nil, fmt.Errorf("unable to check client authorization requirement for tool %q: %w", name, err)
+					}
+					if clientAuth {
+						return nil, fmt.Errorf("tool %q requires client OAuth, which is disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH", name)
+					}
 				}
 			}
 			return t, nil

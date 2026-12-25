@@ -181,6 +181,10 @@ check runs before any source opens a connection.
 * `TOOLBOX_DISALLOWED_TOOLS`: Comma-separated denylist of tool types (e.g.,
   `bigquery-execute-sql,postgres-execute-sql`). Any tool with a listed type is
   rejected.
+* `TOOLBOX_DISABLE_CLIENT_OAUTH`: Boolean (`true`/`false`, parsed with
+  `strconv.ParseBool`). When `true`, rejects any source or tool configured for
+  caller-supplied OAuth tokens (`useClientOAuth` / `use_client_oauth`, including
+  custom token header names).
 * Matching is case-insensitive, and surrounding whitespace is ignored. When a
   variable is unset or empty, it does not restrict anything.
 * Example:

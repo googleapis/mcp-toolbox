@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/googleapis/mcp-toolbox/internal/sources"
+	"github.com/googleapis/mcp-toolbox/internal/sources/bigquery"
+	"github.com/googleapis/mcp-toolbox/internal/sources/looker"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
@@ -454,6 +456,187 @@ func TestInitializeOfflineConfigsRestrictions(t *testing.T) {
 			}
 			if toolInitialized != tc.wantInitialized {
 				t.Errorf("tool initialized = %t, want %t", toolInitialized, tc.wantInitialized)
+			}
+		})
+	}
+}
+
+type mockClientOAuthSource struct {
+	testutils.MockSource
+	clientOAuth bool
+}
+
+func (s mockClientOAuthSource) UseClientAuthorization() bool { return s.clientOAuth }
+
+type mockClientOAuthSourceConfig struct {
+	name        string
+	sourceType  string
+	clientOAuth bool
+}
+
+func (c mockClientOAuthSourceConfig) SourceConfigType() string { return c.sourceType }
+
+func (c mockClientOAuthSourceConfig) Initialize(_ context.Context, _ trace.Tracer) (sources.Source, error) {
+	return mockClientOAuthSource{
+		MockSource:  testutils.MockSource{MockSourceConfig: testutils.MockSourceConfig{Name: c.name, Type: c.sourceType}},
+		clientOAuth: c.clientOAuth,
+	}, nil
+}
+
+type mockOAuthProxySource struct {
+	testutils.MockSource
+	proxyEnabled bool
+}
+
+func (s mockOAuthProxySource) ClientOAuthEnabled() bool           { return s.proxyEnabled }
+func (s mockOAuthProxySource) OAuthAuthorizationEndpoint() string { return "https://example.com/auth" }
+func (s mockOAuthProxySource) OAuthTokenEndpoint() string         { return "https://example.com/token" }
+
+type mockOAuthProxySourceConfig struct {
+	name         string
+	sourceType   string
+	proxyEnabled bool
+}
+
+func (c mockOAuthProxySourceConfig) SourceConfigType() string { return c.sourceType }
+
+func (c mockOAuthProxySourceConfig) Initialize(_ context.Context, _ trace.Tracer) (sources.Source, error) {
+	return mockOAuthProxySource{
+		MockSource:   testutils.MockSource{MockSourceConfig: testutils.MockSourceConfig{Name: c.name, Type: c.sourceType}},
+		proxyEnabled: c.proxyEnabled,
+	}, nil
+}
+
+type clientAuthRequiringTool struct {
+	testutils.MockTool
+}
+
+func (clientAuthRequiringTool) RequiresClientAuthorization(_ sources.Source) (bool, error) {
+	return true, nil
+}
+
+type clientAuthRequiringToolConfig struct {
+	name   string
+	source string
+}
+
+func (clientAuthRequiringToolConfig) ToolConfigType() string  { return "mock-client-auth-tool" }
+func (c clientAuthRequiringToolConfig) GetSourceName() string { return c.source }
+func (c clientAuthRequiringToolConfig) Initialize(ctx context.Context) (tools.Tool, error) {
+	t, err := testutils.MockToolConfig{
+		ConfigBase: tools.ConfigBase{Name: c.name, Description: "mock tool"},
+		Type:       c.ToolConfigType(),
+		Source:     c.source,
+	}.Initialize(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return clientAuthRequiringTool{MockTool: t.(testutils.MockTool)}, nil
+}
+
+func TestInitializeConfigsDisableClientOAuth(t *testing.T) {
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
+
+	tests := []struct {
+		name               string
+		disableClientOAuth bool
+		sources            SourceConfigs
+		tools              ToolConfigs
+		wantErr            string
+	}{
+		{
+			name:               "allowed when TOOLBOX_DISABLE_CLIENT_OAUTH is false",
+			disableClientOAuth: false,
+			sources: SourceConfigs{
+				"oauth-src": mockClientOAuthSourceConfig{name: "oauth-src", sourceType: "bigquery", clientOAuth: true},
+			},
+		},
+		{
+			name:               "allows sources with client oauth disabled",
+			disableClientOAuth: true,
+			sources: SourceConfigs{
+				"plain-src": mockClientOAuthSourceConfig{name: "plain-src", sourceType: "bigquery", clientOAuth: false},
+				"proxy-off": mockOAuthProxySourceConfig{name: "proxy-off", sourceType: "looker", proxyEnabled: false},
+			},
+		},
+		{
+			name:               "rejects UseClientAuthorization and OAuthProxySource sources in sorted order",
+			disableClientOAuth: true,
+			sources: SourceConfigs{
+				"z-src": mockClientOAuthSourceConfig{name: "z-src", sourceType: "spanner", clientOAuth: true},
+				"a-src": mockOAuthProxySourceConfig{name: "a-src", sourceType: "looker", proxyEnabled: true},
+			},
+			wantErr: errLines(
+				"config contains sources disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"  - a-src (type: looker)",
+				"  - z-src (type: spanner)",
+			),
+		},
+		{
+			name:               "rejects tool requiring client authorization even when source omits interface",
+			disableClientOAuth: true,
+			sources: SourceConfigs{
+				"plain": testutils.MockSourceConfig{Name: "plain", Type: "mock-source"},
+			},
+			tools: ToolConfigs{
+				"auth-tool": clientAuthRequiringToolConfig{name: "auth-tool", source: "plain"},
+			},
+			wantErr: `tool "auth-tool" requires client OAuth, which is disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH`,
+		},
+		{
+			name:               "rejects real bigquery source with custom token header name",
+			disableClientOAuth: true,
+			sources: SourceConfigs{
+				"bq-custom": bigquery.Config{
+					Name:           "bq-custom",
+					Type:           bigquery.SourceType,
+					Project:        "test-proj",
+					UseClientOAuth: "X-Custom-Auth",
+				},
+			},
+			wantErr: errLines(
+				"config contains sources disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"  - bq-custom (type: bigquery)",
+			),
+		},
+		{
+			name:               "rejects real looker source with custom header and explicit empty string",
+			disableClientOAuth: true,
+			sources: SourceConfigs{
+				"looker-custom": looker.Config{
+					Name:           "looker-custom",
+					Type:           looker.SourceType,
+					BaseURL:        "https://looker.example.com",
+					Timeout:        "30s",
+					UseClientOAuth: "X-Looker-Token",
+				},
+				"looker-empty": looker.Config{
+					Name:           "looker-empty",
+					Type:           looker.SourceType,
+					BaseURL:        "https://looker.example.com",
+					Timeout:        "30s",
+					UseClientOAuth: "",
+				},
+			},
+			wantErr: errLines(
+				"config contains sources disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"  - looker-custom (type: looker)",
+				"  - looker-empty (type: looker)",
+			),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ServerConfig{
+				Version:            "0.0.0",
+				DisableClientOAuth: tc.disableClientOAuth,
+				SourceConfigs:      tc.sources,
+				ToolConfigs:        tc.tools,
+			}
+			_, _, _, _, _, _, _, _, err := InitializeConfigs(ctx, cfg)
+			if got := errString(err); got != tc.wantErr {
+				t.Errorf("InitializeConfigs() error = %q, want %q", got, tc.wantErr)
 			}
 		})
 	}

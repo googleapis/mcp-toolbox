@@ -254,26 +254,32 @@ func TestCheckVersion(t *testing.T) {
 
 func TestLoadRestrictionsFromEnv(t *testing.T) {
 	tcs := []struct {
-		desc                string
-		envAllowedSources   string
-		envDisallowedTools  string
-		wantAllowedSources  []string
-		wantDisallowedTools []string
+		desc                   string
+		envAllowedSources      string
+		envDisallowedTools     string
+		envDisableClientOAuth  string
+		wantAllowedSources     []string
+		wantDisallowedTools    []string
+		wantDisableClientOAuth bool
+		wantErr                bool
 	}{
 		{
 			desc: "unset means no restriction",
 		},
 		{
-			desc:                "both set",
-			envAllowedSources:   "cloud-sql-postgres, spanner",
-			envDisallowedTools:  "wait, postgres-execute-sql",
-			wantAllowedSources:  []string{"cloud-sql-postgres", "spanner"},
-			wantDisallowedTools: []string{"wait", "postgres-execute-sql"},
+			desc:                   "all set",
+			envAllowedSources:      "cloud-sql-postgres, spanner",
+			envDisallowedTools:     "wait, postgres-execute-sql",
+			envDisableClientOAuth:  "true",
+			wantAllowedSources:     []string{"cloud-sql-postgres", "spanner"},
+			wantDisallowedTools:    []string{"wait", "postgres-execute-sql"},
+			wantDisableClientOAuth: true,
 		},
 		{
-			desc:               "whitespace only means no restriction",
-			envAllowedSources:  "   ",
-			envDisallowedTools: "\t",
+			desc:                  "whitespace only means no restriction",
+			envAllowedSources:     "   ",
+			envDisallowedTools:    "\t",
+			envDisableClientOAuth: "   ",
 		},
 		{
 			desc:               "commas and whitespace only means no restriction",
@@ -281,26 +287,47 @@ func TestLoadRestrictionsFromEnv(t *testing.T) {
 			envDisallowedTools: " , , ",
 		},
 		{
-			desc:                "empty entries are filtered and whitespace is trimmed",
-			envAllowedSources:   ",spanner,,",
-			envDisallowedTools:  ", wait , ,postgres-execute-sql,",
-			wantAllowedSources:  []string{"spanner"},
-			wantDisallowedTools: []string{"wait", "postgres-execute-sql"},
+			desc:                   "empty entries are filtered and whitespace is trimmed",
+			envAllowedSources:      ",spanner,,",
+			envDisallowedTools:     ", wait , ,postgres-execute-sql,",
+			envDisableClientOAuth:  " 1 ",
+			wantAllowedSources:     []string{"spanner"},
+			wantDisallowedTools:    []string{"wait", "postgres-execute-sql"},
+			wantDisableClientOAuth: true,
+		},
+		{
+			desc:                  "explicit false disables client oauth restriction",
+			envDisableClientOAuth: "false",
+		},
+		{
+			desc:                  "invalid disable client oauth value returns error",
+			envDisableClientOAuth: "not-a-bool",
+			wantErr:               true,
 		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
 			t.Setenv(allowedSourcesEnvVar, tc.envAllowedSources)
 			t.Setenv(disallowedToolsEnvVar, tc.envDisallowedTools)
+			t.Setenv(disableClientOAuthEnvVar, tc.envDisableClientOAuth)
 			opts := NewToolboxOptions()
 
-			opts.loadRestrictionsFromEnv()
+			err := opts.loadRestrictionsFromEnv()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("loadRestrictionsFromEnv() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
 
 			if diff := cmp.Diff(tc.wantAllowedSources, opts.Cfg.AllowedSources); diff != "" {
 				t.Errorf("AllowedSources mismatch (-want +got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.wantDisallowedTools, opts.Cfg.DisallowedTools); diff != "" {
 				t.Errorf("DisallowedTools mismatch (-want +got):\n%s", diff)
+			}
+			if opts.Cfg.DisableClientOAuth != tc.wantDisableClientOAuth {
+				t.Errorf("DisableClientOAuth = %t, want %t", opts.Cfg.DisableClientOAuth, tc.wantDisableClientOAuth)
 			}
 		})
 	}
