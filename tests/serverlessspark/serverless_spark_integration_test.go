@@ -32,12 +32,15 @@ import (
 
 	dataproc "cloud.google.com/go/dataproc/v2/apiv1"
 	"cloud.google.com/go/dataproc/v2/apiv1/dataprocpb"
+	"cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/sources/serverlessspark"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/testing/protocmp"
 )
@@ -72,7 +75,7 @@ func getServerlessSparkVars(t *testing.T) map[string]any {
 
 func TestServerlessSparkToolEndpoints(t *testing.T) {
 	sourceConfig := getServerlessSparkVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 
 	toolsFile := map[string]any{
@@ -180,11 +183,11 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 				"authRequired": []string{"my-google-auth"},
 			},
 			"get-session-template": map[string]any{
-				"kind":   "serverless-spark-get-session-template",
+				"type":   "serverless-spark-get-session-template",
 				"source": "my-spark",
 			},
 			"get-session-template-with-auth": map[string]any{
-				"kind":         "serverless-spark-get-session-template",
+				"type":         "serverless-spark-get-session-template",
 				"source":       "my-spark",
 				"authRequired": []string{"my-google-auth"},
 			},
@@ -207,11 +210,11 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 	}
 
 	endpoint := fmt.Sprintf("%s-dataproc.googleapis.com:443", serverlessSparkLocation)
-	batchClient, err := dataproc.NewBatchControllerClient(ctx, option.WithEndpoint(endpoint))
+	batchClient, err := dataproc.NewBatchControllerClient(context.Background(), option.WithEndpoint(endpoint))
 	if err != nil {
 		t.Fatalf("failed to create dataproc batch client: %v", err)
 	}
-	defer batchClient.Close()
+	t.Cleanup(func() { _ = batchClient.Close() })
 
 	sessionTemplateClient, err := dataproc.NewSessionTemplateControllerClient(ctx, option.WithEndpoint(endpoint))
 	if err != nil {
@@ -224,6 +227,8 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 		t.Fatalf("failed to create dataproc session client: %v", err)
 	}
 	defer sessionClient.Close()
+
+	seedSuccessfulBatches(t, batchClient, ctx, 2)
 
 	t.Run("list-batches", func(t *testing.T) {
 		// list-batches is sensitive to state changes, so this test must run sequentially.
@@ -360,17 +365,15 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 			t.Parallel()
 			// Try to find an existing session to test success case
 			sessions := listSessionsRpc(t, sessionClient, ctx, "", 1, false)
-			if len(sessions) > 0 {
-				fullName := sessions[0].Name
-				t.Run("success", func(t *testing.T) {
-					t.Parallel()
-					runGetSessionTest(t, sessionClient, ctx, fullName)
-				})
-				t.Run("auth", func(t *testing.T) {
-					t.Parallel()
-					runAuthTest(t, "get-session-with-auth", map[string]any{"name": shortName(fullName)}, http.StatusOK)
-				})
-			}
+			fullName := sessions[0].Name
+			t.Run("success", func(t *testing.T) {
+				t.Parallel()
+				runGetSessionTest(t, sessionClient, ctx, fullName)
+			})
+			t.Run("auth", func(t *testing.T) {
+				t.Parallel()
+				runAuthTest(t, "get-session-with-auth", map[string]any{"name": shortName(fullName)}, http.StatusOK)
+			})
 
 			t.Run("errors", func(t *testing.T) {
 				t.Parallel()
@@ -410,17 +413,15 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 			t.Parallel()
 			// Try to find an existing session template to test success case
 			sessionTemplates := listSessionTemplatesRpc(t, sessionTemplateClient, ctx, "", 1, false)
-			if len(sessionTemplates) > 0 {
-				fullName := sessionTemplates[0].Name
-				t.Run("success", func(t *testing.T) {
-					t.Parallel()
-					runGetSessionTemplateTest(t, sessionTemplateClient, ctx, fullName)
-				})
-				t.Run("auth", func(t *testing.T) {
-					t.Parallel()
-					runAuthTest(t, "get-session-template-with-auth", map[string]any{"name": shortName(fullName)}, http.StatusOK)
-				})
-			}
+			fullName := sessionTemplates[0].Name
+			t.Run("success", func(t *testing.T) {
+				t.Parallel()
+				runGetSessionTemplateTest(t, sessionTemplateClient, ctx, fullName)
+			})
+			t.Run("auth", func(t *testing.T) {
+				t.Parallel()
+				runAuthTest(t, "get-session-template-with-auth", map[string]any{"name": shortName(fullName)}, http.StatusOK)
+			})
 
 			t.Run("errors", func(t *testing.T) {
 				t.Parallel()
@@ -521,7 +522,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 			t.Run("auth", func(t *testing.T) {
 				t.Parallel()
 				// Batch creation succeeds even with an invalid main file, but will fail quickly once running.
-				runAuthTest(t, "create-pyspark-batch-with-auth", map[string]any{"mainFile": "file:///placeholder"}, http.StatusOK)
+				runAuthTestWithCallback(t, "create-pyspark-batch-with-auth", map[string]any{"mainFile": "file:///placeholder"}, http.StatusOK, cleanupCreatedBatchOnSuccess(batchClient))
 			})
 
 			t.Run("errors", func(t *testing.T) {
@@ -626,7 +627,7 @@ func TestServerlessSparkToolEndpoints(t *testing.T) {
 			t.Run("auth", func(t *testing.T) {
 				t.Parallel()
 				// Batch creation succeeds even with an invalid main file, but will fail quickly once running.
-				runAuthTest(t, "create-spark-batch-with-auth", map[string]any{"mainJarFile": "file:///placeholder"}, http.StatusOK)
+				runAuthTestWithCallback(t, "create-spark-batch-with-auth", map[string]any{"mainJarFile": "file:///placeholder"}, http.StatusOK, cleanupCreatedBatchOnSuccess(batchClient))
 			})
 
 			t.Run("errors", func(t *testing.T) {
@@ -781,9 +782,8 @@ func waitForBatch(t *testing.T, client *dataproc.BatchControllerClient, parentCt
 	}
 }
 
-// createBatch creates a test batch and immediately returns the batch name, without waiting for the
-// batch to start or complete.
-func createBatch(t *testing.T, client *dataproc.BatchControllerClient, ctx context.Context) string {
+func startSparkPiBatch(t *testing.T, client *dataproc.BatchControllerClient, ctx context.Context, args []string) string {
+	t.Helper()
 	parent := fmt.Sprintf("projects/%s/locations/%s", serverlessSparkProject, serverlessSparkLocation)
 	req := &dataprocpb.CreateBatchRequest{
 		Parent: parent,
@@ -796,7 +796,7 @@ func createBatch(t *testing.T, client *dataproc.BatchControllerClient, ctx conte
 					JarFileUris: []string{
 						"file:///usr/lib/spark/examples/jars/spark-examples.jar",
 					},
-					Args: []string{"1000"},
+					Args: args,
 				},
 			},
 			EnvironmentConfig: &dataprocpb.EnvironmentConfig{
@@ -815,11 +815,33 @@ func createBatch(t *testing.T, client *dataproc.BatchControllerClient, ctx conte
 	if err != nil {
 		t.Fatalf("failed to get batch metadata: %v", err)
 	}
+	t.Cleanup(func() { cleanupBatch(t, client, meta.Batch) })
+	return meta.Batch
+}
+
+// seedSuccessfulBatches creates count SparkPi batches concurrently, registers cleanup for each,
+// and waits for all of them to reach SUCCEEDED.
+func seedSuccessfulBatches(t *testing.T, client *dataproc.BatchControllerClient, ctx context.Context, count int) {
+	t.Helper()
+	batches := make([]string, count)
+	for i := range count {
+		batches[i] = startSparkPiBatch(t, client, ctx, []string{"1"})
+	}
+	for _, batchName := range batches {
+		waitForBatch(t, client, ctx, batchName, []dataprocpb.Batch_State{dataprocpb.Batch_SUCCEEDED}, 5*time.Minute)
+	}
+}
+
+// createBatch creates a test batch and immediately returns the batch name, without waiting for the
+// batch to start or complete.
+func createBatch(t *testing.T, client *dataproc.BatchControllerClient, ctx context.Context) string {
+	t.Helper()
+	batchName := startSparkPiBatch(t, client, ctx, []string{"1000"})
 
 	// Wait for the batch to become at least PENDING; it typically takes >10s to go from PENDING to
 	// RUNNING, giving the cancel batch tests plenty of time to cancel it before it completes.
-	waitForBatch(t, client, ctx, meta.Batch, []dataprocpb.Batch_State{dataprocpb.Batch_PENDING, dataprocpb.Batch_RUNNING}, 1*time.Minute)
-	return meta.Batch
+	waitForBatch(t, client, ctx, batchName, []dataprocpb.Batch_State{dataprocpb.Batch_PENDING, dataprocpb.Batch_RUNNING}, 1*time.Minute)
+	return batchName
 }
 
 func runCancelBatchTest(t *testing.T, client *dataproc.BatchControllerClient, ctx context.Context, batchName string) {
@@ -974,6 +996,10 @@ func listBatchesRpc(t *testing.T, client *dataproc.BatchControllerClient, ctx co
 }
 
 func runAuthTest(t *testing.T, toolName string, request map[string]any, wantStatus int) {
+	runAuthTestWithCallback(t, toolName, request, wantStatus, nil)
+}
+
+func runAuthTestWithCallback(t *testing.T, toolName string, request map[string]any, wantStatus int, onSuccess func(t *testing.T, respBody []byte)) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -1009,9 +1035,17 @@ func runAuthTest(t *testing.T, toolName string, request map[string]any, wantStat
 			}
 			defer resp.Body.Close()
 
+			bodyBytes, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("failed to read response body: %v", err)
+			}
+
 			if resp.StatusCode != tc.wantStatus {
-				bodyBytes, _ := io.ReadAll(resp.Body)
 				t.Fatalf("response status code is not %d, got %d: %s", tc.wantStatus, resp.StatusCode, string(bodyBytes))
+			}
+
+			if tc.wantStatus == http.StatusOK && onSuccess != nil {
+				onSuccess(t, bodyBytes)
 			}
 		})
 	}
@@ -1110,6 +1144,47 @@ func javaReq(req map[string]any) map[string]any {
 	return merged
 }
 
+func decodeCreateBatchResult(respBody []byte) (map[string]any, *dataprocpb.BatchOperationMetadata, error) {
+	var body map[string]any
+	if err := json.Unmarshal(respBody, &body); err != nil {
+		return nil, nil, fmt.Errorf("error parsing response body: %w", err)
+	}
+
+	result, ok := body["result"].(string)
+	if !ok {
+		return nil, nil, fmt.Errorf("unable to find result in response body")
+	}
+
+	var resultMap map[string]any
+	if err := json.Unmarshal([]byte(result), &resultMap); err != nil {
+		return nil, nil, fmt.Errorf("failed to unmarshal result: %w", err)
+	}
+
+	metaMap, ok := resultMap["opMetadata"].(map[string]any)
+	if !ok {
+		return resultMap, nil, fmt.Errorf("unexpected opMetadata: %v", resultMap["opMetadata"])
+	}
+	metaJson, err := json.Marshal(metaMap)
+	if err != nil {
+		return resultMap, nil, fmt.Errorf("failed to marshal op metadata to JSON: %w", err)
+	}
+	var meta dataprocpb.BatchOperationMetadata
+	if err := json.Unmarshal(metaJson, &meta); err != nil {
+		return resultMap, nil, fmt.Errorf("failed to unmarshal op metadata: %w", err)
+	}
+	return resultMap, &meta, nil
+}
+
+func cleanupCreatedBatchOnSuccess(client *dataproc.BatchControllerClient) func(t *testing.T, respBody []byte) {
+	return func(t *testing.T, respBody []byte) {
+		t.Helper()
+		_, meta, err := decodeCreateBatchResult(respBody)
+		if err == nil && meta.Batch != "" {
+			t.Cleanup(func() { cleanupBatch(t, client, meta.Batch) })
+		}
+	}
+}
+
 func runCreateSparkBatchTest(
 	t *testing.T,
 	client *dataproc.BatchControllerClient,
@@ -1125,24 +1200,18 @@ func runCreateSparkBatchTest(
 	}
 	defer resp.Body.Close()
 
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("failed to read response body: %v", err)
+	}
+
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
 		t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
-	var body map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("error parsing response body: %v", err)
-	}
-
-	result, ok := body["result"].(string)
-	if !ok {
-		t.Fatalf("unable to find result in response body")
-	}
-
-	var resultMap map[string]any
-	if err := json.Unmarshal([]byte(result), &resultMap); err != nil {
-		t.Fatalf("failed to unmarshal result: %v", err)
+	resultMap, meta, err := decodeCreateBatchResult(bodyBytes)
+	if err != nil {
+		t.Fatal(err)
 	}
 	consoleURL, ok := resultMap["consoleUrl"].(string)
 	if !ok || !strings.HasPrefix(consoleURL, batchURLPrefix) {
@@ -1152,18 +1221,7 @@ func runCreateSparkBatchTest(
 	if !ok || !strings.HasPrefix(logsURL, logsURLPrefix) {
 		t.Errorf("unexpected logsUrl: %v", logsURL)
 	}
-	metaMap, ok := resultMap["opMetadata"].(map[string]any)
-	if !ok {
-		t.Fatalf("unexpected opMetadata: %v", metaMap)
-	}
-	metaJson, err := json.Marshal(metaMap)
-	if err != nil {
-		t.Fatalf("failed to marshal op metadata to JSON: %s", err)
-	}
-	var meta dataprocpb.BatchOperationMetadata
-	if err := json.Unmarshal([]byte(metaJson), &meta); err != nil {
-		t.Fatalf("failed to unmarshal result: %v", err)
-	}
+	t.Cleanup(func() { cleanupBatch(t, client, meta.Batch) })
 
 	if validate != nil {
 		b, err := client.GetBatch(ctx, &dataprocpb.GetBatchRequest{Name: meta.Batch})
@@ -1175,6 +1233,63 @@ func runCreateSparkBatchTest(
 
 	if waitForSuccess {
 		waitForBatch(t, client, ctx, meta.Batch, []dataprocpb.Batch_State{dataprocpb.Batch_SUCCEEDED}, 5*time.Minute)
+	}
+}
+
+func isTerminalBatchState(state dataprocpb.Batch_State) bool {
+	switch state {
+	case dataprocpb.Batch_CANCELLED, dataprocpb.Batch_SUCCEEDED, dataprocpb.Batch_FAILED:
+		return true
+	default:
+		return false
+	}
+}
+
+func cleanupBatch(t *testing.T, client *dataproc.BatchControllerClient, batchName string) {
+	t.Helper()
+	if batchName == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	batch, err := client.GetBatch(cleanupCtx, &dataprocpb.GetBatchRequest{Name: batchName})
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return
+		}
+		t.Errorf("failed to get batch %s for cleanup: %v", batchName, err)
+		return
+	}
+
+	if !isTerminalBatchState(batch.State) {
+		if batch.State != dataprocpb.Batch_CANCELLING && batch.Operation != "" {
+			if err := client.CancelOperation(cleanupCtx, &longrunningpb.CancelOperationRequest{Name: batch.Operation}); err != nil &&
+				status.Code(err) != codes.NotFound && status.Code(err) != codes.FailedPrecondition {
+				t.Errorf("failed to cancel batch operation %s: %v", batch.Operation, err)
+			}
+		}
+
+		for !isTerminalBatchState(batch.State) {
+			select {
+			case <-cleanupCtx.Done():
+				t.Errorf("timed out waiting for batch %s to reach terminal state for cleanup (current state: %s)", batchName, batch.State)
+				return
+			case <-time.After(2 * time.Second):
+			}
+			batch, err = client.GetBatch(cleanupCtx, &dataprocpb.GetBatchRequest{Name: batchName})
+			if err != nil {
+				if status.Code(err) == codes.NotFound {
+					return
+				}
+				t.Errorf("failed to poll batch %s during cleanup: %v", batchName, err)
+				return
+			}
+		}
+	}
+
+	if err := client.DeleteBatch(cleanupCtx, &dataprocpb.DeleteBatchRequest{Name: batchName}); err != nil && status.Code(err) != codes.NotFound {
+		t.Errorf("failed to delete batch %s: %v", batchName, err)
 	}
 }
 
@@ -1268,13 +1383,6 @@ func runListSessionsTest(t *testing.T, client *dataproc.SessionControllerClient,
 	var listResponse serverlessspark.ListSessionsResponse
 	if err := json.Unmarshal([]byte(result), &listResponse); err != nil {
 		t.Fatalf("error unmarshalling result: %s", err)
-	}
-
-	if len(expected) == 0 {
-		if len(listResponse.Sessions) != 0 {
-			t.Errorf("expected 0 sessions, got %d", len(listResponse.Sessions))
-		}
-		return
 	}
 
 	if !reflect.DeepEqual(listResponse.Sessions, expected) {
