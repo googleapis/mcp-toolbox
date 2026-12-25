@@ -203,6 +203,16 @@ func TestYugabyteDB(t *testing.T) {
 	toolsFile := tests.GetToolsConfig(sourceConfig, YBDB_TOOL_KIND, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
 	tmplSelectCombined, tmplSelectFilterCombined := tests.GetPostgresSQLTmplToolStatement()
 	toolsFile = tests.AddTemplateParamConfig(t, toolsFile, YBDB_TOOL_KIND, tmplSelectCombined, tmplSelectFilterCombined, "")
+	tools, ok := toolsFile["tools"].(map[string]any)
+	if !ok {
+		t.Fatalf("unable to get tools from config")
+	}
+	tools["my-column-order-tool"] = map[string]any{
+		"type":        YBDB_TOOL_KIND,
+		"source":      "my-instance",
+		"description": "Tool to check that result columns keep their SELECT order.",
+		"statement":   "SELECT 2 AS b, 1 AS a;",
+	}
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
@@ -226,5 +236,7 @@ func TestYugabyteDB(t *testing.T) {
 	tests.RunToolGetTest(t)
 	tests.RunToolInvokeTest(t, select1Want)
 	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
+	// Columns must come back in SELECT order, not sorted by name.
+	tests.RunToolInvokeParametersTest(t, "my-column-order-tool", []byte(`{}`), `[{"b":2,"a":1}]`)
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam)
 }
