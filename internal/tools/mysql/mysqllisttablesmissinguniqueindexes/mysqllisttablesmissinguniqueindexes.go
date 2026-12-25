@@ -44,7 +44,7 @@ const listTablesMissingUniqueIndexesStatement = `
     WHERE
         tco.constraint_type IS NULL
         AND tab.table_schema NOT IN('mysql', 'information_schema', 'performance_schema', 'sys')
-        AND tab.table_type = 'BASE TABLE'
+        AND tab.table_type IN ('BASE TABLE', 'SYSTEM VERSIONED')
         AND (COALESCE(?, '') = '' OR tab.table_schema = ?)
     ORDER BY
         tab.table_schema,
