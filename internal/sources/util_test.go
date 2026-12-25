@@ -16,6 +16,7 @@ package sources
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -174,6 +175,30 @@ func TestNestArrayNull(t *testing.T) {
 	}
 	if got != nil {
 		t.Fatalf("got %v, want nil", got)
+	}
+}
+
+func TestNestArrayInvalidDimension(t *testing.T) {
+	// A binary int4 array with dimensions [-2][-2] and four elements.
+	var raw []byte
+	for _, v := range []int32{2, 0, int32(pgtype.Int4OID), -2, 1, -2, 1} {
+		raw = binary.BigEndian.AppendUint32(raw, uint32(v))
+	}
+	flat := []any{int32(0), int32(1), int32(2), int32(3)}
+	for _, v := range flat {
+		raw = binary.BigEndian.AppendUint32(raw, 4)
+		raw = binary.BigEndian.AppendUint32(raw, uint32(v.(int32)))
+	}
+	got, err := NestArray(pgtype.NewMap(), pgtype.Int4ArrayOID, pgtype.BinaryFormatCode, raw, flat)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	b, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("unable to marshal %v: %v", got, err)
+	}
+	if string(b) != "[0,1,2,3]" {
+		t.Fatalf("got %s, want [0,1,2,3]", b)
 	}
 }
 
