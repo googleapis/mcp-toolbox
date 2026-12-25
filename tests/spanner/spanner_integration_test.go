@@ -19,18 +19,19 @@ package spanner
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
-	"regexp"
-	"strconv"
-	"strings"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/spanner"
 	database "cloud.google.com/go/spanner/admin/database/apiv1"
 	"cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
-	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
+	"google.golang.org/api/iterator"
+	"google.golang.org/api/option"
 )
 
 var (
@@ -38,9 +39,197 @@ var (
 	SpannerDatabase   = os.Getenv("SPANNER_DATABASE")
 	SpannerInstance   = os.Getenv("SPANNER_INSTANCE")
 	SpannerPgDatabase = os.Getenv("SPANNER_PG_DATABASE")
+
+	cloudAdminMu     sync.Mutex
+	cloudAdminClient *database.DatabaseAdminClient
 )
 
+func getSharedCloudAdminClient() (*database.DatabaseAdminClient, error) {
+	cloudAdminMu.Lock()
+	defer cloudAdminMu.Unlock()
+	if cloudAdminClient != nil {
+		return cloudAdminClient, nil
+	}
+	c, err := database.NewDatabaseAdminClient(context.Background(), option.WithGRPCConnectionPool(1))
+	if err != nil {
+		return nil, err
+	}
+	cloudAdminClient = c
+	return c, nil
+}
+
+func closeSharedCloudAdminClient() {
+	cloudAdminMu.Lock()
+	c := cloudAdminClient
+	cloudAdminClient = nil
+	cloudAdminMu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
+func newLightweightSpannerClient(ctx context.Context, dbString string) (*spanner.Client, error) {
+	return spanner.NewClientWithConfig(
+		ctx,
+		dbString,
+		spanner.ClientConfig{DisableNativeMetrics: true},
+		option.WithGRPCConnectionPool(1),
+	)
+}
+
+func TestMain(m *testing.M) {
+	if SpannerProject != "" && SpannerInstance != "" && os.Getenv("SPANNER_EMULATOR_HOST") == "" {
+		sweepOrphanedSpannerObjects()
+	}
+	code := m.Run()
+	closeSharedCloudAdminClient()
+	os.Exit(code)
+}
+
+func sweepOrphanedSpannerObjects() {
+	sweepCtx, cancel := context.WithTimeout(context.Background(), spannerTeardownTimeout)
+	defer cancel()
+
+	adminClient, err := getSharedCloudAdminClient()
+	if err != nil {
+		log.Printf("spanner orphan sweep: unable to create admin client: %v", err)
+		return
+	}
+
+	now := time.Now()
+	var wg sync.WaitGroup
+	if SpannerDatabase != "" {
+		dbString := fmt.Sprintf("projects/%s/instances/%s/databases/%s", SpannerProject, SpannerInstance, SpannerDatabase)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sweepSpannerGoogleSQLDatabase(sweepCtx, adminClient, dbString, now)
+		}()
+	}
+	if SpannerPgDatabase != "" && SpannerPgDatabase != SpannerDatabase {
+		pgDbString := fmt.Sprintf("projects/%s/instances/%s/databases/%s", SpannerProject, SpannerInstance, SpannerPgDatabase)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sweepSpannerPostgresDatabase(sweepCtx, adminClient, pgDbString, now)
+		}()
+	}
+	wg.Wait()
+}
+
+func sweepSpannerGoogleSQLDatabase(ctx context.Context, adminClient *database.DatabaseAdminClient, dbString string, now time.Time) {
+	dataClient, err := newLightweightSpannerClient(ctx, dbString)
+	if err != nil {
+		log.Printf("spanner orphan sweep: unable to create client for %s: %v", dbString, err)
+		return
+	}
+	defer dataClient.Close()
+
+	const metadataSQL = `
+		SELECT 'G' AS kind, PROPERTY_GRAPH_NAME AS name
+		FROM INFORMATION_SCHEMA.PROPERTY_GRAPHS
+		WHERE PROPERTY_GRAPH_SCHEMA = '' AND STARTS_WITH(PROPERTY_GRAPH_NAME, 'graph_')
+		UNION ALL
+		SELECT 'T' AS kind, TABLE_NAME AS name
+		FROM INFORMATION_SCHEMA.TABLES
+		WHERE TABLE_SCHEMA = '' AND TABLE_TYPE = 'BASE TABLE'`
+
+	iter := dataClient.Single().Query(ctx, spanner.NewStatement(metadataSQL))
+	var staleGraphs, staleTables []string
+	for {
+		row, iterErr := iter.Next()
+		if iterErr == iterator.Done {
+			break
+		}
+		if iterErr != nil {
+			iter.Stop()
+			log.Printf("spanner orphan sweep: failed listing objects in %s: %v", dbString, iterErr)
+			return
+		}
+		var kind, name string
+		if colErr := row.Columns(&kind, &name); colErr != nil {
+			iter.Stop()
+			log.Printf("spanner orphan sweep: failed scanning metadata in %s: %v", dbString, colErr)
+			return
+		}
+		if kind == "G" {
+			if shouldSweepSpannerObject(name, now, spannerTestGraphPrefixes...) {
+				staleGraphs = append(staleGraphs, name)
+			}
+		} else if shouldSweepSpannerObject(name, now, spannerTestTablePrefixes...) {
+			staleTables = append(staleTables, name)
+		}
+	}
+	iter.Stop()
+
+	drops := orderSpannerDropStatements(staleGraphs, staleTables, quoteSpannerGoogleSQLIdent)
+	if len(drops) == 0 {
+		return
+	}
+	op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
+		Database:   dbString,
+		Statements: drops,
+	})
+	if err != nil {
+		log.Printf("spanner orphan sweep: failed starting DDL drop on %s: %v", dbString, err)
+		return
+	}
+	if err := op.Wait(ctx); err != nil {
+		log.Printf("spanner orphan sweep: failed completing DDL drop on %s: %v", dbString, err)
+	}
+}
+
+func sweepSpannerPostgresDatabase(ctx context.Context, adminClient *database.DatabaseAdminClient, dbString string, now time.Time) {
+	dataClient, err := newLightweightSpannerClient(ctx, dbString)
+	if err != nil {
+		log.Printf("spanner orphan sweep: unable to create PG client for %s: %v", dbString, err)
+		return
+	}
+	defer dataClient.Close()
+
+	iter := dataClient.Single().Query(ctx, spanner.NewStatement("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"))
+	var staleTables []string
+	for {
+		row, iterErr := iter.Next()
+		if iterErr == iterator.Done {
+			break
+		}
+		if iterErr != nil {
+			iter.Stop()
+			log.Printf("spanner orphan sweep: failed listing PG tables in %s: %v", dbString, iterErr)
+			return
+		}
+		var tbl string
+		if colErr := row.Columns(&tbl); colErr != nil {
+			iter.Stop()
+			log.Printf("spanner orphan sweep: failed scanning PG table in %s: %v", dbString, colErr)
+			return
+		}
+		if shouldSweepSpannerObject(tbl, now, spannerTestTablePrefixes...) {
+			staleTables = append(staleTables, tbl)
+		}
+	}
+	iter.Stop()
+
+	drops := orderSpannerDropStatements(nil, staleTables, quoteSpannerPostgresIdent)
+	if len(drops) == 0 {
+		return
+	}
+	op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
+		Database:   dbString,
+		Statements: drops,
+	})
+	if err != nil {
+		log.Printf("spanner orphan sweep: failed starting PG DDL drop on %s: %v", dbString, err)
+		return
+	}
+	if err := op.Wait(ctx); err != nil {
+		log.Printf("spanner orphan sweep: failed completing PG DDL drop on %s: %v", dbString, err)
+	}
+}
+
 func getSpannerVars(t *testing.T) map[string]any {
+	t.Helper()
 	switch "" {
 	case SpannerProject:
 		t.Fatal("'SPANNER_PROJECT' not set")
@@ -58,115 +247,46 @@ func getSpannerVars(t *testing.T) map[string]any {
 	}
 }
 
-func initSpannerClients(ctx context.Context, project, instance, dbname string) (*spanner.Client, *database.DatabaseAdminClient, error) {
-	// Configure the connection to the database
-	db := fmt.Sprintf("projects/%s/instances/%s/databases/%s", project, instance, dbname)
-
-	// Create Spanner client (for queries)
-	dataClient, err := spanner.NewClient(context.Background(), db)
-	if err != nil {
-		return nil, nil, fmt.Errorf("unable to create new Spanner client: %w", err)
+func getSpannerPgVars(t *testing.T) map[string]any {
+	t.Helper()
+	switch "" {
+	case SpannerProject:
+		t.Fatal("'SPANNER_PROJECT' not set")
+	case SpannerPgDatabase:
+		t.Fatal("'SPANNER_PG_DATABASE' not set")
+	case SpannerInstance:
+		t.Fatal("'SPANNER_INSTANCE' not set")
 	}
 
-	// Create Spanner admin client (for creating databases)
-	adminClient, err := database.NewDatabaseAdminClient(ctx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("unable to create new Spanner admin client: %w", err)
+	return map[string]any{
+		"type":     SpannerSourceType,
+		"project":  SpannerProject,
+		"instance": SpannerInstance,
+		"database": SpannerPgDatabase,
+		"dialect":  "postgresql",
 	}
-
-	return dataClient, adminClient, nil
 }
 
-const spannerTeardownTimeout = 5 * time.Minute
-
-// applySpannerDdlBatch executes createStatements in a single UpdateDatabaseDdl
-// LRO and registers a single reverse-dependency-ordered teardown LRO via
-// t.Cleanup right after UpdateDatabaseDdl accepts the batch (before Wait) so
-// even a timed-out setup LRO is cleaned up without leaking interleaved tables.
-func applySpannerDdlBatch(t *testing.T, ctx context.Context, adminClient *database.DatabaseAdminClient, dbString string, createStatements, dropStatements []string) {
+// newSpannerTestClients returns a lightweight per-database client (closed in
+// t.Cleanup) and the shared package-level DatabaseAdminClient (closed in TestMain).
+func newSpannerTestClients(t *testing.T, project, instance, dbname string) (*spanner.Client, *database.DatabaseAdminClient, string) {
 	t.Helper()
-	op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
-		Database:   dbString,
-		Statements: createStatements,
-	})
+	dbString := fmt.Sprintf("projects/%s/instances/%s/databases/%s", project, instance, dbname)
+
+	adminClient, err := getSharedCloudAdminClient()
 	if err != nil {
-		t.Fatalf("unable to start Spanner setup DDL operation: %s", err)
+		t.Fatalf("unable to create new Spanner admin client: %s", err)
+	}
+
+	dataClient, err := newLightweightSpannerClient(context.Background(), dbString)
+	if err != nil {
+		t.Fatalf("unable to create new Spanner client: %s", err)
 	}
 	t.Cleanup(func() {
-		teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), spannerTeardownTimeout)
-		defer cancel()
-		dropOp, err := adminClient.UpdateDatabaseDdl(teardownCtx, &databasepb.UpdateDatabaseDdlRequest{
-			Database:   dbString,
-			Statements: dropStatements,
-		})
-		if err != nil {
-			t.Errorf("unable to start Spanner teardown DDL operation: %s", err)
-			return
-		}
-		if err := dropOp.Wait(teardownCtx); err != nil {
-			t.Errorf("Teardown failed: %s", err)
-		}
+		dataClient.Close()
 	})
-	if err := op.Wait(ctx); err != nil {
-		t.Fatalf("unable to create Spanner test schema: %s", err)
-	}
-}
 
-func cleanupOldSpannerResources(t *testing.T, ctx context.Context, adminClient *database.DatabaseAdminClient, dataClient *spanner.Client, dbString, schema string) {
-	t.Helper()
-	cutoff := time.Now().Add(-2 * time.Hour).Unix()
-	isOld := func(name string) bool {
-		parts := strings.Split(name, "_")
-		if len(parts) < 3 {
-			return false
-		}
-		ts, err := strconv.ParseInt(parts[len(parts)-2], 10, 64)
-		return err == nil && ts < cutoff
-	}
-
-	var drops []string
-	if schema == "" {
-		if err := dataClient.Single().Query(ctx, spanner.NewStatement(
-			"SELECT PROPERTY_GRAPH_NAME FROM INFORMATION_SCHEMA.PROPERTY_GRAPHS",
-		)).Do(func(r *spanner.Row) error {
-			var name string
-			if err := r.Columns(&name); err != nil {
-				return err
-			}
-			if isOld(name) {
-				drops = append(drops, "DROP PROPERTY GRAPH IF EXISTS "+name)
-			}
-			return nil
-		}); err != nil {
-			t.Fatalf("unable to query Spanner property graphs for cleanup: %s", err)
-		}
-	}
-	if err := dataClient.Single().Query(ctx, spanner.NewStatement(
-		fmt.Sprintf("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = '%s' ORDER BY TABLE_NAME", schema),
-	)).Do(func(r *spanner.Row) error {
-		var name string
-		if err := r.Columns(&name); err != nil {
-			return err
-		}
-		if isOld(name) {
-			drops = append(drops, "DROP TABLE IF EXISTS "+name)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("unable to query Spanner tables for cleanup: %s", err)
-	}
-	if len(drops) > 0 {
-		op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
-			Database:   dbString,
-			Statements: drops,
-		})
-		if err != nil {
-			t.Fatalf("unable to start Spanner cleanup DDL operation: %s", err)
-		}
-		if err := op.Wait(ctx); err != nil {
-			t.Fatalf("Spanner cleanup DDL failed: %s", err)
-		}
-	}
+	return dataClient, adminClient, dbString
 }
 
 func TestSpannerToolEndpoints(t *testing.T) {
@@ -174,98 +294,48 @@ func TestSpannerToolEndpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	t.Cleanup(cancel)
 
-	args := []string{"--enable-api"}
+	dataClient, adminClient, dbString := newSpannerTestClients(t, SpannerProject, SpannerInstance, SpannerDatabase)
 
-	// Create Spanner client
-	dataClient, adminClient, err := initSpannerClients(ctx, SpannerProject, SpannerInstance, SpannerDatabase)
-	if err != nil {
-		t.Fatalf("unable to create Spanner client: %s", err)
-	}
-	t.Cleanup(func() {
-		_ = adminClient.Close()
-		dataClient.Close()
-	})
+	runNow := time.Now()
+	tableNameParam := newSpannerTestObjectName("param_table", runNow)
+	tableNameAuth := newSpannerTestObjectName("auth_table", runNow)
+	tableNameTemplateParam := newSpannerTestObjectName("template_param_table", runNow)
+	nodeTableName := newSpannerTestObjectName("node_table", runNow)
+	edgeTableName := newSpannerTestObjectName("edge_table", runNow)
+	graphName := newSpannerTestObjectName("graph", runNow)
+	vectorTableName := newSpannerTestObjectName("vector_table", runNow)
+	negDdlTableName := newSpannerTestObjectName("neg_ddl_table", runNow)
 
-	// create timestamped table and graph names so orphaned resources >2h old can be swept
-	tableNameParam := newSpannerTestResourceName("param_table")
-	tableNameAuth := newSpannerTestResourceName("auth_table")
-	tableNameTemplateParam := newSpannerTestResourceName("template_param_table")
-	nodeTableName := newSpannerTestResourceName("node_table")
-	edgeTableName := newSpannerTestResourceName("edge_table")
-	graphName := newSpannerTestResourceName("graph")
-	vectorTableName := newSpannerTestResourceName("vector_table")
-
-	// Build DDL statements for all test tables and property graph
-	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getSpannerParamToolInfo(tableNameParam)
-	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := getSpannerAuthToolInfo(tableNameAuth)
+	createParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramMutations := getSpannerParamToolInfo(tableNameParam)
+	createAuthTableStmt, authToolStmt, authMutations := getSpannerAuthToolInfo(tableNameAuth)
 	createStatementTmpl := fmt.Sprintf("CREATE TABLE %s (id INT64, name STRING(MAX), age INT64) PRIMARY KEY (id)", tableNameTemplateParam)
-	createNodeStatementTmpl := fmt.Sprintf("CREATE TABLE %s (id INT64 NOT NULL) PRIMARY KEY (id)", nodeTableName)
-	createEdgeStatementTmpl := fmt.Sprintf(`
-	CREATE TABLE %[1]s (
-		id INT64 NOT NULL,
-		target_id INT64 NOT NULL,
-		FOREIGN KEY (target_id) REFERENCES %[2]s (id)
-	) PRIMARY KEY (id, target_id),
-	 INTERLEAVE IN PARENT %[2]s ON DELETE CASCADE
-	`, edgeTableName, nodeTableName)
-	createGraphStmt := fmt.Sprintf(`
-	CREATE PROPERTY GRAPH %[3]s
-		NODE TABLES (
-			%[1]s
-		)
-		EDGE TABLES (
-			%[2]s
-				SOURCE KEY (id) REFERENCES %[1]s
-				DESTINATION KEY (target_id) REFERENCES %[1]s
-				LABEL EDGE
-		)
-	`, nodeTableName, edgeTableName, graphName)
-	createVectorTableStmt := fmt.Sprintf(`CREATE TABLE %s (
-		id INT64,
-		content STRING(MAX),
-		embedding ARRAY<FLOAT32>
-	) PRIMARY KEY (id)`, vectorTableName)
-
-	dbString := fmt.Sprintf(
-		"projects/%s/instances/%s/databases/%s",
-		SpannerProject,
-		SpannerInstance,
-		SpannerDatabase,
-	)
-	cleanupOldSpannerResources(t, ctx, adminClient, dataClient, dbString, "")
+	createNodeStmt, createEdgeStmt, createGraphStmt := getSpannerGraphSchemaDDL(nodeTableName, edgeTableName, graphName)
+	createVectorStmt := getSpannerVectorTableDDL(vectorTableName)
 
 	createStmts := []string{
 		createParamTableStmt,
 		createAuthTableStmt,
 		createStatementTmpl,
-		createNodeStatementTmpl,
-		createEdgeStatementTmpl,
+		createNodeStmt,
+		createEdgeStmt,
 		createGraphStmt,
-		createVectorTableStmt,
+		createVectorStmt,
 	}
-	// Drop in reverse dependency order: property graph, interleaved child edge table, then parent/standalone tables.
-	dropStmts := []string{
-		fmt.Sprintf("DROP PROPERTY GRAPH IF EXISTS %s", graphName),
-		fmt.Sprintf("DROP TABLE IF EXISTS %s", edgeTableName),
-		fmt.Sprintf("DROP TABLE IF EXISTS %s", nodeTableName),
-		fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameParam),
-		fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameAuth),
-		fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameTemplateParam),
-		fmt.Sprintf("DROP TABLE IF EXISTS %s", vectorTableName),
-	}
-	applySpannerDdlBatch(t, ctx, adminClient, dbString, createStmts, dropStmts)
-
-	// Seed test rows in a single read-write transaction
-	_, err = dataClient.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-		if _, err := txn.Update(ctx, spanner.Statement{SQL: insertParamTableStmt, Params: paramTestParams}); err != nil {
-			return err
-		}
-		_, err := txn.Update(ctx, spanner.Statement{SQL: insertAuthTableStmt, Params: authTestParams})
-		return err
-	})
-	if err != nil {
-		t.Fatalf("unable to insert test data: %s", err)
-	}
+	dropStmts := orderSpannerDropStatements(
+		[]string{graphName},
+		[]string{
+			tableNameParam,
+			tableNameAuth,
+			tableNameTemplateParam,
+			nodeTableName,
+			edgeTableName,
+			vectorTableName,
+			negDdlTableName,
+		},
+		quoteSpannerGoogleSQLIdent,
+	)
+	applySpannerDdl(t, ctx, adminClient, dbString, createStmts, dropStmts)
+	seedSpannerMutations(t, ctx, dataClient, slices.Concat(paramMutations, authMutations)...)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, SpannerToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
@@ -280,19 +350,7 @@ func TestSpannerToolEndpoints(t *testing.T) {
 	insertStmt, searchStmt := getSpannerVectorSearchStmts(vectorTableName)
 	toolsFile = tests.AddSemanticSearchConfig(t, toolsFile, SpannerToolType, insertStmt, searchStmt)
 
-	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
-	if err != nil {
-		t.Fatalf("command initialization returned an error: %s", err)
-	}
-	defer cleanup()
-
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
-	if err != nil {
-		t.Logf("toolbox command logs: \n%s", out)
-		t.Fatalf("toolbox didn't start successfully: %s", err)
-	}
+	startSpannerToolbox(t, ctx, toolsFile, "--enable-api")
 
 	// Get configs for tests
 	select1Want := "[{\"\":\"1\"}]"
@@ -324,7 +382,7 @@ func TestSpannerToolEndpoints(t *testing.T) {
 		tests.DisableDdlTest(),
 	)
 	runSpannerSchemaToolInvokeTest(t, accessSchemaWant)
-	runSpannerExecuteSqlToolInvokeTest(t, select1Want, invokeParamWant, tableNameParam)
+	runSpannerExecuteSqlToolInvokeTest(t, select1Want, invokeParamWant, tableNameParam, negDdlTableName)
 	runSpannerListTablesTest(t, tableNameParam, tableNameAuth, tableNameTemplateParam)
 	runSpannerListGraphsTest(t, graphName)
 	tests.RunSearchCatalogToolTest(t, tests.SearchCatalogTestParams{
@@ -387,119 +445,37 @@ func addSpannerSearchCatalogConfig(t *testing.T, config map[string]any) map[stri
 	return config
 }
 
-// setupSpannerPgVectorTable creates a vector table in Spanner (PostgreSQL dialect) for semantic search testing
-func setupSpannerPgVectorTable(t *testing.T, ctx context.Context, adminClient *database.DatabaseAdminClient, dbString string) (string, func(*testing.T)) {
-	tableName := newSpannerTestResourceName("vector_table")
-	createStatement := fmt.Sprintf(`CREATE TABLE %s (
-		id bigint PRIMARY KEY,
-		content text,
-		embedding float4[]
-	)`, tableName)
-
-	op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
-		Database:   dbString,
-		Statements: []string{createStatement},
-	})
-	if err != nil {
-		t.Fatalf("unable to start create vector table operation %s: %s", tableName, err)
-	}
-	err = op.Wait(ctx)
-	if err != nil {
-		t.Fatalf("unable to create test vector table %s: %s", tableName, err)
-	}
-
-	return tableName, func(t *testing.T) {
-		teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-		defer cancel()
-		op, err = adminClient.UpdateDatabaseDdl(teardownCtx, &databasepb.UpdateDatabaseDdlRequest{
-			Database:   dbString,
-			Statements: []string{fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName)},
-		})
-		if err != nil {
-			t.Errorf("unable to start drop %s operation: %s", tableName, err)
-			return
-		}
-		opErr := op.Wait(teardownCtx)
-		if opErr != nil {
-			t.Errorf("Teardown failed: %s", opErr)
-		}
-	}
-}
-
-// getSpannerPgVectorSearchStmts returns statements for spanner semantic search (PostgreSQL dialect)
-func getSpannerPgVectorSearchStmts(vectorTableName string) (string, string) {
-	insertStmt := fmt.Sprintf("INSERT INTO %s (id, content, embedding) VALUES (1, $1, $2)", vectorTableName)
-	searchStmt := fmt.Sprintf("SELECT id, content, spanner.cosine_distance(embedding, $1::float4[]) AS distance FROM %s ORDER BY distance LIMIT 1", vectorTableName)
-	return insertStmt, searchStmt
-}
-
 func TestSpannerPostgresqlToolEndpoints(t *testing.T) {
-	// Skip if environment variables are not set
-	if SpannerProject == "" || SpannerInstance == "" {
-		t.Skip("SPANNER_PROJECT or SPANNER_INSTANCE not set, skipping PostgreSQL tests")
-	}
-
+	sourceConfig := getSpannerPgVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
-	// Create admin client
-	adminClient, err := database.NewDatabaseAdminClient(ctx)
-	if err != nil {
-		t.Fatalf("unable to create admin client: %s", err)
-	}
-	defer adminClient.Close()
+	t.Logf("Using PostgreSQL database: %s", SpannerPgDatabase)
+	dataClient, adminClient, dbString := newSpannerTestClients(t, SpannerProject, SpannerInstance, SpannerPgDatabase)
 
-	dbName := SpannerPgDatabase
-	if dbName == "" {
-		dbName = "pg_test_database"
-	}
-	t.Logf("Using PostgreSQL database: %s", dbName)
+	runNow := time.Now()
+	pgParamTable := newSpannerTestObjectName("param_table", runNow)
+	pgVectorTable := newSpannerTestObjectName("vector_table", runNow)
+	pgNegDdlTable := newSpannerTestObjectName("neg_ddl_table", runNow)
 
-	dbString := fmt.Sprintf("projects/%s/instances/%s/databases/%s", SpannerProject, SpannerInstance, dbName)
-	dataClient, err := spanner.NewClient(ctx, dbString)
-	if err != nil {
-		t.Fatalf("unable to create data client: %s", err)
-	}
-	defer dataClient.Close()
+	createPgParamStmt, pgParamToolStmt, pgParamMutations := getSpannerPgParamToolInfo(pgParamTable)
+	createPgVectorStmt := getSpannerPgVectorTableDDL(pgVectorTable)
 
-	cleanupOldSpannerResources(t, ctx, adminClient, dataClient, dbString, "public")
+	createStmts := []string{createPgParamStmt, createPgVectorStmt}
+	dropStmts := orderSpannerDropStatements(
+		nil,
+		[]string{pgParamTable, pgVectorTable, pgNegDdlTable},
+		quoteSpannerPostgresIdent,
+	)
+	applySpannerDdl(t, ctx, adminClient, dbString, createStmts, dropStmts)
+	seedSpannerMutations(t, ctx, dataClient, pgParamMutations...)
 
-	// Set up table for semantic search
-	vectorTableName, tearDownVectorTable := setupSpannerPgVectorTable(t, ctx, adminClient, dbString)
-	defer tearDownVectorTable(t)
+	insertStmt, searchStmt := getSpannerPgVectorSearchStmts(pgVectorTable)
+	toolsConfig := buildSpannerPgToolsConfig(t, sourceConfig, pgParamToolStmt)
+	toolsConfig = tests.AddSemanticSearchConfig(t, toolsConfig, SpannerToolType, insertStmt, searchStmt)
 
-	// Add semantic search tool config
-	insertStmt, searchStmt := getSpannerPgVectorSearchStmts(vectorTableName)
+	startSpannerToolbox(t, ctx, toolsConfig, "--enable-api")
 
-	config := map[string]any{
-		"sources": map[string]any{
-			"my-instance": map[string]any{
-				"type":     "spanner",
-				"project":  SpannerProject,
-				"instance": SpannerInstance,
-				"database": dbName,
-				"dialect":  "postgresql",
-			},
-		},
-		"tools": map[string]any{},
-	}
-
-	toolsConfig := tests.AddSemanticSearchConfig(t, config, SpannerToolType, insertStmt, searchStmt)
-
-	cmd, cleanup, err := tests.StartCmd(ctx, toolsConfig, "--enable-api")
-	if err != nil {
-		t.Fatalf("command initialization returned an error: %s", err)
-	}
-	defer cleanup()
-
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
-	if err != nil {
-		t.Logf("toolbox command logs: \n%s", out)
-		t.Fatalf("toolbox didn't start successfully: %s", err)
-	}
-
-	// Run semantic search test
+	runSpannerPgToolsTest(t, pgParamTable, pgNegDdlTable, pgParamTable, pgVectorTable)
 	tests.RunSemanticSearchToolInvokeTest(t, "[]", "", "The quick brown fox")
 }
