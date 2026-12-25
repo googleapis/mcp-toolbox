@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
@@ -33,6 +34,63 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"google.golang.org/api/option"
 )
+
+const (
+	otlpTracesPath  = "/v1/traces"
+	otlpMetricsPath = "/v1/metrics"
+)
+
+// resolveOTLPEndpointURL resolves an OTLP endpoint when it includes a URL
+// scheme (e.g. "http://127.0.0.1:4318") into a full signal URL suitable for
+// OTLP/HTTP WithEndpointURL. If telemetryOTLP has no scheme (e.g.
+// "127.0.0.1:4318"), it returns ("", false, nil) so callers preserve existing
+// WithEndpoint behavior.
+func resolveOTLPEndpointURL(telemetryOTLP, signalPath string) (string, bool, error) {
+	if !strings.Contains(telemetryOTLP, "://") {
+		return "", false, nil
+	}
+	u, err := url.Parse(telemetryOTLP)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid OTLP endpoint URL %q: %w", telemetryOTLP, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false, fmt.Errorf("unsupported OTLP endpoint scheme %q in %q: expected http or https", u.Scheme, telemetryOTLP)
+	}
+	if u.Host == "" {
+		return "", false, fmt.Errorf("invalid OTLP endpoint URL %q: missing host", telemetryOTLP)
+	}
+	u.Scheme = scheme
+	cleanPath := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(cleanPath, signalPath) {
+		cleanPath += signalPath
+	}
+	u.Path = cleanPath
+	u.RawPath = ""
+	return u.String(), true, nil
+}
+
+func otlpTraceEndpointOption(telemetryOTLP string) (otlptracehttp.Option, error) {
+	endpointURL, isURL, err := resolveOTLPEndpointURL(telemetryOTLP, otlpTracesPath)
+	if err != nil {
+		return nil, err
+	}
+	if isURL {
+		return otlptracehttp.WithEndpointURL(endpointURL), nil
+	}
+	return otlptracehttp.WithEndpoint(telemetryOTLP), nil
+}
+
+func otlpMetricEndpointOption(telemetryOTLP string) (otlpmetrichttp.Option, error) {
+	endpointURL, isURL, err := resolveOTLPEndpointURL(telemetryOTLP, otlpMetricsPath)
+	if err != nil {
+		return nil, err
+	}
+	if isURL {
+		return otlpmetrichttp.WithEndpointURL(endpointURL), nil
+	}
+	return otlpmetrichttp.WithEndpoint(telemetryOTLP), nil
+}
 
 // setupOTelSDK bootstraps the OpenTelemetry pipeline.
 // If it does not return an error, make sure to call shutdown for proper cleanup.
@@ -124,7 +182,11 @@ func newTracerProvider(ctx context.Context, r *resource.Resource, telemetryOTLP 
 	if telemetryOTLP != "" {
 		// otlptracehttp provides an OTLP span exporter using HTTP with protobuf payloads.
 		// By default, the telemetry is sent to https://localhost:4318/v1/traces.
-		otlpExporter, err := otlptracehttp.New(ctx, otlptracehttp.WithEndpoint(telemetryOTLP))
+		endpointOpt, err := otlpTraceEndpointOption(telemetryOTLP)
+		if err != nil {
+			return nil, err
+		}
+		otlpExporter, err := otlptracehttp.New(ctx, endpointOpt)
 		if err != nil {
 			return nil, err
 		}
@@ -172,7 +234,11 @@ func newMeterProvider(ctx context.Context, r *resource.Resource, telemetryOTLP s
 	if telemetryOTLP != "" {
 		// otlpmetrichttp provides an OTLP metrics exporter using HTTP with protobuf payloads.
 		// By default, the telemetry is sent to https://localhost:4318/v1/metrics.
-		otlpExporter, err := otlpmetrichttp.New(ctx, otlpmetrichttp.WithEndpoint(telemetryOTLP))
+		endpointOpt, err := otlpMetricEndpointOption(telemetryOTLP)
+		if err != nil {
+			return nil, err
+		}
+		otlpExporter, err := otlpmetrichttp.New(ctx, endpointOpt)
 		if err != nil {
 			return nil, err
 		}
