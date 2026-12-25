@@ -20,6 +20,18 @@ import (
 	"reflect"
 )
 
+// binaryTypes are the column types, as named by the driver, whose values are
+// raw bytes rather than text.
+var binaryTypes = map[string]bool{
+	"BINARY":     true,
+	"VARBINARY":  true,
+	"TINYBLOB":   true,
+	"BLOB":       true,
+	"MEDIUMBLOB": true,
+	"LONGBLOB":   true,
+	"GEOMETRY":   true,
+}
+
 // ConvertToType handles casting mysql returns to the right type
 // types for mysql driver: https://github.com/go-sql-driver/mysql/blob/v1.9.3/fields.go
 // all numeric type or unknown type will be return as is.
@@ -35,6 +47,11 @@ func ConvertToType(t *sql.ColumnType, v any) (any, error) {
 				return nil, err
 			}
 			return unmarshaledData, nil
+		}
+		// Binary values stay as []byte, which encoding/json writes as base64.
+		// As a string, every byte that isn't valid UTF-8 would be replaced.
+		if binaryTypes[t.DatabaseTypeName()] {
+			return v, nil
 		}
 		return string(v.([]byte)), nil
 	default:
