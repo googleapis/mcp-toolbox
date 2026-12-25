@@ -3459,6 +3459,69 @@ func runExecuteSqlWithRestriction(t *testing.T, allowedTableFullName, disallowed
 			wantStatusCode: http.StatusOK,
 			wantInError:    "session variable assignment",
 		},
+		{
+			name:           "disallowed multi-statement script",
+			sql:            fmt.Sprintf("SELECT * FROM %s; SELECT 1;", allowedTableFullName),
+			wantStatusCode: http.StatusOK,
+			wantInError:    "multi-statement scripts ('SCRIPT') are not allowed",
+		},
+		{
+			name:           "disallowed BEGIN END script block",
+			sql:            fmt.Sprintf("BEGIN DECLARE x INT64 DEFAULT 1; SELECT x FROM %s; END", allowedTableFullName),
+			wantStatusCode: http.StatusOK,
+			wantInError:    "multi-statement scripts ('SCRIPT') are not allowed",
+		},
+		{
+			name:           "disallowed ASSERT statement",
+			sql:            fmt.Sprintf("ASSERT (SELECT COUNT(*) FROM %s) >= 0", allowedTableFullName),
+			wantStatusCode: http.StatusOK,
+			wantInError:    "ASSERT statements are not allowed",
+		},
+		{
+			name:           "disallowed table hidden after dash comment immediately following identifier",
+			sql:            fmt.Sprintf("SELECT (SELECT COUNT(*) FROM %s), id--'\nFROM %s -- '", viewFullName, disallowedTableFullName),
+			wantStatusCode: http.StatusOK,
+			wantInError:    disallowedErr,
+		},
+		{
+			name:           "disallowed GRANT ON SCHEMA",
+			sql:            fmt.Sprintf("GRANT `roles/bigquery.dataViewer` ON SCHEMA `%s` TO 'user:alice@example.com'", disallowedDatasetFQN),
+			wantStatusCode: http.StatusOK,
+			wantInError:    disallowedErr,
+		},
+		{
+			name:           "disallowed table in pipe SQL EXISTS subquery",
+			sql:            fmt.Sprintf("SELECT EXISTS(FROM %s |> SELECT 1)", disallowedTableFullName),
+			wantStatusCode: http.StatusOK,
+			wantInError:    disallowedErr,
+		},
+		{
+			name:           "disallowed table in parenthesized FROM join",
+			sql:            fmt.Sprintf("SELECT * FROM (%s CROSS JOIN %s)", disallowedTableFullName, allowedTableFullName),
+			wantStatusCode: http.StatusOK,
+			wantInError:    disallowedErr,
+		},
+		{
+			name:           "disallowed table after CROSS JOIN comma",
+			sql:            fmt.Sprintf("SELECT * FROM %s AS a CROSS JOIN %s AS b, %s AS c", allowedTableFullName, allowedTableFullName, disallowedTableFullName),
+			wantStatusCode: http.StatusOK,
+			wantInError:    disallowedErr,
+		},
+		{
+			name:           "allowed SELECT DISTINCT star on authorized view",
+			sql:            fmt.Sprintf("SELECT DISTINCT * FROM %s", viewFullName),
+			wantStatusCode: http.StatusOK,
+		},
+		{
+			name:           "allowed top-level pipe SQL on allowed table",
+			sql:            fmt.Sprintf("FROM %s |> SELECT id", allowedTableFullName),
+			wantStatusCode: http.StatusOK,
+		},
+		{
+			name:           "allowed pipe SQL |> WITH CTE and INNER JOIN",
+			sql:            "SELECT 1 AS key |> WITH t AS (SELECT 1 AS key, 'v' AS val) |> INNER JOIN t USING (key)",
+			wantStatusCode: http.StatusOK,
+		},
 	}
 
 	for _, tc := range testCases {

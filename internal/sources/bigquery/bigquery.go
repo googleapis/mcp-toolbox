@@ -705,7 +705,7 @@ func NormalizeValue(v any) any {
 		if iv == nil {
 			return nil
 		}
-		return iv.String()
+		return formatInterval(iv)
 	}
 
 	// Handle RANGE. Return BigQuery's range literal (e.g.
@@ -790,6 +790,28 @@ func rangeBound(v bigqueryapi.Value) string {
 	default:
 		return fmt.Sprint(b)
 	}
+}
+
+// formatInterval returns an INTERVAL in BigQuery's canonical string format.
+// IntervalValue.String trims trailing zeros from fractional seconds
+// ("0-0 0 0:0:0.5"), but BigQuery prints the fraction with exactly 3 digits
+// when it fits in milliseconds and 6 digits otherwise ("0-0 0 0:0:0.500",
+// "0-0 0 0:0:0.123456"). This pads the fraction back to that width.
+func formatInterval(iv *bigqueryapi.IntervalValue) string {
+	s := iv.String()
+	i := strings.LastIndexByte(s, '.')
+	if i < 0 {
+		return s
+	}
+	frac := len(s) - i - 1
+	width := 6
+	if frac <= 3 {
+		width = 3
+	}
+	if pad := width - frac; pad > 0 {
+		s += strings.Repeat("0", pad)
+	}
+	return s
 }
 
 // NormalizeFieldValue converts a BigQuery value using its schema field, so that
