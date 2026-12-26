@@ -385,7 +385,7 @@ func runSpannerExecuteSqlToolInvokeTest(t *testing.T, select1Want, invokeParamWa
 }
 
 // Helper function to verify table list results
-func verifyTableListResult(t *testing.T, body map[string]interface{}, expectedTables []string, expectedSimpleFormat bool) {
+func verifyTableListResult(t *testing.T, body map[string]interface{}, expectedTables []string, expectedSimpleFormat bool, expectedCompactFormat bool) {
 	// Parse the result
 	result, ok := body["result"].(string)
 	if !ok {
@@ -396,6 +396,30 @@ func verifyTableListResult(t *testing.T, body map[string]interface{}, expectedTa
 	err := json.Unmarshal([]byte(result), &tables)
 	if err != nil {
 		t.Fatalf("unable to parse result as JSON array: %s", err)
+	}
+
+	if expectedCompactFormat {
+		foundTables := make(map[string]bool)
+		for _, item := range tables {
+			ddl, ok := item.(string)
+			if !ok {
+				t.Fatalf("expected compact DDL string, got %T: %v", item, item)
+			}
+			if !strings.HasPrefix(ddl, "CREATE TABLE ") {
+				t.Errorf("expected DDL starting with 'CREATE TABLE ', got %q", ddl)
+			}
+			for _, expected := range expectedTables {
+				if strings.HasPrefix(ddl, fmt.Sprintf("CREATE TABLE %s (", expected)) {
+					foundTables[expected] = true
+				}
+			}
+		}
+		for _, expected := range expectedTables {
+			if !foundTables[expected] {
+				t.Errorf("expected compact DDL for table %s not found in %v", expected, tables)
+			}
+		}
+		return
 	}
 
 	// If we expect specific tables, verify they exist
@@ -439,10 +463,11 @@ func verifyTableListResult(t *testing.T, body map[string]interface{}, expectedTa
 // runSpannerListTablesTest tests the spanner-list-tables tool
 func runSpannerListTablesTest(t *testing.T, tableNameParam, tableNameAuth, tableNameTemplateParam string) {
 	invokeTcs := []struct {
-		name            string
-		requestBody     io.Reader
-		expectedTables  []string // empty means don't check specific tables
-		useSimpleFormat bool
+		name             string
+		requestBody      io.Reader
+		expectedTables   []string // empty means don't check specific tables
+		useSimpleFormat  bool
+		useCompactFormat bool
 	}{
 		{
 			name:           "list all tables with detailed format",
@@ -454,6 +479,12 @@ func runSpannerListTablesTest(t *testing.T, tableNameParam, tableNameAuth, table
 			requestBody:     bytes.NewBuffer([]byte(`{"output_format": "simple"}`)),
 			expectedTables:  []string{tableNameParam, tableNameAuth, tableNameTemplateParam},
 			useSimpleFormat: true,
+		},
+		{
+			name:             "list tables with compact format",
+			requestBody:      bytes.NewBuffer([]byte(`{"output_format": "compact"}`)),
+			expectedTables:   []string{tableNameParam, tableNameAuth, tableNameTemplateParam},
+			useCompactFormat: true,
 		},
 		{
 			name:           "list specific tables",
@@ -486,7 +517,7 @@ func runSpannerListTablesTest(t *testing.T, tableNameParam, tableNameAuth, table
 				t.Fatalf("error parsing response body: %s", err)
 			}
 
-			verifyTableListResult(t, body, tc.expectedTables, tc.useSimpleFormat)
+			verifyTableListResult(t, body, tc.expectedTables, tc.useSimpleFormat, tc.useCompactFormat)
 		})
 	}
 }

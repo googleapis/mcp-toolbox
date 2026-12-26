@@ -15,6 +15,7 @@
 package spannerlisttables_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -112,4 +113,29 @@ func TestParseFromYamlListTables(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInitializeIncludesCompactFormat(t *testing.T) {
+	cfg := spannerlisttables.Config{
+		ConfigBase: tools.ConfigBase{Name: "list_schemas"},
+		Type:       "spanner-list-tables",
+		Source:     "my-spanner",
+	}
+	tool, err := cfg.Initialize(t.Context())
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	manifest := tool.StaticManifest()
+	for _, p := range manifest.Parameters {
+		if p.Name == "output_format" {
+			if !strings.Contains(p.Description, "compact") {
+				t.Fatalf("output_format description missing 'compact': %q", p.Description)
+			}
+			if strings.Contains(p.Description, "INTERLEAVED") {
+				t.Fatalf("output_format description should use INTERLEAVE, not INTERLEAVED: %q", p.Description)
+			}
+			return
+		}
+	}
+	t.Fatal("output_format parameter missing from manifest")
 }
