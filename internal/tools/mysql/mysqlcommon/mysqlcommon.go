@@ -36,6 +36,16 @@ func ConvertToType(t *sql.ColumnType, v any) (any, error) {
 			}
 			return unmarshaledData, nil
 		}
+		if t.DatabaseTypeName() == "BIT" {
+			// BIT(M) values arrive as up to 8 big-endian bytes. Return the
+			// number they hold (what SELECT bit_col + 0 returns) instead of the
+			// raw bytes as a string.
+			var n uint64
+			for _, b := range v.([]byte) {
+				n = n<<8 | uint64(b)
+			}
+			return n, nil
+		}
 		return string(v.([]byte)), nil
 	default:
 		return v, nil
