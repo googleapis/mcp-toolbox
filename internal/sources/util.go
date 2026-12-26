@@ -35,6 +35,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/jackc/pgx/v5/pgtype"
+	ybpgtype "github.com/yugabyte/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -118,10 +119,13 @@ var textFormatOIDs = map[uint32]bool{601: true, 602: true, 603: true, 604: true,
 var textFormatArrayOIDs = map[uint32]bool{1018: true, 1019: true, 1020: true, 1027: true, 629: true, 719: true, 1010: true}
 
 // pgValueToText converts a pgx geometric or tid value to its PostgreSQL text
-// format. Any other value, including nil, is returned unchanged.
+// format. The yugabytedb source decodes rows with the yugabyte/pgx fork, whose
+// pgtype values are distinct types, so both are handled. Any other value,
+// including nil, is returned unchanged.
 func pgValueToText(val any) any {
 	switch val.(type) {
-	case pgtype.Lseg, pgtype.Path, pgtype.Box, pgtype.Polygon, pgtype.Line, pgtype.Circle, pgtype.TID:
+	case pgtype.Lseg, pgtype.Path, pgtype.Box, pgtype.Polygon, pgtype.Line, pgtype.Circle, pgtype.TID,
+		ybpgtype.Lseg, ybpgtype.Path, ybpgtype.Box, ybpgtype.Polygon, ybpgtype.Line, ybpgtype.Circle, ybpgtype.TID:
 		text, err := val.(driver.Valuer).Value()
 		if err != nil {
 			return val
@@ -136,8 +140,18 @@ func pgValueToText(val any) any {
 // by pgx (e.g. "1010"). It reports false if val is not a valid pgtype.Bits
 // (e.g. nil for NULL) or if its Len is negative or longer than its Bytes.
 func pgBitsText(val any) (string, bool) {
-	b, ok := val.(pgtype.Bits)
-	if !ok || !b.Valid || b.Len < 0 || int(b.Len) > len(b.Bytes)*8 {
+	var b pgtype.Bits
+	switch v := val.(type) {
+	case pgtype.Bits:
+		b = v
+	case ybpgtype.Bits:
+		// The yugabytedb source decodes rows with the yugabyte/pgx fork, whose
+		// Bits has the same fields as pgx's.
+		b = pgtype.Bits(v)
+	default:
+		return "", false
+	}
+	if !b.Valid || b.Len < 0 || int(b.Len) > len(b.Bytes)*8 {
 		return "", false
 	}
 	var sb strings.Builder
