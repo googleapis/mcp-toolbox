@@ -178,6 +178,8 @@ func TestSnowflake(t *testing.T) {
 		tests.WithExecuteCreateWant(createWant),
 		tests.WithExecuteDropWant(dropWant),
 	)
+	// Columns must come back in SELECT order, not sorted by name.
+	tests.RunToolInvokeParametersTest(t, "my-exec-sql-tool", []byte(`{"sql": "SELECT 2 AS \"b\", 1 AS \"a\""}`), `[{"b":"2","a":"1"}]`)
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam)
 }
 

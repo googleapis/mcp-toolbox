@@ -17,6 +17,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"github.com/googleapis/mcp-toolbox/internal/util/orderedmap"
 	_ "modernc.org/sqlite"
 )
 
@@ -381,11 +382,24 @@ func TestRunSQLReadOnlyEnforcementAndReadWrite(t *testing.T) {
 		t.Fatalf("RunSQL(readOnly=true, SELECT) failed: %v", err)
 	}
 	wantRows := []any{
-		map[string]any{"id": "1", "name": "Alice"},
-		map[string]any{"id": "2", "name": "Bob"},
+		orderedmap.Row{Columns: []orderedmap.Column{{Name: "id", Value: "1"}, {Name: "name", Value: "Alice"}}},
+		orderedmap.Row{Columns: []orderedmap.Column{{Name: "id", Value: "2"}, {Name: "name", Value: "Bob"}}},
 	}
 	if diff := cmp.Diff(wantRows, gotRows); diff != "" {
 		t.Fatalf("RunSQL(readOnly=true, SELECT) mismatch (-want +got):\n%s", diff)
+	}
+
+	// Columns come back in SELECT order, not sorted by name.
+	gotOrdered, err := src.RunSQL(ctx, "SELECT name, id FROM users ORDER BY id", nil, true)
+	if err != nil {
+		t.Fatalf("RunSQL(readOnly=true, SELECT name, id) failed: %v", err)
+	}
+	wantOrdered := []any{
+		orderedmap.Row{Columns: []orderedmap.Column{{Name: "name", Value: "Alice"}, {Name: "id", Value: "1"}}},
+		orderedmap.Row{Columns: []orderedmap.Column{{Name: "name", Value: "Bob"}, {Name: "id", Value: "2"}}},
+	}
+	if diff := cmp.Diff(wantOrdered, gotOrdered); diff != "" {
+		t.Fatalf("RunSQL(readOnly=true, SELECT name, id) mismatch (-want +got):\n%s", diff)
 	}
 
 	// Read-only DML, DDL, and stacked statements are blocked without mutating data.
@@ -433,7 +447,7 @@ func TestRunSQLReadOnlyEnforcementAndReadWrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunSQL(readOnly=false, SELECT) failed: %v", err)
 	}
-	wantRWSelect := []any{map[string]any{"name": "UpdatedAlice"}}
+	wantRWSelect := []any{orderedmap.Row{Columns: []orderedmap.Column{{Name: "name", Value: "UpdatedAlice"}}}}
 	if diff := cmp.Diff(wantRWSelect, gotRWSelect); diff != "" {
 		t.Fatalf("RunSQL(readOnly=false, SELECT) mismatch (-want +got):\n%s", diff)
 	}
@@ -617,7 +631,7 @@ func TestRunSQLReadOnlyFallbackForGoOraDriver(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RunSQL(readOnly=true) fallback failed: %v", err)
 			}
-			want := []any{map[string]any{"VAL": "ok"}}
+			want := []any{orderedmap.Row{Columns: []orderedmap.Column{{Name: "VAL", Value: "ok"}}}}
 			if diff := cmp.Diff(want, got); diff != "" {
 				t.Fatalf("RunSQL(readOnly=true) fallback result mismatch (-want +got):\n%s", diff)
 			}
@@ -662,7 +676,7 @@ func TestRunSQLSelectForUpdateRouting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunSQL(readOnly=false, FOR UPDATE) failed: %v", err)
 	}
-	want := []any{map[string]any{"VAL": "ok"}}
+	want := []any{orderedmap.Row{Columns: []orderedmap.Column{{Name: "VAL", Value: "ok"}}}}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("RunSQL(readOnly=false, FOR UPDATE) result mismatch (-want +got):\n%s", diff)
 	}
@@ -708,7 +722,7 @@ func TestRunSQLReadOnlyRetriesORA01466(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunSQL(readOnly=true) failed after ORA-01466 retries: %v", err)
 		}
-		want := []any{map[string]any{"VAL": "ok"}}
+		want := []any{orderedmap.Row{Columns: []orderedmap.Column{{Name: "VAL", Value: "ok"}}}}
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Fatalf("RunSQL(readOnly=true) result mismatch (-want +got):\n%s", diff)
 		}

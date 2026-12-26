@@ -17,6 +17,7 @@ import (
 
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/googleapis/mcp-toolbox/internal/util/orderedmap"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -224,34 +225,34 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any, rea
 			return nil, fmt.Errorf("unable to scan row: %w", err)
 		}
 
-		vMap := make(map[string]any)
+		row := orderedmap.Row{}
 		for i, col := range cols {
 			receiver := values[i]
 
 			switch v := receiver.(type) {
 			case *sql.NullInt64:
 				if v.Valid {
-					vMap[col] = v.Int64
+					row.Add(col, v.Int64)
 				} else {
-					vMap[col] = nil
+					row.Add(col, nil)
 				}
 			case *sql.NullFloat64:
 				if v.Valid {
-					vMap[col] = v.Float64
+					row.Add(col, v.Float64)
 				} else {
-					vMap[col] = nil
+					row.Add(col, nil)
 				}
 			case *sql.NullString:
 				if v.Valid {
-					vMap[col] = v.String
+					row.Add(col, v.String)
 				} else {
-					vMap[col] = nil
+					row.Add(col, nil)
 				}
 			case *sql.NullTime:
 				if v.Valid {
-					vMap[col] = v.Time
+					row.Add(col, v.Time)
 				} else {
-					vMap[col] = nil
+					row.Add(col, nil)
 				}
 			case *sql.RawBytes:
 				if *v != nil {
@@ -259,15 +260,15 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any, rea
 					if err := json.Unmarshal(*v, &unmarshaledData); err != nil {
 						return nil, fmt.Errorf("unable to unmarshal json data for column %s", col)
 					}
-					vMap[col] = unmarshaledData
+					row.Add(col, unmarshaledData)
 				} else {
-					vMap[col] = nil
+					row.Add(col, nil)
 				}
 			default:
 				return nil, fmt.Errorf("unexpected receiver type: %T", v)
 			}
 		}
-		out = append(out, vMap)
+		out = append(out, row)
 	}
 
 	if err := rows.Err(); err != nil {
