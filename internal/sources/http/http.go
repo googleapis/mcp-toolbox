@@ -337,12 +337,14 @@ func parseCIDRs(list []string) ([]*net.IPNet, error) {
 		if entry == "" {
 			continue
 		}
-		// If it is a single IP address (does not contain a slash), we can append /32 or /128
+		// If it is a single IP address (does not contain a slash), append /32 or /128.
+		// Normalize IPv4-mapped IPv6 literals via ip4.String() before appending "/32";
+		// otherwise net.ParseCIDR treats the literal as a 128-bit IPv6 address and
+		// masks it down to "::/32".
 		if !strings.Contains(entry, "/") {
-			ip := net.ParseIP(entry)
-			if ip != nil {
-				if ip.To4() != nil {
-					entry = entry + "/32"
+			if ip := net.ParseIP(entry); ip != nil {
+				if ip4 := ip.To4(); ip4 != nil {
+					entry = ip4.String() + "/32"
 				} else {
 					entry = entry + "/128"
 				}
