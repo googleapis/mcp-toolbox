@@ -435,6 +435,9 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 			)
 			return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
 		}
+		if err := mcputil.ValidateClientAuthHeader(ctx, authTokenHeadername); err != nil {
+			return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
+		}
 	}
 
 	var data map[string]any

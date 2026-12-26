@@ -253,6 +253,9 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 			)
 			return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
 		}
+		if err := mcputil.ValidateClientAuthHeader(ctx, authTokenHeadername); err != nil {
+			return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
+		}
 	}
 
 	// marshal arguments and decode it using decodeJSON instead to prevent loss between floats/int.
