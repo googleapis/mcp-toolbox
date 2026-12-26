@@ -113,6 +113,10 @@ func (s *Source) PostgresPool() *pgxpool.Pool {
 	return s.Pool
 }
 
+// PostgresDialect marks the source as one that runs PostgreSQL statements
+// through RunSQL, which is what the Postgres tools require of a source.
+func (s *Source) PostgresDialect() {}
+
 func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (any, error) {
 	statement = sqlcommenter.PrependComment(ctx, statement, SourceType, s.SQLCommenter)
 	results, err := s.PostgresPool().Query(ctx, statement, params...)
