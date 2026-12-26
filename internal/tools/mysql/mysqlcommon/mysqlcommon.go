@@ -15,6 +15,7 @@
 package mysqlcommon
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"reflect"
@@ -30,7 +31,11 @@ func ConvertToType(t *sql.ColumnType, v any) (any, error) {
 		if t.DatabaseTypeName() == "JSON" {
 			// unmarshal JSON data before storing to prevent double marshaling
 			var unmarshaledData any
-			err := json.Unmarshal(v.([]byte), &unmarshaledData)
+			// UseNumber keeps numbers as written. Without it, integers above
+			// 2^53 would be rounded to the nearest float64.
+			dec := json.NewDecoder(bytes.NewReader(v.([]byte)))
+			dec.UseNumber()
+			err := dec.Decode(&unmarshaledData)
 			if err != nil {
 				return nil, err
 			}
