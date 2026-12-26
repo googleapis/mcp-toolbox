@@ -1099,6 +1099,12 @@ func (p *IntParameter) Parse(v any) (any, error) {
 		out = int(newV)
 	case int64:
 		out = int(newV)
+	case uint64:
+		// YAML decodes non-negative integers inside array and map defaults as uint64.
+		if newV > math.MaxInt {
+			return nil, p.typeError(TypeInt, v)
+		}
+		out = int(newV)
 	case float64:
 		// JWT claims and standard JSON decoding produce float64 for numbers.
 		// float64(math.MinInt) is exact (-2^(N-1)), while float64(math.MaxInt)
@@ -1217,6 +1223,15 @@ func (p *FloatParameter) Parse(v any) (any, error) {
 		out = float64(newV)
 	case float64:
 		out = newV
+	// YAML decodes whole numbers inside array and map defaults as integers.
+	case int:
+		out = float64(newV)
+	case int32:
+		out = float64(newV)
+	case int64:
+		out = float64(newV)
+	case uint64:
+		out = float64(newV)
 	case json.Number:
 		newI, err := newV.Float64()
 		if err != nil {
