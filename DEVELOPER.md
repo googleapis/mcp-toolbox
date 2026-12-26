@@ -255,8 +255,8 @@ Remember to keep your PRs small. For example, if you are contributing a new Sour
 * **Define a `Tool` struct** that **embeds
   [`tools.BaseTool[Config]`](https://github.com/googleapis/mcp-toolbox/blob/main/internal/tools/tools.go)**.
   `BaseTool` provides default implementations of most of the `Tool` interface —
-  `GetName`, `GetDescription`, `GetAuthRequired`, `GetScopesRequired`,
-  `GetAnnotations`, `Manifest`, `GetParameters`,
+  `GetName`, `GetSourceName`, `GetDescription`, `GetAuthRequired`,
+  `GetScopesRequired`, `GetAnnotations`, `Manifest`, `GetParameters`,
   `RequiresClientAuthorization`, `GetAuthTokenHeaderName`, and `EmbedParams`.
   **Do not re-declare these** — eliminating that boilerplate is the entire point
   of embedding `BaseTool`.
@@ -270,6 +270,9 @@ Remember to keep your PRs small. For example, if you are contributing a new Sour
   interface**:
   * `ToolConfigType() string`: Returns a unique string identifier for your tool
     (e.g., `"newdb-tool"`).
+  * `GetSourceName() string`: Returns the name of the source the tool is
+    configured to use (typically `cfg.Source`), or `""` if the tool does not
+    use a source. `BaseTool` forwards `Tool.GetSourceName()` to this method.
   * `Initialize(srcs map[string]sources.Source) (tools.Tool, error)`: Validates
     the config, processes parameters, and returns your `Tool` constructed via
     `tools.NewBaseTool(cfg, annotations, manifest, staticParameters)`.
@@ -565,6 +568,10 @@ variables for each source.
   * The Cloud Build service account is a user
 * BigQuery - setup in the test project
   * The Cloud Build service account is a user
+* ClickHouse - ephemeral `clickhouse/clickhouse-server:25.7` container via
+  testcontainers (set `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT`, `CLICKHOUSE_USER`,
+  `CLICKHOUSE_PASS`, `CLICKHOUSE_DATABASE`, and `CLICKHOUSE_PROTOCOL` to use an
+  existing instance)
 * Cloud SQL Postgres - setup in the test project
   * The Cloud Build service account is a user
 * Cloud SQL MySQL - setup in the test project
@@ -588,7 +595,8 @@ variables for each source.
   * The Cloud Build service account is a user
 * MySQL - ephemeral `mysql:8.4` container via testcontainers (set
   `MYSQL_HOST` to use an existing instance)
-* Neo4j - setup in the test project on a GCE VM
+* Neo4j - ephemeral `neo4j:5.26` container via testcontainers (set `NEO4J_URI`,
+  `NEO4J_USER`, `NEO4J_PASS`, and `NEO4J_DATABASE` to use an existing instance)
 * OceanBase - ephemeral `oceanbase/oceanbase-ce:4.4.2.1-101000022026050611`
   container via testcontainers (set `OCEANBASE_HOST`, `OCEANBASE_PORT`,
   `OCEANBASE_USER`, `OCEANBASE_PASSWORD`, and `OCEANBASE_DATABASE` to use an
@@ -597,11 +605,18 @@ variables for each source.
   testcontainers (set `ORACLE_HOST`, `ORACLE_USERNAME`, `ORACLE_PASSWORD`, and
   `ORACLE_SERVER_NAME` to use an existing instance)
 * Postgres - setup in the test project using an AlloyDB instance
+* SingleStore - ephemeral `ghcr.io/singlestore-labs/singlestoredb-dev:0.2.90`
+  container via testcontainers (set `SINGLESTORE_HOST`, `SINGLESTORE_PORT`,
+  `SINGLESTORE_USER`, `SINGLESTORE_PASSWORD`, and `SINGLESTORE_DATABASE` to use
+  an existing instance)
 * Spanner - setup in the test project
   * The Cloud Build service account is a user
 * SQL Server - setup in the test project using a Cloud SQL instance
 * SQLite -  setup in the integration test, where we create a temporary database
   file
+* YugabyteDB - ephemeral `yugabytedb/yugabyte` container via testcontainers
+  (set `YUGABYTEDB_HOST`, `YUGABYTEDB_PORT`, `YUGABYTEDB_USER`,
+  `YUGABYTEDB_PASS`, and `YUGABYTEDB_DATABASE` to use an existing instance)
 
 ### Link Checking and Fixing with Lychee
 

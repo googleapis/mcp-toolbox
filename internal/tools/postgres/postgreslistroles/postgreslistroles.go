@@ -43,19 +43,23 @@ const listRolesStatement = `
             r.rolreplication AS is_replication_role,
             r.rolbypassrls AS bypass_rls,
             r.rolvaliduntil AS valid_until,
-            -- List of roles that belong to this role (Direct Members)
+            -- List of roles that belong to this role (Direct Members).
+            -- Since PostgreSQL 16 pg_auth_members has one row per grantor,
+            -- so the same membership can appear more than once.
             ARRAY(
-                SELECT m_r.rolname
+                SELECT DISTINCT m_r.rolname
                 FROM pg_auth_members pam
                 JOIN pg_roles m_r ON pam.member = m_r.oid
                 WHERE pam.roleid = r.oid
+                ORDER BY m_r.rolname
             ) AS direct_members,
             -- List of roles that this role belongs to (Member Of)
             ARRAY(
-                SELECT g_r.rolname
+                SELECT DISTINCT g_r.rolname
                 FROM pg_auth_members pam
                 JOIN pg_roles g_r ON pam.roleid = g_r.oid
                 WHERE pam.member = r.oid
+                ORDER BY g_r.rolname
             ) AS member_of
         FROM pg_roles r
     -- Exclude system and internal roles
@@ -102,6 +106,10 @@ func (cfg Config) ToolConfigType() string {
 	return resourceType
 }
 
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	allParameters := parameters.Parameters{
 		parameters.NewStringParameter("role_name", "Optional: a text to filter results by role name. The input is used within a LIKE clause.", parameters.WithStringDefault("")),
@@ -144,10 +152,6 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.ProcessGeneralError(err)
 	}
 	return resp, nil
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {

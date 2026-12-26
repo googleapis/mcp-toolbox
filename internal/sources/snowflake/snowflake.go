@@ -17,6 +17,7 @@ package snowflake
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
@@ -140,11 +141,11 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 	return out, nil
 }
 
-func initSnowflakeConnection(ctx context.Context, tracer trace.Tracer, name, account, user, password, database, schema, warehouse, role string) (*sqlx.DB, error) {
-	//nolint:all // Reassigned ctx
-	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
-	defer span.End()
-
+// snowflakeDSN builds a Snowflake driver DSN from connection parameters.
+// Values are query-escaped because gosnowflake's ParseDSN query-unescapes
+// user, password, database, schema, warehouse, and role. The account is passed
+// through unchanged because the driver reads it as the host authority.
+func snowflakeDSN(account, user, password, database, schema, warehouse, role string) string {
 	// Set defaults for optional parameters
 	if warehouse == "" {
 		warehouse = "COMPUTE_WH"
@@ -154,7 +155,18 @@ func initSnowflakeConnection(ctx context.Context, tracer trace.Tracer, name, acc
 	}
 
 	// Snowflake DSN format: user:password@account/database/schema?warehouse=warehouse&role=role
-	dsn := fmt.Sprintf("%s:%s@%s/%s/%s?warehouse=%s&role=%s", user, password, account, database, schema, warehouse, role)
+	return fmt.Sprintf("%s:%s@%s/%s/%s?warehouse=%s&role=%s",
+		url.QueryEscape(user), url.QueryEscape(password), account,
+		url.QueryEscape(database), url.QueryEscape(schema),
+		url.QueryEscape(warehouse), url.QueryEscape(role))
+}
+
+func initSnowflakeConnection(ctx context.Context, tracer trace.Tracer, name, account, user, password, database, schema, warehouse, role string) (*sqlx.DB, error) {
+	//nolint:all // Reassigned ctx
+	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
+	defer span.End()
+
+	dsn := snowflakeDSN(account, user, password, database, schema, warehouse, role)
 	db, err := sqlx.ConnectContext(ctx, "snowflake", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create connection: %w", err)

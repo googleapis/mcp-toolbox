@@ -69,11 +69,12 @@ func setUpServer(t *testing.T, router string, tools map[string]tools.Tool, promp
 	mcp.InitializeProtocols(mcp.ProtocolOptions{})
 
 	server := Server{
-		version:         testutils.MockVersionString,
-		logger:          testLogger,
-		instrumentation: instrumentation,
-		sseManager:      sseManager,
-		PrimitiveMgr:    primitiveManager,
+		version:          testutils.MockVersionString,
+		userAgentVersion: testutils.MockVersionString,
+		logger:           testLogger,
+		instrumentation:  instrumentation,
+		sseManager:       sseManager,
+		PrimitiveMgr:     primitiveManager,
 	}
 	for _, opt := range opts {
 		opt(&server)
