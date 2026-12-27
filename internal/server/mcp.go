@@ -872,7 +872,10 @@ func processMcpMessage(ctx context.Context, body []byte, s *Server, protocolVers
 			span.SetAttributes(attribute.String("error.type", metricErrorType))
 			return "", rpcErr, err
 		}
-		result, err := mcp.ProcessMethod(ctx, protocolVersion, baseMessage.Id, baseMessage.Method, g, s.PrimitiveMgr, body, header)
+		result, err := s.validateProtocolVersion(baseMessage.Id, protocolVersion, body, header)
+		if err == nil {
+			result, err = mcp.ProcessMethod(ctx, protocolVersion, baseMessage.Id, baseMessage.Method, g, s.PrimitiveMgr, body, header)
+		}
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
 			// Set error.type based on JSON-RPC error code
@@ -884,6 +887,35 @@ func processMcpMessage(ctx context.Context, body []byte, s *Server, protocolVers
 		}
 		return "", result, err
 	}
+}
+
+// validateProtocolVersion rejects a v2026-07-28 request with an earlier or
+// missing `MCP-Protocol-Version` header.
+func (s *Server) validateProtocolVersion(id jsonrpc.RequestId, protocolVersion string, body []byte, header http.Header) (any, error) {
+	// stdio transport will not have header
+	if header == nil || protocolVersion == mcputil.VERSION_20260728 {
+		return nil, nil
+	}
+	// an unsupported version is reported by ProcessMethod
+	if protocolVersion != "" && !slices.Contains(mcputil.GetSupportedVersions(s.enableDraftSpecs), protocolVersion) {
+		return nil, nil
+	}
+	var req struct {
+		Params struct {
+			Meta struct {
+				ProtocolVersion string `json:"io.modelcontextprotocol/protocolVersion"`
+			} `json:"_meta"`
+		} `json:"params"`
+	}
+	// malformed params are reported by the method handlers
+	if err := json.Unmarshal(body, &req); err != nil {
+		return nil, nil
+	}
+	if v := req.Params.Meta.ProtocolVersion; v == mcputil.VERSION_20260728 {
+		err := fmt.Errorf("MCP-Protocol-Version header value '%s' does not match body value '%s'", header.Get("Mcp-Protocol-Version"), v)
+		return jsonrpc.NewHeaderMismatchedError(id, err), err
+	}
+	return nil, nil
 }
 
 type prmResponse struct {
