@@ -16,7 +16,6 @@ package sqlite
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"regexp"
@@ -48,16 +47,7 @@ func TestMCPToolCallProtocolVersionMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %v", err)
 	}
-	defer cleanup()
-	defer func() {
-		cmd.Stop()
-		cmd.Close()
-		stopCtx, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancelStop()
-		if err := cmd.Wait(stopCtx); err != nil && !errors.Is(err, context.Canceled) {
-			t.Errorf("toolbox shutdown failed: %v", err)
-		}
-	}()
+	t.Cleanup(cleanup)
 	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelWait()
 	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)

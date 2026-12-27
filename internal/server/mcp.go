@@ -276,7 +276,7 @@ func (s *stdioSession) readInputStream(ctx context.Context) error {
 
 			var v string
 			var res any
-			v, res, err = processMcpMessage(msgCtx, []byte(line), s.server, protocol, "", nil, "")
+			v, res, err = processMcpMessage(msgCtx, []byte(line), s.server, protocol, metaProtocolVersion, "", nil, "")
 			if err != nil {
 				// errors during the processing of message will generate a valid MCP Error response.
 				// server can continue to run.
@@ -539,7 +539,7 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 
 	// This ensures the transport span becomes a child of the client span
 	// _meta.ProtocolVersion is not checked here for http transport.
-	_, ctx = extractMeta(ctx, body)
+	metaProtocolVersion, ctx := extractMeta(ctx, body)
 
 	// Create span for HTTP transport
 	ctx, span := s.instrumentation.Tracer.Start(ctx, "toolbox/server/mcp/http",
@@ -593,7 +593,7 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 
 	networkProtocolVersion := fmt.Sprintf("%d.%d", r.ProtoMajor, r.ProtoMinor)
 
-	v, res, err := processMcpMessage(ctx, body, s, protocolVersion, groupName, r.Header, networkProtocolVersion)
+	v, res, err := processMcpMessage(ctx, body, s, protocolVersion, metaProtocolVersion, groupName, r.Header, networkProtocolVersion)
 	if err != nil {
 		s.logger.DebugContext(ctx, fmt.Errorf("error processing message: %w", err).Error())
 	}
@@ -666,7 +666,7 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 }
 
 // processMcpMessage process the messages received from clients
-func processMcpMessage(ctx context.Context, body []byte, s *Server, protocolVersion string, groupName string, header http.Header, networkProtocolVersion string) (string, any, error) {
+func processMcpMessage(ctx context.Context, body []byte, s *Server, protocolVersion string, metaProtocolVersion string, groupName string, header http.Header, networkProtocolVersion string) (string, any, error) {
 	operationStart := time.Now()
 
 	logger, err := util.LoggerFromContext(ctx)
@@ -872,7 +872,7 @@ func processMcpMessage(ctx context.Context, body []byte, s *Server, protocolVers
 			span.SetAttributes(attribute.String("error.type", metricErrorType))
 			return "", rpcErr, err
 		}
-		result, err := s.validateProtocolVersion(baseMessage.Id, protocolVersion, body, header)
+		result, err := s.validateProtocolVersion(baseMessage.Id, protocolVersion, metaProtocolVersion, header)
 		if err == nil {
 			result, err = mcp.ProcessMethod(ctx, protocolVersion, baseMessage.Id, baseMessage.Method, g, s.PrimitiveMgr, body, header)
 		}
@@ -891,31 +891,17 @@ func processMcpMessage(ctx context.Context, body []byte, s *Server, protocolVers
 
 // validateProtocolVersion rejects a v2026-07-28 request with an earlier or
 // missing `MCP-Protocol-Version` header.
-func (s *Server) validateProtocolVersion(id jsonrpc.RequestId, protocolVersion string, body []byte, header http.Header) (any, error) {
+func (s *Server) validateProtocolVersion(id jsonrpc.RequestId, protocolVersion, metaProtocolVersion string, header http.Header) (any, error) {
 	// stdio transport will not have header
-	if header == nil || protocolVersion == mcputil.VERSION_20260728 {
+	if header == nil || metaProtocolVersion != mcputil.VERSION_20260728 || protocolVersion == metaProtocolVersion {
 		return nil, nil
 	}
 	// an unsupported version is reported by ProcessMethod
 	if protocolVersion != "" && !slices.Contains(mcputil.GetSupportedVersions(s.enableDraftSpecs), protocolVersion) {
 		return nil, nil
 	}
-	var req struct {
-		Params struct {
-			Meta struct {
-				ProtocolVersion string `json:"io.modelcontextprotocol/protocolVersion"`
-			} `json:"_meta"`
-		} `json:"params"`
-	}
-	// malformed params are reported by the method handlers
-	if err := json.Unmarshal(body, &req); err != nil {
-		return nil, nil
-	}
-	if v := req.Params.Meta.ProtocolVersion; v == mcputil.VERSION_20260728 {
-		err := fmt.Errorf("MCP-Protocol-Version header value '%s' does not match body value '%s'", header.Get("Mcp-Protocol-Version"), v)
-		return jsonrpc.NewHeaderMismatchedError(id, err), err
-	}
-	return nil, nil
+	err := fmt.Errorf("MCP-Protocol-Version header value '%s' does not match body value '%s'", header.Get("Mcp-Protocol-Version"), metaProtocolVersion)
+	return jsonrpc.NewHeaderMismatchedError(id, err), err
 }
 
 type prmResponse struct {
