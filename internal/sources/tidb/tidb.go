@@ -24,6 +24,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
+	"github.com/googleapis/mcp-toolbox/internal/util/orderedmap"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -140,11 +141,13 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 		if err != nil {
 			return nil, fmt.Errorf("unable to parse row: %w", err)
 		}
-		vMap := make(map[string]any)
+		// orderedmap.Row keeps the columns in SELECT order when the row is
+		// marshaled to JSON; a map would be marshaled with sorted keys.
+		row := orderedmap.Row{}
 		for i, name := range cols {
 			val := rawValues[i]
 			if val == nil {
-				vMap[name] = nil
+				row.Add(name, nil)
 				continue
 			}
 
@@ -162,18 +165,18 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 				if err := json.Unmarshal(byteVal, &unmarshaledData); err != nil {
 					return nil, fmt.Errorf("unable to unmarshal json data %s", val)
 				}
-				vMap[name] = unmarshaledData
+				row.Add(name, unmarshaledData)
 			case "TEXT", "VARCHAR", "NVARCHAR":
 				byteVal, ok := val.([]byte)
 				if !ok {
 					return nil, fmt.Errorf("expected []byte for text-like column, but got %T", val)
 				}
-				vMap[name] = string(byteVal)
+				row.Add(name, string(byteVal))
 			default:
-				vMap[name] = val
+				row.Add(name, val)
 			}
 		}
-		out = append(out, vMap)
+		out = append(out, row)
 	}
 
 	if err := results.Err(); err != nil {
