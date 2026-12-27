@@ -107,16 +107,20 @@ deprecated.
 {{% /tab %}} {{% tab header="Streamable HTTP" lang="en" %}}
 Add the following configuration to your MCP client configuration:
 
-```bash
+```json
 {
   "mcpServers": {
     "toolbox": {
       "type": "http",
-      "url": "http://127.0.0.1:5000/mcp",
+      "url": "http://127.0.0.1:5000/mcp"
     }
   }
 }
 ```
+
+For [Rovo CLI](https://community.atlassian.com/forums/discussion/3315222/introducing-rovo-cli-beta),
+add the `toolbox` entry under `mcpServers` in `~/.rovo/mcp.json` and replace
+`"type": "http"` with `"transport": "http"`. Keep the same URL.
 
 If you would like to connect to a specific toolset, replace `url` with
 `"http://127.0.0.1:5000/mcp/{toolset_name}"`.
