@@ -4689,24 +4689,26 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 	var wg sync.WaitGroup
 	wg.Add(1)
 
-	lockCtx, cancelLock := context.WithCancel(ctx)
-
 	go func() {
 		defer wg.Done()
-		tx, err := pool.BeginTx(lockCtx, nil)
+		tx, err := pool.BeginTx(ctx, nil)
 		if err != nil {
+			t.Logf("warning: unable to begin transaction: %v", err)
 			return
 		}
 		defer func() {
-			_ = tx.Rollback()
+			if err := tx.Rollback(); err != nil {
+				t.Logf("warning: unable to rollback transaction: %v", err)
+			}
 		}()
 
 		selectStmt := fmt.Sprintf("SELECT * FROM %s WHERE id = 1 FOR UPDATE", testTableName)
-		if _, err := tx.ExecContext(lockCtx, selectStmt); err != nil {
+		if _, err := tx.ExecContext(ctx, selectStmt); err != nil {
+			t.Logf("warning: unable to execute select: %v", err)
 			return
 		}
-		// Hold the lock until the test cleans up and cancels lockCtx
-		<-lockCtx.Done()
+		// Hold the lock for a while to allow tests to run
+		time.Sleep(10 * time.Second)
 	}()
 	// Give it a moment to actually acquire the lock
 	time.Sleep(1 * time.Second)
@@ -4789,8 +4791,6 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 			}
 		})
 	}
-	// Important: release the lock immediately so the go routine finishes and we don't block
-	cancelLock()
 	wg.Wait()
 }
 
