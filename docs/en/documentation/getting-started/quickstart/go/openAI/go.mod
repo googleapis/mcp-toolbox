@@ -4,7 +4,6 @@ go 1.27.5
 
 require (
 	github.com/googleapis/mcp-toolbox-sdk-go/core v1.2.0
-	github.com/openai/openai-go/v3 v3.111.0
 	github.com/openai/openai-go/v4 v4.15.0
 )
 
