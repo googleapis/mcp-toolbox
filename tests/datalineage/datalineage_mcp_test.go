@@ -37,13 +37,14 @@ func TestDatalineageMCPListTools(t *testing.T) {
 }
 
 func TestDatalineageMCPCallTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	pollTimeout, testTimeout := datalineageTimeouts(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
 
 	toolsFile, sourceFQN, targetFQN, processName := setupDatalineageTest(t, ctx)
 	datalineageMCP.startServer(t, ctx, toolsFile)
 
-	runDatalineageSearchTests(t, ctx, datalineageMCP, sourceFQN, targetFQN, processName)
+	runDatalineageSearchTests(t, ctx, datalineageMCP, sourceFQN, targetFQN, processName, pollTimeout)
 }
 
 // getDatalineageMCPExpectedTools returns the MCP manifest for the tool loaded
