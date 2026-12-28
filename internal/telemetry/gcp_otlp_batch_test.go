@@ -17,11 +17,14 @@ package telemetry
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
+	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
+	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 	collector "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -38,6 +41,53 @@ func (r *batchReceiver) Export(_ context.Context, req *collector.ExportMetricsSe
 	defer r.mu.Unlock()
 	r.requests = append(r.requests, req)
 	return &collector.ExportMetricsServiceResponse{}, nil
+}
+
+type batchProducer []metricdata.ScopeMetrics
+
+func (p batchProducer) Produce(context.Context) ([]metricdata.ScopeMetrics, error) {
+	return p, nil
+}
+
+func TestGCPOTLPMetricBatching(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		sizes []int
+	}{
+		{"at_limit", []int{200}},
+		{"across_scopes", []int{120, 81}},
+		{"single_histogram", []int{201}},
+		{"multiple_splits", []int{401}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, receiver := startMetricReceiver(t)
+			rm, want := batchHistograms(tc.sizes)
+			reader := newGCPOTLPMetricReader(newLocalGCPOTLPMetricExporter(t, addr),
+				metric.WithInterval(time.Hour),
+				metric.WithProducer(batchProducer(rm.ScopeMetrics)),
+			)
+			mp := metric.NewMeterProvider(metric.WithResource(rm.Resource), metric.WithReader(reader))
+
+			// Collect the fixture once, on shutdown, and inspect every OTLP request.
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if err := mp.Shutdown(ctx); err != nil {
+				t.Fatalf("Shutdown() returned error: %v", err)
+			}
+
+			receiver.mu.Lock()
+			defer receiver.mu.Unlock()
+			if len(want) == 200 && len(receiver.requests) != 1 {
+				t.Errorf("200 points: got %d requests, want 1", len(receiver.requests))
+			}
+			for i, req := range receiver.requests {
+				checkBatchRequest(t, i, req, want)
+			}
+			if len(want) != 0 {
+				t.Errorf("%d missing points", len(want))
+			}
+		})
+	}
 }
 
 func batchHistograms(sizes []int) (metricdata.ResourceMetrics, map[string]uint64) {
@@ -65,4 +115,40 @@ func batchHistograms(sizes []int) (metricdata.ResourceMetrics, map[string]uint64
 		})
 	}
 	return rm, want
+}
+
+// Count across the entire RPC. A valid split need not fill each request.
+func checkBatchRequest(t *testing.T, i int, req *collector.ExportMetricsServiceRequest, want map[string]uint64) {
+	t.Helper()
+	points := 0
+	for _, res := range req.ResourceMetrics {
+		for _, sm := range res.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name != "toolbox.duration" || m.GetHistogram() == nil {
+					t.Fatalf("unexpected metric %q", m.Name)
+				}
+				for _, p := range m.GetHistogram().DataPoints {
+					points++
+					if len(p.Attributes) != 1 || p.Attributes[0].Key != "id" {
+						t.Fatal("missing or unexpected point attributes")
+					}
+					id := p.Attributes[0].Value.GetStringValue()
+					j, ok := want[id]
+					if !ok {
+						t.Fatalf("duplicate or unknown point %q", id)
+					}
+					delete(want, id)
+					if id != fmt.Sprintf("%s/%d", sm.Scope.GetName(), j) ||
+						p.Count != j+1 || p.GetSum() != float64(j+2) ||
+						!slices.Equal(p.ExplicitBounds, []float64{1}) ||
+						!slices.Equal(p.BucketCounts, []uint64{j, 1}) {
+						t.Fatalf("scope or histogram changed for %q", id)
+					}
+				}
+			}
+		}
+	}
+	if points == 0 || points > 200 {
+		t.Errorf("request %d: got %d points, want 1..200", i, points)
+	}
 }
