@@ -27,8 +27,10 @@ import (
 	"testing"
 	"time"
 
+	firestoreapi "cloud.google.com/go/firestore"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
+	"google.golang.org/api/option"
 )
 
 var (
@@ -37,7 +39,14 @@ var (
 	FirestoreMongodbDatabase = os.Getenv("FIRESTORE_MONGODB_DATABASE")
 )
 
-const precreatedCollection = "testcollection"
+const (
+	defaultFirestoreMongodbDatabase = "mcp-toolbox-db-native-schema"
+
+	// precreatedCollection is provisioned out-of-band in the long-lived named
+	// Firestore database because this test suite only runs read-only schema and
+	// MQL queries against it.
+	precreatedCollection = "testcollection"
+)
 
 func getFirestoreMongodbVars(t *testing.T) map[string]any {
 	project := FirestoreMongodbProject
@@ -50,7 +59,7 @@ func getFirestoreMongodbVars(t *testing.T) map[string]any {
 
 	database := FirestoreMongodbDatabase
 	if database == "" {
-		database = "mcp-toolbox-db-native-schema"
+		database = defaultFirestoreMongodbDatabase
 	}
 
 	vars := map[string]any{
@@ -67,6 +76,30 @@ func TestFirestoreMongodbToolEndpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
+	project := sourceConfig["project"].(string)
+	database := sourceConfig["database"].(string)
+
+	client, err := firestoreapi.NewClientWithDatabase(ctx, project, database, option.WithUserAgent("genai-toolbox-integration-test"))
+	if err != nil {
+		t.Fatalf("unable to create Firestore connection: %s", err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Logf("failed to close Firestore client: %v", err)
+		}
+	})
+
+	// Read-only preflight check: verify the out-of-band collection exists and has data.
+	preflightCtx, preflightCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer preflightCancel()
+	docs, err := client.Collection(precreatedCollection).Limit(1).Documents(preflightCtx).GetAll()
+	if err != nil {
+		t.Fatalf("preflight check failed: unable to query pre-provisioned collection %q in project %q database %q: %v", precreatedCollection, project, database, err)
+	}
+	if len(docs) == 0 {
+		t.Fatalf("preflight check failed: pre-provisioned collection %q in project %q database %q has no documents", precreatedCollection, project, database)
+	}
+
 	args := []string{"--enable-api"}
 
 	// Write config into a file and pass it to command
@@ -76,10 +109,10 @@ func TestFirestoreMongodbToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	defer cleanup()
+	t.Cleanup(cleanup)
 
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
 	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
 	if err != nil {
 		t.Logf("toolbox command logs: \n%s", out)
@@ -214,14 +247,14 @@ func runFirestoreMongodbGetSchemaTest(t *testing.T, collectionName string) {
 			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(`{
 				"collection": "%s"
 			}`, collectionName))),
-			wantRegex: fmt.Sprintf(`"collection":"%s"`, collectionName),
+			wantRegex: fmt.Sprintf(`^\[\{"collection":"%s","fields":\[.*\]\}\]$`, regexp.QuoteMeta(collectionName)),
 			isErr:     false,
 		},
 		{
 			name:        "get schema for all root collections",
 			api:         "http://127.0.0.1:5000/api/tool/firestore-mongodb-get-schema/invoke",
 			requestBody: bytes.NewBuffer([]byte(`{}`)),
-			wantRegex:   `.*`,
+			wantRegex:   fmt.Sprintf(`^\[\{.*"collection":"%s","fields":\[.*\].*\}\]$`, regexp.QuoteMeta(collectionName)),
 			isErr:       false,
 		},
 		{
@@ -230,7 +263,7 @@ func runFirestoreMongodbGetSchemaTest(t *testing.T, collectionName string) {
 			requestBody: bytes.NewBuffer([]byte(`{
 				"collection": "non_existent_collection_xyz"
 			}`)),
-			wantRegex: `.*`,
+			wantRegex: `^\[\{"collection":"non_existent_collection_xyz","fields":\[\]\}\]$`,
 			isErr:     false,
 		},
 	}
@@ -295,7 +328,7 @@ func runFirestoreMongodbExecuteMQLTest(t *testing.T, collectionName string) {
 			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(`{
 				"query": "{\"structuredPipeline\": {\"pipeline\": {\"stages\": [{\"name\": \"get_schema\", \"args\": [{\"stringValue\": \"{\\\"collection\\\": \\\"%s\\\", \\\"semantics\\\": \\\"mongodb\\\"}\"}]}]}}}"
 			}`, collectionName))),
-			wantRegex: `.*`,
+			wantRegex: `^[\[\{].*"(fields|result|results)".*[\]\}]$`,
 			isErr:     false,
 		},
 		{
@@ -304,7 +337,7 @@ func runFirestoreMongodbExecuteMQLTest(t *testing.T, collectionName string) {
 			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(`{
 				"query": "%s.find({})"
 			}`, collectionName))),
-			wantRegex: `.*`,
+			wantRegex: `^[\[\{].*"(fields|document|result|results)".*[\]\}]$`,
 			isErr:     false,
 		},
 		{
