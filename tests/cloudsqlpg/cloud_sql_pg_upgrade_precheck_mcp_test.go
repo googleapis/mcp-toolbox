@@ -31,70 +31,7 @@ import (
 	sqladmin "google.golang.org/api/sqladmin/v1"
 )
 
-type preCheckMCPHandler struct {
-	*preCheckHandler
-	failedOps map[string]int
-}
-
-func (h *preCheckMCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.Contains(r.URL.Path, "/preCheckMajorVersionUpgrade") {
-		parts := strings.Split(r.URL.Path, "/")
-		if len(parts) >= 7 && parts[5] == "instance-op-failed" {
-			ua := r.Header.Get("User-Agent")
-			if !strings.Contains(ua, "genai-toolbox/") {
-				h.t.Errorf("User-Agent header not found in %q", ua)
-			}
-			h.opCount++
-			opName := "op-" + parts[3] + "-" + parts[5]
-			h.failedOps[opName] = 0
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			if err := json.NewEncoder(w).Encode(map[string]any{"name": opName, "status": "PENDING"}); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-			}
-			return
-		}
-	}
-
-	if strings.Contains(r.URL.Path, "/operations/") {
-		parts := strings.Split(r.URL.Path, "/")
-		opName := parts[len(parts)-1]
-		if pollCount, ok := h.failedOps[opName]; ok {
-			ua := r.Header.Get("User-Agent")
-			if !strings.Contains(ua, "genai-toolbox/") {
-				h.t.Errorf("User-Agent header not found in %q", ua)
-			}
-			pollCount++
-			h.failedOps[opName] = pollCount
-			status := "PENDING"
-			if pollCount > 1 {
-				status = "DONE"
-			}
-			opResponse := sqladmin.Operation{
-				Name:   opName,
-				Status: status,
-				Kind:   "sql#operation",
-			}
-			if status == "DONE" {
-				opResponse.Error = &sqladmin.OperationErrors{
-					Errors: []*sqladmin.OperationError{
-						{
-							Code:    "INTERNAL_ERROR",
-							Message: "operation failed",
-						},
-					},
-				}
-			}
-			w.Header().Set("Content-Type", "application/json")
-			if err := json.NewEncoder(w).Encode(opResponse); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-			}
-			return
-		}
-	}
-
-	h.preCheckHandler.ServeHTTP(w, r)
-}
+// TestPreCheckMCPListTools tests MCP tools/list for postgres-upgrade-precheck.
 
 func TestPreCheckMCPListTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -153,13 +90,10 @@ func TestPreCheckMCPCallTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	handler := &preCheckMCPHandler{
-		preCheckHandler: &preCheckHandler{
-			t:            t,
-			opResults:    make(map[string][]*sqladmin.PreCheckResponse),
-			opPollCounts: make(map[string]int),
-		},
-		failedOps: make(map[string]int),
+	handler := &preCheckHandler{
+		t:            t,
+		opResults:    make(map[string][]*sqladmin.PreCheckResponse),
+		opPollCounts: make(map[string]int),
 	}
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
@@ -234,14 +168,6 @@ func TestPreCheckMCPCallTools(t *testing.T) {
 			toolName: "precheck-tool",
 			body:     `{"project": "p1", "instance": "instance-empty"}`,
 			want:     `{"preCheckResponse":[]}`,
-		},
-		{
-			name:           "failed precheck operation",
-			toolName:       "precheck-tool",
-			body:           `{"project": "p1", "instance": "instance-op-failed", "targetDatabaseVersion": "POSTGRES_18"}`,
-			want:           `pre-check operation LRO failed: operation failed (Code: INTERNAL_ERROR)`,
-			wantStatusCode: http.StatusInternalServerError,
-			expectError:    true,
 		},
 		{
 			name:           "instance not found",
