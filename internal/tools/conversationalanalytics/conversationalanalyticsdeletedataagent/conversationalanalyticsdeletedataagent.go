@@ -166,12 +166,12 @@ func deleteDataAgent(
 		url.PathEscape(dataAgentID),
 	)
 
-	result, tbErr := conversationalanalytics.DoGDARequest(ctx, client, http.MethodDelete, caURL, nil)
+	result, tbErr := conversationalanalytics.DoGDARequest(ctx, client, http.MethodDelete, caURL, nil, toolType)
 	if tbErr != nil {
 		return nil, tbErr
 	}
 
-	return util.AwaitGDAOperation(ctx, client, endpoint, result, "deletion", pollInterval, pollTimeout)
+	return util.AwaitGDAOperation(ctx, client, endpoint, result, "deletion", pollInterval, pollTimeout, toolType)
 }
 
 func (t Tool) RequiresClientAuthorization(s sources.Source) (bool, error) {

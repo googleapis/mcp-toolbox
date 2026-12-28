@@ -190,13 +190,11 @@ func (s *Source) RunSQL(ctx context.Context, format, query string, params []map[
 	defer res.Body.Close()
 
 	if res.IsError() {
-		// Try to extract error message from response
 		var esErr json.RawMessage
-		err = util.DecodeJSON(res.Body, &esErr)
-		if err != nil {
-			return nil, fmt.Errorf("elasticsearch error: status %s", res.Status())
+		if err := util.DecodeJSON(res.Body, &esErr); err != nil {
+			return nil, fmt.Errorf("elasticsearch error: status %s: %w", res.Status(), err)
 		}
-		return esErr, nil
+		return nil, fmt.Errorf("elasticsearch error: status %s: %s", res.Status(), esErr)
 	}
 
 	var result EsqlResult

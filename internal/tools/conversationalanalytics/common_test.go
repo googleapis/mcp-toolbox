@@ -21,6 +21,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/googleapis/mcp-toolbox/internal/tools"
@@ -120,26 +122,36 @@ func TestDoGDARequest(t *testing.T) {
 
 	t.Run("POST with JSON body sets headers and decodes JSON response", func(t *testing.T) {
 		t.Parallel()
-		var gotContentType, gotClientHeader, gotBody string
+		var (
+			mu              sync.Mutex
+			gotContentType  string
+			gotClientHeader string
+			gotBody         string
+		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
 			gotContentType = r.Header.Get("Content-Type")
 			gotClientHeader = r.Header.Get("X-Goog-API-Client")
-			b, _ := io.ReadAll(r.Body)
 			gotBody = string(b)
+			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"name":"op-1","done":true}`))
 		}))
 		defer srv.Close()
 
-		res, tbErr := DoGDARequest(ctx, srv.Client(), http.MethodPost, srv.URL, []byte(`{"displayName":"test"}`))
+		res, tbErr := DoGDARequest(ctx, srv.Client(), http.MethodPost, srv.URL, []byte(`{"displayName":"test"}`), "conversational-analytics-create-data-agent")
 		if tbErr != nil {
 			t.Fatalf("unexpected error: %v", tbErr)
 		}
+		mu.Lock()
+		defer mu.Unlock()
 		if gotContentType != "application/json" {
 			t.Fatalf("expected Content-Type 'application/json', got %q", gotContentType)
 		}
-		if gotClientHeader != util.GDAClientID {
-			t.Fatalf("expected X-Goog-API-Client %q, got %q", util.GDAClientID, gotClientHeader)
+		wantHeader := "GENAI_TOOLBOX gda-tool/conversational-analytics-create-data-agent"
+		if gotClientHeader != wantHeader {
+			t.Fatalf("expected X-Goog-API-Client %q, got %q", wantHeader, gotClientHeader)
 		}
 		if gotBody != `{"displayName":"test"}` {
 			t.Fatalf("unexpected request body: %q", gotBody)
@@ -151,22 +163,59 @@ func TestDoGDARequest(t *testing.T) {
 
 	t.Run("DELETE with nil body omits Content-Type and handles 204 empty body", func(t *testing.T) {
 		t.Parallel()
-		var gotContentType string
+		var (
+			mu              sync.Mutex
+			gotContentType  string
+			gotClientHeader string
+		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
 			gotContentType = r.Header.Get("Content-Type")
+			gotClientHeader = r.Header.Get("X-Goog-API-Client")
+			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 		}))
 		defer srv.Close()
 
-		res, tbErr := DoGDARequest(ctx, srv.Client(), http.MethodDelete, srv.URL, nil)
+		res, tbErr := DoGDARequest(ctx, srv.Client(), http.MethodDelete, srv.URL, nil, "conversational-analytics-delete-data-agent")
 		if tbErr != nil {
 			t.Fatalf("unexpected error: %v", tbErr)
 		}
+		mu.Lock()
+		defer mu.Unlock()
 		if gotContentType != "" {
 			t.Fatalf("expected empty Content-Type for nil body, got %q", gotContentType)
 		}
+		wantHeader := "GENAI_TOOLBOX gda-tool/conversational-analytics-delete-data-agent"
+		if gotClientHeader != wantHeader {
+			t.Fatalf("expected X-Goog-API-Client %q, got %q", wantHeader, gotClientHeader)
+		}
 		if res["done"] != true {
 			t.Fatalf("expected done=true for empty response body, got %v", res)
+		}
+	})
+
+	t.Run("invalid tool name fails fast with zero HTTP requests", func(t *testing.T) {
+		t.Parallel()
+		for _, toolName := range []string{"", "bad/tool"} {
+			t.Run("tool="+toolName, func(t *testing.T) {
+				t.Parallel()
+				var calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer srv.Close()
+
+				_, tbErr := DoGDARequest(ctx, srv.Client(), http.MethodPost, srv.URL, []byte(`{}`), toolName)
+				var csErr *util.ClientServerError
+				if !errors.As(tbErr, &csErr) || csErr.Code != http.StatusInternalServerError {
+					t.Fatalf("expected 500 ClientServerError, got %T: %v", tbErr, tbErr)
+				}
+				if got := calls.Load(); got != 0 {
+					t.Fatalf("expected 0 HTTP requests, got %d", got)
+				}
+			})
 		}
 	})
 
@@ -178,7 +227,7 @@ func TestDoGDARequest(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		_, tbErr := DoGDARequest(ctx, srv.Client(), http.MethodPost, srv.URL, []byte(`{}`))
+		_, tbErr := DoGDARequest(ctx, srv.Client(), http.MethodPost, srv.URL, []byte(`{}`), "conversational-analytics-create-data-agent")
 		var agentErr *util.AgentError
 		if !errors.As(tbErr, &agentErr) || !strings.Contains(tbErr.Error(), "400") {
 			t.Fatalf("expected AgentError with 400 status, got %T: %v", tbErr, tbErr)
@@ -193,7 +242,7 @@ func TestDoGDARequest(t *testing.T) {
 		}))
 		defer badJSONSrv.Close()
 
-		_, tbErr := DoGDARequest(ctx, badJSONSrv.Client(), http.MethodGet, badJSONSrv.URL, nil)
+		_, tbErr := DoGDARequest(ctx, badJSONSrv.Client(), http.MethodGet, badJSONSrv.URL, nil, "conversational-analytics-create-data-agent")
 		var csErr *util.ClientServerError
 		if !errors.As(tbErr, &csErr) {
 			t.Fatalf("expected ClientServerError on malformed JSON, got %T: %v", tbErr, tbErr)
@@ -205,7 +254,7 @@ func TestDoGDARequest(t *testing.T) {
 		}))
 		defer nullJSONSrv.Close()
 
-		_, tbErr = DoGDARequest(ctx, nullJSONSrv.Client(), http.MethodGet, nullJSONSrv.URL, nil)
+		_, tbErr = DoGDARequest(ctx, nullJSONSrv.Client(), http.MethodGet, nullJSONSrv.URL, nil, "conversational-analytics-create-data-agent")
 		if !errors.As(tbErr, &csErr) {
 			t.Fatalf("expected ClientServerError on literal null JSON, got %T: %v", tbErr, tbErr)
 		}

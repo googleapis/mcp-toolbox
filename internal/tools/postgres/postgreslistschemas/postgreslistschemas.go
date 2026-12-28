@@ -57,7 +57,7 @@ const listSchemasStatement = `
         (
             SELECT COUNT(*)
             FROM pg_catalog.pg_class c
-            WHERE c.relnamespace = n.oid AND c.relkind = 'r'
+            WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p')
         ) AS tables,
         (
             SELECT COUNT(*)

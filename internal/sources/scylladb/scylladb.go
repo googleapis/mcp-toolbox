@@ -114,7 +114,7 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params parameters
 	iter := s.ScyllaDBSession().Query(statement, sliceParams...).WithContext(ctx).Iter()
 
 	// Create a slice to store the output
-	var out []map[string]interface{}
+	out := []map[string]interface{}{}
 
 	// Scan results into a map and append to the slice
 	for {
