@@ -49,44 +49,27 @@ const (
 	// already cancelled when they run), so they need their own deadline to fail
 	// fast if the API stops responding.
 	datalineageCleanupTimeout  = 2 * time.Minute
-	datalineageStaleRunTimeout = 30 * time.Second
 	datalineageWarmPollTimeout = 5 * time.Minute
+	datalineageWarmTestTimeout = 10 * time.Minute
 	datalineageColdPollTimeout = 10 * time.Minute
-	datalineageTestTimeBuffer  = 3 * time.Minute
+	datalineageColdTestTimeout = 13 * time.Minute
 
 	sharedProcessID          = "mcp-process-shared-v1"
 	sharedProcessDisplayName = "MCP Test Process shared-v1"
 	sharedSourceFQN          = "custom:mcp_shared_v1_source"
 	sharedTargetFQN          = "custom:mcp_shared_v1_target"
 	sharedRunRefreshAge      = 7 * 24 * time.Hour
-	sharedRunStaleAge        = 14 * 24 * time.Hour
 )
 
 func useEphemeralFixture() bool {
 	return os.Getenv("DATALINEAGE_EPHEMERAL_FIXTURE") == "true"
 }
 
-func parseDatalineagePollTimeout(raw string, ephemeral bool) (time.Duration, error) {
-	if raw != "" {
-		d, err := time.ParseDuration(raw)
-		if err != nil || d <= 0 {
-			return 0, fmt.Errorf("invalid DATALINEAGE_POLL_TIMEOUT %q: must be a positive duration", raw)
-		}
-		return d, nil
+func datalineageTimeouts() (pollTimeout, testTimeout time.Duration) {
+	if useEphemeralFixture() {
+		return datalineageColdPollTimeout, datalineageColdTestTimeout
 	}
-	if ephemeral {
-		return datalineageColdPollTimeout, nil
-	}
-	return datalineageWarmPollTimeout, nil
-}
-
-func datalineageTimeouts(t *testing.T) (pollTimeout, testTimeout time.Duration) {
-	t.Helper()
-	pollTimeout, err := parseDatalineagePollTimeout(os.Getenv("DATALINEAGE_POLL_TIMEOUT"), useEphemeralFixture())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pollTimeout, pollTimeout + datalineageTestTimeBuffer
+	return datalineageWarmPollTimeout, datalineageWarmTestTimeout
 }
 
 var (
@@ -118,28 +101,33 @@ func initLineageConnection(ctx context.Context) (*lineage.Client, error) {
 	return client, nil
 }
 
-func createDatalineageRunAndEvent(ctx context.Context, client *lineage.Client, processName, runID, eventID, sourceFQN, targetFQN string) error {
+func createDatalineageRunAndEvent(ctx context.Context, client *lineage.Client, processName, runID, eventID, sourceFQN, targetFQN string, ignoreAlreadyExists bool) error {
 	now := time.Now().UTC()
 	startTime := timestamppb.New(now.Add(-1 * time.Minute))
 	endTime := timestamppb.New(now)
 
+	runName := fmt.Sprintf("%s/runs/%s", processName, runID)
 	run, err := client.CreateRun(ctx, &lineagepb.CreateRunRequest{
 		Parent: processName,
 		Run: &lineagepb.Run{
-			Name:      fmt.Sprintf("%s/runs/%s", processName, runID),
+			Name:      runName,
 			StartTime: startTime,
 			EndTime:   endTime,
 			State:     lineagepb.Run_COMPLETED,
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("create run %s: %w", runID, err)
+		if !ignoreAlreadyExists || status.Code(err) != codes.AlreadyExists {
+			return fmt.Errorf("create run %s: %w", runID, err)
+		}
+	} else {
+		runName = run.GetName()
 	}
 
 	_, err = client.CreateLineageEvent(ctx, &lineagepb.CreateLineageEventRequest{
-		Parent: run.GetName(),
+		Parent: runName,
 		LineageEvent: &lineagepb.LineageEvent{
-			Name:      fmt.Sprintf("%s/lineageEvents/%s", run.GetName(), eventID),
+			Name:      fmt.Sprintf("%s/lineageEvents/%s", runName, eventID),
 			StartTime: startTime,
 			EndTime:   endTime,
 			Links: []*lineagepb.EventLink{
@@ -150,7 +138,7 @@ func createDatalineageRunAndEvent(ctx context.Context, client *lineage.Client, p
 			},
 		},
 	})
-	if err != nil {
+	if err != nil && (!ignoreAlreadyExists || status.Code(err) != codes.AlreadyExists) {
 		return fmt.Errorf("create lineage event %s: %w", eventID, err)
 	}
 	return nil
@@ -202,33 +190,11 @@ func setupDatalineageResources(t *testing.T, ctx context.Context, client *lineag
 		t.Fatalf("Failed to create process %s: %v", processID, err)
 	}
 
-	if err := createDatalineageRunAndEvent(ctx, client, process.GetName(), runID, eventID, sourceFQN, targetFQN); err != nil {
+	if err := createDatalineageRunAndEvent(ctx, client, process.GetName(), runID, eventID, sourceFQN, targetFQN, false); err != nil {
 		t.Fatalf("Failed to seed ephemeral lineage run/event: %v", err)
 	}
 
 	return sourceFQN, targetFQN, process.GetName()
-}
-
-// classifySharedRuns partitions runs on the shared fixture process into:
-//   - freshCandidates: COMPLETED runs younger than sharedRunRefreshAge (7d)
-//   - staleRunNames: any runs older than sharedRunStaleAge (14d) eligible for pruning
-func classifySharedRuns(runs []*lineagepb.Run, now time.Time) (freshCandidates []*lineagepb.Run, staleRunNames []string) {
-	for _, r := range runs {
-		ts := r.GetEndTime()
-		if ts == nil {
-			ts = r.GetStartTime()
-		}
-		if ts == nil {
-			continue
-		}
-		age := now.Sub(ts.AsTime())
-		if r.GetState() == lineagepb.Run_COMPLETED && age < sharedRunRefreshAge {
-			freshCandidates = append(freshCandidates, r)
-		} else if age > sharedRunStaleAge {
-			staleRunNames = append(staleRunNames, r.GetName())
-		}
-	}
-	return freshCandidates, staleRunNames
 }
 
 func eventHasLink(ev *lineagepb.LineageEvent, sourceFQN, targetFQN string) bool {
@@ -243,9 +209,9 @@ func eventHasLink(ev *lineagepb.LineageEvent, sourceFQN, targetFQN string) bool 
 
 // ensureSharedDatalineageFixture idempotently locates or creates the shared
 // warm process (mcp-process-shared-v1) and refreshes its run/event whenever no
-// completed run younger than 7 days has the expected lineage link. Stale runs
-// older than 14 days are pruned best-effort during refreshes so a previously
-// indexed run remains live in GCP's 30-day search index across rollovers.
+// completed run younger than 7 days has the expected lineage link. Refresh runs
+// use deterministic ISO-week IDs and rely on Data Lineage's 30-day retention
+// window to auto-expire older runs.
 func ensureSharedDatalineageFixture(t *testing.T, ctx context.Context, client *lineage.Client, project string) (string, string, string) {
 	t.Helper()
 	parent := fmt.Sprintf("projects/%s/locations/%s", project, datalineageLocation)
@@ -275,7 +241,7 @@ func ensureSharedDatalineageFixture(t *testing.T, ctx context.Context, client *l
 		}
 	}
 
-	var runs []*lineagepb.Run
+	now := time.Now().UTC()
 	runIt := client.ListRuns(ctx, &lineagepb.ListRunsRequest{Parent: process.GetName()})
 	for {
 		r, err := runIt.Next()
@@ -285,12 +251,13 @@ func ensureSharedDatalineageFixture(t *testing.T, ctx context.Context, client *l
 		if err != nil {
 			t.Fatalf("Failed to list runs for shared process %s: %v", process.GetName(), err)
 		}
-		runs = append(runs, r)
-	}
-
-	freshCandidates, staleRunNames := classifySharedRuns(runs, time.Now().UTC())
-	hasFreshRun := false
-	for _, r := range freshCandidates {
+		ts := r.GetEndTime()
+		if ts == nil {
+			ts = r.GetStartTime()
+		}
+		if r.GetState() != lineagepb.Run_COMPLETED || ts == nil || now.Sub(ts.AsTime()) >= sharedRunRefreshAge {
+			continue
+		}
 		evIt := client.ListLineageEvents(ctx, &lineagepb.ListLineageEventsRequest{
 			Parent:   r.GetName(),
 			PageSize: 10,
@@ -307,45 +274,19 @@ func ensureSharedDatalineageFixture(t *testing.T, ctx context.Context, client *l
 				t.Fatalf("Failed to list lineage events for run %s: %v", r.GetName(), err)
 			}
 			if eventHasLink(ev, sharedSourceFQN, sharedTargetFQN) {
-				hasFreshRun = true
-				break
+				t.Logf("Reusing warm shared Data Lineage fixture %s", process.GetName())
+				return sharedSourceFQN, sharedTargetFQN, process.GetName()
 			}
 		}
-		if hasFreshRun {
-			break
-		}
 	}
 
-	if hasFreshRun {
-		t.Logf("Reusing warm shared Data Lineage fixture %s", process.GetName())
-		return sharedSourceFQN, sharedTargetFQN, process.GetName()
-	}
-
-	uuidStr := strings.ReplaceAll(uuid.New().String(), "-", "")
-	runID := fmt.Sprintf("mcp-run-%s", uuidStr)
-	eventID := fmt.Sprintf("mcp-event-%s", uuidStr)
+	year, week := now.ISOWeek()
+	bucket := fmt.Sprintf("%dw%02d", year, week)
+	runID := fmt.Sprintf("mcp-run-%s", bucket)
+	eventID := fmt.Sprintf("mcp-event-%s", bucket)
 	t.Logf("Refreshing warm shared Data Lineage fixture %s with run %s", process.GetName(), runID)
-	if err := createDatalineageRunAndEvent(ctx, client, process.GetName(), runID, eventID, sharedSourceFQN, sharedTargetFQN); err != nil {
+	if err := createDatalineageRunAndEvent(ctx, client, process.GetName(), runID, eventID, sharedSourceFQN, sharedTargetFQN, true); err != nil {
 		t.Fatalf("Failed to refresh shared lineage fixture: %v", err)
-	}
-
-	for _, runName := range staleRunNames {
-		deleteCtx, cancel := context.WithTimeout(ctx, datalineageStaleRunTimeout)
-		op, err := client.DeleteRun(deleteCtx, &lineagepb.DeleteRunRequest{
-			Name:         runName,
-			AllowMissing: true,
-		})
-		if err != nil {
-			cancel()
-			if status.Code(err) != codes.NotFound {
-				t.Logf("Warning: Failed to delete stale run %s: %v", runName, err)
-			}
-			continue
-		}
-		if err := op.Wait(deleteCtx); err != nil && status.Code(err) != codes.NotFound {
-			t.Logf("Warning: Failed to wait for stale run delete %s: %v", runName, err)
-		}
-		cancel()
 	}
 
 	return sharedSourceFQN, sharedTargetFQN, process.GetName()
@@ -500,7 +441,7 @@ func (tr datalineageTransport) invoke(t *testing.T, ctx context.Context, toolNam
 }
 
 func TestDatalineageToolEndpoints(t *testing.T) {
-	pollTimeout, testTimeout := datalineageTimeouts(t)
+	pollTimeout, testTimeout := datalineageTimeouts()
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
 

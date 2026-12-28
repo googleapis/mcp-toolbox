@@ -411,7 +411,7 @@ steps:
           if [ "$$TRIGGER_NAME" = "toolbox-test-nightly" ] && [ "$$(date -u +%u)" = "7" ]; then
             echo "Sunday nightly detected. Running Data Lineage tests with ephemeral cold-start fixture..."
             export DATALINEAGE_EPHEMERAL_FIXTURE="true"
-            export EXTRA_TEST_ARGS="-test.timeout=25m"
+            export EXTRA_TEST_ARGS="-test.timeout=35m"
           fi
           .ci/test_with_coverage.sh \
             "Data Lineage" \

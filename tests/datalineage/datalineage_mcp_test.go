@@ -37,7 +37,7 @@ func TestDatalineageMCPListTools(t *testing.T) {
 }
 
 func TestDatalineageMCPCallTool(t *testing.T) {
-	pollTimeout, testTimeout := datalineageTimeouts(t)
+	pollTimeout, testTimeout := datalineageTimeouts()
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
 
