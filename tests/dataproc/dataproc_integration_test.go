@@ -173,7 +173,11 @@ func TestDataprocClustersToolEndpoints(t *testing.T) {
 // runDataprocTests runs the cluster and job tool checks.
 func runDataprocTests(t *testing.T, ctx context.Context, tr dataprocTransport, clusterClient *dataproc.ClusterControllerClient, jobClient *dataproc.JobControllerClient) {
 	t.Run("get-cluster", func(t *testing.T) {
-		clusterName := listClustersRpc(t, clusterClient, ctx, "", 1)[0].Name
+		clusters := listClustersRpc(t, clusterClient, ctx, "", 1)
+		if len(clusters) == 0 {
+			t.Fatalf("no clusters found in project %q region %q", dataprocProject, dataprocRegion)
+		}
+		clusterName := clusters[0].Name
 		t.Run("success", func(t *testing.T) {
 			t.Parallel()
 			runGetClusterTest(t, ctx, tr, clusterClient, clusterName)
@@ -217,7 +221,11 @@ func runDataprocTests(t *testing.T, ctx context.Context, tr dataprocTransport, c
 	})
 
 	t.Run("get-job", func(t *testing.T) {
-		jobId := listJobsRpc(t, jobClient, ctx, "", 1)[0].ID
+		jobs := listJobsRpc(t, jobClient, ctx, "", 1)
+		if len(jobs) == 0 {
+			t.Fatalf("no jobs found for cluster %q in project %q region %q", dataprocListJobsCluster, dataprocProject, dataprocRegion)
+		}
+		jobId := jobs[0].ID
 		t.Run("success", func(t *testing.T) {
 			t.Parallel()
 			runGetJobTest(t, ctx, tr, jobClient, jobId)
