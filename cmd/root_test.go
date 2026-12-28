@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -560,11 +561,16 @@ func normalizeFilepaths(m map[string]bool) map[string]bool {
 }
 
 func TestResolveWatcherInputs(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("unable to get the working directory: %v", err)
+	}
 	tcs := []struct {
 		description      string
 		toolsFile        string
 		toolsFiles       []string
 		toolsFolder      string
+		allowlistFile    string
 		wantWatchDirs    map[string]bool
 		wantWatchedFiles map[string]bool
 	}{
@@ -635,31 +641,67 @@ func TestResolveWatcherInputs(t *testing.T) {
 			wantWatchDirs:    map[string]bool{"tools_folder": true},
 			wantWatchedFiles: map[string]bool{},
 		},
+		{
+			description:      "config files take precedence over a folder and a file",
+			toolsFile:        "tools_folder/example_tools.yaml",
+			toolsFiles:       []string{"tools_folder2/example_tools.yaml"},
+			toolsFolder:      "tools_folder3",
+			wantWatchDirs:    map[string]bool{"tools_folder2": true},
+			wantWatchedFiles: map[string]bool{"tools_folder2/example_tools.yaml": true},
+		},
+		{
+			description:      "folder takes precedence over a file",
+			toolsFile:        "tools_folder/example_tools.yaml",
+			toolsFolder:      "tools_folder2",
+			wantWatchDirs:    map[string]bool{"tools_folder2": true},
+			wantWatchedFiles: map[string]bool{},
+		},
+		{
+			description:      "allowlist file only (prebuilt configs)",
+			allowlistFile:    "allow/allowlist.yaml",
+			wantWatchDirs:    map[string]bool{"allow": true},
+			wantWatchedFiles: map[string]bool{"allow/allowlist.yaml": true},
+		},
+		{
+			description:   "relative and absolute config files in the same folder",
+			toolsFiles:    []string{"tools.yaml", filepath.Join(cwd, "other.yaml")},
+			wantWatchDirs: map[string]bool{".": true},
+			wantWatchedFiles: map[string]bool{
+				"tools.yaml": true,
+				"other.yaml": true,
+			},
+		},
+	}
+	// The returned paths are absolute, and the wanted ones are relative to the
+	// working directory.
+	wantPath := func(p string) string { return filepath.ToSlash(filepath.Join(cwd, p)) }
+	wantPaths := func(m map[string]bool) map[string]bool {
+		paths := make(map[string]bool, len(m))
+		for p, v := range m {
+			paths[wantPath(p)] = v
+		}
+		return paths
 	}
 	for _, tc := range tcs {
 		t.Run(tc.description, func(t *testing.T) {
-			gotWatchDirs, gotWatchedFiles := resolveWatcherInputs(tc.toolsFile, tc.toolsFiles, tc.toolsFolder)
+			gotWatchDirs, gotWatchedFiles := resolveWatcherInputs(tc.toolsFile, tc.toolsFiles, tc.toolsFolder, tc.allowlistFile)
 
 			normalizedGotWatchDirs := normalizeFilepaths(gotWatchDirs)
 			normalizedGotWatchedFiles := normalizeFilepaths(gotWatchedFiles)
 
-			if diff := cmp.Diff(tc.wantWatchDirs, normalizedGotWatchDirs); diff != "" {
+			if diff := cmp.Diff(wantPaths(tc.wantWatchDirs), normalizedGotWatchDirs); diff != "" {
 				t.Errorf("incorrect watchDirs: diff %v", diff)
 			}
-			if diff := cmp.Diff(tc.wantWatchedFiles, normalizedGotWatchedFiles); diff != "" {
+			if diff := cmp.Diff(wantPaths(tc.wantWatchedFiles), normalizedGotWatchedFiles); diff != "" {
 				t.Errorf("incorrect watchedFiles: diff %v", diff)
 			}
-
 		})
 	}
 }
 
 // helper function for testing file detection in dynamic reloading
 func tmpFileWithCleanup(t *testing.T, content []byte) (string, func(), error) {
-	dir := t.TempDir()
-	if evalDir, err := filepath.EvalSymlinks(dir); err == nil {
-		dir = evalDir
-	}
+	dir := resolvedTempDir(t)
 	f, err := os.CreateTemp(dir, "*")
 	if err != nil {
 		return "", nil, err
@@ -759,6 +801,146 @@ func TestSingleEdit(t *testing.T) {
 	}
 }
 
+// waitForCount waits until s appears at least n times in buf.
+func waitForCount(ctx context.Context, t *testing.T, buf *threadSafeBuffer, s string, n int) {
+	t.Helper()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for strings.Count(buf.String(), s) < n {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %q to appear %d time(s); output:\n%s", s, n, buf.String())
+		case <-ticker.C:
+		}
+	}
+}
+
+// resolvedTempDir returns a temporary directory with symlinks resolved, to
+// match the paths that file watchers report.
+func resolvedTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if evalDir, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = evalDir
+	}
+	return dir
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("unable to write %s: %v", path, err)
+	}
+}
+
+const reloadingLog = "File change detected, attempting to reload server..."
+
+// checkNoReload writes path, waits until the watcher sees the write, and checks
+// that the watcher does not reload.
+func checkNoReload(ctx context.Context, t *testing.T, buf *threadSafeBuffer, path string) {
+	t.Helper()
+	reloads := strings.Count(buf.String(), reloadingLog)
+	// The log quotes the message, so match the path as it appears there.
+	event := "event detected in " + strings.Trim(strconv.Quote(path), `"`)
+	events := strings.Count(buf.String(), event)
+	writeTestFile(t, path, "")
+	waitForCount(ctx, t, buf, event, events+1)
+	// Wait past the debounce delay, in case the write triggers a reload.
+	time.Sleep(500 * time.Millisecond)
+	if strings.Count(buf.String(), reloadingLog) != reloads {
+		t.Fatalf("unexpected reload after writing %s; output:\n%s", path, buf.String())
+	}
+}
+
+// startCommand runs the toolbox command with args in the background, on a free
+// port and without the version check. It returns the command's output and a
+// channel that receives its result.
+func startCommand(ctx context.Context, args ...string) (*threadSafeBuffer, <-chan error) {
+	buf := new(threadSafeBuffer)
+	c := NewCommand(internal.NewToolboxOptions(internal.WithIOStreams(buf, buf)))
+	c.SetArgs(append([]string{"--port", "0", "--disable-version-check"}, args...))
+	c.SetContext(ctx)
+	cmdErr := make(chan error, 1)
+	go func() { cmdErr <- c.Execute() }()
+	return buf, cmdErr
+}
+
+func TestAllowlistFileReload(t *testing.T) {
+	t.Setenv("SQLITE_DATABASE", "\":memory:\"")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	allowlistDir := resolvedTempDir(t)
+	allowlistFile := filepath.Join(allowlistDir, "allowlist.yaml")
+	writeTestFile(t, allowlistFile, "tools:\n  - list_tables\n")
+
+	buf, cmdErr := startCommand(ctx, "--prebuilt", "sqlite", "--allowlist-file", allowlistFile, "--log-level", "debug")
+
+	waitForCount(ctx, t, buf, "Initialized 1 tools: list_tables", 1)
+	// Only the allowlist's directory is watched, though no custom config is used.
+	waitForCount(ctx, t, buf, "NFS polling disabled", 1)
+	if got := strings.Count(buf.String(), "to watcher."); got != 1 {
+		t.Errorf("expected 1 watched directory, got %d; output:\n%s", got, buf.String())
+	}
+	// A config file next to the allowlist is not loaded, so it does not trigger
+	// a reload.
+	checkNoReload(ctx, t, buf, filepath.Join(allowlistDir, "tools.yaml"))
+
+	writeTestFile(t, allowlistFile, "tools:\n  - execute_sql\n")
+	waitForCount(ctx, t, buf, "Initialized 1 tools: execute_sql", 1)
+
+	// An invalid allowlist makes the reload fail.
+	writeTestFile(t, allowlistFile, "tool:\n  - list_tables\n")
+	waitForCount(ctx, t, buf, "Error reloading config", 1)
+
+	cancel()
+	if err := <-cmdErr; err != nil && err != context.Canceled {
+		t.Fatalf("unexpected error: %v; output:\n%s", err, buf.String())
+	}
+}
+
+func TestAllowlistFileWithDisallowedTools(t *testing.T) {
+	t.Setenv("SQLITE_DATABASE", "\":memory:\"")
+	t.Setenv("TOOLBOX_DISALLOWED_TOOLS", "sqlite-execute-sql")
+	testCases := []struct {
+		desc      string
+		allowlist string
+		wantErr   string
+	}{
+		{
+			desc:      "starts when the disallowed tool is not allowlisted",
+			allowlist: "tools: [list_tables]\n",
+		},
+		{
+			desc:      "fails when the disallowed tool is allowlisted",
+			allowlist: "tools: [execute_sql]\n",
+			wantErr:   "tools disallowed by TOOLBOX_DISALLOWED_TOOLS",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			allowlistFile := filepath.Join(t.TempDir(), "allowlist.yaml")
+			writeTestFile(t, allowlistFile, tc.allowlist)
+
+			buf, cmdErr := startCommand(ctx, "--prebuilt", "sqlite", "--allowlist-file", allowlistFile)
+			if tc.wantErr != "" {
+				if err := <-cmdErr; err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("unexpected error: got %v, want an error containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			waitForCount(ctx, t, buf, "Server ready to serve!", 1)
+			cancel()
+			if err := <-cmdErr; err != nil && err != context.Canceled {
+				t.Fatalf("unexpected error: %v; output:\n%s", err, buf.String())
+			}
+		})
+	}
+}
+
 func TestMutuallyExclusiveFlags(t *testing.T) {
 	testCases := []struct {
 		desc      string
@@ -774,6 +956,61 @@ func TestMutuallyExclusiveFlags(t *testing.T) {
 			desc:      "--config-folder and --configs",
 			args:      []string{"--config-folder", "./", "--configs", "a.yaml,b.yaml"},
 			errString: "if any flags in the group [config configs config-folder tools-file tools-files tools-folder] are set none of the others can be; [config-folder configs] were all set",
+		},
+		{
+			desc:      "--allowlist-file without --prebuilt",
+			args:      []string{"--allowlist-file", "allowlist.yaml"},
+			errString: "--allowlist-file can only be used with --prebuilt",
+		},
+		{
+			desc:      "empty --allowlist-file without --prebuilt",
+			args:      []string{"--allowlist-file", ""},
+			errString: "--allowlist-file can only be used with --prebuilt",
+		},
+		{
+			desc:      "empty --prebuilt with --allowlist-file",
+			args:      []string{"--prebuilt", "", "--allowlist-file", "allowlist.yaml"},
+			errString: "--allowlist-file can only be used with --prebuilt",
+		},
+		{
+			desc:      "empty --allowlist-file with --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", ""},
+			errString: "--allowlist-file cannot be empty",
+		},
+		{
+			desc:      "--allowlist-file with --config and --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", "allowlist.yaml", "--config", "my.yaml"},
+			errString: "if any flags in the group [allowlist-file config] are set none of the others can be; [allowlist-file config] were all set",
+		},
+		{
+			desc:      "--allowlist-file with --configs and --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", "allowlist.yaml", "--configs", "a.yaml,b.yaml"},
+			errString: "if any flags in the group [allowlist-file configs] are set none of the others can be; [allowlist-file configs] were all set",
+		},
+		{
+			desc:      "--allowlist-file with --config-folder and --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", "allowlist.yaml", "--config-folder", "./"},
+			errString: "if any flags in the group [allowlist-file config-folder] are set none of the others can be; [allowlist-file config-folder] were all set",
+		},
+		{
+			desc:      "--allowlist-file with deprecated --tools-file and --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", "allowlist.yaml", "--tools-file", "my.yaml"},
+			errString: "if any flags in the group [allowlist-file tools-file] are set none of the others can be; [allowlist-file tools-file] were all set",
+		},
+		{
+			desc:      "--allowlist-file with deprecated --tools-files and --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", "allowlist.yaml", "--tools-files", "a.yaml,b.yaml"},
+			errString: "if any flags in the group [allowlist-file tools-files] are set none of the others can be; [allowlist-file tools-files] were all set",
+		},
+		{
+			desc:      "--allowlist-file with deprecated --tools-folder and --prebuilt",
+			args:      []string{"--prebuilt", "sqlite", "--allowlist-file", "allowlist.yaml", "--tools-folder", "./"},
+			errString: "if any flags in the group [allowlist-file tools-folder] are set none of the others can be; [allowlist-file tools-folder] were all set",
+		},
+		{
+			desc:      "--allowlist-file with --config without --prebuilt",
+			args:      []string{"--allowlist-file", "allowlist.yaml", "--config", "my.yaml"},
+			errString: "if any flags in the group [allowlist-file config] are set none of the others can be; [allowlist-file config] were all set",
 		},
 	}
 
