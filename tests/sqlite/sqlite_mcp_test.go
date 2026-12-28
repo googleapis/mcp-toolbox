@@ -178,6 +178,7 @@ func TestSQLiteMCPCallTool(t *testing.T) {
 		mcpMyFailToolWant := `{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":"error processing request: unable to execute query: SQL logic error: near \"SELEC\": syntax error (1)"}],"isError":true}}`
 		mcpSelect1Want := `{"jsonrpc":"2.0","id":"invoke my-auth-required-tool","result":{"content":[{"type":"text","text":"{\"1\":1}"}]}}`
 
+		tests.RunToolInvokeTest(t, "[{\"1\":1}]", tests.DisableArrayTest(), tests.WithMCP())
 		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
 		tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithMCPTemplate())
 	})
