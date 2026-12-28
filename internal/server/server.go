@@ -57,6 +57,7 @@ import (
 // Server contains info for running an instance of Toolbox. Should be instantiated with NewServer().
 type Server struct {
 	version                 string
+	userAgentVersion        string
 	sqlCommenterEnabled     bool
 	toolboxUrl              string
 	prmURL                  string
@@ -72,6 +73,13 @@ type Server struct {
 	httpMaxRequestBytes     int64
 	enableDraftSpecs        bool
 	disableExtensionCheck   bool
+}
+
+func formatUserAgentVersion(version string, metadata []string) string {
+	if len(metadata) == 0 {
+		return version
+	}
+	return version + "+" + strings.Join(metadata, "+")
 }
 
 func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
@@ -93,11 +101,7 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 		}
 	}
 
-	metadataStr := cfg.Version
-	if len(cfg.UserAgentMetadata) > 0 {
-		metadataStr += "+" + strings.Join(cfg.UserAgentMetadata, "+")
-	}
-	ctx = util.WithUserAgent(ctx, metadataStr)
+	ctx = util.WithUserAgent(ctx, formatUserAgentVersion(cfg.Version, cfg.UserAgentMetadata))
 	instrumentation, err := util.InstrumentationFromContext(ctx)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to get instrumentation from context: %w", err)
@@ -671,6 +675,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 
 	s := &Server{
 		version:                 cfg.Version,
+		userAgentVersion:        formatUserAgentVersion(cfg.Version, cfg.UserAgentMetadata),
 		sqlCommenterEnabled:     cfg.SQLCommenter,
 		srv:                     srv,
 		root:                    r,
@@ -924,7 +929,13 @@ func (s *Server) ServeStdio(ctx context.Context, stdin io.Reader, stdout io.Writ
 // connections. It uses http.Server.Shutdown() and has the same functionality.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.DebugContext(ctx, "shutting down the server.")
-	return s.srv.Shutdown(ctx)
+	err := s.srv.Shutdown(ctx)
+	for _, svc := range s.PrimitiveMgr.AuthServices() {
+		if closer, ok := svc.(interface{ Close() }); ok {
+			closer.Close()
+		}
+	}
+	return err
 }
 
 func (s *Server) Addr() string {

@@ -40,9 +40,11 @@ jobs:
         with:
           ref: cloudflare-pages
           path: cf-pages-branch
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Prune old versions from cloudflare-pages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           
@@ -82,6 +84,10 @@ jobs:
             git config user.name "release-please[bot]"
             git config user.email "55107282+release-please[bot]@users.noreply.github.com"
             git commit -m "chore: prune older versions from cloudflare-pages"
+            AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="$AUTH_HEADER" \
             git push origin cloudflare-pages
           else
             echo "No old versions to prune."
@@ -107,7 +113,7 @@ jobs:
           node-version: "22"
 
       - name: Install Dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: .hugo
 
       - name: Build Hugo Site

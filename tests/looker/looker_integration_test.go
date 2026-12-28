@@ -3008,7 +3008,7 @@ func TestLooker(t *testing.T) {
 	wantResult = fmt.Sprintf("agent_%s", randstr)
 	tests.RunToolInvokeParametersTest(t, "update_agent", []byte(fmt.Sprintf(`{"agent_id": "%s", "sources": [{"model": "system__activity", "explore": "history"}]}`, agentId)), wantResult)
 
-	wantResult = ""
+	wantResult = fmt.Sprintf("Deleted agent %s", agentId)
 	tests.RunToolInvokeParametersTest(t, "delete_agent", []byte(fmt.Sprintf(`{"agent_id": "%s"}`, agentId)), wantResult)
 
 	runConversationalAnalytics(t, "system__activity", "content_usage")

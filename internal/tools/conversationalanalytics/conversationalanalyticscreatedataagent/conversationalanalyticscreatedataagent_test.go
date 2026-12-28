@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -224,14 +225,23 @@ func TestInvokeCreateDataAgent(t *testing.T) {
 
 	t.Run("success with LRO polling and request verification", func(t *testing.T) {
 		var pollCount int32
+		var mu sync.Mutex
 		var gotQueryID string
 		var gotBody map[string]any
+		var gotAPIClients []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			gotAPIClients = append(gotAPIClients, r.Header.Get("X-Goog-API-Client"))
+			mu.Unlock()
 			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/dataAgents") {
-				gotQueryID = r.URL.Query().Get("dataAgentId")
 				raw, _ := io.ReadAll(r.Body)
-				_ = json.Unmarshal(raw, &gotBody)
+				var parsed map[string]any
+				_ = json.Unmarshal(raw, &parsed)
+				mu.Lock()
+				gotQueryID = r.URL.Query().Get("dataAgentId")
+				gotBody = parsed
+				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"name": "projects/test-proj/locations/global/operations/op-123",
 					"done": false,
@@ -273,11 +283,21 @@ func TestInvokeCreateDataAgent(t *testing.T) {
 		if tbErr != nil {
 			t.Fatalf("unexpected error: %v", tbErr)
 		}
-		if gotQueryID != "my-agent" {
-			t.Fatalf("expected dataAgentId query param 'my-agent', got %q", gotQueryID)
+		mu.Lock()
+		queryID := gotQueryID
+		body := gotBody
+		apiClients := append([]string(nil), gotAPIClients...)
+		mu.Unlock()
+		if queryID != "my-agent" {
+			t.Fatalf("expected dataAgentId query param 'my-agent', got %q", queryID)
 		}
-		if gotBody["displayName"] != "My Agent" {
-			t.Fatalf("expected request body displayName 'My Agent', got %v", gotBody)
+		if body["displayName"] != "My Agent" {
+			t.Fatalf("expected request body displayName 'My Agent', got %v", body)
+		}
+		wantHeader := "GENAI_TOOLBOX gda-tool/conversational-analytics-create-data-agent"
+		wantHeaders := []string{wantHeader, wantHeader, wantHeader}
+		if diff := cmp.Diff(wantHeaders, apiClients); diff != "" {
+			t.Fatalf("unexpected X-Goog-API-Client headers (-want +got):\n%s", diff)
 		}
 		gotMap, ok := got.(map[string]any)
 		if !ok || gotMap["displayName"] != "My Agent" {
