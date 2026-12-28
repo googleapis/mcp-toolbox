@@ -15,12 +15,16 @@
 package dgraph
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,11 +113,14 @@ func getDgraphVars(t *testing.T) map[string]any {
 	}
 }
 
-func setupDgraphTest(t *testing.T, ctx context.Context, args ...string) {
-	t.Helper()
+func TestDgraphToolEndpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 
 	useDgraph(ctx, t)
 	sourceConfig := getDgraphVars(t)
+
+	args := []string{"--enable-api"}
 
 	// Write config into a file and pass it to command
 	toolsFile := map[string]any{
@@ -147,10 +154,10 @@ func setupDgraphTest(t *testing.T, ctx context.Context, args ...string) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	t.Cleanup(func() {
+	defer func() {
 		cmd.Close()
 		cleanup()
-	})
+	}()
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -159,22 +166,100 @@ func setupDgraphTest(t *testing.T, ctx context.Context, args ...string) {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
-}
 
-func TestDgraphToolEndpoints(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
-	t.Cleanup(cancel)
-
-	setupDgraphTest(t, ctx, "--enable-api")
-
-	tests.RunToolGetTestByName(t, "my-simple-dql-tool", map[string]any{
-		"my-simple-dql-tool": map[string]any{
-			"description":  "Simple tool to test end to end functionality.",
-			"parameters":   []any{},
-			"authRequired": []any{},
+	// Test tool get endpoint
+	tcs := []struct {
+		name string
+		api  string
+		want map[string]any
+	}{
+		{
+			name: "get my-simple-tool",
+			api:  "http://127.0.0.1:5000/api/tool/my-simple-dql-tool/",
+			want: map[string]any{
+				"my-simple-dql-tool": map[string]any{
+					"description":  "Simple tool to test end to end functionality.",
+					"parameters":   []any{},
+					"authRequired": []any{},
+				},
+			},
 		},
-	})
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := http.Get(tc.api)
+			if err != nil {
+				t.Fatalf("error when sending a request: %s", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Fatalf("response status code is not 200")
+			}
 
-	tests.RunToolInvokeSimpleTest(t, "my-simple-dql-tool", `{"result":[{"constant":1}]}`)
-	tests.RunToolInvokeParametersTest(t, "my-mutation-tool", []byte(`{"name": "Alice"}`), `"code":"Success"`)
+			var body map[string]interface{}
+			err = json.NewDecoder(resp.Body).Decode(&body)
+			if err != nil {
+				t.Fatalf("error parsing response body")
+			}
+
+			got, ok := body["tools"]
+			if !ok {
+				t.Fatalf("unable to find tools in response body")
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// Test tool invoke endpoint
+	invokeTcs := []struct {
+		name         string
+		api          string
+		requestBody  io.Reader
+		want         string
+		wantContains bool
+	}{
+		{
+			name:        "invoke my-simple-dql-tool",
+			api:         "http://127.0.0.1:5000/api/tool/my-simple-dql-tool/invoke",
+			requestBody: bytes.NewBuffer([]byte(`{}`)),
+			want:        "{\"result\":[{\"constant\":1}]}",
+		},
+		{
+			name:         "invoke my-mutation-tool",
+			api:          "http://127.0.0.1:5000/api/tool/my-mutation-tool/invoke",
+			requestBody:  bytes.NewBuffer([]byte(`{"name": "Alice"}`)),
+			want:         "\"code\":\"Success\"",
+			wantContains: true,
+		},
+	}
+	for _, tc := range invokeTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := http.Post(tc.api, "application/json", tc.requestBody)
+			if err != nil {
+				t.Fatalf("error when sending a request: %s", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+			}
+
+			var body map[string]interface{}
+			err = json.NewDecoder(resp.Body).Decode(&body)
+			if err != nil {
+				t.Fatalf("error parsing response body")
+			}
+			got, ok := body["result"].(string)
+
+			if !ok {
+				t.Fatalf("unable to find result in response body")
+			}
+
+			if tc.wantContains && !strings.Contains(got, tc.want) || !tc.wantContains && got != tc.want {
+				t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
