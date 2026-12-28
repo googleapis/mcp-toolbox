@@ -30,6 +30,7 @@ import (
 	"cloud.google.com/go/spanner"
 	database "cloud.google.com/go/spanner/admin/database/apiv1"
 	"cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
@@ -192,6 +193,18 @@ func TestSpannerOmniToolEndpoints(t *testing.T) {
 	`, edgeTableName, nodeTableName)
 	setupSpannerTable(t, ctx, adminClient, dataClient, createEdgeStatementTmpl, "", edgeTableName, dbString, nil)
 
+	// Only created here: other Spanner tests list every table in a shared
+	// database, and versions that don't escape quotes fail on this one.
+	quotesTableName := "quotes_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	createQuotesStatement := fmt.Sprintf(`
+	CREATE TABLE %s (
+		id INT64 NOT NULL,
+		status STRING(16) DEFAULT ("active"),
+		CHECK (status IN ("active", "inactive"))
+	) PRIMARY KEY (id)
+	`, quotesTableName)
+	setupSpannerTable(t, ctx, adminClient, dataClient, createQuotesStatement, "", quotesTableName, dbString, nil)
+
 	graphName := "graph_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	createGraphStmt := fmt.Sprintf(`
 	CREATE PROPERTY GRAPH %[3]s
@@ -282,11 +295,36 @@ func TestSpannerOmniToolEndpoints(t *testing.T) {
 	)
 	runSpannerSchemaToolInvokeTest(t, accessSchemaWant)
 	runSpannerListTablesTest(t, tableNameParam, tableNameAuth, tableNameTemplateParam)
+	runSpannerListTablesKeyColumnsTest(t, "list-tables-tool", edgeTableName, nodeTableName)
+	runSpannerOmniListTablesQuotesTest(t, quotesTableName)
 	runSpannerListGraphsTest(t, graphName)
 	runSpannerOmniSearchCatalogTest(t)
 	if runSemanticSearch {
 		tests.RunSemanticSearchToolInvokeTest(t, "[]", "", "The quick brown fox")
 	}
+}
+
+// runSpannerOmniListTablesQuotesTest checks that double quotes in a default and
+// a check constraint are escaped in the JSON output.
+func runSpannerOmniListTablesQuotesTest(t *testing.T, tableName string) {
+	t.Run("list tables escapes double quotes", func(t *testing.T) {
+		var got []string
+		table := getSpannerTable(t, "list-tables-tool", tableName)
+		for _, c := range table.Columns {
+			if c.Name == "status" {
+				got = append(got, c.Default)
+			}
+		}
+		for _, c := range table.Constraints {
+			if c.Type == "CHECK" && strings.Contains(c.Definition, "status") {
+				got = append(got, c.Definition)
+			}
+		}
+		want := []string{`"active"`, `status IN ("active", "inactive")`}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("default and check mismatch (-want +got):\n%s", diff)
+		}
+	})
 }
 
 func runSpannerOmniSearchCatalogTest(t *testing.T) {

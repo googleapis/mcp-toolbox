@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/googleapis/mcp-toolbox/tests"
@@ -489,6 +490,86 @@ func runSpannerListTablesTest(t *testing.T, tableNameParam, tableNameAuth, table
 			verifyTableListResult(t, body, tc.expectedTables, tc.useSimpleFormat)
 		})
 	}
+}
+
+// spannerConstraint is a constraint in the detailed list tables output.
+type spannerConstraint struct {
+	Type              string   `json:"constraint_type"`
+	Definition        string   `json:"constraint_definition"`
+	Columns           []string `json:"constraint_columns"`
+	ReferencedTable   string   `json:"foreign_key_referenced_table"`
+	ReferencedColumns []string `json:"foreign_key_referenced_columns"`
+}
+
+// spannerTable holds the parts of the detailed list tables output that tests
+// check.
+type spannerTable struct {
+	Columns []struct {
+		Name    string `json:"column_name"`
+		Default string `json:"column_default"`
+	} `json:"columns"`
+	Constraints []spannerConstraint `json:"constraints"`
+}
+
+// getSpannerTable returns what a list tables tool reports for a single table.
+func getSpannerTable(t *testing.T, toolName, tableName string) spannerTable {
+	t.Helper()
+	api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
+	requestBody := bytes.NewBuffer([]byte(fmt.Sprintf(`{"table_names": %q}`, tableName)))
+	resp, respBody := tests.RunRequest(t, http.MethodPost, api, requestBody, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, respBody)
+	}
+
+	var body struct {
+		Result string `json:"result"`
+	}
+	if err := json.Unmarshal(respBody, &body); err != nil {
+		t.Fatalf("unable to parse response body %s: %s", respBody, err)
+	}
+	var tables []struct {
+		Details spannerTable `json:"object_details"`
+	}
+	if err := json.Unmarshal([]byte(body.Result), &tables); err != nil {
+		t.Fatalf("unable to parse result %s: %s", body.Result, err)
+	}
+	if len(tables) != 1 {
+		t.Fatalf("expected only table %s, got: %s", tableName, body.Result)
+	}
+	return tables[0].Details
+}
+
+// runSpannerListTablesKeyColumnsTest checks that a list tables tool returns one
+// array element per key column. The table must have the primary key
+// (id, target_id) and a foreign key from target_id to the id column of
+// refTableName.
+func runSpannerListTablesKeyColumnsTest(t *testing.T, toolName, tableName, refTableName string) {
+	t.Run("list tables returns one element per key column", func(t *testing.T) {
+		got := map[string]spannerConstraint{}
+		for _, c := range getSpannerTable(t, toolName, tableName).Constraints {
+			if c.Type == "PRIMARY KEY" || c.Type == "FOREIGN KEY" {
+				got[c.Type] = c
+			}
+		}
+		want := map[string]spannerConstraint{
+			"PRIMARY KEY": {
+				Type:              "PRIMARY KEY",
+				Definition:        "PRIMARY KEY (id, target_id)",
+				Columns:           []string{"id", "target_id"},
+				ReferencedColumns: []string{},
+			},
+			"FOREIGN KEY": {
+				Type:              "FOREIGN KEY",
+				Definition:        fmt.Sprintf("FOREIGN KEY (target_id) REFERENCES %s (id)", refTableName),
+				Columns:           []string{"target_id"},
+				ReferencedTable:   refTableName,
+				ReferencedColumns: []string{"id"},
+			},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("constraints mismatch (-want +got):\n%s", diff)
+		}
+	})
 }
 
 // Helper function to verify graph list results

@@ -326,6 +326,7 @@ func TestSpannerToolEndpoints(t *testing.T) {
 	runSpannerSchemaToolInvokeTest(t, accessSchemaWant)
 	runSpannerExecuteSqlToolInvokeTest(t, select1Want, invokeParamWant, tableNameParam)
 	runSpannerListTablesTest(t, tableNameParam, tableNameAuth, tableNameTemplateParam)
+	runSpannerListTablesKeyColumnsTest(t, "list-tables-tool", edgeTableName, nodeTableName)
 	runSpannerListGraphsTest(t, graphName)
 	tests.RunSearchCatalogToolTest(t, tests.SearchCatalogTestParams{
 		ContainerParamName: "databaseIds",
@@ -502,4 +503,62 @@ func TestSpannerPostgresqlToolEndpoints(t *testing.T) {
 
 	// Run semantic search test
 	tests.RunSemanticSearchToolInvokeTest(t, "[]", "", "The quick brown fox")
+}
+
+// TestSpannerPostgresqlPrebuiltListTables runs list_tables from the
+// spanner-postgres prebuilt config.
+func TestSpannerPostgresqlPrebuiltListTables(t *testing.T) {
+	if SpannerProject == "" || SpannerInstance == "" {
+		t.Skip("SPANNER_PROJECT or SPANNER_INSTANCE not set, skipping PostgreSQL tests")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	adminClient, err := database.NewDatabaseAdminClient(ctx)
+	if err != nil {
+		t.Fatalf("unable to create admin client: %s", err)
+	}
+	// Registered before the tables so that they are dropped before it closes.
+	t.Cleanup(func() { adminClient.Close() })
+
+	dbName := SpannerPgDatabase
+	if dbName == "" {
+		dbName = "pg_test_database"
+	}
+	dbString := fmt.Sprintf("projects/%s/instances/%s/databases/%s", SpannerProject, SpannerInstance, dbName)
+
+	nodeTableName := newSpannerTestResourceName("node_table")
+	edgeTableName := newSpannerTestResourceName("edge_table")
+	createStmts := []string{
+		fmt.Sprintf("CREATE TABLE %s (id bigint PRIMARY KEY)", nodeTableName),
+		fmt.Sprintf(`CREATE TABLE %s (
+			id bigint NOT NULL,
+			target_id bigint NOT NULL,
+			PRIMARY KEY (id, target_id),
+			FOREIGN KEY (target_id) REFERENCES %s (id)
+		)`, edgeTableName, nodeTableName),
+	}
+	dropStmts := []string{
+		fmt.Sprintf("DROP TABLE IF EXISTS %s", edgeTableName),
+		fmt.Sprintf("DROP TABLE IF EXISTS %s", nodeTableName),
+	}
+	applySpannerDdlBatch(t, ctx, adminClient, dbString, createStmts, dropStmts)
+
+	t.Setenv("SPANNER_DATABASE", dbName)
+	cmd, cleanup, err := tests.StartCmd(ctx, map[string]any{}, "--prebuilt", "spanner-postgres", "--enable-api")
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	defer cleanup()
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	runSpannerListTablesKeyColumnsTest(t, "list_tables", edgeTableName, nodeTableName)
 }
