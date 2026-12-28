@@ -108,18 +108,14 @@ func TestRedisMCPCallTools(t *testing.T) {
 
 	select1Want, mcpMyFailToolWant, invokeParamWant, invokeIdNullWant, nullWant, mcpSelect1Want, mcpInvokeParamWant := tests.GetRedisValkeyWants()
 
-	t.Run("invoke", func(t *testing.T) {
-		tests.RunToolInvokeTest(t, select1Want, tests.WithMCP(),
-			tests.WithMyToolId3NameAliceWant(invokeParamWant),
-			tests.WithMyArrayToolWant(invokeParamWant),
-			tests.WithMyToolById4Want(invokeIdNullWant),
-			tests.WithNullWant(nullWant),
-		)
-	})
-	t.Run("mcp_call", func(t *testing.T) {
-		tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want,
-			tests.WithMcpMyToolId3NameAliceWant(mcpInvokeParamWant),
-			tests.WithMcpMySecureToolWant(invokeParamWant),
-		)
-	})
+	tests.RunToolInvokeTest(t, select1Want, tests.WithMCP(),
+		tests.WithMyToolId3NameAliceWant(invokeParamWant),
+		tests.WithMyArrayToolWant(invokeParamWant),
+		tests.WithMyToolById4Want(invokeIdNullWant),
+		tests.WithNullWant(nullWant),
+	)
+	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want,
+		tests.WithMcpMyToolId3NameAliceWant(mcpInvokeParamWant),
+		tests.WithMcpMySecureToolWant(invokeParamWant),
+	)
 }
