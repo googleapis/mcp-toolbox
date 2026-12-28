@@ -143,4 +143,6 @@ jobs:
           mode: server
           url: 'http://localhost:5000/mcp'
           suite: active
+          # Pin to 2025-11-25 until tests/conformance/conformance-baseline.yml and server checks are migrated to 2026-07-28.
+          spec-version: '2025-11-25'
           expected-failures: .conformance-base/effective-baseline.yml
