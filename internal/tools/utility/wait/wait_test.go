@@ -16,6 +16,8 @@ package wait_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -74,6 +76,39 @@ func TestParseFromYamlWait(t *testing.T) {
 	}
 }
 
+func TestInitializeWaitTimeout(t *testing.T) {
+	tcs := []struct {
+		desc    string
+		timeout string
+		wantErr string
+	}{
+		{desc: "valid", timeout: "30s"},
+		{desc: "missing unit", timeout: "30", wantErr: "invalid timeout"},
+		{desc: "not a duration", timeout: "abc", wantErr: "invalid timeout"},
+		{desc: "zero", timeout: "0s", wantErr: "timeout must be positive"},
+		{desc: "negative", timeout: "-1s", wantErr: "timeout must be positive"},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			cfg := wait.Config{
+				ConfigBase: tools.ConfigBase{Name: "wait", Description: "wait tool"},
+				Type:       "wait",
+				Timeout:    tc.timeout,
+			}
+			_, err := cfg.Initialize(context.Background())
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Initialize: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got error %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestWaitInvokeRespectsTimeout(t *testing.T) {
 	cfg := wait.Config{
 		ConfigBase: tools.ConfigBase{Name: "wait", Description: "wait tool"},
@@ -111,14 +146,25 @@ func TestWaitInvokeRespectsTimeout(t *testing.T) {
 		}
 	})
 
+	t.Run("invalid duration format is rejected", func(t *testing.T) {
+		for _, duration := range []string{"10", "abc", ""} {
+			_, boxErr := tool.Invoke(context.Background(), nil, parameters.ParamValues{
+				{Name: "duration", Value: duration},
+			}, tools.AccessToken(""))
+			if boxErr == nil || !strings.Contains(boxErr.Error(), "invalid duration format") {
+				t.Errorf("duration %q: got error %v, want an invalid duration format error", duration, boxErr)
+			}
+		}
+	})
+
 	t.Run("cancelled context aborts the sleep", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		_, boxErr := tool.Invoke(ctx, nil, parameters.ParamValues{
 			{Name: "duration", Value: "100ms"},
 		}, tools.AccessToken(""))
-		if boxErr == nil {
-			t.Fatal("expected an error when the request is cancelled")
+		if !errors.Is(boxErr, context.Canceled) {
+			t.Fatalf("got error %v, want context.Canceled", boxErr)
 		}
 	})
 }
