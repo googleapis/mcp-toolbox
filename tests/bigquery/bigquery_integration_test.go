@@ -521,8 +521,8 @@ func TestBigQueryToolWithDatasetRestriction(t *testing.T) {
 
 	// Run tests
 	runListDatasetIdsWithRestriction(t, allowedDatasetName1, allowedDatasetName2)
-	runListTableIdsWithRestriction(t, allowedDatasetName1, disallowedDatasetName, allowedTableName1, allowedForecastTableName1, allowedAnalyzeContributionTableName1)
-	runListTableIdsWithRestriction(t, allowedDatasetName2, disallowedDatasetName, allowedTableName2, allowedForecastTableName2, allowedAnalyzeContributionTableName2)
+	runListTableIdsWithRestriction(t, allowedDatasetName1, disallowedDatasetName, []string{allowedTableName1, allowedForecastTableName1, allowedAnalyzeContributionTableName1})
+	runListTableIdsWithRestriction(t, allowedDatasetName2, disallowedDatasetName, []string{allowedTableName2, allowedForecastTableName2, allowedAnalyzeContributionTableName2})
 	runGetDatasetInfoWithRestriction(t, allowedDatasetName1, disallowedDatasetName)
 	runGetDatasetInfoWithRestriction(t, allowedDatasetName2, disallowedDatasetName)
 	runGetTableInfoWithRestriction(t, allowedDatasetName1, disallowedDatasetName, allowedTableName1, disallowedTableName)
@@ -1353,13 +1353,13 @@ func runBigQueryExecuteSqlToolInvokeTest(t *testing.T, select1Want, invokeParamW
 			toolName:      "my-auth-exec-sql-tool",
 			requestHeader: map[string]string{"my-google-auth_token": "INVALID_TOKEN"},
 			args:          map[string]any{"sql": "SELECT 1"},
-			isErr:         true,
+			isAuthErr:     true,
 		},
 		{
-			name:     "Invoke my-auth-exec-sql-tool without auth token",
-			toolName: "my-auth-exec-sql-tool",
-			args:     map[string]any{"sql": "SELECT 1"},
-			isErr:    true,
+			name:      "Invoke my-auth-exec-sql-tool without auth token",
+			toolName:  "my-auth-exec-sql-tool",
+			args:      map[string]any{"sql": "SELECT 1"},
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-exec-sql-tool with auth token",
@@ -1369,17 +1369,17 @@ func runBigQueryExecuteSqlToolInvokeTest(t *testing.T, select1Want, invokeParamW
 			want:          "[{\"f0_\":1}]",
 		},
 		{
-			name:     "Invoke my-client-auth-exec-sql-tool without auth token",
-			toolName: "my-client-auth-exec-sql-tool",
-			args:     map[string]any{"sql": "SELECT 1"},
-			isErr:    true,
+			name:      "Invoke my-client-auth-exec-sql-tool without auth token",
+			toolName:  "my-client-auth-exec-sql-tool",
+			args:      map[string]any{"sql": "SELECT 1"},
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-exec-sql-tool with invalid auth token",
 			toolName:      "my-client-auth-exec-sql-tool",
 			requestHeader: map[string]string{"Authorization": "Bearer invalid-token"},
 			args:          map[string]any{"sql": "SELECT 1"},
-			isErr:         true,
+			isAuthErr:     true,
 		},
 	}, opts...)
 }
@@ -1616,13 +1616,13 @@ func runBigQueryExecuteSqlToolInvokeDryRunTest(t *testing.T, datasetName string,
 			toolName:      "my-auth-exec-sql-tool",
 			requestHeader: map[string]string{"my-google-auth_token": "INVALID_TOKEN"},
 			args:          map[string]any{"sql": "SELECT 1", "dry_run": true},
-			isErr:         true,
+			isAuthErr:     true,
 		},
 		{
-			name:     "Invoke my-auth-exec-sql-tool with dryRun and without auth token",
-			toolName: "my-auth-exec-sql-tool",
-			args:     map[string]any{"sql": "SELECT 1", "dry_run": true},
-			isErr:    true,
+			name:      "Invoke my-auth-exec-sql-tool with dryRun and without auth token",
+			toolName:  "my-auth-exec-sql-tool",
+			args:      map[string]any{"sql": "SELECT 1", "dry_run": true},
+			isAuthErr: true,
 		},
 	}, opts...)
 }
@@ -1683,7 +1683,7 @@ func runBigQueryForecastToolInvokeTest(t *testing.T, tableName string, opts ...b
 			toolName:      "my-auth-forecast-tool",
 			requestHeader: map[string]string{"my-google-auth_token": "INVALID_TOKEN"},
 			args:          forecastArgs(),
-			isErr:         true,
+			isAuthErr:     true,
 		},
 		{
 			name:          "Invoke my-client-auth-forecast-tool with auth token",
@@ -1693,17 +1693,17 @@ func runBigQueryForecastToolInvokeTest(t *testing.T, tableName string, opts ...b
 			wantContains:  `"forecast_timestamp"`,
 		},
 		{
-			name:     "Invoke my-client-auth-forecast-tool without auth token",
-			toolName: "my-client-auth-forecast-tool",
-			args:     forecastArgs(),
-			isErr:    true,
+			name:      "Invoke my-client-auth-forecast-tool without auth token",
+			toolName:  "my-client-auth-forecast-tool",
+			args:      forecastArgs(),
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-forecast-tool with invalid auth token",
 			toolName:      "my-client-auth-forecast-tool",
 			requestHeader: map[string]string{"Authorization": "Bearer invalid-token"},
 			args:          forecastArgs(),
-			isErr:         true,
+			isAuthErr:     true,
 		},
 	}, opts...)
 }
@@ -1751,7 +1751,7 @@ func runBigQueryAnalyzeContributionToolInvokeTest(t *testing.T, tableName string
 			toolName:      "my-auth-analyze-contribution-tool",
 			requestHeader: map[string]string{"my-google-auth_token": "INVALID_TOKEN"},
 			args:          contributionArgs(),
-			isErr:         true,
+			isAuthErr:     true,
 		},
 		{
 			name:          "Invoke my-client-auth-analyze-contribution-tool with auth token",
@@ -1761,17 +1761,17 @@ func runBigQueryAnalyzeContributionToolInvokeTest(t *testing.T, tableName string
 			wantContains:  `"relative_difference"`,
 		},
 		{
-			name:     "Invoke my-client-auth-analyze-contribution-tool without auth token",
-			toolName: "my-client-auth-analyze-contribution-tool",
-			args:     contributionArgs(),
-			isErr:    true,
+			name:      "Invoke my-client-auth-analyze-contribution-tool without auth token",
+			toolName:  "my-client-auth-analyze-contribution-tool",
+			args:      contributionArgs(),
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-analyze-contribution-tool with invalid auth token",
 			toolName:      "my-client-auth-analyze-contribution-tool",
 			requestHeader: map[string]string{"Authorization": "Bearer invalid-token"},
 			args:          contributionArgs(),
-			isErr:         true,
+			isAuthErr:     true,
 		},
 	}, opts...)
 }
@@ -1851,17 +1851,17 @@ func runBigQueryListDatasetToolInvokeTest(t *testing.T, datasetWant string, opts
 			wantContains:  datasetWant,
 		},
 		{
-			name:     "Invoke my-client-auth-list-dataset-ids-tool without auth token",
-			toolName: "my-client-auth-list-dataset-ids-tool",
-			args:     map[string]any{},
-			isErr:    true,
+			name:      "Invoke my-client-auth-list-dataset-ids-tool without auth token",
+			toolName:  "my-client-auth-list-dataset-ids-tool",
+			args:      map[string]any{},
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-list-dataset-ids-tool with invalid auth token",
 			toolName:      "my-client-auth-list-dataset-ids-tool",
 			requestHeader: map[string]string{"Authorization": "Bearer invalid-token"},
 			args:          map[string]any{},
-			isErr:         true,
+			isAuthErr:     true,
 		},
 	}, opts...)
 
@@ -1920,6 +1920,9 @@ func runListIdsFilterCases(t *testing.T, toolName string, tcs []listIdsFilterTes
 					args = map[string]any{}
 				}
 				statusCode, mcpResp, err := tests.InvokeMCPTool(t, toolName, args, nil)
+				if statusCode == http.StatusUnauthorized {
+					t.Fatalf("%s returned unexpected HTTP 401 Unauthorized: err=%v resp=%+v", toolName, err, mcpResp)
+				}
 				failed, errText, got, describe := parseMCPToolResponse(statusCode, mcpResp, err)
 				if tc.wantInError != "" {
 					if !failed {
@@ -2078,13 +2081,13 @@ func runBigQueryGetDatasetInfoToolInvokeTest(t *testing.T, datasetName, datasetI
 			toolName:      "my-auth-get-dataset-info-tool",
 			requestHeader: map[string]string{"my-google-auth_token": "INVALID_TOKEN"},
 			args:          datasetArgs(),
-			isErr:         true,
+			isAuthErr:     true,
 		},
 		{
-			name:     "Invoke my-auth-get-dataset-info-tool without auth token",
-			toolName: "my-auth-get-dataset-info-tool",
-			args:     datasetArgs(),
-			isErr:    true,
+			name:      "Invoke my-auth-get-dataset-info-tool without auth token",
+			toolName:  "my-auth-get-dataset-info-tool",
+			args:      datasetArgs(),
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-get-dataset-info-tool with auth token",
@@ -2094,17 +2097,17 @@ func runBigQueryGetDatasetInfoToolInvokeTest(t *testing.T, datasetName, datasetI
 			wantContains:  datasetInfoWant,
 		},
 		{
-			name:     "Invoke my-client-auth-get-dataset-info-tool without auth token",
-			toolName: "my-client-auth-get-dataset-info-tool",
-			args:     datasetArgs(),
-			isErr:    true,
+			name:      "Invoke my-client-auth-get-dataset-info-tool without auth token",
+			toolName:  "my-client-auth-get-dataset-info-tool",
+			args:      datasetArgs(),
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-get-dataset-info-tool with invalid auth token",
 			toolName:      "my-client-auth-get-dataset-info-tool",
 			requestHeader: map[string]string{"Authorization": "Bearer invalid-token"},
 			args:          datasetArgs(),
-			isErr:         true,
+			isAuthErr:     true,
 		},
 	}, opts...)
 }
@@ -2173,13 +2176,13 @@ func runBigQueryListTableIdsToolInvokeTest(t *testing.T, datasetName, tablename_
 			toolName:      "my-auth-list-table-ids-tool",
 			requestHeader: map[string]string{"my-google-auth_token": "INVALID_TOKEN"},
 			args:          datasetArgs(),
-			isErr:         true,
+			isAuthErr:     true,
 		},
 		{
-			name:     "Invoke my-auth-list-table-ids-tool without auth token",
-			toolName: "my-auth-list-table-ids-tool",
-			args:     datasetArgs(),
-			isErr:    true,
+			name:      "Invoke my-auth-list-table-ids-tool without auth token",
+			toolName:  "my-auth-list-table-ids-tool",
+			args:      datasetArgs(),
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-list-table-ids-tool with auth token",
@@ -2189,17 +2192,17 @@ func runBigQueryListTableIdsToolInvokeTest(t *testing.T, datasetName, tablename_
 			wantContains:  tablename_want,
 		},
 		{
-			name:     "Invoke my-client-auth-list-table-ids-tool without auth token",
-			toolName: "my-client-auth-list-table-ids-tool",
-			args:     datasetArgs(),
-			isErr:    true,
+			name:      "Invoke my-client-auth-list-table-ids-tool without auth token",
+			toolName:  "my-client-auth-list-table-ids-tool",
+			args:      datasetArgs(),
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-list-table-ids-tool with invalid auth token",
 			toolName:      "my-client-auth-list-table-ids-tool",
 			requestHeader: map[string]string{"Authorization": "Bearer invalid-token"},
 			args:          datasetArgs(),
-			isErr:         true,
+			isAuthErr:     true,
 		},
 	}, opts...)
 
@@ -2291,13 +2294,13 @@ func runBigQueryGetTableInfoToolInvokeTest(t *testing.T, datasetName, tableName,
 			toolName:      "my-auth-get-table-info-tool",
 			requestHeader: map[string]string{"my-google-auth_token": "INVALID_TOKEN"},
 			args:          tableArgs(),
-			isErr:         true,
+			isAuthErr:     true,
 		},
 		{
-			name:     "Invoke my-auth-get-table-info-tool without auth token",
-			toolName: "my-auth-get-table-info-tool",
-			args:     tableArgs(),
-			isErr:    true,
+			name:      "Invoke my-auth-get-table-info-tool without auth token",
+			toolName:  "my-auth-get-table-info-tool",
+			args:      tableArgs(),
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-get-table-info-tool with auth token",
@@ -2307,23 +2310,23 @@ func runBigQueryGetTableInfoToolInvokeTest(t *testing.T, datasetName, tableName,
 			wantContains:  tableInfoWant,
 		},
 		{
-			name:     "Invoke my-client-auth-get-table-info-tool without auth token",
-			toolName: "my-client-auth-get-table-info-tool",
-			args:     tableArgs(),
-			isErr:    true,
+			name:      "Invoke my-client-auth-get-table-info-tool without auth token",
+			toolName:  "my-client-auth-get-table-info-tool",
+			args:      tableArgs(),
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-get-table-info-tool with invalid auth token",
 			toolName:      "my-client-auth-get-table-info-tool",
 			requestHeader: map[string]string{"Authorization": "Bearer invalid-token"},
 			args:          tableArgs(),
-			isErr:         true,
+			isAuthErr:     true,
 		},
 	}, opts...)
 }
 
 // runBigQueryConversationalAnalyticsInvokeTest runs the conversational analytics cases.
-// By default they run against the legacy /api endpoint; pass tests.WithMCPExec() to run them over MCP.
+// By default they run against the legacy /api endpoint; pass withMCPExec() to run them over MCP.
 func runBigQueryConversationalAnalyticsInvokeTest(t *testing.T, datasetName, tableName, dataInsightsWant string, opts ...bqExecOption) {
 	config := &bqExecConfig{}
 	for _, opt := range opts {
@@ -2366,10 +2369,10 @@ func runBigQueryConversationalAnalyticsInvokeTest(t *testing.T, datasetName, tab
 			want:          dataInsightsWant,
 		},
 		{
-			name:     "invoke my-auth-conversational-analytics-tool without auth token",
-			toolName: "my-auth-conversational-analytics-tool",
-			args:     map[string]any{"user_query_with_context": "What are the names in the table?"},
-			isErr:    true,
+			name:      "invoke my-auth-conversational-analytics-tool without auth token",
+			toolName:  "my-auth-conversational-analytics-tool",
+			args:      map[string]any{"user_query_with_context": "What are the names in the table?"},
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-conversational-analytics-tool with auth token",
@@ -2379,17 +2382,17 @@ func runBigQueryConversationalAnalyticsInvokeTest(t *testing.T, datasetName, tab
 			want:          dataInsightsWant,
 		},
 		{
-			name:     "Invoke my-client-auth-conversational-analytics-tool without auth token",
-			toolName: "my-client-auth-conversational-analytics-tool",
-			args:     askArgs(),
-			isErr:    true,
+			name:      "Invoke my-client-auth-conversational-analytics-tool without auth token",
+			toolName:  "my-client-auth-conversational-analytics-tool",
+			args:      askArgs(),
+			isAuthErr: true,
 		},
 		{
 			name:          "Invoke my-client-auth-conversational-analytics-tool with invalid auth token",
 			toolName:      "my-client-auth-conversational-analytics-tool",
 			requestHeader: map[string]string{"Authorization": "Bearer invalid-token"},
 			args:          askArgs(),
-			isErr:         true,
+			isAuthErr:     true,
 		},
 	}
 	for _, tc := range invokeTcs {
@@ -2400,45 +2403,72 @@ func runBigQueryConversationalAnalyticsInvokeTest(t *testing.T, datasetName, tab
 			for i := 0; i < maxRetries; i++ {
 				statusCode, timedOut := 0, false
 
+				var api string
+				var headers map[string]string
+				var reqPayload any
 				if config.isMCP {
-					sc, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, tc.requestHeader)
-					statusCode = sc
-					failed, errText, got, describe = parseMCPToolResponse(sc, mcpResp, err)
-					if failed && (strings.Contains(errText, "503") || strings.Contains(errText, "Service Unavailable")) {
-						statusCode = http.StatusServiceUnavailable
+					api = "http://127.0.0.1:5000/mcp"
+					headers = tests.NewMCPRequestHeader(t, tc.requestHeader)
+					reqPayload = tests.NewMCPCallToolRequest(uuid.New().String(), tc.toolName, tc.args)
+				} else {
+					api = fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
+					headers = map[string]string{"Content-Type": "application/json"}
+					for k, v := range tc.requestHeader {
+						headers[k] = v
+					}
+					reqPayload = tc.args
+				}
+
+				reqBytes, err := json.Marshal(reqPayload)
+				if err != nil {
+					t.Fatalf("error marshalling request body: %v", err)
+				}
+
+				ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, api, bytes.NewBuffer(reqBytes))
+				if err != nil {
+					cancel()
+					t.Fatalf("unable to create request: %s", err)
+				}
+				for k, v := range headers {
+					req.Header.Add(k, v)
+				}
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					cancel()
+					if os.IsTimeout(err) {
+						timedOut = true
+					} else {
+						t.Fatalf("unable to send request: %s", err)
 					}
 				} else {
-					ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
-					api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
-					reqBytes, err := json.Marshal(tc.args)
-					if err != nil {
-						cancel()
-						t.Fatalf("error marshalling request body: %v", err)
-					}
-					req, err := http.NewRequestWithContext(ctx, http.MethodPost, api, bytes.NewBuffer(reqBytes))
-					if err != nil {
-						cancel()
-						t.Fatalf("unable to create request: %s", err)
-					}
-					req.Header.Set("Content-type", "application/json")
-					for k, v := range tc.requestHeader {
-						req.Header.Add(k, v)
-					}
-					resp, err := http.DefaultClient.Do(req)
+					statusCode = resp.StatusCode
+					bodyBytes, readErr := io.ReadAll(resp.Body)
+					resp.Body.Close()
 					cancel()
-					if err != nil {
-						if os.IsTimeout(err) {
-							timedOut = true
+					if readErr != nil {
+						t.Fatalf("unable to read response: %s", readErr)
+					}
+
+					if config.isMCP {
+						var mcpResp tests.MCPCallToolResponse
+						var parseErr error
+						if unmarshalErr := json.Unmarshal(bodyBytes, &mcpResp); unmarshalErr != nil {
+							if statusCode == http.StatusOK {
+								t.Fatalf("error parsing mcp response body: %v\nraw body: %s", unmarshalErr, string(bodyBytes))
+							}
+							parseErr = fmt.Errorf("%s", string(bodyBytes))
+							failed, errText, got, describe = parseMCPToolResponse(statusCode, nil, parseErr)
 						} else {
-							t.Fatalf("unable to send request: %s", err)
+							failed, errText, got, describe = parseMCPToolResponse(statusCode, &mcpResp, nil)
+						}
+						if statusCode == http.StatusUnauthorized && !tc.isAuthErr {
+							t.Fatalf("%s returned unexpected HTTP 401 Unauthorized: %s", tc.toolName, describe)
+						}
+						if failed && (strings.Contains(errText, "503") || strings.Contains(errText, "Service Unavailable")) {
+							statusCode = http.StatusServiceUnavailable
 						}
 					} else {
-						statusCode = resp.StatusCode
-						bodyBytes, readErr := io.ReadAll(resp.Body)
-						resp.Body.Close()
-						if readErr != nil {
-							t.Fatalf("unable to read response: %s", readErr)
-						}
 						var body map[string]any
 						if statusCode == http.StatusOK {
 							if err := json.Unmarshal(bodyBytes, &body); err != nil {
@@ -2464,7 +2494,7 @@ func runBigQueryConversationalAnalyticsInvokeTest(t *testing.T, datasetName, tab
 				break
 			}
 
-			if tc.isErr {
+			if tc.isErr || tc.isAuthErr {
 				if !failed {
 					t.Fatalf("expected %s to fail, got %s", tc.toolName, describe)
 				}
@@ -2527,21 +2557,17 @@ func runListDatasetIdsWithRestriction(t *testing.T, allowedDatasetName1, allowed
 
 // runListTableIdsWithRestriction verifies that only tables in allowed datasets are listed.
 // By default it runs against the legacy /api endpoint; pass withMCPExec() to run it over MCP.
-func runListTableIdsWithRestriction(t *testing.T, allowedDatasetName, disallowedDatasetName string, allowedTableNames ...string) {
-	runListTableIdsWithRestrictionOpts(t, allowedDatasetName, disallowedDatasetName, nil, allowedTableNames...)
-}
-
-// runListTableIdsWithRestrictionOpts is runListTableIdsWithRestriction with endpoint options.
-func runListTableIdsWithRestrictionOpts(t *testing.T, allowedDatasetName, disallowedDatasetName string, opts []bqExecOption, allowedTableNames ...string) {
+func runListTableIdsWithRestriction(t *testing.T, allowedDatasetName, disallowedDatasetName string, allowedTableNames []string, opts ...bqExecOption) {
 	config := &bqExecConfig{}
 	for _, opt := range opts {
 		opt(config)
 	}
 
-	allowedTableNames = append(allowedTableNames, "auth_view_forecast", "auth_view_analyze")
-	sort.Strings(allowedTableNames)
+	expectedTables := append([]string(nil), allowedTableNames...)
+	expectedTables = append(expectedTables, "auth_view_forecast", "auth_view_analyze")
+	sort.Strings(expectedTables)
 	var quotedNames []string
-	for _, name := range allowedTableNames {
+	for _, name := range expectedTables {
 		quotedNames = append(quotedNames, fmt.Sprintf(`"%s"`, name))
 	}
 	wantResult := fmt.Sprintf(`[%s]`, strings.Join(quotedNames, ","))
@@ -2570,6 +2596,9 @@ func runListTableIdsWithRestrictionOpts(t *testing.T, allowedDatasetName, disall
 			var failed bool
 			if config.isMCP {
 				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "list-table-ids-restricted", map[string]any{"dataset": tc.dataset}, nil)
+				if statusCode == http.StatusUnauthorized {
+					t.Fatalf("list-table-ids-restricted returned unexpected HTTP 401 Unauthorized: err=%v resp=%+v", err, mcpResp)
+				}
 				failed, errText, gotJSON, _ = parseMCPToolResponse(statusCode, mcpResp, err)
 			} else {
 				body := bytes.NewBuffer([]byte(fmt.Sprintf(`{"dataset":"%s"}`, tc.dataset)))
@@ -2961,30 +2990,37 @@ func runAnalyzeContributionWithRestriction(t *testing.T, allowedTableFullName, d
 	}, opts...)
 }
 
-func runSearchCatalogWithRestriction(t *testing.T, allowedDatasetName1, allowedDatasetName2, disallowedDatasetName string) {
+// runSearchCatalogWithRestriction verifies that search-catalog only returns entries in allowedDatasets.
+// By default it runs against the legacy /api endpoint; pass withMCPExec() to run it over MCP.
+func runSearchCatalogWithRestriction(t *testing.T, allowedDatasetName1, allowedDatasetName2, disallowedDatasetName string, opts ...bqExecOption) {
+	config := &bqExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
+
 	testCases := []struct {
 		name        string
-		requestBody string
+		args        map[string]any
 		wantInError string
 	}{
 		{
 			name:        "disallowed datasetIds",
-			requestBody: fmt.Sprintf(`{"prompt":"table","datasetIds":["%s"]}`, disallowedDatasetName),
+			args:        map[string]any{"prompt": "table", "datasetIds": []string{disallowedDatasetName}},
 			wantInError: fmt.Sprintf("dataset '%s' is not in the configured allowedDatasets list", disallowedDatasetName),
 		},
 		{
 			name:        "disallowed projectIds",
-			requestBody: `{"prompt":"table","projectIds":["non-existent-disallowed-project"]}`,
+			args:        map[string]any{"prompt": "table", "projectIds": []string{"non-existent-disallowed-project"}},
 			wantInError: "project 'non-existent-disallowed-project' has no datasets in the configured allowedDatasets list",
 		},
 		{
 			name:        "disallowed projectIds and datasetIds pair",
-			requestBody: fmt.Sprintf(`{"prompt":"table","projectIds":["%s"],"datasetIds":["%s"]}`, BigqueryProject, disallowedDatasetName),
+			args:        map[string]any{"prompt": "table", "projectIds": []string{BigqueryProject}, "datasetIds": []string{disallowedDatasetName}},
 			wantInError: fmt.Sprintf("access denied to dataset '%s' in project '%s' because it is not in the configured allowedDatasets list", disallowedDatasetName, BigqueryProject),
 		},
 		{
-			name:        "default scope returns only allowed datasets",
-			requestBody: `{"prompt":"table"}`,
+			name: "default scope returns only allowed datasets",
+			args: map[string]any{"prompt": "table"},
 		},
 	}
 
@@ -3008,9 +3044,22 @@ func runSearchCatalogWithRestriction(t *testing.T, allowedDatasetName1, allowedD
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			invokeSearch := func() string {
+			invokeSearch := func() (failed bool, errText, resultStr string) {
 				t.Helper()
-				resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/search-catalog-restricted/invoke", bytes.NewBufferString(tc.requestBody), nil)
+				if config.isMCP {
+					statusCode, mcpResp, err := tests.InvokeMCPTool(t, "search-catalog-restricted", tc.args, nil)
+					if statusCode == http.StatusUnauthorized {
+						t.Fatalf("search-catalog-restricted returned unexpected HTTP 401 Unauthorized: err=%v resp=%+v", err, mcpResp)
+					}
+					failed, errText, resultStr, _ = parseMCPToolResponse(statusCode, mcpResp, err)
+					return failed, errText, resultStr
+				}
+
+				reqBytes, err := json.Marshal(tc.args)
+				if err != nil {
+					t.Fatalf("error marshalling request body: %v", err)
+				}
+				resp, bodyBytes := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/search-catalog-restricted/invoke", bytes.NewBuffer(reqBytes), nil)
 				if resp.StatusCode != http.StatusOK {
 					t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
 				}
@@ -3019,23 +3068,29 @@ func runSearchCatalogWithRestriction(t *testing.T, allowedDatasetName1, allowedD
 				if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
 					t.Fatalf("error parsing response body: %v", err)
 				}
-				resultStr, ok := respBody["result"].(string)
+				var ok bool
+				resultStr, ok = respBody["result"].(string)
 				if !ok {
 					t.Fatalf("unable to find 'result' as a string in response body: %s", string(bodyBytes))
 				}
-				return resultStr
-			}
-
-			if tc.wantInError != "" {
-				resultStr := invokeSearch()
+				errText = resultStr
 				var errBody struct {
 					Error string `json:"error"`
 				}
-				if err := json.Unmarshal([]byte(resultStr), &errBody); err != nil || errBody.Error == "" {
-					t.Fatalf("expected error object in result, got %q", resultStr)
+				if err := json.Unmarshal([]byte(resultStr), &errBody); err == nil && errBody.Error != "" {
+					failed = true
+					errText = errBody.Error
 				}
-				if !strings.Contains(errBody.Error, tc.wantInError) {
-					t.Errorf("unexpected error message: got %q, want to contain %q", errBody.Error, tc.wantInError)
+				return failed, errText, resultStr
+			}
+
+			if tc.wantInError != "" {
+				failed, errText, resultStr := invokeSearch()
+				if !failed {
+					t.Fatalf("expected error containing %q, got %q", tc.wantInError, resultStr)
+				}
+				if !strings.Contains(errText, tc.wantInError) {
+					t.Errorf("unexpected error message: got %q, want to contain %q", errText, tc.wantInError)
 				}
 				return
 			}
@@ -3045,7 +3100,12 @@ func runSearchCatalogWithRestriction(t *testing.T, allowedDatasetName1, allowedD
 			var entries []map[string]any
 			var lastResult string
 			for {
-				lastResult = invokeSearch()
+				var failed bool
+				var errText string
+				failed, errText, lastResult = invokeSearch()
+				if failed {
+					t.Fatalf("search-catalog-restricted failed: %s", errText)
+				}
 				if err := json.Unmarshal([]byte(lastResult), &entries); err != nil {
 					t.Fatalf("expected JSON array result, got %q: %v", lastResult, err)
 				}

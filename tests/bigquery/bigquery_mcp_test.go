@@ -41,7 +41,8 @@ type bigQueryInvokeTestCase struct {
 	wantMCP       string // exact match on the MCP result, when it differs from want
 	wantContains  string // substring of the result
 	wantErr       string // substring of the error message
-	isErr         bool   // any failure is expected
+	isErr         bool   // any non-auth failure is expected
+	isAuthErr     bool   // auth failure (HTTP 401 on MCP / /api) is expected
 }
 
 type bqExecConfig struct {
@@ -72,7 +73,11 @@ func runBigQueryInvokeTestCases(t *testing.T, tcs []bigQueryInvokeTestCase, opts
 
 			if config.isMCP {
 				statusCode, mcpResp, err := tests.InvokeMCPTool(t, tc.toolName, tc.args, tc.requestHeader)
-				if statusCode != http.StatusOK && statusCode != http.StatusUnauthorized {
+				if statusCode == http.StatusUnauthorized {
+					if !tc.isAuthErr {
+						t.Fatalf("%s returned unexpected HTTP 401 Unauthorized: err=%v resp=%+v", tc.toolName, err, mcpResp)
+					}
+				} else if statusCode != http.StatusOK {
 					t.Fatalf("%s unexpected HTTP status %d: err=%v resp=%+v", tc.toolName, statusCode, err, mcpResp)
 				}
 				failed, errText, got, describe = parseMCPToolResponse(statusCode, mcpResp, err)
@@ -104,13 +109,17 @@ func runBigQueryInvokeTestCases(t *testing.T, tcs []bigQueryInvokeTestCase, opts
 				if err := json.Unmarshal(respBody, &body); err != nil {
 					t.Fatalf("error parsing response body: %s", err)
 				}
-				got, _ = body["result"].(string)
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find 'result' as a string in response body: %s", string(respBody))
+				}
 				// The /api endpoint reports tool errors as a JSON object inside the result string.
-				failed = strings.Contains(got, `{"error":`)
 				errText = got
 				var inner map[string]any
 				if err := json.Unmarshal([]byte(got), &inner); err == nil {
-					if msg, ok := inner["error"].(string); ok {
+					if msg, ok := inner["error"].(string); ok && msg != "" {
+						failed = true
 						errText = msg
 					}
 				}
@@ -119,7 +128,7 @@ func runBigQueryInvokeTestCases(t *testing.T, tcs []bigQueryInvokeTestCase, opts
 			}
 
 			switch {
-			case tc.isErr:
+			case tc.isErr || tc.isAuthErr:
 				if !failed {
 					t.Fatalf("expected %s to fail, got %s", tc.toolName, describe)
 				}
@@ -160,7 +169,7 @@ func parseMCPToolResponse(statusCode int, mcpResp *tests.MCPCallToolResponse, er
 			errText = strings.Join(texts, "\n")
 		} else if len(content) == 1 && content[0].Text == "null" {
 			got = "[]"
-		} else if len(content) == 1 && strings.HasPrefix(content[0].Text, "[") {
+		} else if len(content) == 1 && strings.HasPrefix(content[0].Text, "[") && json.Valid([]byte(content[0].Text)) {
 			got = content[0].Text
 		} else {
 			texts := make([]string, 0, len(content))
@@ -461,14 +470,16 @@ func runBigQueryMCPDefaultEndpoints(t *testing.T) {
 	select1Want := "[{\"f0_\":1}]"
 	invokeParamWant := "[{\"id\":1,\"name\":\"Alice\"},{\"id\":3,\"name\":\"Sid\"}]"
 	datasetInfoWant := "\"Location\":\"US\",\"DefaultTableExpiration\":0,\"Labels\":null,\"Access\":"
-	tableInfoWant := "{\"Name\":\"\",\"Location\":\"US\",\"Description\":\"\",\"Schema\":[{\"Name\":\"id\""
+	tableInfoWant := "{\"Name\":\"\",\"Location\":\"US\",\"Description\":\"\",\"Schema\":[{\"Name\":\"id\",\"Type\":\"INTEGER\"},{\"Name\":\"name\",\"Type\":\"STRING\"}]"
 	ddlWant := `"Query executed successfully and returned no content."`
 	dataInsightsWant := `FINAL_RESPONSE`
-	mcpMyFailToolWant := `{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":"error processing GCP request: failed to insert dry run job: googleapi: Error 400: Syntax error: Unexpected identifier \\\"SELEC\\\" at [1:1]`
+	mcpMyFailToolWant := `{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":"error processing GCP request: failed to insert dry run job: googleapi: Error 400: Syntax error: Unexpected identifier \"SELEC\" at [1:1]`
 	mcpSelect1Want := `{"jsonrpc":"2.0","id":"invoke my-auth-required-tool","result":{"content":[{"type":"text","text":"{\"f0_\":1}"}]}}`
 	createColArray := `["id INT64", "name STRING", "age INT64"]`
 	selectEmptyWant := `"The query returned 0 rows."`
 
+	// Omit tests.EnableClientAuthTest() because tests.RunToolInvokeTest expects HTTP 200 instead
+	// of 401 for client-auth MCP failures; client auth over MCP is covered by RunMCPToolCallMethod below.
 	tests.RunToolInvokeTest(t, select1Want, tests.DisableOptionalNullParamTest(), tests.WithMCP())
 	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want, tests.EnableMcpClientAuthTest())
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam,
@@ -509,53 +520,72 @@ func runBigQueryMCPDatasetRestriction(t *testing.T) {
 
 	client := newBigQueryTestClient(t, BigqueryProject)
 
-	allowedDatasetName := fmt.Sprintf("%smcp_allowed_%s", testDatasetPrefix, uniqueID)
+	allowedDatasetName1 := fmt.Sprintf("%smcp_allowed_1_%s", testDatasetPrefix, uniqueID)
+	allowedDatasetName2 := fmt.Sprintf("%smcp_allowed_2_%s", testDatasetPrefix, uniqueID)
 	disallowedDatasetName := fmt.Sprintf("%smcp_disallowed_%s", testDatasetPrefix, uniqueID)
-	allowedTableName := "allowed_table"
+	allowedTableName1 := "allowed_table_1"
+	allowedTableName2 := "allowed_table_2"
 	disallowedTableName := "disallowed_table"
-	allowedForecastTableName := "allowed_forecast_table"
+	allowedForecastTableName1 := "allowed_forecast_table_1"
+	allowedForecastTableName2 := "allowed_forecast_table_2"
 	disallowedForecastTableName := "disallowed_forecast_table"
-	allowedAnalyzeContributionTableName := "allowed_analyze_contribution_table"
+	allowedAnalyzeContributionTableName1 := "allowed_analyze_contribution_table_1"
+	allowedAnalyzeContributionTableName2 := "allowed_analyze_contribution_table_2"
 	disallowedAnalyzeContributionTableName := "disallowed_analyze_contribution_table"
 
-	createBigQueryDatasets(t, ctx, client, allowedDatasetName, disallowedDatasetName)
+	createBigQueryDatasets(t, ctx, client, allowedDatasetName1, allowedDatasetName2, disallowedDatasetName)
 
-	allowedTableNameParam := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, allowedDatasetName, allowedTableName)
-	setupBigQueryTable(t, ctx, client, fmt.Sprintf("CREATE TABLE %s (id INT64)", allowedTableNameParam), "", allowedTableNameParam, nil)
+	allowedTableNameParam1 := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, allowedDatasetName1, allowedTableName1)
+	setupBigQueryTable(t, ctx, client, fmt.Sprintf("CREATE TABLE %s (id INT64)", allowedTableNameParam1), "", allowedTableNameParam1, nil)
+
+	allowedTableNameParam2 := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, allowedDatasetName2, allowedTableName2)
+	setupBigQueryTable(t, ctx, client, fmt.Sprintf("CREATE TABLE %s (id INT64)", allowedTableNameParam2), "", allowedTableNameParam2, nil)
 
 	disallowedTableNameParam := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, disallowedDatasetName, disallowedTableName)
 	setupBigQueryTable(t, ctx, client, fmt.Sprintf("CREATE TABLE %s (id INT64)", disallowedTableNameParam), "", disallowedTableNameParam, nil)
 
-	allowedForecastTableFullName := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, allowedDatasetName, allowedForecastTableName)
-	createForecastStmt, insertForecastStmt, forecastParams := getBigQueryForecastToolInfo(allowedForecastTableFullName)
-	setupBigQueryTable(t, ctx, client, createForecastStmt, insertForecastStmt, allowedForecastTableFullName, forecastParams)
+	allowedForecastTableFullName1 := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, allowedDatasetName1, allowedForecastTableName1)
+	createForecastStmt1, insertForecastStmt1, forecastParams1 := getBigQueryForecastToolInfo(allowedForecastTableFullName1)
+	setupBigQueryTable(t, ctx, client, createForecastStmt1, insertForecastStmt1, allowedForecastTableFullName1, forecastParams1)
+
+	allowedForecastTableFullName2 := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, allowedDatasetName2, allowedForecastTableName2)
+	createForecastStmt2, insertForecastStmt2, forecastParams2 := getBigQueryForecastToolInfo(allowedForecastTableFullName2)
+	setupBigQueryTable(t, ctx, client, createForecastStmt2, insertForecastStmt2, allowedForecastTableFullName2, forecastParams2)
 
 	disallowedForecastTableFullName := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, disallowedDatasetName, disallowedForecastTableName)
 	createDisallowedForecastStmt, insertDisallowedForecastStmt, disallowedForecastParams := getBigQueryForecastToolInfo(disallowedForecastTableFullName)
 	setupBigQueryTable(t, ctx, client, createDisallowedForecastStmt, insertDisallowedForecastStmt, disallowedForecastTableFullName, disallowedForecastParams)
 
-	allowedAnalyzeContributionTableFullName := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, allowedDatasetName, allowedAnalyzeContributionTableName)
-	createAnalyzeContributionStmt, insertAnalyzeContributionStmt, analyzeContributionParams := getBigQueryAnalyzeContributionToolInfo(allowedAnalyzeContributionTableFullName)
-	setupBigQueryTable(t, ctx, client, createAnalyzeContributionStmt, insertAnalyzeContributionStmt, allowedAnalyzeContributionTableFullName, analyzeContributionParams)
+	allowedAnalyzeContributionTableFullName1 := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, allowedDatasetName1, allowedAnalyzeContributionTableName1)
+	createAnalyzeContributionStmt1, insertAnalyzeContributionStmt1, analyzeContributionParams1 := getBigQueryAnalyzeContributionToolInfo(allowedAnalyzeContributionTableFullName1)
+	setupBigQueryTable(t, ctx, client, createAnalyzeContributionStmt1, insertAnalyzeContributionStmt1, allowedAnalyzeContributionTableFullName1, analyzeContributionParams1)
+
+	allowedAnalyzeContributionTableFullName2 := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, allowedDatasetName2, allowedAnalyzeContributionTableName2)
+	createAnalyzeContributionStmt2, insertAnalyzeContributionStmt2, analyzeContributionParams2 := getBigQueryAnalyzeContributionToolInfo(allowedAnalyzeContributionTableFullName2)
+	setupBigQueryTable(t, ctx, client, createAnalyzeContributionStmt2, insertAnalyzeContributionStmt2, allowedAnalyzeContributionTableFullName2, analyzeContributionParams2)
 
 	disallowedAnalyzeContributionTableFullName := fmt.Sprintf("`%s.%s.%s`", BigqueryProject, disallowedDatasetName, disallowedAnalyzeContributionTableName)
 	createDisallowedAnalyzeContributionStmt, insertDisallowedAnalyzeContributionStmt, disallowedAnalyzeContributionParams := getBigQueryAnalyzeContributionToolInfo(disallowedAnalyzeContributionTableFullName)
 	setupBigQueryTable(t, ctx, client, createDisallowedAnalyzeContributionStmt, insertDisallowedAnalyzeContributionStmt, disallowedAnalyzeContributionTableFullName, disallowedAnalyzeContributionParams)
 
-	// Setup authorized views in the allowed dataset pointing to disallowed tables.
+	// Setup authorized views in BOTH allowed datasets pointing to disallowed tables.
 	viewInAllowedPointingToDisallowedForecastName := "auth_view_forecast"
 	viewInAllowedPointingToDisallowedAnalyzeName := "auth_view_analyze"
 
-	setupBigQueryView(t, ctx, client, allowedDatasetName, viewInAllowedPointingToDisallowedForecastName, fmt.Sprintf("SELECT * FROM %s", disallowedForecastTableFullName))
-	setupBigQueryView(t, ctx, client, allowedDatasetName, viewInAllowedPointingToDisallowedAnalyzeName, fmt.Sprintf("SELECT * FROM %s", disallowedAnalyzeContributionTableFullName))
+	for _, dsName := range []string{allowedDatasetName1, allowedDatasetName2} {
+		setupBigQueryView(t, ctx, client, dsName, viewInAllowedPointingToDisallowedForecastName, fmt.Sprintf("SELECT * FROM %s", disallowedForecastTableFullName))
+		setupBigQueryView(t, ctx, client, dsName, viewInAllowedPointingToDisallowedAnalyzeName, fmt.Sprintf("SELECT * FROM %s", disallowedAnalyzeContributionTableFullName))
+	}
 
 	dsMetadata, err := client.Dataset(disallowedDatasetName).Metadata(ctx)
 	if err != nil {
 		t.Fatalf("failed to get disallowed dataset metadata: %v", err)
 	}
 	newAccess := append(dsMetadata.Access,
-		&bigqueryapi.AccessEntry{EntityType: bigqueryapi.ViewEntity, View: client.Dataset(allowedDatasetName).Table(viewInAllowedPointingToDisallowedForecastName)},
-		&bigqueryapi.AccessEntry{EntityType: bigqueryapi.ViewEntity, View: client.Dataset(allowedDatasetName).Table(viewInAllowedPointingToDisallowedAnalyzeName)},
+		&bigqueryapi.AccessEntry{EntityType: bigqueryapi.ViewEntity, View: client.Dataset(allowedDatasetName1).Table(viewInAllowedPointingToDisallowedForecastName)},
+		&bigqueryapi.AccessEntry{EntityType: bigqueryapi.ViewEntity, View: client.Dataset(allowedDatasetName2).Table(viewInAllowedPointingToDisallowedForecastName)},
+		&bigqueryapi.AccessEntry{EntityType: bigqueryapi.ViewEntity, View: client.Dataset(allowedDatasetName1).Table(viewInAllowedPointingToDisallowedAnalyzeName)},
+		&bigqueryapi.AccessEntry{EntityType: bigqueryapi.ViewEntity, View: client.Dataset(allowedDatasetName2).Table(viewInAllowedPointingToDisallowedAnalyzeName)},
 	)
 	update := bigqueryapi.DatasetMetadataToUpdate{Access: newAccess}
 	if _, err := client.Dataset(disallowedDatasetName).Update(ctx, update, dsMetadata.ETag); err != nil {
@@ -564,7 +594,7 @@ func runBigQueryMCPDatasetRestriction(t *testing.T) {
 
 	// Configure source with dataset restriction.
 	sourceConfig := getBigQueryVars(t)
-	sourceConfig["allowedDatasets"] = []string{allowedDatasetName}
+	sourceConfig["allowedDatasets"] = []string{allowedDatasetName1, allowedDatasetName2}
 
 	config := map[string]any{
 		"sources": map[string]any{"my-instance": sourceConfig},
@@ -590,21 +620,32 @@ func runBigQueryMCPDatasetRestriction(t *testing.T) {
 			"conversational-analytics-restricted": map[string]any{"type": "bigquery-conversational-analytics", "source": "my-instance", "description": "Tool to ask BigQuery conversational analytics"},
 			"forecast-restricted":                 map[string]any{"type": "bigquery-forecast", "source": "my-instance", "description": "Tool to forecast"},
 			"analyze-contribution-restricted":     map[string]any{"type": "bigquery-analyze-contribution", "source": "my-instance", "description": "Tool to analyze contribution"},
+			"search-catalog-restricted":           map[string]any{"type": "bigquery-search-catalog", "source": "my-instance", "description": "Tool to search catalog with dataset restriction"},
 		},
 	}
 
 	startBigQueryMCPCmd(t, ctx, config)
 
-	runListDatasetIdsWithRestriction(t, allowedDatasetName, allowedDatasetName, withMCPExec())
-	runListTableIdsWithRestrictionOpts(t, allowedDatasetName, disallowedDatasetName, []bqExecOption{withMCPExec()},
-		allowedTableName, allowedForecastTableName, allowedAnalyzeContributionTableName)
-	runGetDatasetInfoWithRestriction(t, allowedDatasetName, disallowedDatasetName, withMCPExec())
-	runGetTableInfoWithRestriction(t, allowedDatasetName, disallowedDatasetName, allowedTableName, disallowedTableName, withMCPExec())
-	runExecuteSqlWithRestriction(t, allowedTableNameParam, disallowedTableNameParam, withMCPExec())
-	runBigQuerySqlWithRestriction(t, allowedTableNameParam, disallowedTableNameParam, withMCPExec())
-	runConversationalAnalyticsWithRestriction(t, allowedDatasetName, disallowedDatasetName, allowedTableName, disallowedTableName, withMCPExec())
-	runForecastWithRestriction(t, allowedForecastTableFullName, disallowedForecastTableFullName, withMCPExec())
-	runAnalyzeContributionWithRestriction(t, allowedAnalyzeContributionTableFullName, disallowedAnalyzeContributionTableFullName, withMCPExec())
+	runListDatasetIdsWithRestriction(t, allowedDatasetName1, allowedDatasetName2, withMCPExec())
+	runListTableIdsWithRestriction(t, allowedDatasetName1, disallowedDatasetName,
+		[]string{allowedTableName1, allowedForecastTableName1, allowedAnalyzeContributionTableName1}, withMCPExec())
+	runListTableIdsWithRestriction(t, allowedDatasetName2, disallowedDatasetName,
+		[]string{allowedTableName2, allowedForecastTableName2, allowedAnalyzeContributionTableName2}, withMCPExec())
+	runGetDatasetInfoWithRestriction(t, allowedDatasetName1, disallowedDatasetName, withMCPExec())
+	runGetDatasetInfoWithRestriction(t, allowedDatasetName2, disallowedDatasetName, withMCPExec())
+	runGetTableInfoWithRestriction(t, allowedDatasetName1, disallowedDatasetName, allowedTableName1, disallowedTableName, withMCPExec())
+	runGetTableInfoWithRestriction(t, allowedDatasetName2, disallowedDatasetName, allowedTableName2, disallowedTableName, withMCPExec())
+	runExecuteSqlWithRestriction(t, allowedTableNameParam1, disallowedTableNameParam, withMCPExec())
+	runExecuteSqlWithRestriction(t, allowedTableNameParam2, disallowedTableNameParam, withMCPExec())
+	runBigQuerySqlWithRestriction(t, allowedTableNameParam1, disallowedTableNameParam, withMCPExec())
+	runBigQuerySqlWithRestriction(t, allowedTableNameParam2, disallowedTableNameParam, withMCPExec())
+	runConversationalAnalyticsWithRestriction(t, allowedDatasetName1, disallowedDatasetName, allowedTableName1, disallowedTableName, withMCPExec())
+	runConversationalAnalyticsWithRestriction(t, allowedDatasetName2, disallowedDatasetName, allowedTableName2, disallowedTableName, withMCPExec())
+	runForecastWithRestriction(t, allowedForecastTableFullName1, disallowedForecastTableFullName, withMCPExec())
+	runForecastWithRestriction(t, allowedForecastTableFullName2, disallowedForecastTableFullName, withMCPExec())
+	runAnalyzeContributionWithRestriction(t, allowedAnalyzeContributionTableFullName1, disallowedAnalyzeContributionTableFullName, withMCPExec())
+	runAnalyzeContributionWithRestriction(t, allowedAnalyzeContributionTableFullName2, disallowedAnalyzeContributionTableFullName, withMCPExec())
+	runSearchCatalogWithRestriction(t, allowedDatasetName1, allowedDatasetName2, disallowedDatasetName, withMCPExec())
 }
 
 func runBigQueryMCPWriteModeAllowed(t *testing.T) {
@@ -806,9 +847,9 @@ func runBigQueryMCPReadOnlyVulnerabilityBlock(t *testing.T) {
 
 // startBigQueryMCPCmd starts a Toolbox server for the given config without --enable-api
 // and registers server shutdown via t.Cleanup immediately so failed startups never leak.
-func startBigQueryMCPCmd(t *testing.T, ctx context.Context, toolsFile map[string]any, args ...string) {
+func startBigQueryMCPCmd(t *testing.T, ctx context.Context, toolsFile map[string]any) {
 	t.Helper()
-	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
