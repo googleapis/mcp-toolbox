@@ -165,6 +165,9 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if resp.Id != nil {
 		data["id"] = *resp.Id
 	}
+	if resp.Slug != nil && *resp.Slug != "" {
+		data["slug"] = *resp.Slug
+	}
 	if resp.Url != nil {
 		if hostURL != "" {
 			data["url"] = hostURL + *resp.Url
