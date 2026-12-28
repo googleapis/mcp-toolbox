@@ -668,7 +668,7 @@ func postgresCleanupContext(ctx context.Context) (context.Context, context.Cance
 
 // GetPostgresExecuteSqlCreateTableStatement returns the CREATE TABLE statement
 // used by RunExecuteSqlToolInvokeTest for Postgres-compatible databases. Pass a
-// per-run (UUID-suffixed) table name together with WithExecuteSqlTableName so
+// per-run (UUID-suffixed) table name together with WithExecuteTableName so
 // concurrent runs against a shared instance do not collide on a fixed name.
 func GetPostgresExecuteSqlCreateTableStatement(tableName string) string {
 	return fmt.Sprintf(`"CREATE TABLE %s (id SERIAL PRIMARY KEY, name TEXT)"`, tableName)
