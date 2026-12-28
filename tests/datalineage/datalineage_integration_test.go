@@ -42,7 +42,7 @@ import (
 )
 
 const (
-	datalineageLocation = "us"
+	datalineageLocation = "us-central1"
 
 	// datalineageCleanupTimeout bounds the deletion of ephemeral lineage
 	// resources. Cleanups detach from the test context's cancellation (it is
