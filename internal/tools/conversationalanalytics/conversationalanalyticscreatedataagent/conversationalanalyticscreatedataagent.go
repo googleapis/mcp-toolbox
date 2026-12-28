@@ -198,12 +198,12 @@ func createDataAgent(
 		url.QueryEscape(dataAgentID),
 	)
 
-	result, tbErr := conversationalanalytics.DoGDARequest(ctx, client, http.MethodPost, caURL, agentConfigBytes)
+	result, tbErr := conversationalanalytics.DoGDARequest(ctx, client, http.MethodPost, caURL, agentConfigBytes, toolType)
 	if tbErr != nil {
 		return nil, tbErr
 	}
 
-	return util.AwaitGDAOperation(ctx, client, endpoint, result, "creation", pollInterval, pollTimeout)
+	return util.AwaitGDAOperation(ctx, client, endpoint, result, "creation", pollInterval, pollTimeout, toolType)
 }
 
 func (t Tool) RequiresClientAuthorization(s sources.Source) (bool, error) {
