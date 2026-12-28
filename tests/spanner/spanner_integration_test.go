@@ -508,9 +508,7 @@ func TestSpannerPostgresqlToolEndpoints(t *testing.T) {
 // TestSpannerPostgresqlPrebuiltListTables runs list_tables from the
 // spanner-postgres prebuilt config.
 func TestSpannerPostgresqlPrebuiltListTables(t *testing.T) {
-	if SpannerProject == "" || SpannerInstance == "" {
-		t.Skip("SPANNER_PROJECT or SPANNER_INSTANCE not set, skipping PostgreSQL tests")
-	}
+	getSpannerVars(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()

@@ -358,7 +358,7 @@ ORDER BY TI.TABLE_SCHEMA, TI.TABLE_NAME`
 
 // GoogleSQL statement for listing tables. Defaults, constraint definitions, and
 // key columns are encoded with TO_JSON, so quotes in them can't break the JSON
-// output.
+// output. TO_JSON turns NULL into a JSON null, so it needs no fallback.
 const googleSQLStatement = `
 WITH FilterTableNames AS (
   SELECT DISTINCT TRIM(name) AS TABLE_NAME
