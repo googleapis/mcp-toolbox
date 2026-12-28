@@ -3247,21 +3247,19 @@ func setupPostgresRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (
 	quotedSuper := pgx.Identifier{superUser}.Sanitize()
 	quotedNormal := pgx.Identifier{normalUser}.Sanitize()
 
-	// Track only roles created by this invocation and register teardown upfront
-	// so partial setup failures clean up created roles without touching
-	// pre-existing or uncreated roles.
-	var createdRoles []string
+	// Roles are cluster-wide; register teardown upfront so partial setup
+	// failures still clean up any roles created before the error.
 	teardown := RegisterTeardown(t, func() {
-		if len(createdRoles) == 0 {
-			return
-		}
 		cleanupCtx, cancel := postgresCleanupContext(ctx)
 		defer cancel()
-		for i := len(createdRoles) - 1; i >= 0; i-- {
-			role := createdRoles[i]
-			if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", pgx.Identifier{role}.Sanitize())); err != nil {
-				t.Errorf("failed to drop role %s: %v", role, err)
-			}
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedNormal)); err != nil {
+			t.Errorf("failed to drop role %s: %v", normalUser, err)
+		}
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedSuper)); err != nil {
+			t.Errorf("failed to drop role %s: %v", superUser, err)
+		}
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedAdmin)); err != nil {
+			t.Errorf("failed to drop role %s: %v", adminUser, err)
 		}
 	})
 
@@ -3269,19 +3267,16 @@ func setupPostgresRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (
 	if _, err := pool.Exec(ctx, createAdminStmt); err != nil {
 		t.Fatalf("unable to create role %s: %v", adminUser, err)
 	}
-	createdRoles = append(createdRoles, adminUser)
 
 	createSuperUserStmt := fmt.Sprintf("CREATE ROLE %s LOGIN CREATEDB;", quotedSuper)
 	if _, err := pool.Exec(ctx, createSuperUserStmt); err != nil {
 		t.Fatalf("unable to create role %s: %v", superUser, err)
 	}
-	createdRoles = append(createdRoles, superUser)
 
 	createNormalUserStmt := fmt.Sprintf("CREATE ROLE %s LOGIN;", quotedNormal)
 	if _, err := pool.Exec(ctx, createNormalUserStmt); err != nil {
 		t.Fatalf("unable to create role %s: %v", normalUser, err)
 	}
-	createdRoles = append(createdRoles, normalUser)
 
 	// Establish Relationships (Admin -> Superuser -> Normal)
 	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s;", quotedAdmin, quotedSuper)); err != nil {
