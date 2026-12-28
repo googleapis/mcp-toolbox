@@ -951,7 +951,11 @@ func (h *mockAlloyDBHandlerMCP) ServeHTTP(w http.ResponseWriter, r *http.Request
 }
 
 func setupTestServerMCP(t *testing.T, idParam string) func() {
-	handler := &mockAlloyDBHandlerMCP{t: t, idParam: idParam}
+	return setupMockAPIServerMCP(t, &mockAlloyDBHandlerMCP{t: t, idParam: idParam})
+}
+
+// setupMockAPIServerMCP routes AlloyDB Admin API requests to handler.
+func setupMockAPIServerMCP(t *testing.T, handler http.Handler) func() {
 	server := httptest.NewServer(handler)
 	// Registered before anything that can t.Fatal so the server never leaks.
 	t.Cleanup(server.Close)
