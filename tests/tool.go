@@ -6301,107 +6301,123 @@ func RunSearchCatalogToolTest(t *testing.T, params SearchCatalogTestParams, opts
 		return args
 	}
 
+	type searchCatalogExpectation int
+	const (
+		expectSuccess searchCatalogExpectation = iota
+		expectAuthError
+		expectInvalidArgs
+		expectEmptyResult
+	)
+
 	// Test tool invoke endpoint
 	invokeTcs := []struct {
 		name          string
 		toolName      string
 		requestHeader map[string]string
 		args          map[string]any
-		isErr         bool
+		expect        searchCatalogExpectation
 	}{
 		{
 			name:          "invoke my-search-catalog-tool without body",
 			toolName:      "my-search-catalog-tool",
 			requestHeader: map[string]string{},
 			args:          map[string]any{},
-			isErr:         true,
+			expect:        expectInvalidArgs,
 		},
 		{
 			name:          "invoke my-search-catalog-tool",
 			toolName:      "my-search-catalog-tool",
 			requestHeader: map[string]string{},
 			args:          searchArgs(nil),
-			isErr:         false,
+			expect:        expectSuccess,
 		},
 		{
 			name:          "Invoke my-auth-search-catalog-tool with auth token",
 			toolName:      "my-auth-search-catalog-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
 			args:          searchArgs(nil),
-			isErr:         false,
+			expect:        expectSuccess,
 		},
 		{
 			name:          "Invoke my-auth-search-catalog-tool with correct project",
 			toolName:      "my-auth-search-catalog-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
 			args:          searchArgs(map[string]any{"projectIds": []any{params.ProjectID}}),
-			isErr:         false,
+			expect:        expectSuccess,
 		},
 		{
 			name:          "Invoke my-auth-search-catalog-tool with non-existent project",
 			toolName:      "my-auth-search-catalog-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
 			args:          searchArgs(map[string]any{"projectIds": []any{fmt.Sprintf("%s-%s", params.ProjectID, uuid.NewString())}}),
-			isErr:         true,
+			expect:        expectEmptyResult,
 		},
 		{
 			name:          "Invoke my-auth-search-catalog-tool with invalid auth token",
 			toolName:      "my-auth-search-catalog-tool",
 			requestHeader: map[string]string{"my-google-auth_token": "INVALID_TOKEN"},
 			args:          searchArgs(nil),
-			isErr:         true,
+			expect:        expectAuthError,
 		},
 		{
 			name:          "Invoke my-auth-search-catalog-tool without auth token",
 			toolName:      "my-auth-search-catalog-tool",
 			requestHeader: map[string]string{},
 			args:          searchArgs(nil),
-			isErr:         true,
+			expect:        expectAuthError,
 		},
 		{
 			name:          "Invoke my-client-auth-search-catalog-tool without auth token",
 			toolName:      "my-client-auth-search-catalog-tool",
 			requestHeader: map[string]string{},
 			args:          searchArgs(nil),
-			isErr:         true,
+			expect:        expectAuthError,
 		},
 		{
 			name:          "Invoke my-client-auth-search-catalog-tool with auth token",
 			toolName:      "my-client-auth-search-catalog-tool",
 			requestHeader: map[string]string{"Authorization": accessToken},
 			args:          searchArgs(nil),
-			isErr:         false,
+			expect:        expectSuccess,
 		},
 	}
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
+			isErr := tc.expect != expectSuccess
 			var resultStr string
 			if config.isMCP {
 				statusCode, mcpResp, err := InvokeMCPTool(t, tc.toolName, tc.args, tc.requestHeader)
-				if statusCode == http.StatusUnauthorized {
-					if tc.isErr {
-						return
+				switch tc.expect {
+				case expectAuthError:
+					if statusCode != http.StatusUnauthorized {
+						t.Fatalf("%s expected HTTP 401 Unauthorized, got status=%d err=%v resp=%+v", tc.toolName, statusCode, err, mcpResp)
 					}
-					t.Fatalf("%s returned HTTP 401 Unauthorized: err=%v resp=%+v", tc.toolName, err, mcpResp)
-				}
-				if err != nil || statusCode != http.StatusOK || mcpResp == nil {
-					t.Fatalf("%s unexpected HTTP/transport failure: status=%d err=%v resp=%+v", tc.toolName, statusCode, err, mcpResp)
-				}
-				if mcpResp.Error != nil || mcpResp.Result.IsError {
-					if tc.isErr {
-						return
+					return
+				case expectInvalidArgs:
+					if statusCode != http.StatusOK || mcpResp == nil {
+						t.Fatalf("%s expected HTTP 200 with MCP error for invalid args, got status=%d err=%v resp=%+v", tc.toolName, statusCode, err, mcpResp)
 					}
-					t.Fatalf("%s returned an error result: error=%v content=%+v", tc.toolName, mcpResp.Error, mcpResp.Result.Content)
-				}
-				if len(mcpResp.Result.Content) == 1 && mcpResp.Result.Content[0].Text == "null" {
-					resultStr = "[]"
-				} else {
-					gotBytes, err := json.Marshal(getMCPResultText(t, mcpResp))
-					if err != nil {
-						t.Fatalf("error marshalling result: %v", err)
+					if mcpResp.Error == nil && !mcpResp.Result.IsError {
+						t.Fatalf("%s expected MCP error for invalid args, got success: %+v", tc.toolName, mcpResp.Result.Content)
 					}
-					resultStr = string(gotBytes)
+					return
+				case expectEmptyResult, expectSuccess:
+					if err != nil || statusCode != http.StatusOK || mcpResp == nil {
+						t.Fatalf("%s unexpected HTTP/transport failure: status=%d err=%v resp=%+v", tc.toolName, statusCode, err, mcpResp)
+					}
+					if mcpResp.Error != nil || mcpResp.Result.IsError {
+						t.Fatalf("%s returned an error result: error=%v content=%+v", tc.toolName, mcpResp.Error, mcpResp.Result.Content)
+					}
+					if len(mcpResp.Result.Content) == 1 && mcpResp.Result.Content[0].Text == "null" {
+						resultStr = "[]"
+					} else {
+						gotBytes, err := json.Marshal(getMCPResultText(t, mcpResp))
+						if err != nil {
+							t.Fatalf("error marshalling result: %v", err)
+						}
+						resultStr = string(gotBytes)
+					}
 				}
 			} else {
 				api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.toolName)
@@ -6424,7 +6440,7 @@ func RunSearchCatalogToolTest(t *testing.T, params SearchCatalogTestParams, opts
 				defer resp.Body.Close()
 
 				if resp.StatusCode != http.StatusOK {
-					if tc.isErr {
+					if isErr {
 						return
 					}
 					bodyBytes, _ := io.ReadAll(resp.Body)
@@ -6437,7 +6453,7 @@ func RunSearchCatalogToolTest(t *testing.T, params SearchCatalogTestParams, opts
 				}
 				str, ok := result["result"].(string)
 				if !ok {
-					if result["result"] == nil && tc.isErr {
+					if result["result"] == nil && isErr {
 						return
 					}
 					t.Fatalf("expected 'result' field to be a string, got %T", result["result"])
@@ -6448,14 +6464,14 @@ func RunSearchCatalogToolTest(t *testing.T, params SearchCatalogTestParams, opts
 			var errorCheck map[string]any
 			if err := json.Unmarshal([]byte(resultStr), &errorCheck); err == nil {
 				if _, hasError := errorCheck["error"]; hasError {
-					if tc.isErr {
+					if isErr {
 						return
 					}
 					t.Fatalf("unexpected error object in result: %s", resultStr)
 				}
 			}
 
-			if tc.isErr && (resultStr == "" || resultStr == "[]") {
+			if isErr && (resultStr == "" || resultStr == "[]") {
 				return
 			}
 
@@ -6464,18 +6480,7 @@ func RunSearchCatalogToolTest(t *testing.T, params SearchCatalogTestParams, opts
 				t.Fatalf("error unmarshalling result string: %v. Raw string: %s", err, resultStr)
 			}
 
-			if len(entries) == 1 {
-				if entry, ok := entries[0].(map[string]any); ok {
-					if _, hasError := entry["error"]; hasError {
-						if tc.isErr {
-							return
-						}
-						t.Fatalf("unexpected error object in result: %s", resultStr)
-					}
-				}
-			}
-
-			if !tc.isErr {
+			if tc.expect == expectSuccess {
 				if len(entries) == 0 {
 					if params.AllowEmpty {
 						t.Logf("No entries found, skipping content verification")
