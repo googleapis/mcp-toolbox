@@ -46,7 +46,8 @@ description: |
   The output includes details like the model's `name` and `label`, which are
   essential for subsequent calls to tools like `get_explores` or `query`.
   
-  This tool takes no parameters.
+  Parameters:
+  - show_selfservice_models (optional): A boolean indicating whether to include Looker self-service models (such as models created from CSV/Excel uploads, Google Sheets, database tables, or Visual Modeling). Defaults to `false`.
 ---
 kind: tool
 name: get_explores

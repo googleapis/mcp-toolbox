@@ -14,9 +14,7 @@
 
 name: "CF: Update Release Docs Config"
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 on:
   pull_request:
@@ -33,13 +31,20 @@ on:
 jobs:
   update-docs-config:
     runs-on: ubuntu-26.04
-    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-please--') }}
+    permissions:
+      contents: write
+      pull-requests: write
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--') &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login == 'release-please[bot]')
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.ref || github.ref }}
+          ref: main
           persist-credentials: true
 
       - name: Setup Python
@@ -51,16 +56,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_VERSION: ${{ github.event.inputs.version || '' }}
           PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
 
+          VERSION_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
           git config user.name "release-please[bot]"
           git config user.email "55107282+release-please[bot]@users.noreply.github.com"
 
           # Handle manual workflow_dispatch runs
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            [[ "$INPUT_VERSION" =~ $VERSION_REGEX ]] || { echo "Invalid version: $INPUT_VERSION" >&2; exit 1; }
             python3 .ci/update_docs_versions.py "$INPUT_VERSION"
             git add .hugo/hugo.cloudflare.toml
             if git diff --staged --quiet; then
@@ -72,15 +81,10 @@ jobs:
             exit 0
           fi
 
-          # Read the version that Release Please staged in cmd/version.txt
-          TARGET_VERSION=$(python3 -c "
-          import os
-          path = 'cmd/version.txt'
-          if os.path.exists(path):
-              with open(path) as f:
-                  v = f.read().strip()
-                  print(v if v.startswith('v') else f'v{v}')
-          ")
+          # Read the version that Release Please staged in cmd/version.txt via GitHub API
+          RAW_VERSION=$(gh api "repos/${REPO}/contents/cmd/version.txt?ref=${PR_HEAD_SHA}" --jq '.content' | base64 -d | tr -d '[:space:]')
+          TARGET_VERSION="v${RAW_VERSION#v}"
+          [[ "$TARGET_VERSION" =~ $VERSION_REGEX ]] || { echo "Invalid version: $TARGET_VERSION" >&2; exit 1; }
 
           echo "Target version from release PR: $TARGET_VERSION"
 
@@ -125,12 +129,12 @@ jobs:
           Merge that PR into \`main\` just before merging Release PR."
 
           # Search for an existing comment starting with our specific string
-          COMMENT_ID=$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
+          COMMENT_ID=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" \
             -q '.[] | select(.body | startswith("Hugo config update PR is ready:")) | .id' | head -n 1)
 
           if [ -n "$COMMENT_ID" ]; then
             # Update existing comment
-            gh api --method PATCH "repos/${{ github.repository }}/issues/comments/${COMMENT_ID}" \
+            gh api --method PATCH "repos/${REPO}/issues/comments/${COMMENT_ID}" \
               -f body="$COMMENT_BODY" > /dev/null
           else
             # Create new comment

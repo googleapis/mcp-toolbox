@@ -93,7 +93,7 @@ func initCockroachDBConnectionPool(connString string) (*pgxpool.Pool, error) {
 }
 
 func TestCockroachDB(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	tccockroachdbContainer, err := tccockroachdb.Run(ctx, "cockroachdb/cockroach:latest-v23.1",

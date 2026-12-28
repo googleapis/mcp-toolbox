@@ -31,7 +31,7 @@ import (
 // declares these inline; they live here so both files can share one copy.
 func getOracleWants() (string, string, string, string) {
 	select1Want := "[{\"1\":1}]"
-	mcpMyFailToolWant := `{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":"error processing request: unable to execute query: dpiStmt_execute: ORA-00900: invalid SQL statement\nHelp: https://docs.oracle.com/error-help/db/ora-00900/"}],"isError":true}}`
+	mcpMyFailToolWant := `{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":"error processing request: read-only mode violation: only SELECT or WITH queries are allowed in read-only mode"}],"isError":true}}`
 	createTableStatement := `"CREATE TABLE t (id NUMBER GENERATED AS IDENTITY PRIMARY KEY, name VARCHAR2(255))"`
 	mcpSelect1Want := `{"jsonrpc":"2.0","id":"invoke my-auth-required-tool","result":{"content":[{"type":"text","text":"{\"1\":1}"}]}}`
 	return select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want
@@ -82,6 +82,18 @@ func setupOracleMCPServer(t *testing.T, ctx context.Context) string {
 	toolsMap, ok := toolsFile["tools"].(map[string]any)
 	if !ok {
 		t.Fatal("Configuration error: 'tools' key is missing or is not a map")
+	}
+
+	// Execute-SQL and template-parameter DDL/DML test helpers execute CREATE, INSERT, and DROP.
+	for _, writeToolName := range []string{
+		"my-exec-sql-tool",
+		"create-table-templateParams-tool",
+		"insert-table-templateParams-tool",
+		"drop-table-templateParams-tool",
+	} {
+		if toolCfg, ok := toolsMap[writeToolName].(map[string]any); ok {
+			toolCfg["readOnly"] = false
+		}
 	}
 
 	toolsMap["my-update-tool"] = map[string]any{
@@ -179,8 +191,18 @@ func TestOracleMCPCallTool(t *testing.T) {
 		tests.WithMCP(),
 	)
 	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
-	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithMCPSql())
-	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithMCPTemplate())
+	mcpDdlSuccessWant := `[{"rows_affected":0,"status":"success"}]`
+	mcpInsertSuccessWant := `[{"rows_affected":1,"status":"success"}]`
+	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want,
+		tests.WithMCPSql(),
+		tests.WithExecuteCreateWant(mcpDdlSuccessWant),
+		tests.WithExecuteDropWant(mcpDdlSuccessWant),
+	)
+	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam,
+		tests.WithMCPTemplate(),
+		tests.WithDdlWant(mcpDdlSuccessWant),
+		tests.WithInsert1Want(mcpInsertSuccessWant),
+	)
 
 	// Invoke the 'my-update-tool' and verify the result. This already ran over
 	// /mcp in the legacy test.

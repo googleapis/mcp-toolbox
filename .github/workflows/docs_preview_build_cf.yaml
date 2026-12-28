@@ -23,13 +23,14 @@ on:
       - '.github/workflows/docs*_cf.yaml'
       - '.hugo/**'
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   build-preview:
     if: "contains(github.event.pull_request.labels.*.name, 'docs: deploy-preview')"
     runs-on: ubuntu-26.04
+    permissions:
+      contents: read
     env:
       PR_NUMBER: ${{ github.event.number }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -73,7 +74,6 @@ jobs:
         run: |
           mkdir -p ../artifact-payload
           cp -r public ../artifact-payload/public
-          echo ${PR_NUMBER} > ../artifact-payload/pr_number.txt
 
       - name: Upload Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -84,7 +84,7 @@ jobs:
 
       - name: Deployment Link
         run: |
-          DEPLOY_URL="https://github.com/${{ github.repository_owner }}/${GITHUB_EVENT_REPOSITORY_NAME}/actions/workflows/docs_deploy_cf.yaml"
+          DEPLOY_URL="https://github.com/${REPO_OWNER}/${GITHUB_EVENT_REPOSITORY_NAME}/actions/workflows/docs_deploy_cf.yaml"
 
           echo "### Build Complete" >> $GITHUB_STEP_SUMMARY
           echo "The build for PR #${PR_NUMBER} succeeded." >> $GITHUB_STEP_SUMMARY
@@ -92,6 +92,7 @@ jobs:
           echo "---" >> $GITHUB_STEP_SUMMARY
           echo "#### [Track Deployment Progress]($DEPLOY_URL)" >> $GITHUB_STEP_SUMMARY
         env:
+          REPO_OWNER: ${{ github.repository_owner }}
           GITHUB_EVENT_REPOSITORY_NAME: ${{ github.event.repository.name }}
 
   remove-label:

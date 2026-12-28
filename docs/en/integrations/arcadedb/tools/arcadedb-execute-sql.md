@@ -46,3 +46,5 @@ description: |
 | source      |  string  |     true     | Name of the ArcadeDB source the SQL should execute on.                                         |
 | description |  string  |     true     | Description of the tool that is passed to the LLM.                                             |
 | readOnly    | boolean  |    false     | If true, the statement is routed to a read-only endpoint, and ArcadeDB blocks write statements. |
+
+`dry_run` requests are always sent to the read-only endpoint, regardless of `readOnly`.

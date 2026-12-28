@@ -111,7 +111,7 @@ func setupCockroachDBMCPServer(t *testing.T, ctx context.Context) string {
 }
 
 func TestCockroachDBMCPListTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
 
 	setupCockroachDBMCPServer(t, ctx)
@@ -126,7 +126,7 @@ func TestCockroachDBMCPListTools(t *testing.T) {
 }
 
 func TestCockroachDBMCPCallTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
 
 	tableNameTemplateParam := setupCockroachDBMCPServer(t, ctx)

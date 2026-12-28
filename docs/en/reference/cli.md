@@ -11,6 +11,7 @@ description: >
 | Flag (Short) | Flag (Long)                | Description                                                                                                                                                               | Default     |
 |--------------|----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `-a`         | `--address`                | Address of the interface the server will listen on.                                                                                                                       | `127.0.0.1` |
+|              | `--allowlist-file`         | File path listing the tools to load from `--prebuilt` configurations. Tools that are not listed are not loaded, and groups are narrowed to the listed tools. The file is reloaded on change. Requires `--prebuilt` and cannot be used with `--config`, `--configs`, or `--config-folder`. See [Filtering Tools with an Allowlist](#filtering-tools-with-an-allowlist). |             |
 |              | `--disable-ext`            | Specifies MCP extension URIs disabled on this server.                                                                                                                     |             |
 |              | `--disable-extension-check` | Disable client extension capability checks in older MCP protocol versions.                                                                                                | `false`     |
 |              | `--disable-reload`         | Disables dynamic reloading config.                                                                                                                                        |             |
@@ -255,20 +256,60 @@ preventing simultaneous use of the file-based options ensuring only one of
 used at a time.
 {{< /notice >}}
 
+### Filtering Tools with an Allowlist
+
+Use `--allowlist-file` with `--prebuilt` to load only a subset of tools from
+your prebuilt configurations. `--allowlist-file` requires `--prebuilt` and
+cannot be used with `--config`, `--configs`, or `--config-folder`. The file
+lists tool names under a single `tools` field. The default endpoint (`/mcp`) and
+named groups serve only the listed tools. Prompts, resources, and sources are
+loaded as usual.
+
+* A listed name that matches no loaded tool is skipped with a warning.
+* An empty file loads no tools. Named groups are kept even when they end up
+  empty, so their endpoints stay available.
+* With `--prebuilt <source>/<toolset>`, only tools that are in both the toolset
+  and the allowlist are loaded.
+* [`TOOLBOX_DISALLOWED_TOOLS`](#restricting-source-and-tool-types) is checked
+  only against the listed tools.
+* Toolbox fails to start if the file is missing or invalid.
+* The allowlist file is hot-reloaded on change, similar to configuration files.
+  For details on hot reloading (including polling fallback, failure behavior, or
+  how to disable it with `--disable-reload`), see [Hot Reload](#hot-reload).
+* **Kubernetes ConfigMaps and symlink mounts:** Push-based hot reload does not
+  currently detect Kubernetes ConfigMap `..data` swaps or symlink target
+  updates. If the allowlist file is mounted via a ConfigMap or symlink, set
+  `--poll-interval=<seconds>` (or restart Toolbox) so updates—including revoked
+  tools—are reloaded.
+* Example: to serve only the `list_tables` tool from the SQLite prebuilt
+  config, create `allowlist.yaml`:
+  ```yaml
+  tools:
+    - list_tables
+  ```
+  Then start Toolbox with it:
+  ```bash
+  ./toolbox --prebuilt sqlite --allowlist-file allowlist.yaml
+  ```
+
 ### Hot Reload
 
-Toolbox supports two methods for detecting configuration changes: **Push**
-(event-driven) and **Poll** (interval-based). To completely disable all hot
-reloading, use the `--disable-reload` flag.
+Toolbox supports two methods for detecting configuration and allowlist changes:
+**Push** (event-driven) and **Poll** (interval-based). To completely disable all
+hot reloading, use the `--disable-reload` flag.
 
 * **Push (Default):** Toolbox uses a highly efficient push system that listens
   for instant OS-level file events to reload configurations the moment you save.
 * **Poll (Fallback):** Alternatively, you can use the
   `--poll-interval=<seconds>` flag to actively check for updates at a set
   cadence. Unlike the push system, polling "pulls" the file status manually,
-  which is a great fallback for network drives or container volumes where OS
-  events might get dropped. Set the interval to `0` to disable the polling
-  system.
+  which is a great fallback for network drives, container volumes, or Kubernetes
+  ConfigMap and symlink mounts where OS events might get dropped or not fire on
+  symlink swaps. Set the interval to `0` to disable the polling system.
+* **Error Handling:** If hot reloading fails (for example, due to a missing,
+  unreadable, or invalid configuration or allowlist file), Toolbox logs a
+  warning and keeps the previous configuration active so the server stays up
+  without interruption.
 
 ### Toolbox UI
 
