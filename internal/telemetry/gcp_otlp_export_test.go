@@ -49,8 +49,9 @@ func startMetricReceiver(t *testing.T) (string, *batchReceiver) {
 }
 
 // newLocalGCPOTLPMetricExporter builds the --telemetry-gcp-otlp metric
-// exporter, point limit included, pointed at addr without TLS or OAuth.
-func newLocalGCPOTLPMetricExporter(t *testing.T, addr string) metric.Exporter {
+// exporter pointed at addr without TLS or OAuth. Wrap it in
+// newGCPOTLPMetricReader to get the point limit.
+func newLocalGCPOTLPMetricExporter(t *testing.T, addr string) *otlpmetricgrpc.Exporter {
 	t.Helper()
 	opts := append(gcpOTLPMetricOptions(grpc.EmptyDialOption{}, "my-project"),
 		otlpmetricgrpc.WithEndpoint(addr),
@@ -61,7 +62,7 @@ func newLocalGCPOTLPMetricExporter(t *testing.T, addr string) metric.Exporter {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newPointLimitExporter(exp, gcpOTLPMaxPointsPerRequest)
+	return exp
 }
 
 // receivedMetrics returns the metrics the receiver got, by name.
@@ -87,7 +88,7 @@ func TestGCPOTLPMetricsKeepDurationBuckets(t *testing.T) {
 	defer cancel()
 
 	mp := metric.NewMeterProvider(
-		metric.WithReader(metric.NewPeriodicReader(newLocalGCPOTLPMetricExporter(t, addr), metric.WithInterval(time.Hour))),
+		metric.WithReader(newGCPOTLPMetricReader(newLocalGCPOTLPMetricExporter(t, addr), metric.WithInterval(time.Hour))),
 		metric.WithView(durationViews()...),
 	)
 	defer func() { _ = mp.Shutdown(ctx) }()
@@ -124,7 +125,7 @@ func TestGCPOTLPShutdownFlushesMetrics(t *testing.T) {
 
 	// An hour-long interval, so only Shutdown can export the point.
 	mp := metric.NewMeterProvider(
-		metric.WithReader(metric.NewPeriodicReader(newLocalGCPOTLPMetricExporter(t, addr), metric.WithInterval(time.Hour))),
+		metric.WithReader(newGCPOTLPMetricReader(newLocalGCPOTLPMetricExporter(t, addr), metric.WithInterval(time.Hour))),
 	)
 	counter, err := mp.Meter("test").Int64Counter("toolbox.test.pending")
 	if err != nil {

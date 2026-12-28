@@ -205,7 +205,7 @@ func newMeterProvider(ctx context.Context, r *resource.Resource, telemetryOTLP s
 		if err != nil {
 			return nil, err
 		}
-		metricOpts = append(metricOpts, metric.WithReader(metric.NewPeriodicReader(gcpOTLPExporter)))
+		metricOpts = append(metricOpts, metric.WithReader(newGCPOTLPMetricReader(gcpOTLPExporter)))
 		// The Telemetry API rejects metrics without the gcp.project_id
 		// resource attribute. The resource applies to every reader, so
 		// --telemetry-otlp metrics get it too when both flags are set.

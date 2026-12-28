@@ -29,7 +29,6 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"golang.org/x/oauth2/google"
@@ -45,8 +44,8 @@ const (
 
 	// gcpOTLPMaxPointsPerRequest is the Telemetry API's limit on data points
 	// in a single metrics export request. otlpmetricgrpc can only limit
-	// request size in bytes, so the count is enforced by
-	// pointLimitExporter.
+	// request size in bytes, so the count is enforced by the periodic
+	// reader's export batch size.
 	gcpOTLPMaxPointsPerRequest = 200
 
 	// gcpUserProjectHeader sets the quota and billing project for the
@@ -195,11 +194,24 @@ func validGRPCHeader(key, value string) bool {
 // gcpOTLPCredentials returns per-RPC credentials from Application Default
 // Credentials. gRPC refreshes the OAuth token as needed.
 func gcpOTLPCredentials(ctx context.Context) (grpc.DialOption, error) {
-	creds, err := oauth.NewApplicationDefault(ctx, "https://www.googleapis.com/auth/cloud-platform")
+	creds, err := gcpOTLPPerRPCCredentials(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return grpc.WithPerRPCCredentials(creds), nil
+}
+
+// gcpOTLPPerRPCCredentials loads Application Default Credentials. The token
+// source keeps the context it was created with and uses it for every token
+// fetch and refresh, whatever context the RPC carries. On shutdown the
+// application context is canceled before the final flush, so the
+// credentials get a context that is never canceled.
+func gcpOTLPPerRPCCredentials(ctx context.Context) (credentials.PerRPCCredentials, error) {
+	creds, err := oauth.NewApplicationDefault(context.WithoutCancel(ctx), "https://www.googleapis.com/auth/cloud-platform")
 	if err != nil {
 		return nil, fmt.Errorf("unable to load application default credentials for telemetry-gcp-otlp: %w", err)
 	}
-	return grpc.WithPerRPCCredentials(creds), nil
+	return creds, nil
 }
 
 // newGCPOTLPTraceExporter creates an OTLP/gRPC span exporter that sends to
@@ -226,18 +238,22 @@ func gcpOTLPTraceOptions(credOpt grpc.DialOption, telemetryGCPProject string) []
 }
 
 // newGCPOTLPMetricExporter creates an OTLP/gRPC metric exporter that sends
-// to the Google Cloud Telemetry API, capped at
-// gcpOTLPMaxPointsPerRequest points per request.
-func newGCPOTLPMetricExporter(ctx context.Context, telemetryGCPProject string) (metric.Exporter, error) {
+// to the Google Cloud Telemetry API. Read it with newGCPOTLPMetricReader,
+// which keeps each request within the API's data point limit.
+func newGCPOTLPMetricExporter(ctx context.Context, telemetryGCPProject string) (*otlpmetricgrpc.Exporter, error) {
 	credOpt, err := gcpOTLPCredentials(ctx)
 	if err != nil {
 		return nil, err
 	}
-	exp, err := otlpmetricgrpc.New(ctx, gcpOTLPMetricOptions(credOpt, telemetryGCPProject)...)
-	if err != nil {
-		return nil, err
-	}
-	return newPointLimitExporter(exp, gcpOTLPMaxPointsPerRequest), nil
+	return otlpmetricgrpc.New(ctx, gcpOTLPMetricOptions(credOpt, telemetryGCPProject)...)
+}
+
+// newGCPOTLPMetricReader returns the periodic reader for the
+// --telemetry-gcp-otlp exporter, which exports at most
+// gcpOTLPMaxPointsPerRequest data points per request.
+func newGCPOTLPMetricReader(exp metric.Exporter, opts ...metric.PeriodicReaderOption) *metric.PeriodicReader {
+	opts = append([]metric.PeriodicReaderOption{metric.WithMaxExportBatchSize(gcpOTLPMaxPointsPerRequest)}, opts...)
+	return metric.NewPeriodicReader(exp, opts...)
 }
 
 func gcpOTLPMetricOptions(credOpt grpc.DialOption, telemetryGCPProject string) []otlpmetricgrpc.Option {
@@ -251,146 +267,4 @@ func gcpOTLPMetricOptions(credOpt grpc.DialOption, telemetryGCPProject string) [
 		opts = append(opts, otlpmetricgrpc.WithHeaders(headers))
 	}
 	return opts
-}
-
-// pointLimitExporter wraps a metric.Exporter so that no single Export call
-// carries more than maxPoints data points, counted across all scopes and
-// metrics in the batch.
-type pointLimitExporter struct {
-	metric.Exporter
-	maxPoints int
-}
-
-func newPointLimitExporter(exp metric.Exporter, maxPoints int) *pointLimitExporter {
-	return &pointLimitExporter{Exporter: exp, maxPoints: maxPoints}
-}
-
-// Export sends rm in one or more requests of at most maxPoints points each.
-// Batches within the limit are passed through unchanged. Larger batches are
-// split by data point, keeping the resource, scope and metric metadata on
-// every request. A failed request does not stop the rest; the errors are
-// joined.
-func (e *pointLimitExporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) error {
-	if e.maxPoints <= 0 || countDataPoints(rm) <= e.maxPoints {
-		return e.Exporter.Export(ctx, rm)
-	}
-
-	var errs []error
-	var batch *metricdata.ResourceMetrics
-	points, lastScope := 0, -1
-	flush := func() {
-		if batch != nil {
-			if err := e.Exporter.Export(ctx, batch); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		batch, points, lastScope = nil, 0, -1
-	}
-	add := func(scope int, m metricdata.Metrics) {
-		if batch == nil {
-			batch = &metricdata.ResourceMetrics{Resource: rm.Resource}
-		}
-		if lastScope != scope {
-			batch.ScopeMetrics = append(batch.ScopeMetrics, metricdata.ScopeMetrics{Scope: rm.ScopeMetrics[scope].Scope})
-			lastScope = scope
-		}
-		sm := &batch.ScopeMetrics[len(batch.ScopeMetrics)-1]
-		sm.Metrics = append(sm.Metrics, m)
-	}
-
-	for i, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			total := dataPointCount(m.Data)
-			if total == 0 {
-				add(i, m)
-				continue
-			}
-			for start := 0; start < total; {
-				if points == e.maxPoints {
-					flush()
-				}
-				end := min(total, start+e.maxPoints-points)
-				part := m
-				part.Data = sliceDataPoints(m.Data, start, end)
-				add(i, part)
-				points += end - start
-				start = end
-			}
-		}
-	}
-	flush()
-	return errors.Join(errs...)
-}
-
-func countDataPoints(rm *metricdata.ResourceMetrics) int {
-	n := 0
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			n += dataPointCount(m.Data)
-		}
-	}
-	return n
-}
-
-// dataPointCount returns the number of data points in an aggregation. Types
-// it does not know count as zero, so they are never split.
-func dataPointCount(data metricdata.Aggregation) int {
-	switch d := data.(type) {
-	case metricdata.Gauge[int64]:
-		return len(d.DataPoints)
-	case metricdata.Gauge[float64]:
-		return len(d.DataPoints)
-	case metricdata.Sum[int64]:
-		return len(d.DataPoints)
-	case metricdata.Sum[float64]:
-		return len(d.DataPoints)
-	case metricdata.Histogram[int64]:
-		return len(d.DataPoints)
-	case metricdata.Histogram[float64]:
-		return len(d.DataPoints)
-	case metricdata.ExponentialHistogram[int64]:
-		return len(d.DataPoints)
-	case metricdata.ExponentialHistogram[float64]:
-		return len(d.DataPoints)
-	case metricdata.Summary:
-		return len(d.DataPoints)
-	default:
-		return 0
-	}
-}
-
-// sliceDataPoints returns a copy of data holding only points [start, end),
-// with the rest of the aggregation (temporality, monotonicity) unchanged.
-func sliceDataPoints(data metricdata.Aggregation, start, end int) metricdata.Aggregation {
-	switch d := data.(type) {
-	case metricdata.Gauge[int64]:
-		d.DataPoints = d.DataPoints[start:end:end]
-		return d
-	case metricdata.Gauge[float64]:
-		d.DataPoints = d.DataPoints[start:end:end]
-		return d
-	case metricdata.Sum[int64]:
-		d.DataPoints = d.DataPoints[start:end:end]
-		return d
-	case metricdata.Sum[float64]:
-		d.DataPoints = d.DataPoints[start:end:end]
-		return d
-	case metricdata.Histogram[int64]:
-		d.DataPoints = d.DataPoints[start:end:end]
-		return d
-	case metricdata.Histogram[float64]:
-		d.DataPoints = d.DataPoints[start:end:end]
-		return d
-	case metricdata.ExponentialHistogram[int64]:
-		d.DataPoints = d.DataPoints[start:end:end]
-		return d
-	case metricdata.ExponentialHistogram[float64]:
-		d.DataPoints = d.DataPoints[start:end:end]
-		return d
-	case metricdata.Summary:
-		d.DataPoints = d.DataPoints[start:end:end]
-		return d
-	default:
-		return data
-	}
 }
