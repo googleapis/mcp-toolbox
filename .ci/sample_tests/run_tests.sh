@@ -27,8 +27,8 @@ VERSION=$(cat ./cmd/version.txt)
 PROXY_PID=""
 TOOLBOX_PID=""
 TOOLBOX_YAML=""
-PROXY_LOG="cloud_sql_proxy.log"
-TOOLBOX_LOG="toolbox_server.log"
+PROXY_LOG=""
+TOOLBOX_LOG=""
 
 install_system_packages() {
   echo "Installing system packages..."
@@ -47,7 +47,7 @@ start_cloud_sql_proxy() {
   echo "Starting Cloud SQL Proxy..."
   wget -q "https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/v2.10.0/cloud-sql-proxy.linux.amd64" -O /usr/local/bin/cloud-sql-proxy
   chmod +x /usr/local/bin/cloud-sql-proxy
-  rm -f -- "$PROXY_LOG" && (umask 077 && : > "$PROXY_LOG")
+  PROXY_LOG=$(mktemp)
   cloud-sql-proxy "${CLOUD_SQL_INSTANCE}" > "$PROXY_LOG" 2>&1 &
   PROXY_PID=$!
 
@@ -71,7 +71,7 @@ setup_toolbox() {
   unset TOOLS_YAML_CONTENT
   wget -q "https://storage.googleapis.com/mcp-toolbox-for-databases/v${VERSION}/linux/amd64/toolbox" -O "/toolbox"
   chmod +x "/toolbox"
-  rm -f -- "$TOOLBOX_LOG" && (umask 077 && : > "$TOOLBOX_LOG")
+  TOOLBOX_LOG=$(mktemp)
   /toolbox --tools-file "$TOOLBOX_YAML" --disable-reload > "$TOOLBOX_LOG" 2>&1 &
   TOOLBOX_PID=$!
   
@@ -339,6 +339,8 @@ cleanup() {
   [ -n "$TOOLBOX_PID" ] && kill "$TOOLBOX_PID" || true
   [ -n "$PROXY_PID" ] && kill "$PROXY_PID" || true
   [ -n "$TOOLBOX_YAML" ] && rm -f "$TOOLBOX_YAML" || true
+  [ -n "$PROXY_LOG" ] && rm -f "$PROXY_LOG" || true
+  [ -n "$TOOLBOX_LOG" ] && rm -f "$TOOLBOX_LOG" || true
 }
 trap cleanup EXIT
 
