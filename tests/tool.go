@@ -856,6 +856,7 @@ func RunExecuteSqlToolInvokeTest(t *testing.T, createTableStatement, select1Want
 		createWant:       "[]",
 		dropWant:         "[]",
 		selectEmptyWant:  "[]",
+		tableName:        "t",
 	}
 
 	// Apply provided options
@@ -899,7 +900,7 @@ func RunExecuteSqlToolInvokeTest(t *testing.T, createTableStatement, select1Want
 			name:          "invoke my-exec-sql-tool select table",
 			toolName:      "my-exec-sql-tool",
 			requestHeader: map[string]string{},
-			args:          map[string]any{"sql": "SELECT * FROM t"},
+			args:          map[string]any{"sql": "SELECT * FROM " + configs.tableName},
 			want:          configs.selectEmptyWant,
 			isErr:         false,
 		},
@@ -907,7 +908,7 @@ func RunExecuteSqlToolInvokeTest(t *testing.T, createTableStatement, select1Want
 			name:          "invoke my-exec-sql-tool drop table",
 			toolName:      "my-exec-sql-tool",
 			requestHeader: map[string]string{},
-			args:          map[string]any{"sql": "DROP TABLE t"},
+			args:          map[string]any{"sql": "DROP TABLE " + configs.tableName},
 			want:          configs.dropWant,
 			isErr:         false,
 		},
@@ -6236,13 +6237,21 @@ func RunStatementToolsTest(t *testing.T, tools map[string]string, opts ...ToolEx
 			if statusCode != http.StatusOK {
 				t.Fatalf("response status code is not 200, got %d: %s", statusCode, result)
 			}
-			// Match REST's existing status-code-only check (agent-level tool errors
-			// return HTTP 200 over REST and Result.IsError over MCP, e.g. AlloyDB
-			// Omni's list_columnar_recommended_columns when columnar engine is off).
-			// Only fail on JSON-RPC protocol errors here; enforcing agent errors
-			// alongside enabling the columnar engine is tracked separately.
-			if mcpResp != nil && mcpResp.Error != nil {
-				t.Fatalf("tool %s returned a JSON-RPC error: %v", toolName, mcpResp.Error)
+			if mcpResp != nil {
+				if mcpResp.Error != nil {
+					t.Fatalf("tool %s returned a JSON-RPC error: %v", toolName, mcpResp.Error)
+				}
+				if mcpResp.Result.IsError {
+					t.Fatalf("tool %s returned an error: %s", toolName, result)
+				}
+				return
+			}
+
+			var errPayload struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(result), &errPayload); err == nil && errPayload.Error != "" {
+				t.Fatalf("tool %s returned an error: %s", toolName, errPayload.Error)
 			}
 		})
 	}
