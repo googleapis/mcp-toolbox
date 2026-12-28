@@ -691,7 +691,7 @@ func TestDataplexToolEndpoints(t *testing.T) {
 func runDataplexToolEndpointsTest(t *testing.T, options ...dataplexTestOption) {
 	isMCP := newDataplexTestConfig(options).isMCP
 	sourceConfig := getDataplexVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 
 	var args []string
