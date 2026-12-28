@@ -17,8 +17,10 @@ package cloudmonitoring
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
-	"os"
+	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"testing"
 	"time"
@@ -27,46 +29,52 @@ import (
 	"github.com/googleapis/mcp-toolbox/tests"
 )
 
-var (
-	CloudMonitoringSourceType = "cloud-monitoring"
-	CloudMonitoringToolType   = "cloud-monitoring-query-prometheus"
-	CloudMonitoringProject    = os.Getenv("CLOUD_MONITORING_PROJECT")
-)
-
 const (
-	queryPrometheusToolName = "query-prometheus"
-	queryPrometheusToolDesc = "Query Prometheus metrics in Cloud Monitoring."
+	cloudMonitoringSourceType = "cloud-monitoring"
+	cloudMonitoringToolType   = "cloud-monitoring-query-prometheus"
+	cloudMonitoringProject    = "test-project"
+	queryPrometheusToolName   = "query-prometheus"
+	queryPrometheusToolDesc   = "Query Prometheus metrics in Cloud Monitoring."
 )
 
-func getCloudMonitoringVars(t *testing.T) map[string]any {
-	t.Helper()
-	if CloudMonitoringProject == "" {
-		t.Fatal("'CLOUD_MONITORING_PROJECT' not set")
-	}
-	// The source authenticates with Application Default Credentials.
-	return map[string]any{
-		"type": CloudMonitoringSourceType,
-	}
+type cloudMonitoringTransport struct {
+	transport http.RoundTripper
+	url       *url.URL
 }
 
-// setupCloudMonitoringMCPServer starts a Toolbox server serving the Cloud
-// Monitoring tool over the MCP endpoint. The server is stopped via t.Cleanup.
-func setupCloudMonitoringMCPServer(t *testing.T, ctx context.Context) {
-	t.Helper()
+func (t *cloudMonitoringTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Host == "monitoring.googleapis.com" {
+		cloned := req.Clone(req.Context())
+		cloned.URL.Scheme = t.url.Scheme
+		cloned.URL.Host = t.url.Host
+		return t.transport.RoundTrip(cloned)
+	}
+	return t.transport.RoundTrip(req)
+}
 
-	toolsFile := map[string]any{
+func getCloudMonitoringToolsConfig() map[string]any {
+	return map[string]any{
 		"sources": map[string]any{
-			"my-monitoring-instance": getCloudMonitoringVars(t),
+			"my-monitoring-instance": map[string]any{
+				"type":           cloudMonitoringSourceType,
+				"useClientOAuth": true,
+			},
 		},
 		"tools": map[string]any{
 			queryPrometheusToolName: map[string]any{
-				"type":        CloudMonitoringToolType,
+				"type":        cloudMonitoringToolType,
 				"source":      "my-monitoring-instance",
 				"description": queryPrometheusToolDesc,
 			},
 		},
 	}
+}
 
+func TestCloudMonitoringMCPListTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
+
+	toolsFile := getCloudMonitoringToolsConfig()
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
@@ -80,13 +88,6 @@ func setupCloudMonitoringMCPServer(t *testing.T, ctx context.Context) {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
-}
-
-func TestCloudMonitoringMCPListTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	t.Cleanup(cancel)
-
-	setupCloudMonitoringMCPServer(t, ctx)
 
 	expectedTools := []tests.MCPToolManifest{
 		{
@@ -118,11 +119,52 @@ func TestCloudMonitoringMCPCallTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
 
-	setupCloudMonitoringMCPServer(t, ctx)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != fmt.Sprintf("/v1/projects/%s/location/global/prometheus/api/v1/query", cloudMonitoringProject) {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		if r.URL.Query().Get("query") != "up" {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	serverURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("failed to parse server URL: %v", err)
+	}
+
+	originalTransport := http.DefaultTransport
+	http.DefaultTransport = &cloudMonitoringTransport{
+		transport: originalTransport,
+		url:       serverURL,
+	}
+	t.Cleanup(func() {
+		http.DefaultTransport = originalTransport
+	})
+
+	toolsFile := getCloudMonitoringToolsConfig()
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
 
 	t.Run("query returns a successful prometheus response", func(t *testing.T) {
 		statusCode, resp, err := tests.InvokeMCPTool(t, queryPrometheusToolName, map[string]any{
-			"projectId": CloudMonitoringProject,
+			"projectId": cloudMonitoringProject,
 			"query":     "up",
 		}, nil)
 		if err != nil {
@@ -141,8 +183,6 @@ func TestCloudMonitoringMCPCallTools(t *testing.T) {
 			t.Fatalf("unexpected content: %+v", resp.Result.Content)
 		}
 
-		// The time series returned depend on the project, so only the
-		// Prometheus envelope is asserted.
 		var got struct {
 			Status string `json:"status"`
 			Data   struct {
@@ -168,7 +208,7 @@ func TestCloudMonitoringMCPCallTools(t *testing.T) {
 	}{
 		{
 			name:    "invalid promql query",
-			args:    map[string]any{"projectId": CloudMonitoringProject, "query": "up{"},
+			args:    map[string]any{"projectId": cloudMonitoringProject, "query": "up{"},
 			wantErr: "request failed",
 		},
 		{
@@ -178,7 +218,7 @@ func TestCloudMonitoringMCPCallTools(t *testing.T) {
 		},
 		{
 			name:    "missing required query parameter",
-			args:    map[string]any{"projectId": CloudMonitoringProject},
+			args:    map[string]any{"projectId": cloudMonitoringProject},
 			wantErr: `parameter "query" is required`,
 		},
 		{
