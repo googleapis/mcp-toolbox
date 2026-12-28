@@ -44,6 +44,13 @@ var (
 	cloudAdminClient *database.DatabaseAdminClient
 )
 
+func getSpannerPgDatabase() string {
+	if SpannerPgDatabase != "" {
+		return SpannerPgDatabase
+	}
+	return "pg_test_database"
+}
+
 func getSharedCloudAdminClient() (*database.DatabaseAdminClient, error) {
 	cloudAdminMu.Lock()
 	defer cloudAdminMu.Unlock()
@@ -106,8 +113,8 @@ func sweepOrphanedSpannerObjects() {
 			sweepSpannerGoogleSQLDatabase(sweepCtx, adminClient, dbString, now)
 		}()
 	}
-	if SpannerPgDatabase != "" && SpannerPgDatabase != SpannerDatabase {
-		pgDbString := fmt.Sprintf("projects/%s/instances/%s/databases/%s", SpannerProject, SpannerInstance, SpannerPgDatabase)
+	if pgDb := getSpannerPgDatabase(); pgDb != SpannerDatabase {
+		pgDbString := fmt.Sprintf("projects/%s/instances/%s/databases/%s", SpannerProject, SpannerInstance, pgDb)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -252,8 +259,6 @@ func getSpannerPgVars(t *testing.T) map[string]any {
 	switch "" {
 	case SpannerProject:
 		t.Fatal("'SPANNER_PROJECT' not set")
-	case SpannerPgDatabase:
-		t.Fatal("'SPANNER_PG_DATABASE' not set")
 	case SpannerInstance:
 		t.Fatal("'SPANNER_INSTANCE' not set")
 	}
@@ -262,7 +267,7 @@ func getSpannerPgVars(t *testing.T) map[string]any {
 		"type":     SpannerSourceType,
 		"project":  SpannerProject,
 		"instance": SpannerInstance,
-		"database": SpannerPgDatabase,
+		"database": getSpannerPgDatabase(),
 		"dialect":  "postgresql",
 	}
 }
@@ -450,8 +455,9 @@ func TestSpannerPostgresqlToolEndpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
-	t.Logf("Using PostgreSQL database: %s", SpannerPgDatabase)
-	dataClient, adminClient, dbString := newSpannerTestClients(t, SpannerProject, SpannerInstance, SpannerPgDatabase)
+	pgDb := getSpannerPgDatabase()
+	t.Logf("Using PostgreSQL database: %s", pgDb)
+	dataClient, adminClient, dbString := newSpannerTestClients(t, SpannerProject, SpannerInstance, pgDb)
 
 	runNow := time.Now()
 	pgParamTable := newSpannerTestObjectName("param_table", runNow)
