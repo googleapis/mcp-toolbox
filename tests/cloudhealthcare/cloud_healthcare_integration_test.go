@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,6 +39,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 	"golang.org/x/oauth2/google"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/healthcare/v1"
 	"google.golang.org/api/option"
 )
@@ -94,6 +96,11 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func isStoreNotFound(err error) bool {
+	apiErr, ok := errors.AsType[*googleapi.Error](err)
+	return ok && apiErr.Code == http.StatusNotFound
+}
+
 func cleanupOrphanedStores(ctx context.Context, service *healthcare.Service) {
 	now := time.Now().Unix()
 	datasetName := fmt.Sprintf("projects/%s/locations/%s/datasets/%s", healthcareProject, healthcareRegion, healthcareDataset)
@@ -108,7 +115,7 @@ func cleanupOrphanedStores(ctx context.Context, service *healthcare.Service) {
 			createdAt, err := strconv.ParseInt(createdAtStr, 10, 64)
 			if !ok || err != nil || now-createdAt > 2*3600 {
 				fmt.Printf("Cleaning up orphaned FHIR store: %s\n", store.Name)
-				if _, err := service.Projects.Locations.Datasets.FhirStores.Delete(store.Name).Context(ctx).Do(); err != nil {
+				if _, err := service.Projects.Locations.Datasets.FhirStores.Delete(store.Name).Context(ctx).Do(); err != nil && !isStoreNotFound(err) {
 					fmt.Printf("Failed to delete orphaned FHIR store %s: %v\n", store.Name, err)
 				}
 			}
@@ -128,7 +135,7 @@ func cleanupOrphanedStores(ctx context.Context, service *healthcare.Service) {
 			createdAt, err := strconv.ParseInt(createdAtStr, 10, 64)
 			if !ok || err != nil || now-createdAt > 2*3600 {
 				fmt.Printf("Cleaning up orphaned DICOM store: %s\n", store.Name)
-				if _, err := service.Projects.Locations.Datasets.DicomStores.Delete(store.Name).Context(ctx).Do(); err != nil {
+				if _, err := service.Projects.Locations.Datasets.DicomStores.Delete(store.Name).Context(ctx).Do(); err != nil && !isStoreNotFound(err) {
 					fmt.Printf("Failed to delete orphaned DICOM store %s: %v\n", store.Name, err)
 				}
 			}
@@ -328,7 +335,7 @@ func setupHealthcareResources(t *testing.T, service *healthcare.Service, dataset
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if _, err := service.Projects.Locations.Datasets.FhirStores.Delete(fhirStore.Name).Context(ctx).Do(); err != nil {
+		if _, err := service.Projects.Locations.Datasets.FhirStores.Delete(fhirStore.Name).Context(ctx).Do(); err != nil && !isStoreNotFound(err) {
 			t.Errorf("failed to delete fhir store: %v", err)
 		}
 	})
@@ -344,7 +351,7 @@ func setupHealthcareResources(t *testing.T, service *healthcare.Service, dataset
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if _, err := service.Projects.Locations.Datasets.DicomStores.Delete(dicomStore.Name).Context(ctx).Do(); err != nil {
+		if _, err := service.Projects.Locations.Datasets.DicomStores.Delete(dicomStore.Name).Context(ctx).Do(); err != nil && !isStoreNotFound(err) {
 			t.Errorf("failed to delete dicom store: %v", err)
 		}
 	})
