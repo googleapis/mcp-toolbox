@@ -911,7 +911,7 @@ func GetRedisValkeyToolsConfigWithPrefix(sourceConfig map[string]any, toolType, 
 				"source":      "my-instance",
 				"description": "Tool to test authenticated parameters.",
 				// statement to auto-fill authenticated parameter
-				"commands": [][]string{{"HGETALL", "$email"}},
+				"commands": [][]string{{"HGET", prefix + "users", "$email"}},
 				"parameters": []map[string]any{
 					{
 						"name":        "email",

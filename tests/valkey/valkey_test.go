@@ -111,6 +111,7 @@ func TestValkeyToolEndpoints(t *testing.T) {
 	tests.RunToolGetTest(t)
 	tests.RunToolInvokeTest(t, select1Want,
 		tests.WithMyToolId3NameAliceWant(invokeParamWant),
+		tests.WithMyAuthToolWant(`["Alice"]`),
 		tests.WithMyArrayToolWant(invokeParamWant),
 		tests.WithMyArrayToolArgs(map[string]any{"idArray": []any{1, 2, 3}, "nameArray": []any{"Alice", "Sid", "RandomName"}, "cmdArray": []any{"HGETALL", prefix + "row3"}}),
 		tests.WithMyToolById4Want(invokeIdNullWant),
@@ -123,14 +124,14 @@ func TestValkeyToolEndpoints(t *testing.T) {
 }
 
 func setupValkeyDB(t *testing.T, ctx context.Context, client valkey.Client, prefix string) {
-	keys := []string{prefix + "row1", prefix + "row2", prefix + "row3", prefix + "row4", prefix + "null", prefix + tests.ServiceAccountEmail}
+	keys := []string{prefix + "row1", prefix + "row2", prefix + "row3", prefix + "row4", prefix + "null", prefix + "users"}
 	commands := [][]string{
 		{"HSET", keys[0], "name", "Alice", "id", "1"},
 		{"HSET", keys[1], "name", "Jane", "id", "2"},
 		{"HSET", keys[2], "name", "Sid", "id", "3"},
 		{"HSET", keys[3], "name", "", "id", "4"},
 		{"SET", keys[4], "null"},
-		{"HSET", keys[5], "name", "Alice"},
+		{"HSET", keys[5], tests.ServiceAccountEmail, "Alice"},
 	}
 
 	t.Cleanup(func() {

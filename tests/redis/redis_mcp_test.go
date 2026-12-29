@@ -116,6 +116,7 @@ func TestRedisMCPCallTools(t *testing.T) {
 
 	tests.RunToolInvokeTest(t, select1Want, tests.WithMCP(),
 		tests.WithMyToolId3NameAliceWant(invokeParamWant),
+		tests.WithMyAuthToolWant(`["Alice"]`),
 		tests.WithMyArrayToolWant(invokeParamWant),
 		tests.WithMyArrayToolArgs(map[string]any{"idArray": []any{1, 2, 3}, "nameArray": []any{"Alice", "Sid", "RandomName"}, "cmdArray": []any{"HGETALL", prefix + "row3"}}),
 

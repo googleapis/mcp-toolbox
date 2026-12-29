@@ -165,6 +165,7 @@ func TestRedisToolEndpoints(t *testing.T) {
 	tests.RunToolGetTest(t)
 	tests.RunToolInvokeTest(t, select1Want,
 		tests.WithMyToolId3NameAliceWant(invokeParamWant),
+		tests.WithMyAuthToolWant(`["Alice"]`),
 		tests.WithMyArrayToolWant(invokeParamWant),
 		tests.WithMyArrayToolArgs(map[string]any{"idArray": []any{1, 2, 3}, "nameArray": []any{"Alice", "Sid", "RandomName"}, "cmdArray": []any{"HGETALL", prefix + "row3"}}),
 		tests.WithMyToolById4Want(invokeIdNullWant),
@@ -177,7 +178,7 @@ func TestRedisToolEndpoints(t *testing.T) {
 }
 
 func setupRedisDB(t *testing.T, ctx context.Context, client *redis.Client, prefix string) {
-	keys := []string{prefix + "row1", prefix + "row2", prefix + "row3", prefix + "row4", prefix + "null", prefix + tests.ServiceAccountEmail}
+	keys := []string{prefix + "row1", prefix + "row2", prefix + "row3", prefix + "row4", prefix + "null", prefix + "users"}
 	t.Cleanup(func() {
 		// tear down test
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -193,7 +194,7 @@ func setupRedisDB(t *testing.T, ctx context.Context, client *redis.Client, prefi
 		{"HSET", keys[2], "id", 3, "name", "Sid"},
 		{"HSET", keys[3], "id", 4, "name", nil},
 		{"SET", keys[4], "null"},
-		{"HSET", keys[5], "name", "Alice"},
+		{"HSET", keys[5], tests.ServiceAccountEmail, "Alice"},
 	}
 	for _, c := range commands {
 		resp := client.Do(ctx, c...)

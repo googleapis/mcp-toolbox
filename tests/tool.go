@@ -334,6 +334,10 @@ func RunToolInvokeTest(t *testing.T, select1Want string, options ...InvokeTestOp
 	for _, option := range options {
 		option(configs)
 	}
+	authToolMCPWant := configs.myAuthToolWant
+	if authToolMCPWant == "" {
+		authToolMCPWant = `[{"name":"Alice"}]`
+	}
 
 	// Get ID token
 	idToken, err := GetGoogleIdToken(t)
@@ -442,7 +446,7 @@ func RunToolInvokeTest(t *testing.T, select1Want string, options ...InvokeTestOp
 			requestHeader:     map[string]string{"my-google-auth_token": idToken},
 			args:              map[string]any{},
 			wantBody:          configs.myAuthToolWant,
-			wantBodyMCP:       "[{\"name\":\"Alice\"}]",
+			wantBodyMCP:       authToolMCPWant,
 			wantStatusCode:    http.StatusOK,
 			wantStatusCodeMCP: http.StatusOK,
 		},

@@ -31,19 +31,8 @@ func TestValkeyMCPListTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 
-	client, err := initValkeyClient(ctx, []string{ValkeyAddress})
-	if err != nil {
-		t.Fatalf("unable to create Valkey connection: %s", err)
-	}
-	t.Cleanup(func() { client.Close() })
-
-	prefix := fmt.Sprintf("test-valkey-%d-", time.Now().UnixNano())
-
-	// set up data for param tool
-	setupValkeyDB(t, ctx, client, prefix)
-
 	// Write config into a file and pass it to command
-	toolsFile := tests.GetRedisValkeyToolsConfigWithPrefix(sourceConfig, ValkeyToolType, prefix)
+	toolsFile := tests.GetRedisValkeyToolsConfig(sourceConfig, ValkeyToolType)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
@@ -114,6 +103,7 @@ func TestValkeyMCPCallTools(t *testing.T) {
 	// Run tests
 	tests.RunToolInvokeTest(t, select1Want,
 		tests.WithMyToolId3NameAliceWant(invokeParamWant),
+		tests.WithMyAuthToolWant(`["Alice"]`),
 		tests.WithMyArrayToolWant(invokeParamWant),
 		tests.WithMyArrayToolArgs(map[string]any{"idArray": []any{1, 2, 3}, "nameArray": []any{"Alice", "Sid", "RandomName"}, "cmdArray": []any{"HGETALL", prefix + "row3"}}),
 		tests.WithMyToolById4Want(invokeIdNullWant),
