@@ -40,11 +40,15 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// datalineageCleanupTimeout bounds the deletion of the lineage resources.
-// Cleanups detach from the test context's cancellation (it is already cancelled
-// when they run), so they need their own deadline to fail fast if the API stops
-// responding.
-const datalineageCleanupTimeout = 2 * time.Minute
+const (
+	datalineageLocation = "us-central1"
+
+	// datalineageCleanupTimeout bounds the deletion of the lineage resources.
+	// Cleanups detach from the test context's cancellation (it is already cancelled
+	// when they run), so they need their own deadline to fail fast if the API stops
+	// responding.
+	datalineageCleanupTimeout = 2 * time.Minute
+)
 
 var (
 	DatalineageSourceType     = "datalineage"
@@ -81,7 +85,7 @@ func initLineageConnection(ctx context.Context) (*lineage.Client, error) {
 // so a partially failed setup is still cleaned up.
 func setupDatalineageResources(t *testing.T, ctx context.Context, client *lineage.Client, project string, uuidStr string) (string, string, string) {
 	t.Helper()
-	parent := fmt.Sprintf("projects/%s/locations/us", project)
+	parent := fmt.Sprintf("projects/%s/locations/%s", project, datalineageLocation)
 	processID := fmt.Sprintf("mcp-process-%s", uuidStr)
 	runID := fmt.Sprintf("mcp-run-%s", uuidStr)
 	eventID := fmt.Sprintf("mcp-event-%s", uuidStr)
@@ -324,7 +328,7 @@ func TestDatalineageToolEndpoints(t *testing.T) {
 // checks upstream search, process details and parameter validation.
 func runDatalineageSearchTests(t *testing.T, ctx context.Context, tr datalineageTransport, sourceFQN, targetFQN, processName string) {
 	reqBody := map[string]any{
-		"locations": []string{"us"},
+		"locations": []string{datalineageLocation},
 		"root_entities": []any{
 			map[string]any{
 				"fully_qualified_name": targetFQN,
@@ -489,7 +493,7 @@ func runDatalineageSearchUpstreamTest(t *testing.T, links []map[string]any, sour
 func runDatalineageSearchWithProcessDetailsTest(t *testing.T, ctx context.Context, tr datalineageTransport, sourceFQN, targetFQN, processName string) {
 	t.Run("Search Lineage with Full Process Details (FieldMask)", func(t *testing.T) {
 		reqBody := map[string]any{
-			"locations": []string{"us"},
+			"locations": []string{datalineageLocation},
 			"root_entities": []any{
 				map[string]any{
 					"fully_qualified_name": targetFQN,
@@ -593,7 +597,7 @@ func runDatalineageSearchWithProcessDetailsTest(t *testing.T, ctx context.Contex
 func runDatalineageSearchValidationErrorTest(t *testing.T, ctx context.Context, tr datalineageTransport, targetFQN string) {
 	t.Run("Search Lineage Validation Error (Missing max_process)", func(t *testing.T) {
 		reqBody := map[string]any{
-			"locations": []string{"us"},
+			"locations": []string{datalineageLocation},
 			"root_entities": []any{
 				map[string]any{
 					"fully_qualified_name": targetFQN,

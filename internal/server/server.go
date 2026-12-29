@@ -57,6 +57,7 @@ import (
 // Server contains info for running an instance of Toolbox. Should be instantiated with NewServer().
 type Server struct {
 	version                 string
+	userAgentVersion        string
 	sqlCommenterEnabled     bool
 	toolboxUrl              string
 	prmURL                  string
@@ -72,6 +73,13 @@ type Server struct {
 	httpMaxRequestBytes     int64
 	enableDraftSpecs        bool
 	disableExtensionCheck   bool
+}
+
+func formatUserAgentVersion(version string, metadata []string) string {
+	if len(metadata) == 0 {
+		return version
+	}
+	return version + "+" + strings.Join(metadata, "+")
 }
 
 func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
@@ -93,11 +101,7 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 		}
 	}
 
-	metadataStr := cfg.Version
-	if len(cfg.UserAgentMetadata) > 0 {
-		metadataStr += "+" + strings.Join(cfg.UserAgentMetadata, "+")
-	}
-	ctx = util.WithUserAgent(ctx, metadataStr)
+	ctx = util.WithUserAgent(ctx, formatUserAgentVersion(cfg.Version, cfg.UserAgentMetadata))
 	instrumentation, err := util.InstrumentationFromContext(ctx)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to get instrumentation from context: %w", err)
@@ -691,6 +695,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 
 	s := &Server{
 		version:                 cfg.Version,
+		userAgentVersion:        formatUserAgentVersion(cfg.Version, cfg.UserAgentMetadata),
 		sqlCommenterEnabled:     cfg.SQLCommenter,
 		srv:                     srv,
 		root:                    r,
@@ -863,16 +868,12 @@ func mcpAuthMiddleware(s *Server) func(http.Handler) http.Handler {
 				if errors.As(err, &mcpErr) {
 					switch mcpErr.Code {
 					case http.StatusUnauthorized:
-						scopesArg := ""
-						if len(mcpErr.ScopesRequired) > 0 {
-							scopesArg = fmt.Sprintf(`, scope="%s"`, strings.Join(mcpErr.ScopesRequired, " "))
-						}
-						w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s"%s`, s.getPRMURL(), scopesArg))
+						w.Header().Set("WWW-Authenticate", s.wwwAuthenticateHeader(mcpErr))
 						render.Status(r, http.StatusUnauthorized)
 						render.JSON(w, r, jsonrpc.NewError(nil, jsonrpc.UNAUTHORIZED, mcpErr.Message, nil))
 						return
 					case http.StatusForbidden:
-						w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="insufficient_scope", scope="%s", resource_metadata="%s", error_description="%s"`, strings.Join(mcpErr.ScopesRequired, " "), s.getPRMURL(), mcpErr.Message))
+						w.Header().Set("WWW-Authenticate", s.wwwAuthenticateHeader(mcpErr))
 						render.Status(r, http.StatusForbidden)
 						render.JSON(w, r, jsonrpc.NewError(nil, jsonrpc.FORBIDDEN, mcpErr.Message, nil))
 						return
