@@ -32,6 +32,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/log"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+const (
+	mariadbImage             = "mariadb:11.8"
+	mariadbContainerDatabase = "test_database"
 )
 
 var (
@@ -80,22 +88,96 @@ func initMariaDB(host, port, user, pass, dbname string) (*sql.DB, error) {
 	return pool, nil
 }
 
+func setupMariaDBContainer(ctx context.Context, t *testing.T) (host, port, user, pass, database string) {
+	t.Helper()
+
+	user = "root"
+	pass = strings.ReplaceAll(uuid.New().String(), "-", "")
+	database = mariadbContainerDatabase
+	req := testcontainers.ContainerRequest{
+		Image:        mariadbImage,
+		ExposedPorts: []string{"3306/tcp"},
+		Env: map[string]string{
+			"MARIADB_ROOT_PASSWORD": pass,
+			"MARIADB_DATABASE":      database,
+		},
+		WaitingFor: wait.ForAll(
+			wait.ForListeningPort("3306/tcp"),
+			wait.ForLog("ready for connections").WithOccurrence(2),
+		).WithStartupTimeoutDefault(3 * time.Minute).WithDeadline(3 * time.Minute),
+	}
+
+	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: req,
+		Started:          true,
+		Logger:           log.TestLogger(t),
+	})
+	testcontainers.CleanupContainer(t, container)
+	if err != nil {
+		t.Fatalf("failed to start MariaDB container: %s", err)
+	}
+
+	host, err = container.Host(ctx)
+	if err != nil {
+		t.Fatalf("failed to get MariaDB container host: %s", err)
+	}
+	mappedPort, err := container.MappedPort(ctx, "3306/tcp")
+	if err != nil {
+		t.Fatalf("failed to get MariaDB container mapped port: %s", err)
+	}
+	return host, mappedPort.Port(), user, pass, database
+}
+
+func useMariaDB(ctx context.Context, t *testing.T) {
+	t.Helper()
+	if MariaDBHost != "" {
+		return
+	}
+	t.Logf("MARIADB_HOST not set; starting ephemeral %s container", mariadbImage)
+	host, port, user, pass, database := setupMariaDBContainer(ctx, t)
+	origHost, origPort, origUser, origPass, origDatabase := MariaDBHost, MariaDBPort, MariaDBUser, MariaDBPass, MariaDBDatabase
+	t.Cleanup(func() {
+		MariaDBHost, MariaDBPort, MariaDBUser, MariaDBPass, MariaDBDatabase = origHost, origPort, origUser, origPass, origDatabase
+	})
+	MariaDBHost, MariaDBPort, MariaDBUser, MariaDBPass, MariaDBDatabase = host, port, user, pass, database
+}
+
+func registerMariaDBTableDrop(t *testing.T, pool *sql.DB, tableName string) {
+	t.Helper()
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanupCancel()
+		if _, err := pool.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`;", tableName)); err != nil {
+			t.Errorf("failed to drop table %s: %v", tableName, err)
+		}
+	})
+}
+
 func TestMySQLToolEndpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancel)
+
+	useMariaDB(ctx, t)
 	sourceConfig := getMariaDBVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
 
 	args := []string{"--enable-api"}
 
 	pool, err := initMariaDB(MariaDBHost, MariaDBPort, MariaDBUser, MariaDBPass, MariaDBDatabase)
 	if err != nil {
-		t.Fatalf("unable to create MySQL connection pool: %s", err)
+		t.Fatalf("unable to create MariaDB connection pool: %s", err)
 	}
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("failed to close MariaDB connection pool: %v", err)
+		}
+	})
 
 	// Generate a unique ID for per-run table isolation
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
 	t.Cleanup(func() {
-		tests.CleanupMySQLTables(t, context.Background(), pool, uniqueID)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanupCancel()
+		tests.CleanupMySQLTables(t, cleanupCtx, pool, uniqueID)
 	})
 
 	// create table name with UUID
@@ -103,15 +185,18 @@ func TestMySQLToolEndpoints(t *testing.T) {
 	tableNameAuth := "auth_table_" + uniqueID
 	tableNameTemplateParam := "template_param_table_" + uniqueID
 
+	registerMariaDBTableDrop(t, pool, tableNameParam)
+	registerMariaDBTableDrop(t, pool, tableNameAuth)
+	registerMariaDBTableDrop(t, pool, tableNameTemplateParam)
+	registerMariaDBTableDrop(t, pool, "t")
+
 	// set up data for param tool
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := tests.GetMySQLParamToolInfo(tableNameParam)
-	teardownTable1 := tests.SetupMySQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
-	defer teardownTable1(t)
+	_ = tests.SetupMySQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
 
 	// set up data for auth tool
 	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := tests.GetMySQLAuthToolInfo(tableNameAuth)
-	teardownTable2 := tests.SetupMySQLTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
-	defer teardownTable2(t)
+	_ = tests.SetupMySQLTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, MariaDBToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
@@ -125,7 +210,7 @@ func TestMySQLToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
