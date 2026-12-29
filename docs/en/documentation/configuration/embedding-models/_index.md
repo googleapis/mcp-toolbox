@@ -39,6 +39,9 @@ to inherit its value from another parameter in the same tool.
    exists.
 1. Auto-Filled: When the tool is executed, the Toolbox automatically copies the
    value from the referenced parameter before processing embeddings.
+1. Fallback: If the referenced parameter has no value, the parameter uses its
+   own `default`. Without a `default`, the tool call fails unless the parameter
+   sets `required: false`.
 
 ## Example
 

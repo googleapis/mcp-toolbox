@@ -42,7 +42,7 @@ const listSchemasStatement = `
                 ELSE pg_catalog.pg_get_userbyid(p.grantee)
                 END
                 AS grantee,
-            jsonb_agg(p.privilege_type ORDER BY p.privilege_type) AS privileges
+            jsonb_agg(DISTINCT p.privilege_type ORDER BY p.privilege_type) AS privileges
             FROM pg_catalog.pg_namespace n, aclexplode(n.nspacl) p
             WHERE n.nspacl IS NOT NULL
             GROUP BY n.oid, grantee
@@ -57,7 +57,7 @@ const listSchemasStatement = `
         (
             SELECT COUNT(*)
             FROM pg_catalog.pg_class c
-            WHERE c.relnamespace = n.oid AND c.relkind = 'r'
+            WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p')
         ) AS tables,
         (
             SELECT COUNT(*)

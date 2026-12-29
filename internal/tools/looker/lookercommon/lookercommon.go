@@ -1127,3 +1127,39 @@ func UpdateDataAppExtension(l *v4.LookerSDK, id string, dashboardId string, req 
 	}
 	return &result, nil
 }
+
+// WriteQueryFromSavedQuery copies a saved query into the WriteQuery used to
+// re-run it inline, so a Look or dashboard tile returns what Looker's own UI
+// returns. Every field WriteQuery and Query have in common is copied except
+// three, which are deliberately left unset:
+//
+//   - FilterConfig describes the filter UI, and the API documents that it must
+//     be null when a query is created or modified; any other value can change
+//     how the query filters.
+//   - ClientId must be unique per query, so reusing the saved query's value
+//     would collide with it.
+//   - VisibleUiSections only affects how the explore page is drawn and has no
+//     bearing on the rows returned.
+//
+// The caller may override individual fields afterwards, for example a Limit
+// supplied as a tool parameter.
+func WriteQueryFromSavedQuery(q v4.Query) v4.WriteQuery {
+	return v4.WriteQuery{
+		Model:            q.Model,
+		View:             q.View,
+		Fields:           q.Fields,
+		Pivots:           q.Pivots,
+		FillFields:       q.FillFields,
+		Filters:          q.Filters,
+		FilterExpression: q.FilterExpression,
+		Sorts:            q.Sorts,
+		Limit:            q.Limit,
+		ColumnLimit:      q.ColumnLimit,
+		Total:            q.Total,
+		RowTotal:         q.RowTotal,
+		Subtotals:        q.Subtotals,
+		VisConfig:        q.VisConfig,
+		DynamicFields:    q.DynamicFields,
+		QueryTimezone:    q.QueryTimezone,
+	}
+}
