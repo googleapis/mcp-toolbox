@@ -16,7 +16,9 @@ package mysqlcommon
 
 import (
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
+	"math"
 	"reflect"
 )
 
@@ -36,8 +38,33 @@ func ConvertToType(t *sql.ColumnType, v any) (any, error) {
 			}
 			return unmarshaledData, nil
 		}
+		// VECTOR values arrive as packed float32s. Return them as a list of
+		// numbers, the values VECTOR_TO_STRING shows.
+		if t.DatabaseTypeName() == "VECTOR" {
+			if vec, ok := decodeVector(v.([]byte)); ok {
+				return vec, nil
+			}
+		}
 		return string(v.([]byte)), nil
 	default:
 		return v, nil
 	}
+}
+
+// decodeVector decodes a MySQL VECTOR value, which is stored as little-endian
+// float32s. It reports false if b is not a whole number of float32s or holds
+// a value that JSON cannot represent (NaN or infinity).
+func decodeVector(b []byte) ([]float32, bool) {
+	if len(b)%4 != 0 {
+		return nil, false
+	}
+	vec := make([]float32, len(b)/4)
+	for i := range vec {
+		f := math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+		if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+			return nil, false
+		}
+		vec[i] = f
+	}
+	return vec, true
 }
