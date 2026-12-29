@@ -45,7 +45,7 @@ func TestMySQLMCPListTools(t *testing.T) {
 	// Generate a unique ID for per-run table isolation
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
 	t.Cleanup(func() {
-		tests.CleanupMySQLTables(t, t.Context(), pool, uniqueID)
+		tests.CleanupMySQLTables(t, context.WithoutCancel(t.Context()), pool, uniqueID)
 	})
 
 	// create table name with UUID
@@ -211,7 +211,7 @@ func TestMySQLMCPCallTools(t *testing.T) {
 	// Generate a unique ID for per-run table isolation
 	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
 	t.Cleanup(func() {
-		tests.CleanupMySQLTables(t, t.Context(), pool, uniqueID)
+		tests.CleanupMySQLTables(t, context.WithoutCancel(t.Context()), pool, uniqueID)
 	})
 
 	// create table name with UUID
