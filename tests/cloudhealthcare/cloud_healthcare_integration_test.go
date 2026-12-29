@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,6 +39,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 	"golang.org/x/oauth2/google"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/healthcare/v1"
 	"google.golang.org/api/option"
 )
@@ -83,12 +85,20 @@ var (
 
 func TestMain(m *testing.M) {
 	if healthcareProject != "" && healthcareRegion != "" && healthcareDataset != "" {
-		ctx := context.Background()
-		if service, err := newHealthcareService(ctx); err == nil {
-			cleanupOrphanedStores(ctx, service)
-		}
+		func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			if service, err := newHealthcareService(ctx); err == nil {
+				cleanupOrphanedStores(ctx, service)
+			}
+		}()
 	}
 	os.Exit(m.Run())
+}
+
+func isStoreNotFound(err error) bool {
+	apiErr, ok := errors.AsType[*googleapi.Error](err)
+	return ok && apiErr.Code == http.StatusNotFound
 }
 
 func cleanupOrphanedStores(ctx context.Context, service *healthcare.Service) {
@@ -96,7 +106,7 @@ func cleanupOrphanedStores(ctx context.Context, service *healthcare.Service) {
 	datasetName := fmt.Sprintf("projects/%s/locations/%s/datasets/%s", healthcareProject, healthcareRegion, healthcareDataset)
 
 	// Cleanup FHIR stores over 2 hours old
-	_ = service.Projects.Locations.Datasets.FhirStores.List(datasetName).Pages(ctx, func(page *healthcare.ListFhirStoresResponse) error {
+	if err := service.Projects.Locations.Datasets.FhirStores.List(datasetName).Pages(ctx, func(page *healthcare.ListFhirStoresResponse) error {
 		for _, store := range page.FhirStores {
 			if !strings.Contains(store.Name, "/fhirStores/fhir-store-") {
 				continue
@@ -105,14 +115,18 @@ func cleanupOrphanedStores(ctx context.Context, service *healthcare.Service) {
 			createdAt, err := strconv.ParseInt(createdAtStr, 10, 64)
 			if !ok || err != nil || now-createdAt > 2*3600 {
 				fmt.Printf("Cleaning up orphaned FHIR store: %s\n", store.Name)
-				_, _ = service.Projects.Locations.Datasets.FhirStores.Delete(store.Name).Context(ctx).Do()
+				if _, err := service.Projects.Locations.Datasets.FhirStores.Delete(store.Name).Context(ctx).Do(); err != nil && !isStoreNotFound(err) {
+					fmt.Printf("Failed to delete orphaned FHIR store %s: %v\n", store.Name, err)
+				}
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		fmt.Printf("Failed to list FHIR stores for cleanup: %v\n", err)
+	}
 
 	// Cleanup DICOM stores over 2 hours old
-	_ = service.Projects.Locations.Datasets.DicomStores.List(datasetName).Pages(ctx, func(page *healthcare.ListDicomStoresResponse) error {
+	if err := service.Projects.Locations.Datasets.DicomStores.List(datasetName).Pages(ctx, func(page *healthcare.ListDicomStoresResponse) error {
 		for _, store := range page.DicomStores {
 			if !strings.Contains(store.Name, "/dicomStores/dicom-store-") {
 				continue
@@ -121,11 +135,15 @@ func cleanupOrphanedStores(ctx context.Context, service *healthcare.Service) {
 			createdAt, err := strconv.ParseInt(createdAtStr, 10, 64)
 			if !ok || err != nil || now-createdAt > 2*3600 {
 				fmt.Printf("Cleaning up orphaned DICOM store: %s\n", store.Name)
-				_, _ = service.Projects.Locations.Datasets.DicomStores.Delete(store.Name).Context(ctx).Do()
+				if _, err := service.Projects.Locations.Datasets.DicomStores.Delete(store.Name).Context(ctx).Do(); err != nil && !isStoreNotFound(err) {
+					fmt.Printf("Failed to delete orphaned DICOM store %s: %v\n", store.Name, err)
+				}
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		fmt.Printf("Failed to list DICOM stores for cleanup: %v\n", err)
+	}
 }
 
 func getHealthcareVars(t *testing.T) map[string]any {
@@ -315,8 +333,10 @@ func setupHealthcareResources(t *testing.T, service *healthcare.Service, dataset
 	}
 	// Register cleanup
 	t.Cleanup(func() {
-		if _, err := service.Projects.Locations.Datasets.FhirStores.Delete(fhirStore.Name).Do(); err != nil {
-			t.Logf("failed to delete fhir store: %v", err)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if _, err := service.Projects.Locations.Datasets.FhirStores.Delete(fhirStore.Name).Context(ctx).Do(); err != nil && !isStoreNotFound(err) {
+			t.Errorf("failed to delete fhir store: %v", err)
 		}
 	})
 
@@ -329,8 +349,10 @@ func setupHealthcareResources(t *testing.T, service *healthcare.Service, dataset
 	}
 	// Register cleanup
 	t.Cleanup(func() {
-		if _, err := service.Projects.Locations.Datasets.DicomStores.Delete(dicomStore.Name).Do(); err != nil {
-			t.Logf("failed to delete dicom store: %v", err)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if _, err := service.Projects.Locations.Datasets.DicomStores.Delete(dicomStore.Name).Context(ctx).Do(); err != nil && !isStoreNotFound(err) {
+			t.Errorf("failed to delete dicom store: %v", err)
 		}
 	})
 
