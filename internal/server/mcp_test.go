@@ -3004,3 +3004,279 @@ func TestUserAgentMetadataInMCPRequests(t *testing.T) {
 		t.Errorf("stdio MCP User-Agent = %q, want %q (out: %s)", capture.ua, wantUA, out.String())
 	}
 }
+
+type clientUserAgentCaptureResult struct {
+	ToolboxUA string `json:"toolboxUA"`
+	ClientUA  string `json:"clientUA"`
+	ClientOK  bool   `json:"clientOK"`
+}
+
+type clientUserAgentCaptureTool struct {
+	testutils.MockTool
+}
+
+func (c *clientUserAgentCaptureTool) Invoke(ctx context.Context, _ sources.Source, _ parameters.ParamValues, _ tools.AccessToken) (any, util.ToolboxError) {
+	toolboxUA, err := util.UserAgentFromContext(ctx)
+	if err != nil {
+		return nil, util.NewClientServerError(err.Error(), http.StatusInternalServerError, err)
+	}
+	clientUA, clientOK := util.ClientUserAgentFromContext(ctx)
+	return clientUserAgentCaptureResult{
+		ToolboxUA: toolboxUA,
+		ClientUA:  clientUA,
+		ClientOK:  clientOK,
+	}, nil
+}
+
+func decodeClientUserAgentCaptureResult(t *testing.T, raw []byte) clientUserAgentCaptureResult {
+	t.Helper()
+	var rpcResp struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+			IsError bool `json:"isError"`
+		} `json:"result"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &rpcResp); err != nil {
+		t.Fatalf("failed to unmarshal JSON-RPC response %q: %v", string(raw), err)
+	}
+	if rpcResp.Error != nil {
+		t.Fatalf("unexpected JSON-RPC error %+v in response %q", rpcResp.Error, string(raw))
+	}
+	if rpcResp.Result.IsError {
+		t.Fatalf("unexpected tool error in response %q", string(raw))
+	}
+	if len(rpcResp.Result.Content) != 1 {
+		t.Fatalf("got %d content items, want 1 (body: %s)", len(rpcResp.Result.Content), string(raw))
+	}
+	var got clientUserAgentCaptureResult
+	if err := json.Unmarshal([]byte(rpcResp.Result.Content[0].Text), &got); err != nil {
+		t.Fatalf("failed to unmarshal tool result %q: %v", rpcResp.Result.Content[0].Text, err)
+	}
+	return got
+}
+
+func TestClientUserAgentInMCPRequests(t *testing.T) {
+	testLogger, err := log.NewStdLogger(io.Discard, io.Discard, "error")
+	if err != nil {
+		t.Fatalf("unable to initialize logger: %v", err)
+	}
+	instrumentation, err := telemetry.CreateTelemetryInstrumentation(testutils.MockVersionString)
+	if err != nil {
+		t.Fatalf("unable to create instrumentation: %v", err)
+	}
+	ctx := util.WithInstrumentation(util.WithLogger(context.Background(), testLogger), instrumentation)
+
+	srv, err := NewServer(ctx, ServerConfig{
+		Version:           testutils.MockVersionString,
+		UserAgentMetadata: []string{"foo", "bar"},
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+
+	capture := &clientUserAgentCaptureTool{
+		MockTool: testutils.NewMockTool("client_ua_tool", "captures client user agent", "", nil, false, false),
+	}
+	toolsMap := map[string]tools.Tool{"client_ua_tool": capture}
+	defaultGroup, err := group.GroupConfig{Name: "", ToolNames: []string{"client_ua_tool"}}.Initialize(toolsMap, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("failed to initialize default group: %v", err)
+	}
+	srv.PrimitiveMgr = primitives.NewPrimitiveManager(
+		nil, nil, nil,
+		toolsMap,
+		nil, nil, nil,
+		map[string]group.Group{"": defaultGroup},
+	)
+
+	const callBody = `{"jsonrpc":"2.0","id":"client-ua-call","method":"tools/call","params":{"name":"client_ua_tool","arguments":{}}}`
+	const wantToolboxUA = "genai-toolbox/" + testutils.MockVersionString + "+foo+bar"
+
+	callHTTP := func(target string, protocolVersion string, userAgent string, setHeader bool) clientUserAgentCaptureResult {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(callBody))
+		req.Header.Set("Content-Type", "application/json")
+		if protocolVersion != "" {
+			req.Header.Set("MCP-Protocol-Version", protocolVersion)
+		}
+		if setHeader {
+			req.Header["User-Agent"] = []string{userAgent}
+		}
+		rec := httptest.NewRecorder()
+		httpHandler(srv, rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("httpHandler(%s) status = %d, want 200 (body: %s)", target, rec.Code, rec.Body.String())
+		}
+		return decodeClientUserAgentCaptureResult(t, rec.Body.Bytes())
+	}
+
+	t.Run("streamable HTTP propagates User-Agent", func(t *testing.T) {
+		got := callHTTP("/mcp", protocolVersion20250618, "Claude-Desktop/1.2.3", true)
+		if got.ToolboxUA != wantToolboxUA {
+			t.Errorf("ToolboxUA = %q, want %q", got.ToolboxUA, wantToolboxUA)
+		}
+		if got.ClientUA != "Claude-Desktop/1.2.3" || !got.ClientOK {
+			t.Errorf("ClientUserAgent = (%q, %v), want (%q, true)", got.ClientUA, got.ClientOK, "Claude-Desktop/1.2.3")
+		}
+	})
+
+	t.Run("SSE POST propagates User-Agent without GET fallback", func(t *testing.T) {
+		const sessionID = "test-sse-ua-session"
+		sess := &sseSession{
+			done:       make(chan struct{}),
+			eventQueue: make(chan string, 10),
+		}
+		srv.sseManager.add(sessionID, sess)
+		defer srv.sseManager.remove(sessionID)
+
+		got := callHTTP("/mcp?sessionId="+sessionID, "", "Cursor-SSE/0.45.0", true)
+		if got.ToolboxUA != wantToolboxUA {
+			t.Errorf("ToolboxUA = %q, want %q", got.ToolboxUA, wantToolboxUA)
+		}
+		if got.ClientUA != "Cursor-SSE/0.45.0" || !got.ClientOK {
+			t.Errorf("ClientUserAgent = (%q, %v), want (%q, true)", got.ClientUA, got.ClientOK, "Cursor-SSE/0.45.0")
+		}
+		select {
+		case evt := <-sess.eventQueue:
+			if !strings.HasPrefix(evt, "event: message\ndata: ") {
+				t.Errorf("unexpected SSE event format: %q", evt)
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(evt, "event: message\ndata: "))
+			sseGot := decodeClientUserAgentCaptureResult(t, []byte(payload))
+			if sseGot != got {
+				t.Errorf("SSE event result = %+v, want %+v", sseGot, got)
+			}
+		default:
+			t.Fatal("expected SSE event to be queued")
+		}
+
+		// Subsequent POST without User-Agent must leave client UA unset.
+		gotEmpty := callHTTP("/mcp?sessionId="+sessionID, "", "", false)
+		if gotEmpty.ToolboxUA != wantToolboxUA {
+			t.Errorf("ToolboxUA = %q, want %q", gotEmpty.ToolboxUA, wantToolboxUA)
+		}
+		if gotEmpty.ClientUA != "" || gotEmpty.ClientOK {
+			t.Errorf("ClientUserAgent = (%q, %v), want (\"\", false)", gotEmpty.ClientUA, gotEmpty.ClientOK)
+		}
+	})
+
+	t.Run("missing whitespace control-char and stdio leave context unset", func(t *testing.T) {
+		httpCases := []struct {
+			name      string
+			userAgent string
+			setHeader bool
+		}{
+			{name: "missing header", setHeader: false},
+			{name: "whitespace only", userAgent: "   \t  ", setHeader: true},
+			{name: "CRLF injection", userAgent: "BadAgent/1.0\r\nX-Injected: true", setHeader: true},
+			{name: "NUL control char", userAgent: "BadAgent\x00/1.0", setHeader: true},
+		}
+		for _, tc := range httpCases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := callHTTP("/mcp", protocolVersion20250618, tc.userAgent, tc.setHeader)
+				if got.ToolboxUA != wantToolboxUA {
+					t.Errorf("ToolboxUA = %q, want %q", got.ToolboxUA, wantToolboxUA)
+				}
+				if got.ClientUA != "" || got.ClientOK {
+					t.Errorf("ClientUserAgent = (%q, %v), want (\"\", false)", got.ClientUA, got.ClientOK)
+				}
+			})
+		}
+
+		t.Run("stdio", func(t *testing.T) {
+			var out bytes.Buffer
+			if err := NewStdioSession(srv, strings.NewReader(callBody+"\n"), &out).Start(ctx); err != nil {
+				t.Fatalf("stdio.Start failed: %v", err)
+			}
+			got := decodeClientUserAgentCaptureResult(t, out.Bytes())
+			if got.ToolboxUA != wantToolboxUA {
+				t.Errorf("ToolboxUA = %q, want %q", got.ToolboxUA, wantToolboxUA)
+			}
+			if got.ClientUA != "" || got.ClientOK {
+				t.Errorf("ClientUserAgent = (%q, %v), want (\"\", false)", got.ClientUA, got.ClientOK)
+			}
+		})
+	})
+
+	t.Run("concurrent HTTP requests remain isolated", func(t *testing.T) {
+		const numRequests = 20
+		type outcome struct {
+			wantUA string
+			wantOK bool
+			got    clientUserAgentCaptureResult
+			err    error
+		}
+		outcomes := make([]outcome, numRequests)
+
+		var wg sync.WaitGroup
+		for i := range numRequests {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				var wantUA string
+				wantOK := idx%5 != 0
+				if wantOK {
+					wantUA = fmt.Sprintf("ConcurrentClient/%d", idx)
+				}
+				req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(callBody))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("MCP-Protocol-Version", protocolVersion20250618)
+				if wantOK {
+					req.Header.Set("User-Agent", wantUA)
+				}
+				rec := httptest.NewRecorder()
+				httpHandler(srv, rec, req)
+				if rec.Code != http.StatusOK {
+					outcomes[idx] = outcome{err: fmt.Errorf("request %d status = %d, want 200 (body: %s)", idx, rec.Code, rec.Body.String())}
+					return
+				}
+				var rpcResp struct {
+					Result struct {
+						Content []struct {
+							Text string `json:"text"`
+						} `json:"content"`
+						IsError bool `json:"isError"`
+					} `json:"result"`
+					Error *struct {
+						Code    int    `json:"code"`
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &rpcResp); err != nil {
+					outcomes[idx] = outcome{err: fmt.Errorf("request %d unmarshal rpc: %w", idx, err)}
+					return
+				}
+				if rpcResp.Error != nil || rpcResp.Result.IsError || len(rpcResp.Result.Content) != 1 {
+					outcomes[idx] = outcome{err: fmt.Errorf("request %d unexpected response: %s", idx, rec.Body.String())}
+					return
+				}
+				var got clientUserAgentCaptureResult
+				if err := json.Unmarshal([]byte(rpcResp.Result.Content[0].Text), &got); err != nil {
+					outcomes[idx] = outcome{err: fmt.Errorf("request %d unmarshal result: %w", idx, err)}
+					return
+				}
+				outcomes[idx] = outcome{wantUA: wantUA, wantOK: wantOK, got: got}
+			}(i)
+		}
+		wg.Wait()
+
+		for i, res := range outcomes {
+			if res.err != nil {
+				t.Errorf("request %d failed: %v", i, res.err)
+				continue
+			}
+			if res.got.ToolboxUA != wantToolboxUA {
+				t.Errorf("request %d ToolboxUA = %q, want %q", i, res.got.ToolboxUA, wantToolboxUA)
+			}
+			if res.got.ClientUA != res.wantUA || res.got.ClientOK != res.wantOK {
+				t.Errorf("request %d ClientUserAgent = (%q, %v), want (%q, %v)", i, res.got.ClientUA, res.got.ClientOK, res.wantUA, res.wantOK)
+			}
+		}
+	})
+}

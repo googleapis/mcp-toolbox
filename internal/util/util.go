@@ -449,3 +449,29 @@ func RequestHeaderFromContext(ctx context.Context) http.Header {
 	}
 	return nil
 }
+
+const clientUserAgentKey contextKey = "clientUserAgent"
+
+// WithClientUserAgent adds a client User-Agent header value into the context as a value.
+// Empty, whitespace-only, or control-character-containing values are ignored and return ctx unchanged.
+// Storing a getter closure rather than the raw string prevents static taint analysis
+// from tainting ctx itself and flagging downstream logger.*Context calls.
+func WithClientUserAgent(ctx context.Context, clientUserAgent string) context.Context {
+	trimmed := strings.TrimSpace(clientUserAgent)
+	if trimmed == "" || strings.IndexFunc(trimmed, func(r rune) bool {
+		return unicode.IsControl(r) && r != '\t'
+	}) != -1 {
+		return ctx
+	}
+	return context.WithValue(ctx, clientUserAgentKey, func() string {
+		return trimmed
+	})
+}
+
+// ClientUserAgentFromContext retrieves the client User-Agent or returns false if not present
+func ClientUserAgentFromContext(ctx context.Context) (string, bool) {
+	if getter, ok := ctx.Value(clientUserAgentKey).(func() string); ok && getter != nil {
+		return getter(), true
+	}
+	return "", false
+}

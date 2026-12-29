@@ -266,3 +266,87 @@ func TestClientIPContext(t *testing.T) {
 		t.Errorf("ClientIPFromContext(empty string) = (%q, %v), want (\"\", true)", got, ok)
 	}
 }
+
+func TestClientUserAgentContext(t *testing.T) {
+	ctx := context.Background()
+	if got, ok := ClientUserAgentFromContext(ctx); ok || got != "" {
+		t.Fatalf("ClientUserAgentFromContext(empty) = (%q, %v), want (\"\", false)", got, ok)
+	}
+
+	t.Run("populated value", func(t *testing.T) {
+		uaCtx := WithClientUserAgent(context.Background(), "Claude-Desktop/1.2.3")
+		if got, ok := ClientUserAgentFromContext(uaCtx); !ok || got != "Claude-Desktop/1.2.3" {
+			t.Errorf("ClientUserAgentFromContext() = (%q, %v), want (%q, true)", got, ok, "Claude-Desktop/1.2.3")
+		}
+	})
+
+	t.Run("trims surrounding whitespace", func(t *testing.T) {
+		uaCtx := WithClientUserAgent(context.Background(), "  ChatGPT-MCP/2.0  ")
+		if got, ok := ClientUserAgentFromContext(uaCtx); !ok || got != "ChatGPT-MCP/2.0" {
+			t.Errorf("ClientUserAgentFromContext() = (%q, %v), want (%q, true)", got, ok, "ChatGPT-MCP/2.0")
+		}
+	})
+
+	t.Run("empty and whitespace-only values ignored", func(t *testing.T) {
+		for _, in := range []string{"", "   \t\r\n  "} {
+			base := context.Background()
+			gotCtx := WithClientUserAgent(base, in)
+			if gotCtx != base {
+				t.Errorf("WithClientUserAgent(%q) did not return original ctx", in)
+			}
+			if got, ok := ClientUserAgentFromContext(gotCtx); ok || got != "" {
+				t.Errorf("ClientUserAgentFromContext(%q) = (%q, %v), want (\"\", false)", in, got, ok)
+			}
+		}
+	})
+
+	t.Run("control characters ignored", func(t *testing.T) {
+		payloads := []string{
+			"Evil/1.0\r\nX-Injected: 1",
+			"Evil/1.0\nX-Injected: 1",
+			"Evil/1.0\rX-Injected: 1",
+			"Evil\x00Agent",
+		}
+		for _, in := range payloads {
+			base := context.Background()
+			gotCtx := WithClientUserAgent(base, in)
+			if gotCtx != base {
+				t.Errorf("WithClientUserAgent(%q) did not return original ctx", in)
+			}
+			if got, ok := ClientUserAgentFromContext(gotCtx); ok || got != "" {
+				t.Errorf("ClientUserAgentFromContext(%q) = (%q, %v), want (\"\", false)", in, got, ok)
+			}
+		}
+	})
+
+	t.Run("isolated from WithUserAgent", func(t *testing.T) {
+		const wantToolboxUA = "genai-toolbox/1.0.0+meta"
+		const wantClientUA = "Claude-Desktop/1.2.3"
+
+		// WithUserAgent then WithClientUserAgent
+		c1 := WithUserAgent(context.Background(), "1.0.0+meta")
+		if got, err := UserAgentFromContext(c1); err != nil || got != wantToolboxUA {
+			t.Fatalf("UserAgentFromContext() = (%q, %v), want (%q, nil)", got, err, wantToolboxUA)
+		}
+		if got, ok := ClientUserAgentFromContext(c1); ok || got != "" {
+			t.Fatalf("ClientUserAgentFromContext() = (%q, %v), want (\"\", false)", got, ok)
+		}
+		c1 = WithClientUserAgent(c1, wantClientUA)
+		if got, ok := ClientUserAgentFromContext(c1); !ok || got != wantClientUA {
+			t.Errorf("ClientUserAgentFromContext() = (%q, %v), want (%q, true)", got, ok, wantClientUA)
+		}
+		if got, err := UserAgentFromContext(c1); err != nil || got != wantToolboxUA {
+			t.Errorf("UserAgentFromContext() after WithClientUserAgent = (%q, %v), want (%q, nil)", got, err, wantToolboxUA)
+		}
+
+		// WithClientUserAgent then WithUserAgent
+		c2 := WithClientUserAgent(context.Background(), wantClientUA)
+		c2 = WithUserAgent(c2, "1.0.0+meta")
+		if got, ok := ClientUserAgentFromContext(c2); !ok || got != wantClientUA {
+			t.Errorf("ClientUserAgentFromContext() after WithUserAgent = (%q, %v), want (%q, true)", got, ok, wantClientUA)
+		}
+		if got, err := UserAgentFromContext(c2); err != nil || got != wantToolboxUA {
+			t.Errorf("UserAgentFromContext() = (%q, %v), want (%q, nil)", got, err, wantToolboxUA)
+		}
+	})
+}
