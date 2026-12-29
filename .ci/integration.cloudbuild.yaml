@@ -240,33 +240,6 @@ steps:
           exit 0
         fi
 
-  - id: "alloydb-omni"
-    name: golang:1
-    waitFor: ["compile-test-binary", "detect-changes"]
-    entrypoint: /bin/bash
-    env:
-      - "GOPATH=/gopath"
-      - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
-    secretEnv: ["CLIENT_ID", "API_KEY"]
-    volumes:
-      - name: "go"
-        path: "/gopath"
-    args:
-      - -c
-      - |
-        PATTERN="(^|/)alloydbomni/|(^|/)internal/sources/postgres/|(^|/)internal/tools/postgres/|$$(cat .ci/core_pattern.txt)"
-
-        if grep -qE "$$PATTERN" /workspace/changed_files.txt; then
-          echo "Changes detected. Running AlloyDB Omni tests..."
-          .ci/test_with_coverage.sh \
-            "AlloyDB Omni" \
-            alloydbomni \
-            postgres
-        else
-          echo "No relevant changes for AlloyDB Omni. Skipping shard."
-          exit 0
-        fi
-
   - id: "bigtable"
     name: golang:1
     waitFor: ["compile-test-binary", "detect-changes"]
@@ -1509,6 +1482,36 @@ steps:
           fi
         else
           echo "No relevant changes for Oracle. Skipping shard."
+          exit 0
+        fi
+
+  # Stagger AlloyDB Omni after the initial Testcontainers burst (using oracle as
+  # a barrier that also tracks core_pattern.txt and skips during compilation on
+  # unrelated PRs) to reduce startup contention (see #4905).
+  - id: "alloydb-omni"
+    name: golang:1
+    waitFor: ["compile-test-binary", "detect-changes", "oracle"]
+    entrypoint: /bin/bash
+    env:
+      - "GOPATH=/gopath"
+      - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
+    secretEnv: ["CLIENT_ID", "API_KEY"]
+    volumes:
+      - name: "go"
+        path: "/gopath"
+    args:
+      - -c
+      - |
+        PATTERN="(^|/)alloydbomni/|(^|/)internal/sources/postgres/|(^|/)internal/tools/postgres/|$$(cat .ci/core_pattern.txt)"
+
+        if grep -qE "$$PATTERN" /workspace/changed_files.txt; then
+          echo "Changes detected. Running AlloyDB Omni tests..."
+          .ci/test_with_coverage.sh \
+            "AlloyDB Omni" \
+            alloydbomni \
+            postgres
+        else
+          echo "No relevant changes for AlloyDB Omni. Skipping shard."
           exit 0
         fi
 
