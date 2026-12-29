@@ -2875,14 +2875,15 @@ func TestLooker(t *testing.T) {
 	tests.RunToolInvokeParametersTest(t, "get_field_value_suggestions", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source"}`), wantResult)
 
 	// Verify that the suggestions list contains the expected values
-	wantSuggestions := []string{"api4", "dashboard", "explore", "regenerator", "sqlrunner", "suggest"}
+	wantSuggestions := []string{"explore", "sqlrunner"}
 	testFieldValueSuggestions(t, "basic", []byte("{\"model\": \"system__activity\", \"explore\": \"history\", \"field\": \"history.source\"}"), wantSuggestions)
 
 	// Verify that search term filtering works
-	wantResult = "{\"suggestions\":[\"api4\"]}"
-	tests.RunToolInvokeParametersTest(t, "get_field_value_suggestions", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source", "term": "ap"}`), wantResult)
+	wantResult = "{\"suggestions\":[\"sqlrunner\"]}"
+	tests.RunToolInvokeParametersTest(t, "get_field_value_suggestions", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source", "term": "sq"}`), wantResult)
 
 	// Verify that conditional filtering based on other fields works
+	wantSuggestions = []string{"explore", "suggest"}
 	testFieldValueSuggestions(t, "with_filtering", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source", "filters": {"history.status": "complete"}}`), wantSuggestions)
 
 	wantResult = "{\"description\":\"The total number of views via the Looker API\",\"label\":\"Content Usage API Total\",\"label_short\":\"API Total\",\"name\":\"content_usage.api_total\",\"suggestable\":false,\"type\":\"sum\"}"
@@ -2911,91 +2912,127 @@ func TestLooker(t *testing.T) {
 	wantResult = "null"
 	tests.RunToolInvokeParametersTest(t, "get_dashboards", []byte(`{"title": "FOO", "desc": "BAR"}`), wantResult)
 
-	wantResult = "the_look"
+	wantResult = "sample_thelook_ecommerce"
 	tests.RunToolInvokeSimpleTest(t, "get_projects", wantResult)
 
 	wantResult = "order_items.view"
-	tests.RunToolInvokeParametersTest(t, "get_project_files", []byte(`{"project_id": "the_look"}`), wantResult)
+	tests.RunToolInvokeParametersTest(t, "get_project_files", []byte(`{"project_id": "sample_thelook_ecommerce"}`), wantResult)
 
 	wantResult = "view"
-	tests.RunToolInvokeParametersTest(t, "get_project_file", []byte(`{"project_id": "the_look", "file_path": "views/order_items.view.lkml"}`), wantResult)
+	tests.RunToolInvokeParametersTest(t, "get_project_file", []byte(`{"project_id": "sample_thelook_ecommerce", "file_path": "1_basic_lookml/basic_order_items.view.lkml"}`), wantResult)
 
 	wantResult = "dev"
 	tests.RunToolInvokeParametersTest(t, "dev_mode", []byte(`{"devMode": true}`), wantResult)
 
 	wantResult = "created"
-	tests.RunToolInvokeParametersTest(t, "create_project_file", []byte(fmt.Sprintf(`{"project_id": "the_look", "file_path": "foo%s.view.lkml", "file_content": "view"}`, randstr)), wantResult)
+	tests.RunToolInvokeParametersTest(t, "create_project_file", []byte(fmt.Sprintf(`{"project_id": "sample_thelook_ecommerce", "file_path": "foo%s.view.lkml", "file_content": "view"}`, randstr)), wantResult)
 
 	wantResult = "updated"
-	tests.RunToolInvokeParametersTest(t, "update_project_file", []byte(fmt.Sprintf(`{"project_id": "the_look", "file_path": "foo%s.view.lkml", "file_content": "model"}`, randstr)), wantResult)
+	tests.RunToolInvokeParametersTest(t, "update_project_file", []byte(fmt.Sprintf(`{"project_id": "sample_thelook_ecommerce", "file_path": "foo%s.view.lkml", "file_content": "model"}`, randstr)), wantResult)
 
 	wantResult = "deleted"
-	tests.RunToolInvokeParametersTest(t, "delete_project_file", []byte(fmt.Sprintf(`{"project_id": "the_look", "file_path": "foo%s.view.lkml"}`, randstr)), wantResult)
+	tests.RunToolInvokeParametersTest(t, "delete_project_file", []byte(fmt.Sprintf(`{"project_id": "sample_thelook_ecommerce", "file_path": "foo%s.view.lkml"}`, randstr)), wantResult)
 
 	wantResult = "Created"
-	tests.RunToolInvokeParametersTest(t, "create_project_directory", []byte(fmt.Sprintf(`{"project_id": "the_look", "directory_path": "views%s"}`, randstr)), wantResult)
+	tests.RunToolInvokeParametersTest(t, "create_project_directory", []byte(fmt.Sprintf(`{"project_id": "sample_thelook_ecommerce", "directory_path": "views%s"}`, randstr)), wantResult)
 
 	wantResult = fmt.Sprintf("views%s", randstr)
-	tests.RunToolInvokeParametersTest(t, "get_project_directories", []byte(`{"project_id": "the_look"}`), wantResult)
+	tests.RunToolInvokeParametersTest(t, "get_project_directories", []byte(`{"project_id": "sample_thelook_ecommerce"}`), wantResult)
 
 	// Add test back when infrastructure for testing supports it.
-	// wantResult = "{\"status\":  \"success\", \"message\": \"Triggered view generation for project the_look in folder views\"}"
-	// tests.RunToolInvokeParametersTest(t, "create_view_from_table", []byte(`{"project_id": "the_look", "connection": "thelook", "tables": [{"schema": "demo_db", "table_name": "Employees"}]}`), wantResult)
+	// wantResult = "{\"status\":  \"success\", \"message\": \"Triggered view generation for project sample_thelook_ecommerce in folder views\"}"
+	// tests.RunToolInvokeParametersTest(t, "create_view_from_table", []byte("{\"project_id\": \"sample_thelook_ecommerce\", \"connection\": \"default_bigquery_connection\", \"database\": \"bigquery-public-data\", \"tables\": [{\"schema\": \"thelook_ecommerce\", \"table_name\": \"products\"}]}"), wantResult)
 
 	wantResult = "Deleted"
-	tests.RunToolInvokeParametersTest(t, "delete_project_directory", []byte(fmt.Sprintf(`{"project_id": "the_look", "directory_path": "views%s"}`, randstr)), wantResult)
+	tests.RunToolInvokeParametersTest(t, "delete_project_directory", []byte(fmt.Sprintf(`{"project_id": "sample_thelook_ecommerce", "directory_path": "views%s"}`, randstr)), wantResult)
 
 	wantResult = "\"errors\":[]"
-	tests.RunToolInvokeParametersTest(t, "validate_project", []byte(`{"project_id": "the_look"}`), wantResult)
+	tests.RunToolInvokeParametersTest(t, "validate_project", []byte(`{"project_id": "sample_thelook_ecommerce"}`), wantResult)
 
 	wantResult = "master"
-	tests.RunToolInvokeParametersTest(t, "list_git_branches", []byte(`{"project_id": "the_look"}`), wantResult)
+	tests.RunToolInvokeParametersTest(t, "list_git_branches", []byte(`{"project_id": "sample_thelook_ecommerce"}`), wantResult)
 
 	wantResult = fmt.Sprintf("test_branch_%s", randstr)
-	tests.RunToolInvokeParametersTest(t, "create_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s"}`, randstr)), wantResult)
+	tests.RunToolInvokeParametersTest(t, "create_git_branch", []byte(fmt.Sprintf(`{"project_id": "sample_thelook_ecommerce", "branch": "test_branch_%s"}`, randstr)), wantResult)
 
 	time.Sleep(5 * time.Second)
 	wantResult = "d2d4eafdf8932837b2a12b773282c165a43fb0c0"
-	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s", "ref": "d2d4eafdf8932837b2a12b773282c165a43fb0c0"}`, randstr)), wantResult)
+	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(fmt.Sprintf(`{"project_id": "sample_thelook_ecommerce", "branch": "test_branch_%s", "ref": "d2d4eafdf8932837b2a12b773282c165a43fb0c0"}`, randstr)), wantResult)
 
 	wantResult = fmt.Sprintf("test_branch_%s", randstr)
-	tests.RunToolInvokeParametersTest(t, "get_git_branch", []byte(`{"project_id": "the_look"}`), wantResult)
+	tests.RunToolInvokeParametersTest(t, "get_git_branch", []byte(`{"project_id": "sample_thelook_ecommerce"}`), wantResult)
 
-	wantResult = "dev-mike-deangelo-twqb"
-	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(`{"project_id": "the_look", "branch": "dev-mike-deangelo-twqb"}`), wantResult)
+	wantResult = "dev-mcp-toolbox-integration-testing-yqvd"
+	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(`{"project_id": "sample_thelook_ecommerce", "branch": "dev-mcp-toolbox-integration-testing-yqvd"}`), wantResult)
 
 	wantResult = "Deleted"
-	tests.RunToolInvokeParametersTest(t, "delete_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s"}`, randstr)), wantResult)
+	tests.RunToolInvokeParametersTest(t, "delete_git_branch", []byte(fmt.Sprintf(`{"project_id": "sample_thelook_ecommerce", "branch": "test_branch_%s"}`, randstr)), wantResult)
+
+	wantResult = "order_id_is_unique"
+	tests.RunToolInvokeParametersTest(t, "get_lookml_tests", []byte(`{"project_id": "sample_thelook_ecommerce"}`), wantResult)
 
 	wantResult = "[]"
-	tests.RunToolInvokeParametersTest(t, "get_lookml_tests", []byte(`{"project_id": "the_look"}`), wantResult)
-
-	wantResult = "[]"
-	tests.RunToolInvokeParametersTest(t, "run_lookml_tests", []byte(`{"project_id": "the_look"}`), wantResult)
+	tests.RunToolInvokeParametersTest(t, "run_lookml_tests", []byte(`{"project_id": "sample_thelook_ecommerce"}`), wantResult)
 
 	wantResult = "production"
 	tests.RunToolInvokeParametersTest(t, "dev_mode", []byte(`{"devMode": false}`), wantResult)
 
-	wantResult = "thelook"
+	wantResult = "default_bigquery_connection"
 	tests.RunToolInvokeSimpleTest(t, "get_connections", wantResult)
 
-	wantResult = "{\"name\":\"demo_db\",\"is_default\":true}"
-	tests.RunToolInvokeParametersTest(t, "get_connection_schemas", []byte(`{"conn": "thelook"}`), wantResult)
-
 	wantResult = "[]"
-	tests.RunToolInvokeParametersTest(t, "get_connection_databases", []byte(`{"conn": "thelook"}`), wantResult)
+	tests.RunToolInvokeParametersTest(t, "get_connection_schemas", []byte(`{"conn": "default_bigquery_connection"}`), wantResult)
 
-	wantResult = "Employees"
-	tests.RunToolInvokeParametersTest(t, "get_connection_tables", []byte(`{"conn": "thelook", "schema": "demo_db"}`), wantResult)
+	wantResult = "[\"looker-plugin-tests\"]"
+	tests.RunToolInvokeParametersTest(t, "get_connection_databases", []byte(`{"conn": "default_bigquery_connection"}`), wantResult)
 
-	wantResult = "{\"column_name\":\"EmpID\",\"data_type_database\":\"int\",\"data_type_looker\":\"number\",\"sql_escaped_column_name\":\"EmpID\"}"
-	tests.RunToolInvokeParametersTest(t, "get_connection_table_columns", []byte(`{"conn": "thelook", "schema": "demo_db", "tables": "Employees"}`), wantResult)
+	wantResult = "{\"sql_escaped_name\":\"`looker-plugin-tests.thelook_ecommerce.products`\",\"table_name\":\"products\"}"
+	tests.RunToolInvokeParametersTest(t, "get_connection_tables", []byte(`{"conn": "default_bigquery_connection", "db": "bigquery-public-data", "schema": "thelook_ecommerce"}`), wantResult)
+
+	wantResult = "{\"column_name\":\"id\",\"data_type_database\":\"INTEGER\",\"data_type_looker\":\"number\",\"sql_escaped_column_name\":\"id\"}"
+	tests.RunToolInvokeParametersTest(t, "get_connection_table_columns", []byte(`{"conn": "default_bigquery_connection", "db": "bigquery-public-data", "schema": "thelook_ecommerce", "tables": "products"}`), wantResult)
 
 	wantResult = "/login/embed?t=" // testing for specific substring, since url is dynamic
 	tests.RunToolInvokeParametersTest(t, "generate_embed_url", []byte(`{"type": "dashboards", "id": "1"}`), wantResult)
 
+	const testFolder = "6"
+
+	deleteLook := testMakeLook(t, testFolder, randstr)
+	defer deleteLook()
+
+	dashboardId, deleteDashboard := testMakeDashboard(t, testFolder, randstr)
+	defer deleteDashboard()
+	testAddDashboardFilter(t, dashboardId)
+	testAddDashboardElement(t, dashboardId)
+	testAddDashboardSqlElement(t, dashboardId)
+	testRunDashboard(t, dashboardId)
+	testDashboardLifecycle(t, dashboardId)
+
+	deleteImportedDashboard := testImportDashboardFromLookml(t, testFolder, randstr)
+	defer deleteImportedDashboard()
+
+	deleteDataAppExtension := testDataAppExtensionLifecycle(t, randstr)
+	defer deleteDataAppExtension()
+
+	wantResult = "\"Connection\":\"default_bigquery_connection\""
+	tests.RunToolInvokeParametersTest(t, "health_pulse", []byte(`{"action": "check_db_connections"}`), wantResult)
+
+	wantResult = "[]"
+	tests.RunToolInvokeParametersTest(t, "health_pulse", []byte(`{"action": "check_schedule_failures"}`), wantResult)
+
+	testHealthPulseLegacyFeatures(t)
+
+	wantResult = "\"Project\":\"sample_thelook_ecommerce\""
+	tests.RunToolInvokeParametersTest(t, "health_analyze", []byte(`{"action": "projects"}`), wantResult)
+
+	wantResult = "\"Model\":\"basic_ecomm\""
+	tests.RunToolInvokeParametersTest(t, "health_analyze", []byte(`{"action": "explores", "project": "sample_thelook_ecommerce", "model": "basic_ecomm", "explore": "basic_order_items"}`), wantResult)
+
+	wantResult = "\"Model\":\"basic_ecomm\""
+	tests.RunToolInvokeParametersTest(t, "health_vacuum", []byte(`{"action": "models"}`), wantResult)
+
 	wantResult = fmt.Sprintf("agent_%s", randstr)
-	tests.RunToolInvokeParametersTest(t, "create_agent", []byte(fmt.Sprintf(`{"name": "agent_%s", "description": "test description", "instructions": "test instructions", "sources": [{"model": "the_look", "explore": "events"}]}`, randstr)), wantResult)
+	tests.RunToolInvokeParametersTest(t, "create_agent", []byte(fmt.Sprintf(`{"name": "agent_%s", "description": "test description", "instructions": "test instructions", "sources": [{"model": "sample_thelook_ecommerce", "explore": "basic_order_items"}]}`, randstr)), wantResult)
 
 	agentId, _ := findTestAgentId(t, fmt.Sprintf("agent_%s", randstr))
 
@@ -3012,40 +3049,6 @@ func TestLooker(t *testing.T) {
 	tests.RunToolInvokeParametersTest(t, "delete_agent", []byte(fmt.Sprintf(`{"agent_id": "%s"}`, agentId)), wantResult)
 
 	runConversationalAnalytics(t, "system__activity", "content_usage")
-
-	deleteLook := testMakeLook(t, randstr)
-	defer deleteLook()
-
-	dashboardId, deleteDashboard := testMakeDashboard(t, randstr)
-	defer deleteDashboard()
-	testAddDashboardFilter(t, dashboardId)
-	testAddDashboardElement(t, dashboardId)
-	testAddDashboardSqlElement(t, dashboardId)
-	testRunDashboard(t, dashboardId)
-	testDashboardLifecycle(t, dashboardId)
-
-	deleteImportedDashboard := testImportDashboardFromLookml(t, randstr)
-	defer deleteImportedDashboard()
-
-	deleteDataAppExtension := testDataAppExtensionLifecycle(t, randstr)
-	defer deleteDataAppExtension()
-
-	wantResult = "\"Connection\":\"thelook\""
-	tests.RunToolInvokeParametersTest(t, "health_pulse", []byte(`{"action": "check_db_connections"}`), wantResult)
-
-	wantResult = "[]"
-	tests.RunToolInvokeParametersTest(t, "health_pulse", []byte(`{"action": "check_schedule_failures"}`), wantResult)
-
-	testHealthPulseLegacyFeatures(t)
-
-	wantResult = "\"Project\":\"the_look\""
-	tests.RunToolInvokeParametersTest(t, "health_analyze", []byte(`{"action": "projects"}`), wantResult)
-
-	wantResult = "\"Model\":\"the_look\""
-	tests.RunToolInvokeParametersTest(t, "health_analyze", []byte(`{"action": "explores", "project": "the_look", "model": "the_look", "explore": "order_items"}`), wantResult)
-
-	wantResult = "\"Model\":\"the_look\""
-	tests.RunToolInvokeParametersTest(t, "health_vacuum", []byte(`{"action": "models"}`), wantResult)
 }
 
 // testHealthPulseLegacyFeatures asserts that health_pulse check_legacy_features
@@ -3248,10 +3251,10 @@ func testQueryById(t *testing.T, wantResult string) {
 	tests.RunToolInvokeParametersTest(t, "query", []byte(fmt.Sprintf(`{"query_id": "%s"}`, *savedQuery.Id)), wantResult)
 }
 
-func testMakeLook(t *testing.T, randstr string) func() {
+func testMakeLook(t *testing.T, folder string, randstr string) func() {
 	var id string
 	t.Run("TestMakeLook", func(t *testing.T) {
-		reqBody := []byte(fmt.Sprintf(`{"model": "system__activity", "explore": "look", "fields": ["look.count"], "title": "TestLook%s"}`, randstr))
+		reqBody := []byte(fmt.Sprintf(`{"model": "system__activity", "explore": "look", "folder": "%s", "fields": ["look.count"], "title": "TestLook%s"}`, folder, randstr))
 
 		url := "http://127.0.0.1:5000/api/tool/make_look/invoke"
 		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(reqBody), nil)
@@ -3387,10 +3390,10 @@ func testRunDashboard(t *testing.T, dashboardId string) {
 	})
 }
 
-func testMakeDashboard(t *testing.T, randstr string) (string, func()) {
+func testMakeDashboard(t *testing.T, folder string, randstr string) (string, func()) {
 	var id string
 	t.Run("TestMakeDashboard", func(t *testing.T) {
-		reqBody := []byte(fmt.Sprintf(`{"title": "TestDashboard%s"}`, randstr))
+		reqBody := []byte(fmt.Sprintf(`{"title": "TestDashboard%s", "folder": "%s"}`, randstr, folder))
 
 		url := "http://127.0.0.1:5000/api/tool/make_dashboard/invoke"
 		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(reqBody), nil)
@@ -3596,12 +3599,13 @@ func testDashboardLifecycle(t *testing.T, dashboardId string) {
 	})
 }
 
-func testImportDashboardFromLookml(t *testing.T, randstr string) func() {
+func testImportDashboardFromLookml(t *testing.T, folder string, randstr string) func() {
 	var id string
 	t.Run("TestImportDashboardFromLookml", func(t *testing.T) {
 		lookml := fmt.Sprintf("- dashboard: test_imported_%s\n  title: TestImportedDashboard%s\n  layout: newspaper\n", randstr, randstr)
 		reqMap := map[string]any{
 			"lookml": lookml,
+			"folder": folder,
 		}
 		reqBody, err := json.Marshal(reqMap)
 		if err != nil {
