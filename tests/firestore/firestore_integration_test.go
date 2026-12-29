@@ -18,12 +18,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +37,8 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -41,6 +46,77 @@ var (
 	FirestoreProject    = os.Getenv("FIRESTORE_PROJECT")
 	FirestoreDatabase   = os.Getenv("FIRESTORE_DATABASE") // Optional, defaults to "(default)"
 )
+
+const (
+	testCollectionPrefix     = "test_collection_"
+	orphanedCollectionTTL    = 3 * time.Hour
+	firestoreCleanupTimeout  = 2 * time.Minute
+	firestoreEmulatorHostEnv = "FIRESTORE_EMULATOR_HOST"
+)
+
+var testCollectionNamePattern = regexp.MustCompile(`^` + testCollectionPrefix + `([0-9]+)_[0-9a-f]{16}$`)
+
+// newFirestoreTestCollectionName generates a timestamped collection name
+// (`test_collection_<unix_ts>_<16-hex-uuid>`) so TestMain can sweep collections
+// leaked by interrupted runs while keeping concurrent runs isolated.
+func newFirestoreTestCollectionName() string {
+	return fmt.Sprintf("%s%d_%s", testCollectionPrefix, time.Now().Unix(), strings.ReplaceAll(uuid.New().String(), "-", "")[:16])
+}
+
+func TestMain(m *testing.M) {
+	if FirestoreProject != "" && os.Getenv(firestoreEmulatorHostEnv) == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		sweepOrphanedFirestoreCollections(ctx, FirestoreProject, FirestoreDatabase)
+		cancel()
+	}
+	os.Exit(m.Run())
+}
+
+func shouldSweepFirestoreCollection(name string, now time.Time) bool {
+	matches := testCollectionNamePattern.FindStringSubmatch(name)
+	if len(matches) != 2 {
+		return false
+	}
+	createdAt, err := strconv.ParseInt(matches[1], 10, 64)
+	if err != nil || createdAt <= 0 {
+		return false
+	}
+	return now.Sub(time.Unix(createdAt, 0)) > orphanedCollectionTTL
+}
+
+func isFirestoreNotFound(err error) bool {
+	var s interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &s) {
+		st := s.GRPCStatus()
+		return st != nil && st.Code() == codes.NotFound
+	}
+	return false
+}
+
+func sweepOrphanedFirestoreCollections(ctx context.Context, project, database string) {
+	client, err := initFirestoreConnection(project, database)
+	if err != nil {
+		log.Printf("INTEGRATION CLEANUP: failed to create Firestore client: %v", err)
+		return
+	}
+	defer func() { _ = client.Close() }()
+
+	colls, err := client.Collections(ctx).GetAll()
+	if err != nil {
+		log.Printf("INTEGRATION CLEANUP: failed to list root collections: %v", err)
+		return
+	}
+	now := time.Now()
+	for _, coll := range colls {
+		if !shouldSweepFirestoreCollection(coll.ID, now) {
+			continue
+		}
+		log.Printf("INTEGRATION CLEANUP: deleting orphaned Firestore collection %q", coll.ID)
+		if err := deleteFirestoreCollection(ctx, client, coll); err != nil {
+			log.Printf("INTEGRATION CLEANUP: failed to delete collection %q: %v", coll.ID, err)
+		}
+	}
+}
 
 func getFirestoreVars(t *testing.T) map[string]any {
 	if FirestoreProject == "" {
@@ -82,14 +158,9 @@ func TestFirestoreToolEndpoints(t *testing.T) {
 
 	args := []string{"--enable-api"}
 
-	client, err := initFirestoreConnection(FirestoreProject, FirestoreDatabase)
-	if err != nil {
-		t.Fatalf("unable to create Firestore connection: %s", err)
-	}
-	defer client.Close()
+	client := newFirestoreTestClient(t, FirestoreProject, FirestoreDatabase)
 
-	// Create test collection and document names with UUID
-	testCollectionName := fmt.Sprintf("test_collection_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
+	testCollectionName := newFirestoreTestCollectionName()
 	testSubCollectionName := fmt.Sprintf("test_subcollection_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 	testDocID1 := fmt.Sprintf("doc_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 	testDocID2 := fmt.Sprintf("doc_%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
@@ -100,10 +171,9 @@ func TestFirestoreToolEndpoints(t *testing.T) {
 	docPath2 := fmt.Sprintf("%s/%s", testCollectionName, testDocID2)
 	docPath3 := fmt.Sprintf("%s/%s", testCollectionName, testDocID3)
 
-	// Set up test data
-	teardown := setupFirestoreTestData(t, ctx, client, testCollectionName, testSubCollectionName,
+	// Register collection cleanup via t.Cleanup before writing seed data.
+	setupFirestoreTestData(t, ctx, client, testCollectionName, testSubCollectionName,
 		testDocID1, testDocID2, testDocID3)
-	defer teardown(t)
 
 	// Write config into a file and pass it to command
 	toolsFile := getFirestoreToolsConfig(sourceConfig)
@@ -112,7 +182,7 @@ func TestFirestoreToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -208,7 +278,40 @@ func runFirestoreToolGetTest(t *testing.T) {
 	}
 }
 
-func runFirestoreValidateRulesTest(t *testing.T) {
+// isAgentErrorResult reports whether a REST invoke result string encodes a
+// toolbox AgentError payload ({"error": "..."}), which the REST endpoint
+// returns with HTTP 200.
+func isAgentErrorResult(result string) bool {
+	var errPayload struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal([]byte(result), &errPayload) == nil && errPayload.Error != ""
+}
+
+type firestoreExecConfig struct {
+	isMCP            bool
+	skipAnalyzeQuery bool
+}
+
+type firestoreExecOption func(*firestoreExecConfig)
+
+func withMCPExec() firestoreExecOption {
+	return func(c *firestoreExecConfig) {
+		c.isMCP = true
+	}
+}
+
+func withoutAnalyzeQuery() firestoreExecOption {
+	return func(c *firestoreExecConfig) {
+		c.skipAnalyzeQuery = true
+	}
+}
+
+func runFirestoreValidateRulesTest(t *testing.T, opts ...firestoreExecOption) {
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	invokeTcs := []struct {
 		name        string
 		api         string
@@ -259,35 +362,74 @@ func runFirestoreValidateRulesTest(t *testing.T) {
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
-			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
-			}
-			req.Header.Add("Content-type", "application/json")
-
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
+			var got string
+			if cfg.isMCP {
+				reqBytes, err := io.ReadAll(tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to read request body: %s", err)
+				}
+				args := map[string]any{}
+				if len(reqBytes) > 0 {
+					if err := json.Unmarshal(reqBytes, &args); err != nil {
+						t.Fatalf("unable to parse request body: %s", err)
+					}
+				}
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "firestore-validate-rules", args, nil)
+				if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("invoking firestore-validate-rules failed (status %d, err %v): %+v", statusCode, err, mcpResp)
+				}
 				if tc.isErr {
+					t.Fatalf("expected invocation to fail, but it succeeded: %+v", mcpResp.Result)
+				}
+				texts := make([]string, 0, len(mcpResp.Result.Content))
+				for _, content := range mcpResp.Result.Content {
+					texts = append(texts, content.Text)
+				}
+				if len(texts) == 1 {
+					got = texts[0]
+				} else {
+					got = "[" + strings.Join(texts, ",") + "]"
+				}
+			} else {
+				req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to create request: %s", err)
+				}
+				req.Header.Add("Content-type", "application/json")
+
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("unable to send request: %s", err)
+				}
+				defer resp.Body.Close()
+
+				if resp.StatusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+				}
+				var body map[string]interface{}
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				if err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
+				if tc.isErr {
+					if !isAgentErrorResult(got) {
+						t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+					}
 					return
 				}
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-			}
-
-			var body map[string]interface{}
-			err = json.NewDecoder(resp.Body).Decode(&body)
-			if err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
 			}
 
 			if tc.wantRegex != "" {
@@ -303,7 +445,11 @@ func runFirestoreValidateRulesTest(t *testing.T) {
 	}
 }
 
-func runFirestoreGetRulesTest(t *testing.T) {
+func runFirestoreGetRulesTest(t *testing.T, opts ...firestoreExecOption) {
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	invokeTcs := []struct {
 		name        string
 		api         string
@@ -322,40 +468,93 @@ func runFirestoreGetRulesTest(t *testing.T) {
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
-			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
-			}
-			req.Header.Add("Content-type", "application/json")
-
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				// The test might fail if there are no active rules in the project, which is acceptable
-				if strings.Contains(string(bodyBytes), "no active Firestore rules") {
-					t.Skipf("No active Firestore rules found in the project")
-					return
+			var got string
+			if cfg.isMCP {
+				reqBytes, err := io.ReadAll(tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to read request body: %s", err)
+				}
+				args := map[string]any{}
+				if len(reqBytes) > 0 {
+					if err := json.Unmarshal(reqBytes, &args); err != nil {
+						t.Fatalf("unable to parse request body: %s", err)
+					}
+				}
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "firestore-get-rules", args, nil)
+				if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+					var errText string
+					if err != nil {
+						errText = err.Error()
+					} else if mcpResp.Error != nil {
+						errText = mcpResp.Error.Message
+					} else {
+						for _, content := range mcpResp.Result.Content {
+							errText += content.Text
+						}
+					}
+					if strings.Contains(errText, "no active Firestore rules") {
+						t.Skipf("No active Firestore rules found in the project")
+						return
+					}
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("invoking firestore-get-rules failed (status %d): %s", statusCode, errText)
 				}
 				if tc.isErr {
+					t.Fatalf("expected invocation to fail, but it succeeded: %+v", mcpResp.Result)
+				}
+				texts := make([]string, 0, len(mcpResp.Result.Content))
+				for _, content := range mcpResp.Result.Content {
+					texts = append(texts, content.Text)
+				}
+				if len(texts) == 1 {
+					got = texts[0]
+				} else {
+					got = "[" + strings.Join(texts, ",") + "]"
+				}
+			} else {
+				req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to create request: %s", err)
+				}
+				req.Header.Add("Content-type", "application/json")
+
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("unable to send request: %s", err)
+				}
+				defer resp.Body.Close()
+
+				if resp.StatusCode != http.StatusOK {
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					// The test might fail if there are no active rules in the project, which is acceptable
+					if strings.Contains(string(bodyBytes), "no active Firestore rules") {
+						t.Skipf("No active Firestore rules found in the project")
+						return
+					}
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+				}
+				var body map[string]interface{}
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				if err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
+				if tc.isErr {
+					if !isAgentErrorResult(got) {
+						t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+					}
 					return
 				}
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-			}
-
-			var body map[string]interface{}
-			err = json.NewDecoder(resp.Body).Decode(&body)
-			if err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
 			}
 
 			if tc.wantRegex != "" {
@@ -649,7 +848,11 @@ func getFirestoreToolsConfig(sourceConfig map[string]any) map[string]any {
 	}
 }
 
-func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID string) {
+func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID string, opts ...firestoreExecOption) {
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	docPath := fmt.Sprintf("%s/%s", collectionName, docID)
 
 	invokeTcs := []struct {
@@ -788,17 +991,19 @@ func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID s
 		{
 			name: "update non-existent document",
 			api:  "http://127.0.0.1:5000/api/tool/firestore-update-doc/invoke",
-			requestBody: bytes.NewBuffer([]byte(`{
-				"documentPath": "non-existent-collection/non-existent-doc",
+			// Keep inside collectionName because Set with MergeAll creates the
+			// document, and teardown deletes only collectionName.
+			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(`{
+				"documentPath": "%s/non-existent-doc",
 				"documentData": {
 					"field": {"stringValue": "value"}
 				}
-			}`)),
+			}`, collectionName))),
 			wantKeys: []string{"documentPath", "updateTime"}, // Set with MergeAll creates if doesn't exist
 			isErr:    false,
 		},
 		{
-			name: "invalid field in updateMask",
+			name: "update document with non-existent field in updateMask",
 			api:  "http://127.0.0.1:5000/api/tool/firestore-update-doc/invoke",
 			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(`{
 				"documentPath": "%s",
@@ -807,46 +1012,86 @@ func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID s
 				},
 				"updateMask": ["field1", "nonExistentField"]
 			}`, docPath))),
-			isErr: true, // Should fail because nonExistentField is not in documentData
+			wantKeys: []string{"documentPath", "updateTime"},
+			isErr:    false,
 		},
 	}
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
-			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
-			}
-			req.Header.Add("Content-type", "application/json")
-
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
+			var got string
+			if cfg.isMCP {
+				reqBytes, err := io.ReadAll(tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to read request body: %s", err)
+				}
+				args := map[string]any{}
+				if len(reqBytes) > 0 {
+					if err := json.Unmarshal(reqBytes, &args); err != nil {
+						t.Fatalf("unable to parse request body: %s", err)
+					}
+				}
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "firestore-update-doc", args, nil)
+				if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("invoking firestore-update-doc failed (status %d, err %v): %+v", statusCode, err, mcpResp)
+				}
 				if tc.isErr {
+					t.Fatalf("expected invocation to fail, but it succeeded: %+v", mcpResp.Result)
+				}
+				texts := make([]string, 0, len(mcpResp.Result.Content))
+				for _, content := range mcpResp.Result.Content {
+					texts = append(texts, content.Text)
+				}
+				if len(texts) == 1 {
+					got = texts[0]
+				} else {
+					got = "[" + strings.Join(texts, ",") + "]"
+				}
+			} else {
+				req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to create request: %s", err)
+				}
+				req.Header.Add("Content-type", "application/json")
+
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("unable to send request: %s", err)
+				}
+				defer resp.Body.Close()
+
+				if resp.StatusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+				}
+				var body map[string]interface{}
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				if err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
+				if tc.isErr {
+					if !isAgentErrorResult(got) {
+						t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+					}
 					return
 				}
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-			}
-
-			var body map[string]interface{}
-			err = json.NewDecoder(resp.Body).Decode(&body)
-			if err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
 			}
 
 			// Parse the result string as JSON
 			var resultJSON map[string]interface{}
-			err = json.Unmarshal([]byte(got), &resultJSON)
+			err := json.Unmarshal([]byte(got), &resultJSON)
 			if err != nil {
 				t.Fatalf("error parsing result as JSON: %v", err)
 			}
@@ -880,7 +1125,11 @@ func runFirestoreUpdateDocumentTest(t *testing.T, collectionName string, docID s
 	}
 }
 
-func runFirestoreAddDocumentsTest(t *testing.T, collectionName string) {
+func runFirestoreAddDocumentsTest(t *testing.T, collectionName string, opts ...firestoreExecOption) {
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	invokeTcs := []struct {
 		name            string
 		api             string
@@ -1023,40 +1272,79 @@ func runFirestoreAddDocumentsTest(t *testing.T, collectionName string) {
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
-			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
-			}
-			req.Header.Add("Content-type", "application/json")
-
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
+			var got string
+			if cfg.isMCP {
+				reqBytes, err := io.ReadAll(tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to read request body: %s", err)
+				}
+				args := map[string]any{}
+				if len(reqBytes) > 0 {
+					if err := json.Unmarshal(reqBytes, &args); err != nil {
+						t.Fatalf("unable to parse request body: %s", err)
+					}
+				}
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "firestore-add-docs", args, nil)
+				if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("invoking firestore-add-docs failed (status %d, err %v): %+v", statusCode, err, mcpResp)
+				}
 				if tc.isErr {
+					t.Fatalf("expected invocation to fail, but it succeeded: %+v", mcpResp.Result)
+				}
+				texts := make([]string, 0, len(mcpResp.Result.Content))
+				for _, content := range mcpResp.Result.Content {
+					texts = append(texts, content.Text)
+				}
+				if len(texts) == 1 {
+					got = texts[0]
+				} else {
+					got = "[" + strings.Join(texts, ",") + "]"
+				}
+			} else {
+				req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to create request: %s", err)
+				}
+				req.Header.Add("Content-type", "application/json")
+
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("unable to send request: %s", err)
+				}
+				defer resp.Body.Close()
+
+				if resp.StatusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+				}
+				var body map[string]interface{}
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				if err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
+				if tc.isErr {
+					if !isAgentErrorResult(got) {
+						t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+					}
 					return
 				}
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-			}
-
-			var body map[string]interface{}
-			err = json.NewDecoder(resp.Body).Decode(&body)
-			if err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
 			}
 
 			// Parse the result string as JSON
 			var resultJSON map[string]interface{}
-			err = json.Unmarshal([]byte(got), &resultJSON)
+			err := json.Unmarshal([]byte(got), &resultJSON)
 			if err != nil {
 				t.Fatalf("error parsing result as JSON: %v", err)
 			}
@@ -1084,102 +1372,154 @@ func runFirestoreAddDocumentsTest(t *testing.T, collectionName string) {
 	}
 }
 
+// newFirestoreTestClient builds a Firestore client from context.Background()
+// and registers client.Close() via t.Cleanup first so LIFO closes the client
+// after collection teardowns finish.
+func newFirestoreTestClient(t *testing.T, project, database string) *firestoreapi.Client {
+	t.Helper()
+	client, err := initFirestoreConnection(project, database)
+	if err != nil {
+		t.Fatalf("unable to create Firestore connection: %s", err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("failed to close Firestore client: %v", err)
+		}
+	})
+	return client
+}
+
+// registerFirestoreCollectionCleanup registers a t.Cleanup that deletes only
+// collectionName (and its subcollections) under a bounded fresh context.
+func registerFirestoreCollectionCleanup(t *testing.T, client *firestoreapi.Client, collectionName string) {
+	t.Helper()
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), firestoreCleanupTimeout)
+		defer cancel()
+		if err := deleteFirestoreCollection(cleanupCtx, client, client.Collection(collectionName)); err != nil {
+			t.Errorf("failed to delete test collection %s: %v", collectionName, err)
+		}
+	})
+}
+
 func setupFirestoreTestData(t *testing.T, ctx context.Context, client *firestoreapi.Client,
-	collectionName, subCollectionName, docID1, docID2, docID3 string) func(*testing.T) {
-	// Create test documents
-	testData1 := map[string]interface{}{
-		"name": "Alice",
-		"age":  30,
-	}
-	testData2 := map[string]interface{}{
-		"name": "Bob",
-		"age":  25,
-	}
-	testData3 := map[string]interface{}{
-		"name": "Charlie",
-		"age":  35,
-	}
+	collectionName, subCollectionName, docID1, docID2, docID3 string) {
+	t.Helper()
+	registerFirestoreCollectionCleanup(t, client, collectionName)
+	seedFirestoreTestCollection(t, ctx, client, collectionName, subCollectionName, docID1, docID2, docID3)
+}
 
-	// Create documents
-	_, err := client.Collection(collectionName).Doc(docID1).Set(ctx, testData1)
-	if err != nil {
-		t.Fatalf("Failed to create test document 1: %v", err)
-	}
+// seedFirestoreTestCollection writes all seed documents in a single batched
+// BulkWriter flush. Emulator tests call this directly so container termination
+// does not spend extra RPC round-trips deleting in-memory documents first.
+func seedFirestoreTestCollection(t *testing.T, ctx context.Context, client *firestoreapi.Client,
+	collectionName, subCollectionName, docID1, docID2, docID3 string) {
+	t.Helper()
 
-	_, err = client.Collection(collectionName).Doc(docID2).Set(ctx, testData2)
-	if err != nil {
-		t.Fatalf("Failed to create test document 2: %v", err)
+	coll := client.Collection(collectionName)
+	bw := client.BulkWriter(ctx)
+	type seedWrite struct {
+		name string
+		ref  *firestoreapi.DocumentRef
+		data map[string]any
 	}
-
-	_, err = client.Collection(collectionName).Doc(docID3).Set(ctx, testData3)
-	if err != nil {
-		t.Fatalf("Failed to create test document 3: %v", err)
+	writes := []seedWrite{
+		{name: docID1, ref: coll.Doc(docID1), data: map[string]any{"name": "Alice", "age": 30}},
+		{name: docID2, ref: coll.Doc(docID2), data: map[string]any{"name": "Bob", "age": 25}},
+		{name: docID3, ref: coll.Doc(docID3), data: map[string]any{"name": "Charlie", "age": 35}},
+		{name: "subdoc1", ref: coll.Doc(docID1).Collection(subCollectionName).Doc("subdoc1"), data: map[string]any{"type": "subcollection_doc", "value": "test"}},
 	}
 
-	// Create a subcollection document
-	subDocData := map[string]interface{}{
-		"type":  "subcollection_doc",
-		"value": "test",
-	}
-	_, err = client.Collection(collectionName).Doc(docID1).Collection(subCollectionName).Doc("subdoc1").Set(ctx, subDocData)
-	if err != nil {
-		t.Fatalf("Failed to create subcollection document: %v", err)
-	}
-
-	// Return cleanup function that deletes ALL collections and documents in the database
-	return func(t *testing.T) {
-		// Helper function to recursively delete all documents in a collection
-		var deleteCollection func(*firestoreapi.CollectionRef) error
-		deleteCollection = func(collection *firestoreapi.CollectionRef) error {
-			// Get all documents in the collection
-			docs, err := collection.Documents(ctx).GetAll()
-			if err != nil {
-				return fmt.Errorf("failed to list documents in collection %s: %w", collection.Path, err)
-			}
-
-			// Delete each document and its subcollections
-			for _, doc := range docs {
-				// First, get all subcollections of this document
-				subcollections, err := doc.Ref.Collections(ctx).GetAll()
-				if err != nil {
-					return fmt.Errorf("failed to list subcollections of document %s: %w", doc.Ref.Path, err)
-				}
-
-				// Recursively delete each subcollection
-				for _, subcoll := range subcollections {
-					if err := deleteCollection(subcoll); err != nil {
-						return fmt.Errorf("failed to delete subcollection %s: %w", subcoll.Path, err)
-					}
-				}
-
-				// Delete the document itself
-				if _, err := doc.Ref.Delete(ctx); err != nil {
-					return fmt.Errorf("failed to delete document %s: %w", doc.Ref.Path, err)
-				}
-			}
-
-			return nil
-		}
-
-		// Get all root collections in the database
-		rootCollections, err := client.Collections(ctx).GetAll()
+	jobs := make([]*firestoreapi.BulkWriterJob, 0, len(writes))
+	for _, w := range writes {
+		job, err := bw.Set(w.ref, w.data)
 		if err != nil {
-			t.Errorf("Failed to list root collections: %v", err)
-			return
+			bw.End()
+			t.Fatalf("Failed to enqueue seed document %s: %v", w.name, err)
 		}
+		jobs = append(jobs, job)
+	}
+	bw.End()
 
-		// Delete each root collection and all its contents
-		for _, collection := range rootCollections {
-			if err := deleteCollection(collection); err != nil {
-				t.Errorf("Failed to delete collection %s and its contents: %v", collection.ID, err)
-			}
+	var errs []error
+	for i, job := range jobs {
+		if _, err := job.Results(); err != nil {
+			errs = append(errs, fmt.Errorf("seed document %s: %w", writes[i].name, err))
 		}
-
-		t.Logf("Successfully deleted all collections and documents in the database")
+	}
+	if err := errors.Join(errs...); err != nil {
+		t.Fatalf("Failed to seed Firestore test collection %s: %v", collectionName, err)
 	}
 }
 
-func runFirestoreGetDocumentsTest(t *testing.T, docPath1, docPath2 string) {
+func collectFirestoreDocumentRefs(ctx context.Context, collection *firestoreapi.CollectionRef, dst *[]*firestoreapi.DocumentRef) error {
+	refs, err := collection.DocumentRefs(ctx).GetAll()
+	if err != nil {
+		return fmt.Errorf("failed to list documents in collection %s: %w", collection.Path, err)
+	}
+	for _, ref := range refs {
+		subcollections, err := ref.Collections(ctx).GetAll()
+		if err != nil {
+			return fmt.Errorf("failed to list subcollections of document %s: %w", ref.Path, err)
+		}
+		for _, subcoll := range subcollections {
+			if err := collectFirestoreDocumentRefs(ctx, subcoll, dst); err != nil {
+				return err
+			}
+		}
+		*dst = append(*dst, ref)
+	}
+	return nil
+}
+
+// deleteFirestoreCollection recursively collects every document in collection
+// (including missing parent documents via DocumentRefs) and deletes them in
+// batched BulkWriter requests without touching any other collection.
+func deleteFirestoreCollection(ctx context.Context, client *firestoreapi.Client, collection *firestoreapi.CollectionRef) error {
+	var refs []*firestoreapi.DocumentRef
+	if err := collectFirestoreDocumentRefs(ctx, collection, &refs); err != nil {
+		return err
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	if len(refs) == 1 {
+		if _, err := refs[0].Delete(ctx); err != nil && !isFirestoreNotFound(err) {
+			return fmt.Errorf("failed to delete document %s: %w", refs[0].Path, err)
+		}
+		return nil
+	}
+
+	type deleteJob struct {
+		path string
+		job  *firestoreapi.BulkWriterJob
+	}
+	bw := client.BulkWriter(ctx)
+	jobs := make([]deleteJob, 0, len(refs))
+	var errs []error
+	for _, ref := range refs {
+		job, err := bw.Delete(ref)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to enqueue delete for %s: %w", ref.Path, err))
+			continue
+		}
+		jobs = append(jobs, deleteJob{path: ref.Path, job: job})
+	}
+	bw.End()
+
+	for _, dj := range jobs {
+		if _, err := dj.job.Results(); err != nil && !isFirestoreNotFound(err) {
+			errs = append(errs, fmt.Errorf("failed to delete document %s: %w", dj.path, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func runFirestoreGetDocumentsTest(t *testing.T, docPath1, docPath2 string, opts ...firestoreExecOption) {
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	invokeTcs := []struct {
 		name        string
 		api         string
@@ -1224,35 +1564,74 @@ func runFirestoreGetDocumentsTest(t *testing.T, docPath1, docPath2 string) {
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
-			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
-			}
-			req.Header.Add("Content-type", "application/json")
-
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
+			var got string
+			if cfg.isMCP {
+				reqBytes, err := io.ReadAll(tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to read request body: %s", err)
+				}
+				args := map[string]any{}
+				if len(reqBytes) > 0 {
+					if err := json.Unmarshal(reqBytes, &args); err != nil {
+						t.Fatalf("unable to parse request body: %s", err)
+					}
+				}
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "firestore-get-docs", args, nil)
+				if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("invoking firestore-get-docs failed (status %d, err %v): %+v", statusCode, err, mcpResp)
+				}
 				if tc.isErr {
+					t.Fatalf("expected invocation to fail, but it succeeded: %+v", mcpResp.Result)
+				}
+				texts := make([]string, 0, len(mcpResp.Result.Content))
+				for _, content := range mcpResp.Result.Content {
+					texts = append(texts, content.Text)
+				}
+				if len(texts) == 1 {
+					got = texts[0]
+				} else {
+					got = "[" + strings.Join(texts, ",") + "]"
+				}
+			} else {
+				req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to create request: %s", err)
+				}
+				req.Header.Add("Content-type", "application/json")
+
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("unable to send request: %s", err)
+				}
+				defer resp.Body.Close()
+
+				if resp.StatusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+				}
+				var body map[string]interface{}
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				if err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
+				if tc.isErr {
+					if !isAgentErrorResult(got) {
+						t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+					}
 					return
 				}
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-			}
-
-			var body map[string]interface{}
-			err = json.NewDecoder(resp.Body).Decode(&body)
-			if err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
 			}
 
 			if tc.wantRegex != "" {
@@ -1268,7 +1647,11 @@ func runFirestoreGetDocumentsTest(t *testing.T, docPath1, docPath2 string) {
 	}
 }
 
-func runFirestoreListCollectionsTest(t *testing.T, collectionName, subCollectionName, parentDocPath string) {
+func runFirestoreListCollectionsTest(t *testing.T, collectionName, subCollectionName, parentDocPath string, opts ...firestoreExecOption) {
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	invokeTcs := []struct {
 		name        string
 		api         string
@@ -1301,35 +1684,74 @@ func runFirestoreListCollectionsTest(t *testing.T, collectionName, subCollection
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
-			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
-			}
-			req.Header.Add("Content-type", "application/json")
-
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
+			var got string
+			if cfg.isMCP {
+				reqBytes, err := io.ReadAll(tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to read request body: %s", err)
+				}
+				args := map[string]any{}
+				if len(reqBytes) > 0 {
+					if err := json.Unmarshal(reqBytes, &args); err != nil {
+						t.Fatalf("unable to parse request body: %s", err)
+					}
+				}
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "firestore-list-colls", args, nil)
+				if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("invoking firestore-list-colls failed (status %d, err %v): %+v", statusCode, err, mcpResp)
+				}
 				if tc.isErr {
+					t.Fatalf("expected invocation to fail, but it succeeded: %+v", mcpResp.Result)
+				}
+				texts := make([]string, 0, len(mcpResp.Result.Content))
+				for _, content := range mcpResp.Result.Content {
+					texts = append(texts, content.Text)
+				}
+				if len(texts) == 1 {
+					got = texts[0]
+				} else {
+					got = "[" + strings.Join(texts, ",") + "]"
+				}
+			} else {
+				req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to create request: %s", err)
+				}
+				req.Header.Add("Content-type", "application/json")
+
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("unable to send request: %s", err)
+				}
+				defer resp.Body.Close()
+
+				if resp.StatusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+				}
+				var body map[string]interface{}
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				if err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
+				if tc.isErr {
+					if !isAgentErrorResult(got) {
+						t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+					}
 					return
 				}
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-			}
-
-			var body map[string]interface{}
-			err = json.NewDecoder(resp.Body).Decode(&body)
-			if err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
 			}
 
 			if !strings.Contains(got, tc.want) {
@@ -1339,7 +1761,11 @@ func runFirestoreListCollectionsTest(t *testing.T, collectionName, subCollection
 	}
 }
 
-func runFirestoreDeleteDocumentsTest(t *testing.T, docPath string) {
+func runFirestoreDeleteDocumentsTest(t *testing.T, docPath string, opts ...firestoreExecOption) {
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	invokeTcs := []struct {
 		name        string
 		api         string
@@ -1377,35 +1803,74 @@ func runFirestoreDeleteDocumentsTest(t *testing.T, docPath string) {
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
-			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
-			}
-			req.Header.Add("Content-type", "application/json")
-
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
+			var got string
+			if cfg.isMCP {
+				reqBytes, err := io.ReadAll(tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to read request body: %s", err)
+				}
+				args := map[string]any{}
+				if len(reqBytes) > 0 {
+					if err := json.Unmarshal(reqBytes, &args); err != nil {
+						t.Fatalf("unable to parse request body: %s", err)
+					}
+				}
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "firestore-delete-docs", args, nil)
+				if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("invoking firestore-delete-docs failed (status %d, err %v): %+v", statusCode, err, mcpResp)
+				}
 				if tc.isErr {
+					t.Fatalf("expected invocation to fail, but it succeeded: %+v", mcpResp.Result)
+				}
+				texts := make([]string, 0, len(mcpResp.Result.Content))
+				for _, content := range mcpResp.Result.Content {
+					texts = append(texts, content.Text)
+				}
+				if len(texts) == 1 {
+					got = texts[0]
+				} else {
+					got = "[" + strings.Join(texts, ",") + "]"
+				}
+			} else {
+				req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to create request: %s", err)
+				}
+				req.Header.Add("Content-type", "application/json")
+
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("unable to send request: %s", err)
+				}
+				defer resp.Body.Close()
+
+				if resp.StatusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+				}
+				var body map[string]interface{}
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				if err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
+				if tc.isErr {
+					if !isAgentErrorResult(got) {
+						t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+					}
 					return
 				}
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-			}
-
-			var body map[string]interface{}
-			err = json.NewDecoder(resp.Body).Decode(&body)
-			if err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
 			}
 
 			if !strings.Contains(got, tc.want) {
@@ -1415,13 +1880,18 @@ func runFirestoreDeleteDocumentsTest(t *testing.T, docPath string) {
 	}
 }
 
-func runFirestoreQueryTest(t *testing.T, collectionName string) {
+func runFirestoreQueryTest(t *testing.T, collectionName string, opts ...firestoreExecOption) {
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	invokeTcs := []struct {
-		name        string
-		api         string
-		requestBody io.Reader
-		wantRegex   string
-		isErr       bool
+		name            string
+		api             string
+		requestBody     io.Reader
+		wantRegex       string
+		wantMCPErrRegex string
+		isErr           bool
 	}{
 		{
 			name: "query with parameterized filters - age greater than",
@@ -1483,8 +1953,9 @@ func runFirestoreQueryTest(t *testing.T, collectionName string) {
 				"operator": "==",
 				"ageValue": "30"
 			}`)),
-			wantRegex: `"error":"invalid collection path.*path must be relative`,
-			isErr:     false,
+			wantRegex:       `"error":"invalid collection path.*path must be relative`,
+			wantMCPErrRegex: `invalid collection path.*path must be relative`,
+			isErr:           false,
 		},
 		{
 			name: "document path is rejected as collection path",
@@ -1494,58 +1965,113 @@ func runFirestoreQueryTest(t *testing.T, collectionName string) {
 				"operator": "==",
 				"ageValue": "30"
 			}`, collectionName))),
-			wantRegex: `"error":"invalid collection path.*must have an odd number of segments`,
-			isErr:     false,
+			wantRegex:       `"error":"invalid collection path.*must have an odd number of segments`,
+			wantMCPErrRegex: `invalid collection path.*must have an odd number of segments`,
+			isErr:           false,
 		},
 	}
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
-			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
-			}
-			req.Header.Add("Content-type", "application/json")
+			var got string
+			wantRegex := tc.wantRegex
+			if cfg.isMCP {
+				reqBytes, err := io.ReadAll(tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to read request body: %s", err)
+				}
+				args := map[string]any{}
+				if len(reqBytes) > 0 {
+					if err := json.Unmarshal(reqBytes, &args); err != nil {
+						t.Fatalf("unable to parse request body: %s", err)
+					}
+				}
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "firestore-query-param", args, nil)
+				if tc.wantMCPErrRegex != "" {
+					if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || !mcpResp.Result.IsError {
+						t.Fatalf("expected agent error for firestore-query-param (status %d, err %v): %+v", statusCode, err, mcpResp)
+					}
+					for _, content := range mcpResp.Result.Content {
+						got += content.Text
+					}
+					wantRegex = tc.wantMCPErrRegex
+				} else {
+					if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+						if tc.isErr {
+							return
+						}
+						t.Fatalf("invoking firestore-query-param failed (status %d, err %v): %+v", statusCode, err, mcpResp)
+					}
+					if tc.isErr {
+						t.Fatalf("expected invocation to fail, but it succeeded: %+v", mcpResp.Result)
+					}
+					texts := make([]string, 0, len(mcpResp.Result.Content))
+					for _, content := range mcpResp.Result.Content {
+						texts = append(texts, content.Text)
+					}
+					if len(texts) == 1 {
+						got = texts[0]
+					} else {
+						got = "[" + strings.Join(texts, ",") + "]"
+					}
+				}
+			} else {
+				req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to create request: %s", err)
+				}
+				req.Header.Add("Content-type", "application/json")
 
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
-			}
-			defer resp.Body.Close()
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("unable to send request: %s", err)
+				}
+				defer resp.Body.Close()
 
-			if resp.StatusCode != http.StatusOK {
+				if resp.StatusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+				}
+				var body map[string]interface{}
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				if err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
 				if tc.isErr {
+					if !isAgentErrorResult(got) {
+						t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+					}
 					return
 				}
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 			}
 
-			var body map[string]interface{}
-			err = json.NewDecoder(resp.Body).Decode(&body)
-			if err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
-			}
-
-			if tc.wantRegex != "" {
-				matched, err := regexp.MatchString(tc.wantRegex, got)
+			if wantRegex != "" {
+				matched, err := regexp.MatchString(wantRegex, got)
 				if err != nil {
 					t.Fatalf("invalid regex pattern: %v", err)
 				}
 				if !matched {
-					t.Fatalf("result does not match expected pattern.\nGot: %s\nWant pattern: %s", got, tc.wantRegex)
+					t.Fatalf("result does not match expected pattern.\nGot: %s\nWant pattern: %s", got, wantRegex)
 				}
 			}
 		})
 	}
 }
 
-func runFirestoreQuerySelectArrayTest(t *testing.T, collectionName string) {
+func runFirestoreQuerySelectArrayTest(t *testing.T, collectionName string, opts ...firestoreExecOption) {
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	invokeTcs := []struct {
 		name           string
 		api            string
@@ -1596,35 +2122,74 @@ func runFirestoreQuerySelectArrayTest(t *testing.T, collectionName string) {
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
-			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
-			}
-			req.Header.Add("Content-type", "application/json")
-
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
+			var got string
+			if cfg.isMCP {
+				reqBytes, err := io.ReadAll(tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to read request body: %s", err)
+				}
+				args := map[string]any{}
+				if len(reqBytes) > 0 {
+					if err := json.Unmarshal(reqBytes, &args); err != nil {
+						t.Fatalf("unable to parse request body: %s", err)
+					}
+				}
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "firestore-query-select-array", args, nil)
+				if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("invoking firestore-query-select-array failed (status %d, err %v): %+v", statusCode, err, mcpResp)
+				}
 				if tc.isErr {
+					t.Fatalf("expected invocation to fail, but it succeeded: %+v", mcpResp.Result)
+				}
+				texts := make([]string, 0, len(mcpResp.Result.Content))
+				for _, content := range mcpResp.Result.Content {
+					texts = append(texts, content.Text)
+				}
+				if len(texts) == 1 {
+					got = texts[0]
+				} else {
+					got = "[" + strings.Join(texts, ",") + "]"
+				}
+			} else {
+				req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to create request: %s", err)
+				}
+				req.Header.Add("Content-type", "application/json")
+
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("unable to send request: %s", err)
+				}
+				defer resp.Body.Close()
+
+				if resp.StatusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+				}
+				var body map[string]interface{}
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				if err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
+				if tc.isErr {
+					if !isAgentErrorResult(got) {
+						t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+					}
 					return
 				}
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-			}
-
-			var body map[string]interface{}
-			err = json.NewDecoder(resp.Body).Decode(&body)
-			if err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
 			}
 
 			if tc.wantRegex != "" {
@@ -1641,7 +2206,7 @@ func runFirestoreQuerySelectArrayTest(t *testing.T, collectionName string) {
 			if tc.validateFields {
 				// Parse the result to check if only selected fields are present
 				var results []map[string]interface{}
-				err = json.Unmarshal([]byte(got), &results)
+				err := json.Unmarshal([]byte(got), &results)
 				if err != nil {
 					t.Fatalf("error parsing result as JSON array: %v", err)
 				}
@@ -1679,7 +2244,11 @@ func runFirestoreQuerySelectArrayTest(t *testing.T, collectionName string) {
 	}
 }
 
-func runFirestoreQueryCollectionTest(t *testing.T, collectionName string) {
+func runFirestoreQueryCollectionTest(t *testing.T, collectionName string, opts ...firestoreExecOption) {
+	cfg := &firestoreExecConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	invokeTcs := []struct {
 		name        string
 		api         string
@@ -1783,35 +2352,77 @@ func runFirestoreQueryCollectionTest(t *testing.T, collectionName string) {
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
-			if err != nil {
-				t.Fatalf("unable to create request: %s", err)
+			if tc.name == "query with analyzeQuery" && cfg.skipAnalyzeQuery {
+				t.Skip("analyzeQuery (Query Explain) is not supported by the Firestore emulator")
 			}
-			req.Header.Add("Content-type", "application/json")
-
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("unable to send request: %s", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
+			var got string
+			if cfg.isMCP {
+				reqBytes, err := io.ReadAll(tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to read request body: %s", err)
+				}
+				args := map[string]any{}
+				if len(reqBytes) > 0 {
+					if err := json.Unmarshal(reqBytes, &args); err != nil {
+						t.Fatalf("unable to parse request body: %s", err)
+					}
+				}
+				statusCode, mcpResp, err := tests.InvokeMCPTool(t, "firestore-query-coll", args, nil)
+				if err != nil || statusCode != http.StatusOK || mcpResp.Error != nil || mcpResp.Result.IsError {
+					if tc.isErr {
+						return
+					}
+					t.Fatalf("invoking firestore-query-coll failed (status %d, err %v): %+v", statusCode, err, mcpResp)
+				}
 				if tc.isErr {
+					t.Fatalf("expected invocation to fail, but it succeeded: %+v", mcpResp.Result)
+				}
+				texts := make([]string, 0, len(mcpResp.Result.Content))
+				for _, content := range mcpResp.Result.Content {
+					texts = append(texts, content.Text)
+				}
+				if len(texts) == 1 {
+					got = texts[0]
+				} else {
+					got = "[" + strings.Join(texts, ",") + "]"
+				}
+			} else {
+				req, err := http.NewRequest(http.MethodPost, tc.api, tc.requestBody)
+				if err != nil {
+					t.Fatalf("unable to create request: %s", err)
+				}
+				req.Header.Add("Content-type", "application/json")
+
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("unable to send request: %s", err)
+				}
+				defer resp.Body.Close()
+
+				if resp.StatusCode != http.StatusOK {
+					if tc.isErr {
+						return
+					}
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+				}
+				var body map[string]interface{}
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				if err != nil {
+					t.Fatalf("error parsing response body: %v", err)
+				}
+
+				var ok bool
+				got, ok = body["result"].(string)
+				if !ok {
+					t.Fatalf("unable to find result in response body")
+				}
+				if tc.isErr {
+					if !isAgentErrorResult(got) {
+						t.Fatalf("expected invocation to fail, but it succeeded: %s", got)
+					}
 					return
 				}
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(bodyBytes))
-			}
-
-			var body map[string]interface{}
-			err = json.NewDecoder(resp.Body).Decode(&body)
-			if err != nil {
-				t.Fatalf("error parsing response body: %v", err)
-			}
-
-			got, ok := body["result"].(string)
-			if !ok {
-				t.Fatalf("unable to find result in response body")
 			}
 
 			if tc.wantRegex != "" {

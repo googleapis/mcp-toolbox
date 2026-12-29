@@ -44,10 +44,103 @@ jobs:
           ./toolbox --allowed-hosts localhost --config tests/conformance/tools.yaml &
           sleep 5 # Give the server a moment to bind to port 5000
 
+      - name: Checkout base conformance baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .conformance-base
+          sparse-checkout: tests/conformance/conformance-baseline.yml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Build effective conformance baseline
+        run: |
+          python3 - <<'EOF'
+          import os
+
+          def parse_baseline(path):
+              if not os.path.exists(path):
+                  return {}
+              with open(path, "r", encoding="utf-8") as f:
+                  raw = f.read()
+              try:
+                  import yaml
+                  data = yaml.safe_load(raw)
+                  if data is None:
+                      return {}
+                  if not isinstance(data, dict):
+                      raise ValueError(f"Expected YAML mapping in {path}")
+                  out = {}
+                  for key in ("server", "client"):
+                      if key in data and data[key] is not None:
+                          if not isinstance(data[key], list):
+                              raise ValueError(f"Expected list for {key} in {path}")
+                          out[key] = [str(item) for item in data[key]]
+                  return out
+              except ImportError:
+                  pass
+
+              out = {}
+              section = None
+              for raw_line in raw.splitlines():
+                  line = raw_line.split("#", 1)[0].strip()
+                  if not line:
+                      continue
+                  if line in ("server:", "client:"):
+                      section = line[:-1]
+                      out.setdefault(section, [])
+                  elif line == "server: []":
+                      section = None
+                      out["server"] = []
+                  elif line == "client: []":
+                      section = None
+                      out["client"] = []
+                  elif line.startswith("- ") and section in ("server", "client"):
+                      val = line[2:].strip().strip("'\"")
+                      if val:
+                          out[section].append(val)
+                  else:
+                      raise ValueError(f"Unsupported syntax in {path}: {raw_line}")
+              return out
+
+          base_data = parse_baseline(".conformance-base/tests/conformance/conformance-baseline.yml")
+          pr_data = parse_baseline("tests/conformance/conformance-baseline.yml")
+
+          effective = {}
+          ignored = []
+          for section in ("server", "client"):
+              base_list = base_data.get(section, [])
+              pr_list = pr_data.get(section, [])
+              pr_set = set(pr_list)
+              base_set = set(base_list)
+              kept = [item for item in base_list if item in pr_set]
+              added = [item for item in pr_list if item not in base_set]
+              if kept:
+                  effective[section] = kept
+              for item in added:
+                  ignored.append(f"{section}:{item}")
+
+          if ignored:
+              print(
+                  "::warning::Ignoring conformance baseline entries added by PR "
+                  "(must be landable independently on base branch): " + ", ".join(ignored)
+              )
+
+          out_path = ".conformance-base/effective-baseline.yml"
+          with open(out_path, "w", encoding="utf-8") as f:
+              if not effective:
+                  f.write("{}\n")
+              else:
+                  for section, items in effective.items():
+                      f.write(f"{section}:\n")
+                      for item in items:
+                          f.write(f"  - {item}\n")
+          EOF
+
       - name: Run Conformance Tests
         uses: modelcontextprotocol/conformance@21a9a2febd7100d7c17ac1021ee7f2ed9f66a1e0 # v0.1.16
         with:
           mode: server
           url: 'http://localhost:5000/mcp'
           suite: active
-          expected-failures: tests/conformance/conformance-baseline.yml
+          expected-failures: .conformance-base/effective-baseline.yml
