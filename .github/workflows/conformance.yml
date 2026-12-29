@@ -16,7 +16,7 @@ name: conformance
 on:
   pull_request:
 
-permissions: read-all
+permissions: {}
 
 jobs:
   conformance:

@@ -14,6 +14,8 @@
 
 name: Cloud Build Failure Reporter
 
+permissions: {}
+
 on:
   workflow_call:
     inputs:
@@ -31,8 +33,9 @@ jobs:
   report:
 
     permissions:
-      issues: 'write'
-      checks: 'read'
+      contents: 'read' # list repository commits to locate recent check runs
+      checks: 'read' # inspect Cloud Build check run conclusions per commit
+      issues: 'write' # create or comment on periodic-failure tracking issues
 
     runs-on: 'ubuntu-latest'
 

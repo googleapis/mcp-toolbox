@@ -31,8 +31,7 @@ on:
       - "!.github/**"
       - ".github/workflows/tests.yaml"
 
-# Declare default permissions as read only.
-permissions: read-all
+permissions: {}
 
 jobs:
   integration:

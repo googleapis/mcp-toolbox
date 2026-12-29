@@ -32,8 +32,9 @@ jobs:
   update-docs-config:
     runs-on: ubuntu-26.04
     permissions:
-      contents: write
-      pull-requests: write
+      # Gated to workflow_dispatch or in-repo release-please[bot] PRs; always checks out ref: main.
+      contents: write # push bot/docs-config-<version> branch (or main on workflow_dispatch)
+      pull-requests: write # open Hugo config update PR and comment its link on the release PR
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--') &&

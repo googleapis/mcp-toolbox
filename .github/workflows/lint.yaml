@@ -22,8 +22,7 @@ on:
       - "!.github/**"
       - ".github/workflows/lint.yaml"
 
-# Declare default permissions as read only.
-permissions: read-all
+permissions: {}
 
 jobs:
   lint:
