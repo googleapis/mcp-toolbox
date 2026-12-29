@@ -62,6 +62,10 @@ func (cfg Config) ToolConfigType() string {
 	return resourceType
 }
 
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	prompt := parameters.NewStringParameter("prompt", "Prompt representing search intention. Do not rewrite the prompt.")
 
@@ -108,10 +112,6 @@ type Tool struct {
 	tools.BaseTool[Config]
 }
 
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
-}
-
 func (t Tool) ToConfig() tools.ToolConfig {
 	return t.Cfg
 }
@@ -152,8 +152,4 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 
 	return results, nil
-}
-
-func (t Tool) GetAuthTokenHeaderName(source sources.Source) (string, error) {
-	return "", nil
 }

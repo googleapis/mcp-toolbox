@@ -17,9 +17,12 @@ package http
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	nethttp "net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -228,6 +231,319 @@ func TestRunRequestIncludesErrorBodyWhenEnabled(t *testing.T) {
 	if !strings.Contains(err.Error(), "response body: sensitive details") {
 		t.Fatalf("expected response body in error message, got %q", err.Error())
 	}
+}
+
+func TestSanitizeURL(t *testing.T) {
+	tcs := []struct {
+		desc string
+		in   string
+		want string
+	}{
+		{
+			desc: "strips query parameters",
+			in:   "https://api.example.com/v1/items?api_key=super-secret&limit=10",
+			want: "https://api.example.com/v1/items",
+		},
+		{
+			desc: "strips userinfo, query parameters, and fragment",
+			in:   "https://admin:top-secret@api.example.com:8443/v1/items?api_key=super-secret#frag-secret",
+			want: "https://api.example.com:8443/v1/items",
+		},
+		{
+			desc: "strips username-only userinfo and trailing question mark",
+			in:   "https://token-user@api.example.com/v1?",
+			want: "https://api.example.com/v1",
+		},
+		{
+			desc: "preserves clean URL",
+			in:   "https://api.example.com/v1/items",
+			want: "https://api.example.com/v1/items",
+		},
+		{
+			desc: "fails closed on unparseable URL",
+			in:   "http://admin:top-secret@example.com\x7f/v1?api_key=super-secret",
+			want: "<redacted>",
+		},
+		{
+			desc: "fails closed on opaque URL with embedded credentials",
+			in:   "http:admin:top-secret@example.com?api_key=super-secret",
+			want: "<redacted>",
+		},
+		{
+			desc: "fails closed on schemeless credential string parsed as opaque",
+			in:   "admin:top-secret@example.com/v1?api_key=super-secret",
+			want: "<redacted>",
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			got := sanitizeURL(tc.in)
+			if got != tc.want {
+				t.Fatalf("sanitizeURL(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeRequestError(t *testing.T) {
+	t.Run("nil error returns nil", func(t *testing.T) {
+		if got := sanitizeRequestError(nil); got != nil {
+			t.Fatalf("expected nil, got %v", got)
+		}
+	})
+
+	t.Run("non-url error returned unchanged", func(t *testing.T) {
+		orig := errors.New("plain error")
+		if got := sanitizeRequestError(orig); !errors.Is(got, orig) {
+			t.Fatalf("expected original error, got %v", got)
+		}
+	})
+
+	t.Run("redacts direct url.Error and preserves wrapped sentinel", func(t *testing.T) {
+		orig := &url.Error{
+			Op:  "Get",
+			URL: "https://admin:top-secret@api.example.com/v1/data?api_key=super-secret#frag",
+			Err: context.DeadlineExceeded,
+		}
+		got := sanitizeRequestError(orig)
+		if !errors.Is(got, context.DeadlineExceeded) {
+			t.Fatalf("expected errors.Is(DeadlineExceeded) to be true, got %v", got)
+		}
+		var urlErr *url.Error
+		if !errors.As(got, &urlErr) {
+			t.Fatalf("expected errors.As(*url.Error) to be true, got %T", got)
+		}
+		if urlErr.URL != "https://api.example.com/v1/data" {
+			t.Fatalf("expected sanitized urlErr.URL, got %q", urlErr.URL)
+		}
+		for _, secret := range []string{"admin", "top-secret", "api_key", "super-secret", "frag"} {
+			if strings.Contains(got.Error(), secret) {
+				t.Fatalf("expected %q to be redacted from %q", secret, got.Error())
+			}
+		}
+	})
+
+	t.Run("redacts wrapped and nested url.Error", func(t *testing.T) {
+		inner := &url.Error{
+			Op:  "Get",
+			URL: "https://proxyuser:proxypass@proxy.example.com/hop?token=inner-secret",
+			Err: errors.New("connection refused"),
+		}
+		outer := fmt.Errorf("request failed: %w", &url.Error{
+			Op:  "Post",
+			URL: "https://user:outerpass@api.example.com/v1/run?api_key=outer-secret",
+			Err: inner,
+		})
+
+		got := sanitizeRequestError(outer)
+		gotStr := got.Error()
+		for _, secret := range []string{"proxyuser", "proxypass", "inner-secret", "user", "outerpass", "outer-secret"} {
+			if strings.Contains(gotStr, secret) {
+				t.Fatalf("expected %q to be redacted from %q", secret, gotStr)
+			}
+		}
+		if !strings.Contains(gotStr, "https://api.example.com/v1/run") || !strings.Contains(gotStr, "https://proxy.example.com/hop") {
+			t.Fatalf("expected sanitized URLs to be preserved in %q", gotStr)
+		}
+	})
+}
+
+func TestRunRequestRedactsTransportErrorURL(t *testing.T) {
+	logger, err := log.NewLogger("standard", log.Debug, &bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("failed to create logger: %v", err)
+	}
+	ctx := util.WithLogger(context.Background(), logger)
+
+	for _, returnFullError := range []bool{false, true} {
+		t.Run(fmt.Sprintf("connection refused returnFullError=%t", returnFullError), func(t *testing.T) {
+			// Reserve an ephemeral port and close it immediately so dialing fails reliably.
+			closedServer := httptest.NewServer(nethttp.NewServeMux())
+			closedAddr := closedServer.Listener.Addr().String()
+			closedServer.Close()
+
+			sourceConfig := Config{
+				Name:                 "test-http",
+				Type:                 SourceType,
+				BaseURL:              "http://" + closedAddr,
+				Timeout:              "5s",
+				ReturnFullError:      returnFullError,
+				AllowPrivateNetworks: true,
+			}
+			initialized, err := sourceConfig.Initialize(ctx, nil)
+			if err != nil {
+				t.Fatalf("failed to initialize source: %v", err)
+			}
+			source := initialized.(*Source)
+
+			rawURL := fmt.Sprintf("http://admin:top-secret-pass@%s/v1/data?api_key=super-secret-api-key&foo=bar#secret-frag", closedAddr)
+			req, err := nethttp.NewRequestWithContext(ctx, nethttp.MethodGet, rawURL, nil)
+			if err != nil {
+				t.Fatalf("failed to build request: %v", err)
+			}
+
+			_, err = source.RunRequest(ctx, req)
+			if err == nil {
+				t.Fatalf("expected transport error against closed listener")
+			}
+
+			errStr := err.Error()
+			for _, secret := range []string{"admin", "top-secret-pass", "api_key", "super-secret-api-key", "foo=bar", "secret-frag"} {
+				if strings.Contains(errStr, secret) {
+					t.Fatalf("expected %q to be redacted from error %q", secret, errStr)
+				}
+			}
+			wantSanitized := fmt.Sprintf("http://%s/v1/data", closedAddr)
+			if !strings.Contains(errStr, wantSanitized) {
+				t.Fatalf("expected sanitized URL %q in error %q", wantSanitized, errStr)
+			}
+
+			var urlErr *url.Error
+			if !errors.As(err, &urlErr) {
+				t.Fatalf("expected wrapped *url.Error, got %T", err)
+			}
+			if urlErr.URL != wantSanitized {
+				t.Fatalf("expected sanitized urlErr.URL %q, got %q", wantSanitized, urlErr.URL)
+			}
+		})
+	}
+
+	t.Run("timeout redacts query params and preserves DeadlineExceeded", func(t *testing.T) {
+		slowServer := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+			select {
+			case <-time.After(2 * time.Second):
+			case <-r.Context().Done():
+			}
+		}))
+		defer slowServer.Close()
+
+		sourceConfig := Config{
+			Name:                 "test-http-timeout",
+			Type:                 SourceType,
+			BaseURL:              slowServer.URL,
+			Timeout:              "50ms",
+			AllowPrivateNetworks: true,
+		}
+		initialized, err := sourceConfig.Initialize(ctx, nil)
+		if err != nil {
+			t.Fatalf("failed to initialize source: %v", err)
+		}
+		source := initialized.(*Source)
+
+		req, err := nethttp.NewRequestWithContext(ctx, nethttp.MethodGet, slowServer.URL+"/slow?api_key=timeout-secret-key", nil)
+		if err != nil {
+			t.Fatalf("failed to build request: %v", err)
+		}
+
+		_, err = source.RunRequest(ctx, req)
+		if err == nil {
+			t.Fatalf("expected timeout error")
+		}
+		if strings.Contains(err.Error(), "timeout-secret-key") || strings.Contains(err.Error(), "api_key") {
+			t.Fatalf("expected query params to be redacted from timeout error, got %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), slowServer.URL+"/slow") {
+			t.Fatalf("expected sanitized URL in timeout error, got %q", err.Error())
+		}
+		var urlErr *url.Error
+		if !errors.As(err, &urlErr) || !urlErr.Timeout() {
+			t.Fatalf("expected timeout *url.Error, got %v", err)
+		}
+	})
+
+	t.Run("ssrf redirect block redacts redirect target credentials and query params", func(t *testing.T) {
+		redirectServer := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+			nethttp.Redirect(w, r, "http://redir-user:redir-pass@10.0.0.1/internal?token=redir-secret#frag", nethttp.StatusFound)
+		}))
+		defer redirectServer.Close()
+
+		sourceConfig := Config{
+			Name:                 "test-http-redirect",
+			Type:                 SourceType,
+			BaseURL:              redirectServer.URL,
+			Timeout:              "5s",
+			AllowPrivateNetworks: false,
+			AllowedIPRanges:      []string{"127.0.0.1", "::1"},
+		}
+		initialized, err := sourceConfig.Initialize(ctx, nil)
+		if err != nil {
+			t.Fatalf("failed to initialize source: %v", err)
+		}
+		source := initialized.(*Source)
+
+		req, err := nethttp.NewRequestWithContext(ctx, nethttp.MethodGet, redirectServer.URL+"/start?api_key=init-secret", nil)
+		if err != nil {
+			t.Fatalf("failed to build request: %v", err)
+		}
+
+		_, err = source.RunRequest(ctx, req)
+		if err == nil {
+			t.Fatalf("expected SSRF redirect block error")
+		}
+		errStr := err.Error()
+		for _, secret := range []string{"init-secret", "redir-user", "redir-pass", "redir-secret", "token=", "frag"} {
+			if strings.Contains(errStr, secret) {
+				t.Fatalf("expected %q to be redacted from redirect error %q", secret, errStr)
+			}
+		}
+		if !strings.Contains(errStr, "http://10.0.0.1/internal") || !strings.Contains(errStr, "redirect to blocked IP") {
+			t.Fatalf("expected sanitized redirect target and SSRF reason in error %q", errStr)
+		}
+	})
+}
+
+func TestInitializeRedactsBaseURLSecrets(t *testing.T) {
+	logger, err := log.NewLogger("standard", log.Debug, &bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("failed to create logger: %v", err)
+	}
+	ctx := util.WithLogger(context.Background(), logger)
+
+	t.Run("blocked internal IP redacts credentials and query params", func(t *testing.T) {
+		cfg := Config{
+			Name:                 "blocked-source",
+			Type:                 SourceType,
+			BaseURL:              "http://admin:top-secret@127.0.0.1:8080/api?api_key=init-secret",
+			Timeout:              "5s",
+			AllowPrivateNetworks: false,
+		}
+		_, err := cfg.Initialize(ctx, nil)
+		if err == nil {
+			t.Fatalf("expected blocked internal IP error")
+		}
+		errStr := err.Error()
+		for _, secret := range []string{"admin", "top-secret", "init-secret", "api_key"} {
+			if strings.Contains(errStr, secret) {
+				t.Fatalf("expected %q to be redacted from %q", secret, errStr)
+			}
+		}
+		if !strings.Contains(errStr, "http://127.0.0.1:8080/api") {
+			t.Fatalf("expected sanitized BaseURL in %q", errStr)
+		}
+	})
+
+	t.Run("invalid BaseURL fails closed without leaking credentials", func(t *testing.T) {
+		cfg := Config{
+			Name:    "invalid-source",
+			Type:    SourceType,
+			BaseURL: "http://admin:top-secret@example.com\x7f/api?api_key=init-secret",
+			Timeout: "5s",
+		}
+		_, err := cfg.Initialize(ctx, nil)
+		if err == nil {
+			t.Fatalf("expected BaseURL parse error")
+		}
+		errStr := err.Error()
+		for _, secret := range []string{"admin", "top-secret", "init-secret", "api_key"} {
+			if strings.Contains(errStr, secret) {
+				t.Fatalf("expected %q to be redacted from %q", secret, errStr)
+			}
+		}
+		if !strings.Contains(errStr, "<redacted>") {
+			t.Fatalf("expected fail-closed <redacted> placeholder in %q", errStr)
+		}
+	})
 }
 
 type mockResolver struct {

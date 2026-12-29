@@ -217,12 +217,33 @@ func getTrinoTmplToolStatement() (string, string) {
 }
 
 // getTrinoWants return the expected wants for trino
-func getTrinoWants() (string, string, string, string) {
+func getTrinoWants(tableNameExecute string) (string, string, string, string) {
 	select1Want := `[{"_col0":1}]`
 	failInvocationWant := `{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":"error processing request: unable to execute query: trino: query failed (200 OK): \"USER_ERROR: line 1:1: mismatched input 'SELEC'. Expecting: 'ALTER', 'ANALYZE', 'CALL', 'COMMENT', 'COMMIT', 'CREATE', 'DEALLOCATE', 'DELETE', 'DENY', 'DESC', 'DESCRIBE', 'DROP', 'EXECUTE', 'EXPLAIN', 'GRANT', 'INSERT', 'MERGE', 'PREPARE', 'REFRESH', 'RESET', 'REVOKE', 'ROLLBACK', 'SET', 'SHOW', 'START', 'TRUNCATE', 'UPDATE', 'USE', 'WITH', \u003cquery\u003e\""}],"isError":true}}`
-	createTableStatement := `"CREATE TABLE t (id BIGINT NOT NULL, name VARCHAR(255))"`
+	createTableStatement := fmt.Sprintf(`"CREATE TABLE %s (id BIGINT NOT NULL, name VARCHAR(255))"`, tableNameExecute)
 	mcpSelect1Want := `{"jsonrpc":"2.0","id":"invoke my-auth-required-tool","result":{"content":[{"type":"text","text":"{\"_col0\":1}"}]}}`
 	return select1Want, failInvocationWant, createTableStatement, mcpSelect1Want
+}
+
+func trinoInvocationTables(t *testing.T, ctx context.Context, pool *sql.DB) (string, string) {
+	t.Helper()
+	suffix := strings.ReplaceAll(uuid.New().String(), "-", "")
+	execute := "execute_sql_table_" + suffix
+	template := "template_param_table_" + suffix
+	registerTrinoTableCleanup(t, ctx, pool, execute)
+	registerTrinoTableCleanup(t, ctx, pool, template)
+	return execute, template
+}
+
+func registerTrinoTableCleanup(t *testing.T, ctx context.Context, pool *sql.DB, tableName string) {
+	t.Helper()
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		if _, err := pool.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName)); err != nil {
+			t.Logf("cleanup: failed to drop table %s: %s", tableName, err)
+		}
+	})
 }
 
 // setupTrinoTable creates and inserts data into a table of tool
@@ -240,14 +261,7 @@ func setupTrinoTable(t *testing.T, ctx context.Context, pool *sql.DB, createStat
 		t.Fatalf("unable to create test table %s: %s", tableName, err)
 	}
 
-	// Register cleanup immediately with WithoutCancel so it executes even if insert or test fails
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		if _, err := pool.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName)); err != nil {
-			t.Logf("cleanup: failed to drop table %s: %s", tableName, err)
-		}
-	})
+	registerTrinoTableCleanup(t, ctx, pool, tableName)
 
 	// Insert test data
 	if insertStatement != "" {
@@ -301,21 +315,7 @@ func TestTrinoToolEndpoints(t *testing.T) {
 	// create table name with UUID
 	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	tableNameAuth := "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	tableNameTemplateParam := "template_param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-
-	// Ensure table 't' from RunExecuteSqlToolInvokeTest is dropped even on failure
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		_, _ = pool.ExecContext(cleanupCtx, "DROP TABLE IF EXISTS t")
-	})
-
-	// Ensure template-param table is dropped even if intermediate steps fail
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		_, _ = pool.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableNameTemplateParam))
-	})
+	tableNameExecute, tableNameTemplateParam := trinoInvocationTables(t, ctx, pool)
 
 	// set up data for param tool
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getTrinoParamToolInfo(tableNameParam)
@@ -346,12 +346,12 @@ func TestTrinoToolEndpoints(t *testing.T) {
 	}
 
 	// Get configs for tests
-	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := getTrinoWants()
+	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := getTrinoWants(tableNameExecute)
 
 	// Run tests
 	tests.RunToolGetTest(t)
 	tests.RunToolInvokeTest(t, select1Want, tests.DisableArrayTest())
 	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
-	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want)
+	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithExecuteTableName(tableNameExecute))
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithInsert1Want(`[{"rows":1}]`))
 }
