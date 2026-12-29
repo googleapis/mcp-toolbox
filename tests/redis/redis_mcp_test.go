@@ -17,6 +17,7 @@ package redis
 import (
 	"context"
 	"fmt"
+
 	"regexp"
 	"testing"
 	"time"
@@ -45,6 +46,7 @@ func TestRedisMCPListTools(t *testing.T) {
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetRedisValkeyToolsConfigWithPrefix(sourceConfig, RedisToolType, prefix)
+
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
@@ -97,6 +99,7 @@ func TestRedisMCPCallTools(t *testing.T) {
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetRedisValkeyToolsConfigWithPrefix(sourceConfig, RedisToolType, prefix)
 
+
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
@@ -117,6 +120,7 @@ func TestRedisMCPCallTools(t *testing.T) {
 		tests.WithMyToolId3NameAliceWant(invokeParamWant),
 		tests.WithMyArrayToolWant(invokeParamWant),
 		tests.WithMyArrayToolArgs(map[string]any{"idArray": []any{1, 2, 3}, "nameArray": []any{"Alice", "Sid", "RandomName"}, "cmdArray": []any{"HGETALL", prefix + "row3"}}),
+
 		tests.WithMyToolById4Want(invokeIdNullWant),
 		tests.WithNullWant(nullWant),
 	)

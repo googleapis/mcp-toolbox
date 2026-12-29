@@ -17,6 +17,7 @@ package valkey
 import (
 	"context"
 	"fmt"
+
 	"regexp"
 	"testing"
 	"time"
@@ -43,6 +44,7 @@ func TestValkeyMCPListTools(t *testing.T) {
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetRedisValkeyToolsConfigWithPrefix(sourceConfig, ValkeyToolType, prefix)
+
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
@@ -92,6 +94,7 @@ func TestValkeyMCPCallTools(t *testing.T) {
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetRedisValkeyToolsConfigWithPrefix(sourceConfig, ValkeyToolType, prefix)
+
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {

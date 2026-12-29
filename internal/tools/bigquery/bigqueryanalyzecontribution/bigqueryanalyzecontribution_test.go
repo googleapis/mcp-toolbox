@@ -412,6 +412,15 @@ func TestInvokeProtectedWriteModeCreateSession(t *testing.T) {
 	var dryRunReceivedSessionID bool
 
 	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/tables/") {
+			tblType := "TABLE"
+			if strings.Contains(r.URL.Path, "authorized_view") {
+				tblType = "VIEW"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"type": tblType})
+			return
+		}
 		if strings.Contains(r.URL.Path, "/jobs") {
 			if r.Method == http.MethodGet {
 				resp := map[string]any{
@@ -477,7 +486,7 @@ func TestInvokeProtectedWriteModeCreateSession(t *testing.T) {
 						queryStats["ddlTargetTable"] = map[string]any{
 							"projectId": "test-project",
 							"datasetId": "_anon_session_dataset",
-							"tableId":   modelName,
+							"tableId":   "_01234567_89ab_cdef_0123_456789abcdef_" + modelName,
 						}
 					}
 
@@ -863,4 +872,117 @@ func TestInvokeMaximumBytesBilled(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInvokeQueryInputDataMustBeSelect(t *testing.T) {
+	// The mock BigQuery API answers dry runs and records any other job. A query
+	// containing ';' is reported as a multi-statement SCRIPT, as BigQuery does.
+	var mu sync.Mutex
+	var executedJobs int
+	var lastNonDryRunQuery string
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Configuration struct {
+				DryRun bool `json:"dryRun"`
+				Query  struct {
+					Query string `json:"query"`
+				} `json:"query"`
+			} `json:"configuration"`
+		}
+		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil || !body.Configuration.DryRun {
+			mu.Lock()
+			executedJobs++
+			lastNonDryRunQuery = body.Configuration.Query.Query
+			mu.Unlock()
+			http.Error(w, "not implemented", http.StatusNotFound)
+			return
+		}
+		statementType := "SELECT"
+		if strings.Contains(body.Configuration.Query.Query, ";") {
+			statementType = "SCRIPT"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jobReference": map[string]string{"projectId": "test-project", "jobId": "mock-job-id"},
+			"status":       map[string]any{"state": "DONE"},
+			"statistics":   map[string]any{"query": map[string]any{"statementType": statementType}},
+		})
+	}))
+	defer mockServer.Close()
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("failed to create context with logger: %v", err)
+	}
+	bqClient, err := bigqueryapi.NewClient(ctx, "test-project", option.WithEndpoint(mockServer.URL), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatalf("failed to create mocked BigQuery client: %v", err)
+	}
+	restService, err := bigqueryrestapi.NewService(ctx, option.WithEndpoint(mockServer.URL), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatalf("failed to create mocked BigQuery REST service: %v", err)
+	}
+	tool, err := bigqueryanalyzecontribution.Config{
+		ConfigBase: tools.ConfigBase{Name: "analyze_contribution_tool", Description: "Analyze Contribution"},
+		Type:       "bigquery-analyze-contribution",
+		Source:     "my-bq-source",
+	}.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("failed to initialize tool: %v", err)
+	}
+
+	// No allowedDatasets, so only the dry run guards the query.
+	testSrc := &bigquerycommon.MockSource{Client: bqClient, Service: restService}
+	params, err := tool.GetParameters(testSrc)
+	if err != nil {
+		t.Fatalf("failed to get parameters: %v", err)
+	}
+
+	t.Run("multi-statement injection is rejected before running any job", func(t *testing.T) {
+		paramVals, err := parameters.ParseParams(params, map[string]any{
+			"input_data":          "SELECT 1 AS revenue, TRUE AS is_test); DROP TABLE prod_dataset.users; --",
+			"contribution_metric": "SUM(revenue)",
+			"is_test_col":         "is_test",
+			"dimension_id_cols":   []any{"dim1"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("unexpected error parsing parameters: %v", err)
+		}
+
+		_, err = tool.Invoke(ctx, testSrc, paramVals, "")
+		wantErrSub := "The provided query has statement type 'SCRIPT'"
+		if err == nil || !strings.Contains(err.Error(), wantErrSub) {
+			t.Fatalf("Invoke() error = %v, want error containing %q", err, wantErrSub)
+		}
+		mu.Lock()
+		gotJobs := executedJobs
+		mu.Unlock()
+		if gotJobs != 0 {
+			t.Fatalf("Invoke() sent %d non-dry-run jobs, want 0", gotJobs)
+		}
+	})
+
+	t.Run("select query ending with single-line comment keeps closing parenthesis on next line", func(t *testing.T) {
+		input := "SELECT 1 AS revenue, TRUE AS is_test -- trailing comment"
+		paramVals, err := parameters.ParseParams(params, map[string]any{
+			"input_data":          input,
+			"contribution_metric": "SUM(revenue)",
+			"is_test_col":         "is_test",
+			"dimension_id_cols":   []any{"dim1"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("unexpected error parsing parameters: %v", err)
+		}
+
+		// The mock returns 404 for the CREATE TEMP MODEL execution job after dry run passes;
+		// inspect the generated SQL that was submitted.
+		_, _ = tool.Invoke(ctx, testSrc, paramVals, "")
+		mu.Lock()
+		gotSQL := lastNonDryRunQuery
+		mu.Unlock()
+		wantEmbedded := "(" + input + "\n)"
+		if !strings.Contains(gotSQL, wantEmbedded) {
+			t.Fatalf("CREATE TEMP MODEL query = %q, want embedded subquery %q", gotSQL, wantEmbedded)
+		}
+	})
 }

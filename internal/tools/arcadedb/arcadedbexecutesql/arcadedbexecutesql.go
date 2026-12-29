@@ -133,7 +133,8 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		query = "EXPLAIN " + sqlStr
 	}
 
-	resp, err := source.RunSQL(ctx, query, queryParams, t.Cfg.ReadOnly)
+	// A dry run always uses the read-only endpoint so the server refuses writes.
+	resp, err := source.RunSQL(ctx, query, queryParams, t.Cfg.ReadOnly || dryRun)
 	if err != nil {
 		return nil, util.ProcessGeneralError(err)
 	}

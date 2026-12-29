@@ -16,6 +16,7 @@ package primitives
 
 import (
 	"cmp"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -131,7 +132,7 @@ func (r *PrimitiveManager) GetGroup(groupName string) (group.Group, bool) {
 
 func (r *PrimitiveManager) SetPrimitives(sourcesMap map[string]sources.Source, authServicesMap map[string]auth.AuthService, embeddingModelsMap map[string]embeddingmodels.EmbeddingModel, toolsMap map[string]tools.Tool, promptsMap map[string]prompts.Prompt, resourcesMap map[string]resources.Resource, resourceTemplatesMap map[string]resources.ResourceTemplate, groupsMap map[string]group.Group) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	oldAuthServices := r.authServices
 	r.sources = sourcesMap
 	r.authServices = authServicesMap
 	r.embeddingModels = embeddingModelsMap
@@ -140,6 +141,30 @@ func (r *PrimitiveManager) SetPrimitives(sourcesMap map[string]sources.Source, a
 	r.resources = resourcesMap
 	r.resourceTemplates = resourceTemplatesMap
 	r.groups = groupsMap
+	r.mu.Unlock()
+
+	for _, oldSvc := range oldAuthServices {
+		if !isRetainedAuthService(oldSvc, authServicesMap) {
+			if closer, ok := oldSvc.(interface{ Close() }); ok {
+				closer.Close()
+			}
+		}
+	}
+}
+
+func isRetainedAuthService(oldSvc auth.AuthService, newMap map[string]auth.AuthService) bool {
+	rv := reflect.ValueOf(oldSvc)
+	if !rv.IsValid() || rv.Kind() != reflect.Pointer {
+		return false
+	}
+	oldPtr := rv.Pointer()
+	for _, newSvc := range newMap {
+		nrv := reflect.ValueOf(newSvc)
+		if nrv.IsValid() && nrv.Kind() == reflect.Pointer && nrv.Pointer() == oldPtr {
+			return true
+		}
+	}
+	return false
 }
 
 // AuthServices returns a copy of the auth services map
