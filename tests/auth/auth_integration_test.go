@@ -52,8 +52,6 @@ func TestMcpAuth(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	port := getFreePort(t)
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	// Set up generic auth mock server
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -122,6 +120,8 @@ func TestMcpAuth(t *testing.T) {
 			},
 		},
 	}
+	port := getFreePort(t)
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	args := []string{fmt.Sprintf("--toolbox-url=%s", baseURL), fmt.Sprintf("--port=%d", port)}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
@@ -473,9 +473,6 @@ func TestMcpAuthPRMURLWithPath(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	port := getFreePort(t)
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d/mcp", port)
-
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("failed to create RSA private key: %v", err)
@@ -519,6 +516,8 @@ func TestMcpAuthPRMURLWithPath(t *testing.T) {
 		},
 		"tools": map[string]any{},
 	}
+	port := getFreePort(t)
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d/mcp", port)
 	args := []string{fmt.Sprintf("--toolbox-url=%s", baseURL), fmt.Sprintf("--port=%d", port)}
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
