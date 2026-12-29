@@ -40,29 +40,24 @@ func TestDgraphMCPListTools(t *testing.T) {
 				"type":        "dgraph-dql",
 				"source":      "dgraph-db",
 				"description": "Simple tool to test end to end functionality.",
-				"statement":   "query { result(func: uid(0x1)) { constant: math(1) } }",
+				"statement":   "{result(func: uid(0x0)) {constant: math(1)}}",
+				"isQuery":     true,
+				"timeout":     "20s",
+				"parameters":  []any{},
 			},
 			"my-mutation-tool": map[string]any{
-				"type":        "dgraph-mutate",
+				"type":        "dgraph-dql",
 				"source":      "dgraph-db",
 				"description": "Tool to insert a node.",
-				"mutations": []any{
-					map[string]any{
-						"setJson": map[string]any{
-							"name": "{{.name}}",
-						},
-					},
-				},
-				"parameters": map[string]any{
-					"name": map[string]any{
-						"type":        "string",
-						"description": "Name of the node.",
-					},
+				"statement":   "{ set { _:a <name> $name . } }",
+				"isQuery":     false,
+				"timeout":     "20s",
+				"parameters": []any{
+					map[string]any{"name": "name", "type": "string", "description": "Name of the node."},
 				},
 			},
 		},
 	}
-
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
@@ -117,29 +112,24 @@ func TestDgraphMCPCallTools(t *testing.T) {
 				"type":        "dgraph-dql",
 				"source":      "dgraph-db",
 				"description": "Simple tool to test end to end functionality.",
-				"statement":   "query { result(func: uid(0x1)) { constant: math(1) } }",
+				"statement":   "{result(func: uid(0x0)) {constant: math(1)}}",
+				"isQuery":     true,
+				"timeout":     "20s",
+				"parameters":  []any{},
 			},
 			"my-mutation-tool": map[string]any{
-				"type":        "dgraph-mutate",
+				"type":        "dgraph-dql",
 				"source":      "dgraph-db",
 				"description": "Tool to insert a node.",
-				"mutations": []any{
-					map[string]any{
-						"setJson": map[string]any{
-							"name": "{{.name}}",
-						},
-					},
-				},
-				"parameters": map[string]any{
-					"name": map[string]any{
-						"type":        "string",
-						"description": "Name of the node.",
-					},
+				"statement":   "{ set { _:a <name> $name . } }",
+				"isQuery":     false,
+				"timeout":     "20s",
+				"parameters": []any{
+					map[string]any{"name": "name", "type": "string", "description": "Name of the node."},
 				},
 			},
 		},
 	}
-
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
