@@ -15,11 +15,8 @@
 package cloudgda_test
 
 import (
-	bigqueryapi "cloud.google.com/go/bigquery"
 	"context"
 	"encoding/json"
-	bq "google.golang.org/api/bigquery/v2"
-	"google.golang.org/api/option"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -27,6 +24,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	bigqueryapi "cloud.google.com/go/bigquery"
+	bq "google.golang.org/api/bigquery/v2"
+	"google.golang.org/api/option"
 )
 
 func TestIsCloudGDATestAgent(t *testing.T) {
