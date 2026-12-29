@@ -16,8 +16,11 @@ package server
 
 import (
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/googleapis/mcp-toolbox/internal/auth"
 )
 
 // ProtectedResourceMetadata represents the OAuth 2.0 Protected Resource Metadata document as defined in RFC 9728.
@@ -77,6 +80,25 @@ type ProtectedResourceMetadata struct {
 // getPRMURL returns the full URL to advertise in WWW-Authenticate headers.
 func (s *Server) getPRMURL() string {
 	return s.prmURL
+}
+
+// wwwAuthenticateHeader builds a WWW-Authenticate Bearer challenge header for an
+// MCP auth error, quoting parameter values so embedded quotes or control
+// characters cannot break out of the header parameter framing.
+func (s *Server) wwwAuthenticateHeader(mcpErr *auth.MCPAuthError) string {
+	switch mcpErr.Code {
+	case http.StatusForbidden:
+		return fmt.Sprintf(`Bearer error="insufficient_scope", scope=%q, resource_metadata=%q, error_description=%q`,
+			strings.Join(mcpErr.ScopesRequired, " "), s.getPRMURL(), mcpErr.Message)
+	case http.StatusUnauthorized:
+		if len(mcpErr.ScopesRequired) > 0 {
+			return fmt.Sprintf(`Bearer resource_metadata=%q, scope=%q`,
+				s.getPRMURL(), strings.Join(mcpErr.ScopesRequired, " "))
+		}
+		return fmt.Sprintf(`Bearer resource_metadata=%q`, s.getPRMURL())
+	default:
+		return ""
+	}
 }
 
 // parsePRMURL returns the full URL to advertise in WWW-Authenticate headers from a toolbox URL.

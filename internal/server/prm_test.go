@@ -15,7 +15,10 @@
 package server
 
 import (
+	"net/http"
 	"testing"
+
+	"github.com/googleapis/mcp-toolbox/internal/auth"
 )
 
 func TestGetPRMURL(t *testing.T) {
@@ -121,6 +124,68 @@ func TestGetPRMURL(t *testing.T) {
 				if s.getPRMURL() != got {
 					t.Errorf("s.getPRMURL() = %q, want %q", s.getPRMURL(), got)
 				}
+			}
+		})
+	}
+}
+
+func TestWWWAuthenticateHeader(t *testing.T) {
+	s := &Server{prmURL: "https://toolbox.example.com/.well-known/oauth-protected-resource"}
+
+	tests := []struct {
+		name   string
+		mcpErr *auth.MCPAuthError
+		want   string
+	}{
+		{
+			name: "401 without scopes",
+			mcpErr: &auth.MCPAuthError{
+				Code:    http.StatusUnauthorized,
+				Message: "missing access token",
+			},
+			want: `Bearer resource_metadata="https://toolbox.example.com/.well-known/oauth-protected-resource"`,
+		},
+		{
+			name: "401 with scopes",
+			mcpErr: &auth.MCPAuthError{
+				Code:           http.StatusUnauthorized,
+				Message:        "missing access token",
+				ScopesRequired: []string{"read:files", "write:files"},
+			},
+			want: `Bearer resource_metadata="https://toolbox.example.com/.well-known/oauth-protected-resource", scope="read:files write:files"`,
+		},
+		{
+			name: "403 standard message",
+			mcpErr: &auth.MCPAuthError{
+				Code:           http.StatusForbidden,
+				Message:        "insufficient scopes",
+				ScopesRequired: []string{"execute:sql"},
+			},
+			want: `Bearer error="insufficient_scope", scope="execute:sql", resource_metadata="https://toolbox.example.com/.well-known/oauth-protected-resource", error_description="insufficient scopes"`,
+		},
+		{
+			name: "403 escapes quotes, backslashes, and newlines",
+			mcpErr: &auth.MCPAuthError{
+				Code:           http.StatusForbidden,
+				Message:        "bad \"quote\" \\ path\r\nInjected: hdr",
+				ScopesRequired: []string{`scope"quoted`},
+			},
+			want: `Bearer error="insufficient_scope", scope="scope\"quoted", resource_metadata="https://toolbox.example.com/.well-known/oauth-protected-resource", error_description="bad \"quote\" \\ path\r\nInjected: hdr"`,
+		},
+		{
+			name: "500 returns empty header",
+			mcpErr: &auth.MCPAuthError{
+				Code:    http.StatusInternalServerError,
+				Message: "upstream failure",
+			},
+			want: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := s.wwwAuthenticateHeader(tc.mcpErr); got != tc.want {
+				t.Errorf("wwwAuthenticateHeader() = %q, want %q", got, tc.want)
 			}
 		})
 	}
