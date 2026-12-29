@@ -16,11 +16,14 @@ package cloudmonitoring_test
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/tools/cloudmonitoring"
@@ -106,6 +109,155 @@ func TestInitialize(t *testing.T) {
 	}
 }
 
+type mockSource struct {
+	runQuery func(projectID, query string) (any, error)
+}
+
+func (m *mockSource) SourceType() string {
+	return "cloud-monitoring"
+}
+
+func (m *mockSource) IsReadOnly() bool {
+	return false
+}
+
+func (m *mockSource) Client() *http.Client {
+	return nil
+}
+
+func (m *mockSource) RunQuery(projectID, query string) (any, error) {
+	if m.runQuery != nil {
+		return m.runQuery(projectID, query)
+	}
+	return nil, nil
+}
+
+func (m *mockSource) ToConfig() sources.SourceConfig {
+	return nil
+}
+
+func TestTool_Invoke(t *testing.T) {
+	mock := &mockSource{
+		runQuery: func(projectID, query string) (any, error) {
+			if projectID != "test-project" {
+				return nil, fmt.Errorf("unexpected projectID: got %q, want %q", projectID, "test-project")
+			}
+			if query != "up" {
+				return nil, fmt.Errorf("unexpected query: got %q, want %q", query, "up")
+			}
+			return map[string]any{
+				"status": "success",
+				"data": map[string]any{
+					"resultType": "vector",
+					"result":     []any{},
+				},
+			}, nil
+		},
+	}
+
+	cfg := cloudmonitoring.Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "test-monitoring-tool",
+			Description: "Query Prometheus metrics in Cloud Monitoring",
+		},
+		Type:   "cloud-monitoring-query-prometheus",
+		Source: "my-monitoring-source",
+	}
+
+	tool, err := cfg.Initialize(context.Background())
+	if err != nil {
+		t.Fatalf("Initialize() failed: %v", err)
+	}
+
+	params := parameters.ParamValues{
+		{Name: "projectId", Value: "test-project"},
+		{Name: "query", Value: "up"},
+	}
+
+	resp, toolErr := tool.Invoke(context.Background(), mock, params, "")
+	if toolErr != nil {
+		t.Fatalf("tool.Invoke() failed: %v", toolErr)
+	}
+	if resp == nil {
+		t.Fatalf("expected non-nil response from tool.Invoke()")
+	}
+
+	wantResp := map[string]any{
+		"status": "success",
+		"data": map[string]any{
+			"resultType": "vector",
+			"result":     []any{},
+		},
+	}
+	if diff := cmp.Diff(wantResp, resp); diff != "" {
+		t.Errorf("tool.Invoke() response mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTool_Invoke_Error(t *testing.T) {
+	mock := &mockSource{
+		runQuery: func(projectID, query string) (any, error) {
+			return nil, fmt.Errorf("query failed with status 400: bad promql syntax")
+		},
+	}
+
+	cfg := cloudmonitoring.Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "test-monitoring-tool-err",
+			Description: "Query Prometheus metrics with error",
+		},
+		Type:   "cloud-monitoring-query-prometheus",
+		Source: "my-monitoring-source",
+	}
+
+	tool, err := cfg.Initialize(context.Background())
+	if err != nil {
+		t.Fatalf("Initialize() failed: %v", err)
+	}
+
+	params := parameters.ParamValues{
+		{Name: "projectId", Value: "test-project"},
+		{Name: "query", Value: "invalid{{{"},
+	}
+
+	_, toolErr := tool.Invoke(context.Background(), mock, params, "")
+	if toolErr == nil {
+		t.Fatalf("expected tool.Invoke() to fail, got nil")
+	}
+	if !strings.Contains(toolErr.Error(), "query failed with status 400: bad promql syntax") {
+		t.Fatalf("unexpected error: got %v, want error containing %q", toolErr, "query failed with status 400: bad promql syntax")
+	}
+}
+
+func TestTool_Invoke_IncompatibleSource(t *testing.T) {
+	cfg := cloudmonitoring.Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "test-incompatible-tool",
+			Description: "Test incompatible source",
+		},
+		Type:   "cloud-monitoring-query-prometheus",
+		Source: "my-monitoring-source",
+	}
+
+	tool, err := cfg.Initialize(context.Background())
+	if err != nil {
+		t.Fatalf("Initialize() failed: %v", err)
+	}
+
+	params := parameters.ParamValues{
+		{Name: "projectId", Value: "test-project"},
+		{Name: "query", Value: "up"},
+	}
+
+	_, toolErr := tool.Invoke(context.Background(), nil, params, "")
+	if toolErr == nil {
+		t.Fatalf("expected error with nil source, got nil")
+	}
+	if !strings.Contains(toolErr.Error(), "source used is not compatible") {
+		t.Errorf("expected incompatible source error, got: %v", toolErr)
+	}
+}
+
 func TestParseFromYamlCloudMonitoring(t *testing.T) {
 	ctx, err := testutils.ContextWithNewLogger()
 	if err != nil {
@@ -168,7 +320,7 @@ func TestParseFromYamlCloudMonitoring(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unable to unmarshal: %s", err)
 			}
-			if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(cloudmonitoring.Config{})); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Fatalf("incorrect parse: diff %v", diff)
 			}
 		})
