@@ -4186,23 +4186,21 @@ func RunMySQLListTableStatsTest(t *testing.T, ctx context.Context, pool *sql.DB,
 
 				statusCode, mcpResp, err := InvokeMCPTool(t, "list_table_stats", args, nil)
 
-				// For the error case (expecting 500 in REST), we expect 200 OK in MCP with IsError=true
-				expectedStatus := tc.wantStatusCode
-				if tc.wantStatusCode == http.StatusInternalServerError {
-					expectedStatus = http.StatusOK
+				if err != nil {
+					t.Fatalf("invoking list_table_stats: %v", err)
 				}
-
-				if statusCode != expectedStatus {
-					t.Fatalf("wrong status code: got %d, want %d, err: %v", statusCode, expectedStatus, err)
+				if statusCode != tc.wantStatusCode {
+					t.Fatalf("wrong status code: got %d, want %d", statusCode, tc.wantStatusCode)
 				}
-
 				if tc.wantStatusCode == http.StatusInternalServerError {
-					if !mcpResp.Result.IsError {
-						t.Fatalf("expected error result for list_table_stats")
+					if mcpResp.Error == nil || mcpResp.Error.Code != jsonrpc.INTERNAL_ERROR || !strings.Contains(mcpResp.Error.Message, "schema match failed") {
+						t.Fatalf("expected a schema mismatch JSON-RPC error, got %v", mcpResp.Error)
 					}
-					return // Error case, no need to check result body
+					return
 				}
-
+				if mcpResp.Error != nil {
+					t.Fatalf("list_table_stats returned RPC error: %v", mcpResp.Error)
+				}
 				if mcpResp.Result.IsError {
 					t.Fatalf("list_table_stats returned error result: %v", mcpResp.Result)
 				}
@@ -4696,7 +4694,7 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 	}
 	t.Cleanup(func() {
 		dropTableStmt := fmt.Sprintf("DROP TABLE IF EXISTS %s", testTableName)
-		if _, err := pool.ExecContext(ctx, dropTableStmt); err != nil {
+		if _, err := pool.ExecContext(context.WithoutCancel(ctx), dropTableStmt); err != nil {
 			t.Logf("warning: unable to drop test table: %v", err)
 		}
 	})
