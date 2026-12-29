@@ -646,5 +646,5 @@ func TestDataplexMCPListTools(t *testing.T) {
 }
 
 func TestDataplexMCPCallTools(t *testing.T) {
-	runDataplexToolEndpointsTest(t, withDataplexMCP())
+	runDataplexToolEndpointsTest(t, withMCPExec())
 }

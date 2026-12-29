@@ -76,8 +76,9 @@ var (
 )
 
 const (
-	dataplexDatasetPrefix = "temp_toolbox_dataplex_test_"
-	dataplexBucketPrefix  = "temp-toolbox-test-"
+	dataplexDatasetPrefix   = "temp_toolbox_dataplex_test_"
+	dataplexBucketPrefix    = "temp-toolbox-test-"
+	dataplexTeardownTimeout = 3 * time.Minute
 )
 
 func getDataplexVars(t *testing.T) map[string]any {
@@ -123,34 +124,133 @@ type pollableDeleteOperation interface {
 	Done() bool
 }
 
-// waitSlowlyForDeletion blocks and polls the deletion operation status using
-// an exponential backoff, polling for the first time after 3s, doubling up to
-// a maximum of 60s.
-// We use our own function for polling LROs during the aspect type and data
-// product cleanup since the default op.Wait(ctx) method polls too quickly,
-// hitting rate limits (sending ~3 poll requests per call).
-func waitSlowlyForDeletion(ctx context.Context, op pollableDeleteOperation) error {
-	backoff := 3 * time.Second
-	const maxBackoff = 60 * time.Second
+var dataplexSleep = gax.Sleep
+
+func isTransientDataplexQuotaErr(err error) bool {
+	code := grpcstatus.Code(err)
+	return code == grpccodes.ResourceExhausted || code == grpccodes.Unavailable
+}
+
+func isDataProductNestedResourcesErr(err error) bool {
+	return grpcstatus.Code(err) == grpccodes.FailedPrecondition &&
+		strings.Contains(err.Error(), "has nested resources")
+}
+
+func retryDataplexDeleteOp[T any](
+	ctx context.Context,
+	retryNestedResources bool,
+	call func(context.Context) (T, error),
+) (T, error) {
+	const (
+		initialBackoff     = 5 * time.Second
+		quotaMinBackoff    = 15 * time.Second
+		maxBackoff         = 30 * time.Second
+		maxNonQuotaRetries = 5
+	)
+	backoff := initialBackoff
+	nonQuotaRetries := 0
 
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(backoff):
+		op, err := call(ctx)
+		if err == nil {
+			return op, nil
 		}
 
-		if err := op.Poll(ctx); err != nil {
+		if isTransientDataplexQuotaErr(err) {
+			wait := backoff
+			if wait < quotaMinBackoff {
+				wait = quotaMinBackoff
+			}
+			if wait > maxBackoff {
+				wait = maxBackoff
+			}
+			if sleepErr := dataplexSleep(ctx, wait); sleepErr != nil {
+				var zero T
+				return zero, fmt.Errorf("%w (last delete error: %v)", sleepErr, err)
+			}
+			backoff = wait * 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+
+		if retryNestedResources && isDataProductNestedResourcesErr(err) && nonQuotaRetries < maxNonQuotaRetries {
+			nonQuotaRetries++
+			wait := backoff
+			if wait > maxBackoff {
+				wait = maxBackoff
+			}
+			if sleepErr := dataplexSleep(ctx, wait); sleepErr != nil {
+				var zero T
+				return zero, fmt.Errorf("%w (last delete error: %v)", sleepErr, err)
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+
+		var zero T
+		return zero, err
+	}
+}
+
+// waitSlowlyForDeletion blocks and polls the deletion operation status using
+// an exponential backoff, polling for the first time after 3s and capping at
+// 30s. If Poll fails with a transient quota/availability error before the LRO
+// completes (!op.Done()), polling continues after backing off at least 15s so
+// the per-minute Dataplex API quota window can replenish.
+// We use our own function for polling deletion LROs since the default
+// op.Wait(ctx) method polls too quickly (hitting the 60 req/min/region limit)
+// and immediately aborts on ResourceExhausted.
+func waitSlowlyForDeletion(ctx context.Context, op pollableDeleteOperation) error {
+	const (
+		initialBackoff  = 3 * time.Second
+		quotaMinBackoff = 15 * time.Second
+		maxBackoff      = 30 * time.Second
+	)
+	backoff := initialBackoff
+	var lastErr error
+
+	for {
+		if err := dataplexSleep(ctx, backoff); err != nil {
+			if lastErr != nil {
+				return fmt.Errorf("%w (last poll error: %v)", err, lastErr)
+			}
 			return err
 		}
-		if op.Done() {
-			return nil
+
+		err := op.Poll(ctx)
+		if err == nil {
+			lastErr = nil
+			if op.Done() {
+				return nil
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
 		}
 
-		backoff *= 2
-		if backoff > maxBackoff {
-			backoff = maxBackoff
+		// Per cloud.google.com/go/longrunning.Operation.Poll, if Poll fails
+		// with a transport/quota RPC error, op is unmodified and op.Done()
+		// remains false. Only retry while the LRO itself has not completed.
+		if !op.Done() && isTransientDataplexQuotaErr(err) {
+			lastErr = err
+			backoff *= 2
+			if backoff < quotaMinBackoff {
+				backoff = quotaMinBackoff
+			}
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
 		}
+
+		return err
 	}
 }
 
@@ -194,7 +294,9 @@ func cleanupOldAspectTypes(t *testing.T, ctx context.Context, client *dataplex.C
 
 	for _, aspectTypeName := range aspectTypesToDelete {
 		deleteReq := &dataplexpb.DeleteAspectTypeRequest{Name: aspectTypeName}
-		op, err := client.DeleteAspectType(ctx, deleteReq)
+		op, err := retryDataplexDeleteOp(ctx, false, func(ctx context.Context) (*dataplex.DeleteAspectTypeOperation, error) {
+			return client.DeleteAspectType(ctx, deleteReq)
+		})
 		if err != nil {
 			t.Logf("Warning: Failed to delete aspect type %s: %v", aspectTypeName, err)
 			continue // Skip to the next item if initiation fails
@@ -251,6 +353,7 @@ func cleanupOldDataProducts(t *testing.T, ctx context.Context, client *dataplex.
 			Parent:   dpName,
 			PageSize: 50, // Max Data Assets per Data Product.
 		})
+		retryNestedResources := true
 		for {
 			asset, err := assetIt.Next()
 			if err == iterator.Done {
@@ -258,21 +361,33 @@ func cleanupOldDataProducts(t *testing.T, ctx context.Context, client *dataplex.
 			}
 			if err != nil {
 				t.Logf("Warning: Failed to list data assets for %s: %v", dpName, err)
+				retryNestedResources = false
 				break
 			}
-			op, err := client.DeleteDataAsset(ctx, &dataplexpb.DeleteDataAssetRequest{Name: asset.GetName()})
+			assetName := asset.GetName()
+			op, err := retryDataplexDeleteOp(ctx, false, func(ctx context.Context) (*dataplex.DeleteDataAssetOperation, error) {
+				return client.DeleteDataAsset(ctx, &dataplexpb.DeleteDataAssetRequest{Name: assetName})
+			})
 			if err != nil {
-				t.Logf("Warning: Failed to initiate DeleteDataAsset for %s: %v", asset.GetName(), err)
+				t.Logf("Warning: Failed to initiate DeleteDataAsset for %s: %v", assetName, err)
+				if grpcstatus.Code(err) != grpccodes.NotFound {
+					retryNestedResources = false
+				}
 				continue
 			}
 			if err := waitSlowlyForDeletion(ctx, op); err != nil {
-				t.Logf("Warning: Failed to wait for DeleteDataAsset %s: %v", asset.GetName(), err)
+				t.Logf("Warning: Failed to wait for DeleteDataAsset %s: %v", assetName, err)
+				if op.Done() && grpcstatus.Code(err) != grpccodes.NotFound {
+					retryNestedResources = false
+				}
 			} else {
-				t.Logf("cleanupOldDataProducts: Successfully deleted asset %s", asset.GetName())
+				t.Logf("cleanupOldDataProducts: Successfully deleted asset %s", assetName)
 			}
 		}
 
-		op, err := client.DeleteDataProduct(ctx, &dataplexpb.DeleteDataProductRequest{Name: dpName})
+		op, err := retryDataplexDeleteOp(ctx, retryNestedResources, func(ctx context.Context) (*dataplex.DeleteDataProductOperation, error) {
+			return client.DeleteDataProduct(ctx, &dataplexpb.DeleteDataProductRequest{Name: dpName})
+		})
 		if err != nil {
 			t.Logf("Warning: Failed to initiate DeleteDataProduct for %s: %v", dpName, err)
 			continue
@@ -325,14 +440,15 @@ func cleanupOldDataScans(t *testing.T, ctx context.Context, client *dataplex.Dat
 
 	for _, scanName := range dataScansToDelete {
 		deleteReq := &dataplexpb.DeleteDataScanRequest{Name: scanName, Force: true}
-		op, err := client.DeleteDataScan(ctx, deleteReq)
+		op, err := retryDataplexDeleteOp(ctx, false, func(ctx context.Context) (*dataplex.DeleteDataScanOperation, error) {
+			return client.DeleteDataScan(ctx, deleteReq)
+		})
 		if err != nil {
 			t.Logf("Warning: Failed to delete data scan %s: %v", scanName, err)
 			continue
 		}
 
-		err = op.Wait(ctx)
-		if err != nil {
+		if err := waitSlowlyForDeletion(ctx, op); err != nil {
 			t.Logf("Warning: Failed to wait for DeleteDataScan %s: %v", scanName, err)
 		} else {
 			t.Logf("cleanupOldDataScans: Successfully deleted data scan %s", scanName)
@@ -478,20 +594,25 @@ func setupDataplexSearchDataQualityScan(t *testing.T, ctx context.Context, clien
 	}
 
 	teardown := func(t *testing.T) {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 		defer cleanupCancel()
 		deleteDataScanReq := &dataplexpb.DeleteDataScanRequest{
 			Name:  fmt.Sprintf("%s/dataScans/%s", parent, dataScanId),
 			Force: true,
 		}
-		op, err := client.DeleteDataScan(cleanupCtx, deleteDataScanReq)
+		op, err := retryDataplexDeleteOp(cleanupCtx, false, func(ctx context.Context) (*dataplex.DeleteDataScanOperation, error) {
+			return client.DeleteDataScan(ctx, deleteDataScanReq)
+		})
 		if err != nil {
 			if grpcstatus.Code(err) != grpccodes.NotFound {
 				t.Errorf("Failed to delete data scan %s: %v", dataScanId, err)
 			}
 			return
 		}
-		if err := op.Wait(cleanupCtx); err != nil {
+		if err := waitSlowlyForDeletion(cleanupCtx, op); err != nil {
+			if grpcstatus.Code(err) == grpccodes.NotFound {
+				return
+			}
 			if op.Done() {
 				t.Errorf("Failed to delete data scan %s: %v", dataScanId, err)
 			} else {
@@ -535,137 +656,80 @@ func initDataplexDataProductConnection(ctx context.Context) (*dataplex.DataProdu
 	return client, nil
 }
 
-// dataplexTestConfig selects the protocol used by the shared runDataplex* helpers.
-type dataplexTestConfig struct {
+type dataplexExecConfig struct {
 	isMCP bool
 }
 
-// dataplexTestOption configures the shared runDataplex* helpers.
-type dataplexTestOption func(*dataplexTestConfig)
+type dataplexExecOption func(*dataplexExecConfig)
 
-// withDataplexMCP routes tool calls through the MCP endpoint instead of the
-// legacy /api endpoint.
-func withDataplexMCP() dataplexTestOption {
-	return func(c *dataplexTestConfig) {
+// withMCPExec runs tool calls over /mcp instead of the legacy /api endpoint.
+func withMCPExec() dataplexExecOption {
+	return func(c *dataplexExecConfig) {
 		c.isMCP = true
 	}
 }
 
-func newDataplexTestConfig(options []dataplexTestOption) dataplexTestConfig {
-	var c dataplexTestConfig
+// invokeDataplexTool calls a tool over /api, or over /mcp with withMCPExec(), and
+// checks the HTTP status. It returns the JSON result and any error the tool reported.
+func invokeDataplexTool(t *testing.T, toolName string, args map[string]any, headers map[string]string, wantStatusCode int, options ...dataplexExecOption) (result, toolErr string) {
+	t.Helper()
+	config := &dataplexExecConfig{}
 	for _, option := range options {
-		option(&c)
+		option(config)
 	}
-	return c
-}
 
-// dataplexToolResponse is a protocol-independent view of a single tool call.
-type dataplexToolResponse struct {
-	statusCode int    // HTTP status code of the response.
-	result     string // JSON-encoded tool result, set when the tool succeeded.
-	toolError  string // Error reported by the tool itself (an agent error).
-	raw        string // Raw response, used in failure messages.
-}
-
-// requireStatus fails the test if the response status code is not want.
-func (r dataplexToolResponse) requireStatus(t *testing.T, want int) {
-	t.Helper()
-	if r.statusCode != want {
-		t.Fatalf("response status code got %d, want %d\nResponse body: %s", r.statusCode, want, r.raw)
+	if config.isMCP {
+		statusCode, resp, err := tests.InvokeMCPTool(t, toolName, args, headers)
+		if statusCode != wantStatusCode {
+			t.Fatalf("response status code got %d, want %d: err=%v resp=%+v", statusCode, wantStatusCode, err, resp)
+		}
+		if statusCode != http.StatusOK {
+			return "", ""
+		}
+		if err != nil || resp == nil || resp.Error != nil {
+			t.Fatalf("unexpected MCP response from %s: err=%v resp=%+v", toolName, err, resp)
+		}
+		texts := make([]string, 0, len(resp.Result.Content))
+		for _, content := range resp.Result.Content {
+			texts = append(texts, content.Text)
+		}
+		if resp.Result.IsError {
+			return "", strings.Join(texts, "\n")
+		}
+		// MCP returns one content block per list element; join them back into the
+		// single JSON value that /api returns.
+		if len(texts) == 1 {
+			return texts[0], ""
+		}
+		return "[" + strings.Join(texts, ",") + "]", ""
 	}
-}
 
-// requireResult fails the test if the tool reported an error and otherwise
-// returns the JSON-encoded tool result.
-func (r dataplexToolResponse) requireResult(t *testing.T) string {
-	t.Helper()
-	if r.toolError != "" {
-		t.Fatalf("unexpected tool error: %s", r.toolError)
-	}
-	return r.result
-}
-
-// invokeDataplexTool calls toolName with args over the legacy /api endpoint,
-// or over /mcp when withDataplexMCP is set, and normalizes the response so the
-// shared helpers can make the same assertions for both protocols.
-func invokeDataplexTool(t *testing.T, toolName string, args map[string]any, headers map[string]string, options ...dataplexTestOption) dataplexToolResponse {
-	t.Helper()
-	if newDataplexTestConfig(options).isMCP {
-		return invokeDataplexMCPTool(t, toolName, args, headers)
-	}
-	return invokeDataplexAPITool(t, toolName, args, headers)
-}
-
-func invokeDataplexAPITool(t *testing.T, toolName string, args map[string]any, headers map[string]string) dataplexToolResponse {
-	t.Helper()
 	body, err := json.Marshal(args)
 	if err != nil {
 		t.Fatalf("error marshalling arguments for %s: %s", toolName, err)
 	}
 	url := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
 	resp, respBody := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(body), headers)
-	res := dataplexToolResponse{statusCode: resp.StatusCode, raw: string(respBody)}
-	if resp.StatusCode != http.StatusOK {
-		return res
+	if resp.StatusCode != wantStatusCode {
+		t.Fatalf("response status code got %d, want %d\nResponse body: %s", resp.StatusCode, wantStatusCode, string(respBody))
 	}
-
+	if resp.StatusCode != http.StatusOK {
+		return "", ""
+	}
 	var payload struct {
 		Result string `json:"result"`
 	}
 	if err := json.Unmarshal(respBody, &payload); err != nil {
 		t.Fatalf("error parsing response body: %s\nResponse body: %s", err, string(respBody))
 	}
-	// The legacy API reports tool errors as {"error": "..."} inside the result.
-	var toolErr map[string]any
-	if err := json.Unmarshal([]byte(payload.Result), &toolErr); err == nil && len(toolErr) == 1 {
-		if msg, ok := toolErr["error"].(string); ok {
-			res.toolError = msg
-			return res
+	// /api reports tool errors as {"error": "..."} inside the result.
+	var errResult map[string]any
+	if err := json.Unmarshal([]byte(payload.Result), &errResult); err == nil && len(errResult) == 1 {
+		if msg, ok := errResult["error"].(string); ok {
+			return "", msg
 		}
 	}
-	res.result = payload.Result
-	return res
-}
-
-func invokeDataplexMCPTool(t *testing.T, toolName string, args map[string]any, headers map[string]string) dataplexToolResponse {
-	t.Helper()
-	statusCode, resp, err := tests.InvokeMCPTool(t, toolName, args, headers)
-	res := dataplexToolResponse{statusCode: statusCode}
-	if resp == nil {
-		if err != nil {
-			res.raw = err.Error()
-		}
-		return res
-	}
-	if raw, err := json.Marshal(resp); err == nil {
-		res.raw = string(raw)
-	}
-	if statusCode != http.StatusOK {
-		return res
-	}
-	if resp.Error != nil {
-		t.Fatalf("unexpected JSON-RPC error calling %s: %s", toolName, res.raw)
-	}
-
-	texts := make([]string, 0, len(resp.Result.Content))
-	for _, content := range resp.Result.Content {
-		texts = append(texts, content.Text)
-	}
-	if resp.Result.IsError {
-		res.toolError = strings.Join(texts, "\n")
-		return res
-	}
-	// MCP splits a []any result into one content block per element; join them
-	// back into the single JSON value returned by the legacy API.
-	switch len(texts) {
-	case 0:
-		res.result = "[]"
-	case 1:
-		res.result = texts[0]
-	default:
-		res.result = "[" + strings.Join(texts, ",") + "]"
-	}
-	return res
+	return payload.Result, ""
 }
 
 // unmarshalDataplexList decodes a JSON array result, wrapping a single JSON
@@ -688,14 +752,21 @@ func TestDataplexToolEndpoints(t *testing.T) {
 
 // runDataplexToolEndpointsTest provisions the Dataplex test resources, starts
 // Toolbox and runs the shared tool invocation tests over the selected protocol.
-func runDataplexToolEndpointsTest(t *testing.T, options ...dataplexTestOption) {
-	isMCP := newDataplexTestConfig(options).isMCP
+func runDataplexToolEndpointsTest(t *testing.T, options ...dataplexExecOption) {
+	config := &dataplexExecConfig{}
+	for _, option := range options {
+		option(config)
+	}
 	sourceConfig := getDataplexVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
 	var args []string
-	if !isMCP {
+	if config.isMCP {
+		// The /api test uses up the Dataplex quota (60 requests per minute). Wait for it
+		// to reset so that creating the test resources doesn't fail.
+		time.Sleep(1 * time.Minute)
+	} else {
 		args = append(args, "--enable-api")
 	}
 	bigqueryClient, err := initBigQueryConnection(ctx, DataplexProject)
@@ -830,7 +901,7 @@ func runDataplexToolEndpointsTest(t *testing.T, options ...dataplexTestOption) {
 	}
 
 	// The tool manifests are checked by TestDataplexMCPListTools over MCP.
-	if !isMCP {
+	if !config.isMCP {
 		runDataplexToolGetTest(t)
 	}
 	runDataplexSearchEntriesToolInvokeTest(t, tableName1, datasetName1, options...)
@@ -927,12 +998,14 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 }
 
 func teardownDataProduct(t *testing.T, client *dataplex.DataProductClient, dataProductId string) {
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 	defer cleanupCancel()
 	deleteReq := &dataplexpb.DeleteDataProductRequest{
 		Name: fmt.Sprintf("projects/%s/locations/us/dataProducts/%s", DataplexProject, dataProductId),
 	}
-	op, err := client.DeleteDataProduct(cleanupCtx, deleteReq)
+	op, err := retryDataplexDeleteOp(cleanupCtx, true, func(ctx context.Context) (*dataplex.DeleteDataProductOperation, error) {
+		return client.DeleteDataProduct(ctx, deleteReq)
+	})
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			t.Logf("Data Product %s was not found, skipping deletion", dataProductId)
@@ -941,7 +1014,7 @@ func teardownDataProduct(t *testing.T, client *dataplex.DataProductClient, dataP
 		t.Errorf("Failed to initiate DeleteDataProduct for %s: %v", dataProductId, err)
 		return
 	}
-	err = op.Wait(cleanupCtx)
+	err = waitSlowlyForDeletion(cleanupCtx, op)
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			t.Logf("Data Product %s was not found during wait, skipping deletion", dataProductId)
@@ -1000,12 +1073,14 @@ func setupDataplexDataProduct(t *testing.T, ctx context.Context, client *dataple
 }
 
 func teardownDataAsset(t *testing.T, client *dataplex.DataProductClient, dataProductId string, dataAssetId string) {
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 	defer cleanupCancel()
 	deleteReq := &dataplexpb.DeleteDataAssetRequest{
 		Name: fmt.Sprintf("projects/%s/locations/us/dataProducts/%s/dataAssets/%s", DataplexProject, dataProductId, dataAssetId),
 	}
-	op, err := client.DeleteDataAsset(cleanupCtx, deleteReq)
+	op, err := retryDataplexDeleteOp(cleanupCtx, false, func(ctx context.Context) (*dataplex.DeleteDataAssetOperation, error) {
+		return client.DeleteDataAsset(ctx, deleteReq)
+	})
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			t.Logf("Data Asset %s was not found, skipping deletion", dataAssetId)
@@ -1014,7 +1089,7 @@ func teardownDataAsset(t *testing.T, client *dataplex.DataProductClient, dataPro
 		t.Errorf("Failed to initiate DeleteDataAsset for %s: %v", dataAssetId, err)
 		return
 	}
-	err = op.Wait(cleanupCtx)
+	err = waitSlowlyForDeletion(cleanupCtx, op)
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			t.Logf("Data Asset %s was not found during wait, skipping deletion", dataAssetId)
@@ -1103,14 +1178,16 @@ func setupDataplexThirdPartyAspectType(t *testing.T, ctx context.Context, client
 	}
 
 	teardown := func(t *testing.T) {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 		defer cleanupCancel()
 
 		// tear down aspect type
 		deleteAspectTypeReq := &dataplexpb.DeleteAspectTypeRequest{
 			Name: fmt.Sprintf("%s/aspectTypes/%s", parent, aspectTypeId),
 		}
-		op, err := client.DeleteAspectType(cleanupCtx, deleteAspectTypeReq)
+		op, err := retryDataplexDeleteOp(cleanupCtx, false, func(ctx context.Context) (*dataplex.DeleteAspectTypeOperation, error) {
+			return client.DeleteAspectType(ctx, deleteAspectTypeReq)
+		})
 		if err != nil {
 			if grpcstatus.Code(err) != grpccodes.NotFound {
 				t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
@@ -1118,6 +1195,9 @@ func setupDataplexThirdPartyAspectType(t *testing.T, ctx context.Context, client
 			return
 		}
 		if err := waitSlowlyForDeletion(cleanupCtx, op); err != nil {
+			if grpcstatus.Code(err) == grpccodes.NotFound {
+				return
+			}
 			if op.Done() {
 				t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
 			} else {
@@ -1534,7 +1614,7 @@ func runDataplexToolGetTest(t *testing.T) {
 	}
 }
 
-func runDataplexSearchEntriesToolInvokeTest(t *testing.T, tableName string, datasetName string, options ...dataplexTestOption) {
+func runDataplexSearchEntriesToolInvokeTest(t *testing.T, tableName string, datasetName string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -1618,12 +1698,13 @@ func runDataplexSearchEntriesToolInvokeTest(t *testing.T, tableName string, data
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, options...)
-			res.requireStatus(t, tc.wantStatusCode)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if tc.wantStatusCode != http.StatusOK {
 				return
 			}
-			resultStr := res.requireResult(t)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
 			entries, err := unmarshalDataplexList(resultStr)
 			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
@@ -1651,7 +1732,7 @@ func runDataplexSearchEntriesToolInvokeTest(t *testing.T, tableName string, data
 	}
 }
 
-func runDataplexLookupEntryToolInvokeTest(t *testing.T, tableName string, datasetName string, options ...dataplexTestOption) {
+func runDataplexLookupEntryToolInvokeTest(t *testing.T, tableName string, datasetName string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -1661,7 +1742,11 @@ func runDataplexLookupEntryToolInvokeTest(t *testing.T, tableName string, datase
 	tableEntry := fmt.Sprintf("%s/tables/%s", datasetEntry, tableName)
 
 	nonExistentDatasetStatus := http.StatusInternalServerError
-	if newDataplexTestConfig(options).isMCP {
+	config := &dataplexExecConfig{}
+	for _, option := range options {
+		option(config)
+	}
+	if config.isMCP {
 		nonExistentDatasetStatus = http.StatusOK
 	}
 
@@ -1760,13 +1845,14 @@ func runDataplexLookupEntryToolInvokeTest(t *testing.T, tableName string, datase
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, options...)
-			res.requireStatus(t, tc.wantStatusCode)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 
 			if tc.expectResult {
-				resultStr := res.requireResult(t)
+				if toolErr != "" {
+					t.Fatalf("unexpected tool error: %s", toolErr)
+				}
 				if resultStr == "" || resultStr == "{}" || resultStr == "null" {
-					t.Fatalf("Expected a result, but got: %s", res.raw)
+					t.Fatalf("Expected a result, but got: %q", resultStr)
 				}
 
 				var entry map[string]interface{}
@@ -1790,15 +1876,15 @@ func runDataplexLookupEntryToolInvokeTest(t *testing.T, tableName string, datase
 						t.Fatalf("Expected exactly one aspect, but got %d", len(aspects))
 					}
 				}
-			} else if res.statusCode == http.StatusOK && res.toolError == "" {
+			} else if tc.wantStatusCode == http.StatusOK && toolErr == "" {
 				// Non-200 responses carry their own error; a 200 must report a tool error.
-				t.Fatalf("Expected an error in response, but none was found. Response: %s", res.raw)
+				t.Fatalf("Expected an error in response, but none was found. Response: %s", resultStr)
 			}
 		})
 	}
 }
 
-func runDataplexSearchAspectTypesToolInvokeTest(t *testing.T, aspectTypeId string, options ...dataplexTestOption) {
+func runDataplexSearchAspectTypesToolInvokeTest(t *testing.T, aspectTypeId string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -1859,12 +1945,13 @@ func runDataplexSearchAspectTypesToolInvokeTest(t *testing.T, aspectTypeId strin
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, options...)
-			res.requireStatus(t, tc.wantStatusCode)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if tc.wantStatusCode != http.StatusOK {
 				return
 			}
-			resultStr := res.requireResult(t)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
 			entries, err := unmarshalDataplexList(resultStr)
 			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
@@ -1890,7 +1977,7 @@ func runDataplexSearchAspectTypesToolInvokeTest(t *testing.T, aspectTypeId strin
 	}
 }
 
-func runDataplexLookupContextToolInvokeTest(t *testing.T, tableName string, datasetName string, options ...dataplexTestOption) {
+func runDataplexLookupContextToolInvokeTest(t *testing.T, tableName string, datasetName string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -1957,14 +2044,15 @@ func runDataplexLookupContextToolInvokeTest(t *testing.T, tableName string, data
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, options...)
-			res.requireStatus(t, tc.wantStatusCode)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 
 			if !tc.expectResult {
 				return
 			}
 
-			resultStr := res.requireResult(t)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
 			var innerResult map[string]interface{}
 			if err := json.Unmarshal([]byte(resultStr), &innerResult); err != nil {
 				t.Fatalf("Error parsing inner result string: %v\nRaw string: %s", err, resultStr)
@@ -1983,7 +2071,7 @@ func runDataplexLookupContextToolInvokeTest(t *testing.T, tableName string, data
 	}
 }
 
-func runDataplexSearchDataQualityScansToolInvokeTest(t *testing.T, dataScanId string, tableName string, datasetName string, options ...dataplexTestOption) {
+func runDataplexSearchDataQualityScansToolInvokeTest(t *testing.T, dataScanId string, tableName string, datasetName string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -2059,12 +2147,13 @@ func runDataplexSearchDataQualityScansToolInvokeTest(t *testing.T, dataScanId st
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, options...)
-			res.requireStatus(t, tc.wantStatusCode)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if tc.wantStatusCode != http.StatusOK {
 				return
 			}
-			resultStr := res.requireResult(t)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
 			entries, err := unmarshalDataplexList(resultStr)
 			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
@@ -2090,7 +2179,7 @@ func runDataplexSearchDataQualityScansToolInvokeTest(t *testing.T, dataScanId st
 	}
 }
 
-func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 string, dataProductId2 string, options ...dataplexTestOption) {
+func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 string, dataProductId2 string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -2146,12 +2235,13 @@ func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 stri
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, options...)
-			res.requireStatus(t, tc.wantStatusCode)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
-			resultStr := res.requireResult(t)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
 			entries, err := unmarshalDataplexList(resultStr)
 			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
@@ -2192,7 +2282,7 @@ func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 stri
 	}
 }
 
-func runDataplexGetDataProductToolInvokeTest(t *testing.T, dataProductId string, options ...dataplexTestOption) {
+func runDataplexGetDataProductToolInvokeTest(t *testing.T, dataProductId string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -2250,12 +2340,13 @@ func runDataplexGetDataProductToolInvokeTest(t *testing.T, dataProductId string,
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, options...)
-			res.requireStatus(t, tc.wantStatusCode)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
-			resultStr := res.requireResult(t)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
 			var entry map[string]interface{}
 			if err := json.Unmarshal([]byte(resultStr), &entry); err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
@@ -2286,7 +2377,7 @@ func runDataplexGetDataProductToolInvokeTest(t *testing.T, dataProductId string,
 	}
 }
 
-func runDataplexListDataAssetsToolInvokeTest(t *testing.T, dataProductId string, dataAssetId string, options ...dataplexTestOption) {
+func runDataplexListDataAssetsToolInvokeTest(t *testing.T, dataProductId string, dataAssetId string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -2347,12 +2438,13 @@ func runDataplexListDataAssetsToolInvokeTest(t *testing.T, dataProductId string,
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, options...)
-			res.requireStatus(t, tc.wantStatusCode)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
-			resultStr := res.requireResult(t)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
 			entries, err := unmarshalDataplexList(resultStr)
 			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
@@ -2401,7 +2493,7 @@ func runDataplexListDataAssetsToolInvokeTest(t *testing.T, dataProductId string,
 	}
 }
 
-func runDataplexGetDataAssetToolInvokeTest(t *testing.T, dataProductId string, dataAssetId string, options ...dataplexTestOption) {
+func runDataplexGetDataAssetToolInvokeTest(t *testing.T, dataProductId string, dataAssetId string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -2462,13 +2554,14 @@ func runDataplexGetDataAssetToolInvokeTest(t *testing.T, dataProductId string, d
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, options...)
-			res.requireStatus(t, tc.wantStatusCode)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
 
-			resultStr := res.requireResult(t)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
 			var entry map[string]interface{}
 			if err := json.Unmarshal([]byte(resultStr), &entry); err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
@@ -2510,7 +2603,7 @@ func runDataplexGetDataAssetToolInvokeTest(t *testing.T, dataProductId string, d
 	}
 }
 
-func runDataplexCreateAndUpdateDataProductToolsInvokeTest(t *testing.T, client *dataplex.DataProductClient, dataProductIdAuth string, dataProductIdUnauth string, options ...dataplexTestOption) {
+func runDataplexCreateAndUpdateDataProductToolsInvokeTest(t *testing.T, client *dataplex.DataProductClient, dataProductIdAuth string, dataProductIdUnauth string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -2652,12 +2745,13 @@ func runDataplexCreateAndUpdateDataProductToolsInvokeTest(t *testing.T, client *
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, options...)
-			res.requireStatus(t, tc.wantStatusCode)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
-			resultStr := res.requireResult(t)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
 			var invokeResp map[string]interface{}
 			if err := json.Unmarshal([]byte(resultStr), &invokeResp); err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
@@ -2722,7 +2816,7 @@ func runDataplexCreateAndUpdateDataAssetToolsInvokeTest(
 	tableNameAuth string,
 	datasetNameUnauth string,
 	tableNameUnauth string,
-	options ...dataplexTestOption,
+	options ...dataplexExecOption,
 ) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
@@ -2850,13 +2944,14 @@ func runDataplexCreateAndUpdateDataAssetToolsInvokeTest(
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, options...)
-			res.requireStatus(t, tc.wantStatusCode)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
 
-			resultStr := res.requireResult(t)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
 			var invokeResp map[string]interface{}
 			if err := json.Unmarshal([]byte(resultStr), &invokeResp); err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
@@ -2920,8 +3015,7 @@ func runDataplexCreateAndUpdateDataAssetToolsInvokeTest(
 	}
 }
 
-func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, datasetName string, bucketName string, client *dataplex.DataScanClient, options ...dataplexTestOption) {
-	ctx := context.Background()
+func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, datasetName string, bucketName string, client *dataplex.DataScanClient, options ...dataplexExecOption) {
 	tableResource := fmt.Sprintf("//bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s", DataplexProject, datasetName, tableName)
 	bucketResource := fmt.Sprintf("//storage.googleapis.com/projects/%s/buckets/%s", DataplexProject, bucketName)
 
@@ -2979,11 +3073,12 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Step 1: Invoke Generate/Discover/Check Tool
-			generateRes := invokeDataplexTool(t, tc.generateToolName, tc.generateArgs, nil, options...)
-			generateRes.requireStatus(t, http.StatusOK)
-			resultStr := generateRes.requireResult(t)
+			resultStr, toolErr := invokeDataplexTool(t, tc.generateToolName, tc.generateArgs, nil, http.StatusOK, options...)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
 			if resultStr == "" {
-				t.Fatalf("expected string result from %s, got: %s", tc.generateToolName, generateRes.raw)
+				t.Fatalf("expected string result from %s, got: %s", tc.generateToolName, resultStr)
 			}
 
 			var resMap map[string]string
@@ -3007,21 +3102,26 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 				if scanID == "" {
 					return
 				}
-				cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 2*time.Minute)
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 				defer cleanupCancel()
 				parent := fmt.Sprintf("projects/%s/locations/us-central1", DataplexProject)
 				deleteReq := &dataplexpb.DeleteDataScanRequest{
 					Name:  fmt.Sprintf("%s/dataScans/%s", parent, scanID),
 					Force: true,
 				}
-				op, err := client.DeleteDataScan(cleanupCtx, deleteReq)
+				op, err := retryDataplexDeleteOp(cleanupCtx, false, func(ctx context.Context) (*dataplex.DeleteDataScanOperation, error) {
+					return client.DeleteDataScan(ctx, deleteReq)
+				})
 				if err != nil {
 					if grpcstatus.Code(err) != grpccodes.NotFound {
 						t.Errorf("Failed to delete scan template %s: %v", scanID, err)
 					}
 					return
 				}
-				if err := op.Wait(cleanupCtx); err != nil {
+				if err := waitSlowlyForDeletion(cleanupCtx, op); err != nil {
+					if grpcstatus.Code(err) == grpccodes.NotFound {
+						return
+					}
 					if op.Done() {
 						t.Errorf("Failed to delete scan template %s: %v", scanID, err)
 					} else {
@@ -3032,12 +3132,10 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 				t.Logf("cleanup: successfully deleted scan template %s", scanID)
 			}()
 			for i := 0; i < 90; i++ {
-				opRes := invokeDataplexTool(t, getOperationToolName, opArgs, nil, options...)
-				opRes.requireStatus(t, http.StatusOK)
+				opResultStr, opErr := invokeDataplexTool(t, getOperationToolName, opArgs, nil, http.StatusOK, options...)
 
 				// A tool error is retried like an operation that is not done yet.
-				if opRes.toolError == "" {
-					opResultStr := opRes.result
+				if opErr == "" {
 					var innerOp map[string]any
 					if err := json.Unmarshal([]byte(opResultStr), &innerOp); err != nil {
 						t.Fatalf("failed to unmarshal inner operation details: %v", err)
@@ -3079,19 +3177,19 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 			scanArgs := map[string]any{"scanId": scanID, "location": "us-central1"}
 
 			// Step 3: Get Run Status
-			runRes := invokeDataplexTool(t, getRunStatusToolName, scanArgs, nil, options...)
-			runRes.requireStatus(t, http.StatusOK)
-			if runRes.toolError == "" {
+			runStatusStr, runErr := invokeDataplexTool(t, getRunStatusToolName, scanArgs, nil, http.StatusOK, options...)
+			if runErr == "" {
 				var jobStatus map[string]any
-				if err := json.Unmarshal([]byte(runRes.result), &jobStatus); err != nil {
-					t.Fatalf("get_run_status returned invalid JSON: %v. Raw: %s", err, runRes.result)
+				if err := json.Unmarshal([]byte(runStatusStr), &jobStatus); err != nil {
+					t.Fatalf("get_run_status returned invalid JSON: %v. Raw: %s", err, runStatusStr)
 				}
 			}
 
 			// Step 4: Get Profile / Insights / Discovery / Quality Results
-			resultRes := invokeDataplexTool(t, tc.getResultToolName, scanArgs, nil, options...)
-			resultRes.requireStatus(t, http.StatusOK)
-			innerResultStr := resultRes.requireResult(t)
+			innerResultStr, resultErr := invokeDataplexTool(t, tc.getResultToolName, scanArgs, nil, http.StatusOK, options...)
+			if resultErr != "" {
+				t.Fatalf("unexpected tool error: %s", resultErr)
+			}
 
 			var scanData map[string]any
 			if err := json.Unmarshal([]byte(innerResultStr), &scanData); err != nil {
@@ -3106,7 +3204,7 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 	}
 }
 
-func runDataplexUpdateDataProductAspectsToolInvokeTest(t *testing.T, dataProductId string, aspectTypeId string, options ...dataplexTestOption) {
+func runDataplexUpdateDataProductAspectsToolInvokeTest(t *testing.T, dataProductId string, aspectTypeId string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -3184,13 +3282,14 @@ func runDataplexUpdateDataProductAspectsToolInvokeTest(t *testing.T, dataProduct
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, options...)
-			res.requireStatus(t, tc.wantStatusCode)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
 
-			resultStr := res.requireResult(t)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
 			var invokeResp map[string]interface{}
 			if err := json.Unmarshal([]byte(resultStr), &invokeResp); err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)

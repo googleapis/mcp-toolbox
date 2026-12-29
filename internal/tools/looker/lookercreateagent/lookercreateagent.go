@@ -75,18 +75,17 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
 	}
 
-	nameParameter := parameters.NewStringParameter("name", "The name of the agent.", parameters.WithStringDefault(""))
-	descriptionParameter := parameters.NewStringParameter("description", "The description of the agent.", parameters.WithStringDefault(""))
-	instructionsParameter := parameters.NewStringParameter("instructions", "The instructions (system prompt) for the agent.", parameters.WithStringDefault(""))
+	nameParameter := parameters.NewStringParameter("name", "The name of the agent.")
+	descriptionParameter := parameters.NewStringParameter("description", "The description of the agent.")
+	instructionsParameter := parameters.NewStringParameter("instructions", "Optional. The instructions (system prompt) for the agent.", parameters.WithStringDefault(""))
 	sourcesParameter := parameters.NewArrayParameter(
 		"sources",
-		"Optional. A list of JSON-encoded data sources for the agent (e.g., [{\"model\": \"my_model\", \"explore\": \"my_explore\"}]).",
+		"A list of data source objects for the agent (e.g., [{\"model\": \"my_model\", \"explore\": \"my_explore\"}]).",
 		parameters.NewMapParameter(
 			"source",
-			"A JSON-encoded source object with 'model' and 'explore' keys.",
+			"A data source object with 'model' and 'explore' keys.",
 			"string",
 		),
-		parameters.WithArrayRequired(false),
 	)
 
 	codeInterpreterParameter := parameters.NewBooleanParameter("code_interpreter", "Optional. Enables Code Interpreter for this Agent.", parameters.WithBooleanDefault(false))
@@ -153,14 +152,17 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	agentSources := make([]v4.Source, 0)
 	if sources, ok := mapParams["sources"].([]any); ok {
 		for _, s := range sources {
-			source := s.(map[string]any)
+			source, ok := s.(map[string]any)
+			if !ok {
+				return nil, util.NewAgentError("invalid source format: expected an object with 'model' and 'explore' keys", nil)
+			}
 			model, ok := source["model"].(string)
 			if !ok {
-				return nil, util.NewClientServerError("invalid source format: expected model of type string", http.StatusBadRequest, nil)
+				return nil, util.NewAgentError("invalid source format: expected model of type string", nil)
 			}
 			explore, ok := source["explore"].(string)
 			if !ok {
-				return nil, util.NewClientServerError("invalid source format: expected explore of type string", http.StatusBadRequest, nil)
+				return nil, util.NewAgentError("invalid source format: expected explore of type string", nil)
 			}
 			agentSources = append(agentSources, v4.Source{
 				Model:   &model,
@@ -168,19 +170,20 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 			})
 		}
 	} else {
-		return nil, util.NewClientServerError(fmt.Sprintf("invalid sources. got %T, expected []any", mapParams["sources"]), http.StatusBadRequest, nil)
+		return nil, util.NewAgentError("invalid sources: expected a list of source objects with 'model' and 'explore' keys", nil)
 	}
 
 	codeInterpreter, hasCodeInterpreter := mapParams["code_interpreter"].(bool)
 
 	if name == "" {
-		return nil, util.NewClientServerError(fmt.Sprintf("%s operation: name must be specified", t.Cfg.Type), http.StatusBadRequest, nil)
+		return nil, util.NewAgentError(fmt.Sprintf("%s operation: name must be specified", t.Cfg.Type), nil)
+	}
+	if description == "" {
+		return nil, util.NewAgentError(fmt.Sprintf("%s operation: description must be specified", t.Cfg.Type), nil)
 	}
 	body := v4.WriteAgent{
-		Name: &name,
-	}
-	if description != "" {
-		body.Description = &description
+		Name:        &name,
+		Description: &description,
 	}
 	if instructions != "" {
 		context := v4.Context{
