@@ -48,8 +48,6 @@ func setupMindsDBContainer(t *testing.T) (host, mysqlPort string) {
 	t.Helper()
 
 	const startupTimeout = 5 * time.Minute
-	ctx, cancel := context.WithTimeout(context.Background(), startupTimeout)
-	defer cancel()
 
 	req := testcontainers.ContainerRequest{
 		Image: "mindsdb/mindsdb:v26.1.0",
@@ -60,9 +58,11 @@ func setupMindsDBContainer(t *testing.T) (host, mysqlPort string) {
 		WaitingFor: wait.ForAll(
 			wait.ForListeningPort("47335/tcp").WithStartupTimeout(startupTimeout),
 			wait.ForHTTP("/api/util/ping").WithPort("47334/tcp").WithStartupTimeout(startupTimeout),
-		),
+		).WithDeadline(startupTimeout),
 	}
 
+	// Image pulls can take longer than the readiness checks on a cold cache.
+	ctx := t.Context()
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: req,
 		Started:          true,
