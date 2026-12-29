@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -30,6 +31,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
@@ -1721,7 +1723,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"my_string": "hello world",
 			},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": "hello"}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_string", Value: "hello"}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_string", Value: "hello", Secure: true}},
 		},
 		{
 			name: "not string",
@@ -1742,7 +1744,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"my_int": 100,
 			},
 			claimsMap: map[string]map[string]any{"other-auth-service": {"other_auth_field": 120}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_int", Value: 120}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_int", Value: 120, Secure: true}},
 		},
 		{
 			name: "not int",
@@ -1763,7 +1765,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"my_float": 1.5,
 			},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": 2.1}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_float", Value: 2.1}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_float", Value: 2.1, Secure: true}},
 		},
 		{
 			name: "not float",
@@ -1784,7 +1786,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"my_bool": true,
 			},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": false}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_bool", Value: false}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_bool", Value: false, Secure: true}},
 		},
 		{
 			name: "not bool",
@@ -1805,7 +1807,7 @@ func TestAuthParametersParse(t *testing.T) {
 				"username": "Violet",
 			},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": "Alice"}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "username", Value: "Alice"}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "username", Value: "Alice", Secure: true}},
 		},
 		{
 			name: "expect claim error",
@@ -1824,7 +1826,7 @@ func TestAuthParametersParse(t *testing.T) {
 			},
 			in:        map[string]any{"my_map": map[string]any{"key1": "val1"}},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": map[string]any{"authed_key": "authed_val"}}},
-			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_map", Value: map[string]any{"authed_key": "authed_val"}}},
+			want:      parameters.ParamValues{parameters.ParamValue{Name: "my_map", Value: map[string]any{"authed_key": "authed_val"}, Secure: true}},
 		},
 		{
 			name: "valueFromParam copies claim, not request argument",
@@ -1835,8 +1837,8 @@ func TestAuthParametersParse(t *testing.T) {
 			in:        map[string]any{"my_string": "hello world"},
 			claimsMap: map[string]map[string]any{"my-google-auth-service": {"auth_field": "hello"}},
 			want: parameters.ParamValues{
-				parameters.ParamValue{Name: "my_string", Value: "hello"},
-				parameters.ParamValue{Name: "my_copy", Value: "hello"},
+				parameters.ParamValue{Name: "my_string", Value: "hello", Secure: true},
+				parameters.ParamValue{Name: "my_copy", Value: "hello", Secure: true},
 			},
 		},
 	}
@@ -1907,9 +1909,9 @@ func TestAuthIntParameterJWTFloat64Claims(t *testing.T) {
 		t.Fatalf("ParseParams() unexpected error: %v", err)
 	}
 	want := parameters.ParamValues{
-		{Name: "tenant_id", Value: 42},
-		{Name: "org_ids", Value: []any{1, 2, 3}},
-		{Name: "quotas", Value: map[string]any{"reads": 100, "writes": 10}},
+		{Name: "tenant_id", Value: 42, Secure: true},
+		{Name: "org_ids", Value: []any{1, 2, 3}, Secure: true},
+		{Name: "quotas", Value: map[string]any{"reads": 100, "writes": 10}, Secure: true},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("ParseParams() mismatch (-want +got):\n%s", diff)
@@ -1947,7 +1949,7 @@ func TestIntParameterParseFloat64(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ParseParams(%v) unexpected error: %v", tc.in, err)
 				}
-				want := parameters.ParamValues{{Name: "val", Value: tc.want}}
+				want := parameters.ParamValues{{Name: "val", Value: tc.want, Secure: true}}
 				if diff := cmp.Diff(want, got); diff != "" {
 					t.Fatalf("ParseParams(%v) mismatch (-want +got):\n%s", tc.in, diff)
 				}
@@ -1970,7 +1972,7 @@ func TestIntParameterParseFloat64(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseParams() unexpected error: %v", err)
 		}
-		want := parameters.ParamValues{{Name: "ids", Value: []any{1, 2, -3, 0}}}
+		want := parameters.ParamValues{{Name: "ids", Value: []any{1, 2, -3, 0}, Secure: true}}
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Fatalf("ParseParams() mismatch (-want +got):\n%s", diff)
 		}
@@ -3529,6 +3531,169 @@ func TestSecureParametersNeverLeakSecretsInErrors(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "value is required") {
 			t.Fatalf("ParseParams() error = %q, want 'value is required'", err.Error())
+		}
+	})
+}
+
+func TestAuthAndTransitiveParamRedaction(t *testing.T) {
+	authSvc := []parameters.ParamAuthService{{Name: "oidc", Field: "sub"}}
+
+	t.Run("authServices parameter values are marked Secure and redacted", func(t *testing.T) {
+		const secretClaim = "secret-tenant-sub-999"
+		ps := parameters.Parameters{
+			parameters.NewStringParameter("tenant_id", "d", parameters.WithStringAuth(authSvc)),
+			parameters.NewStringParameter("visible", "d"),
+		}
+		got, err := parameters.ParseParams(
+			ps,
+			map[string]any{"visible": "public-ok"},
+			map[string]map[string]any{"oidc": {"sub": secretClaim}},
+		)
+		if err != nil {
+			t.Fatalf("ParseParams() unexpected error: %v", err)
+		}
+		if formatted := fmt.Sprintf("%s", got); strings.Contains(formatted, secretClaim) || !strings.Contains(formatted, "[REDACTED]") || !strings.Contains(formatted, "public-ok") {
+			t.Fatalf("unexpected formatted ParamValues: %s", formatted)
+		}
+	})
+
+	t.Run("authServices parse failure returns 401 ClientServerError without leaking claim", func(t *testing.T) {
+		const secretClaim = "secret-disallowed-claim-777"
+		tcs := []struct {
+			name   string
+			params parameters.Parameters
+			claim  any
+		}{
+			{
+				name: "type mismatch",
+				params: parameters.Parameters{
+					parameters.NewIntParameter("tenant_num", "d", parameters.WithIntAuth(authSvc)),
+				},
+				claim: secretClaim,
+			},
+			{
+				name: "disallowed value",
+				params: parameters.Parameters{
+					parameters.NewStringParameter("tenant_id", "d", parameters.WithStringAuth(authSvc), parameters.WithStringAllowedValues([]any{"tenant-a"})),
+				},
+				claim: secretClaim,
+			},
+			{
+				name: "array element type mismatch",
+				params: parameters.Parameters{
+					parameters.NewArrayParameter("tenant_ids", "d", parameters.NewIntParameter("item", "d"), parameters.WithArrayAuth(authSvc)),
+				},
+				claim: []any{secretClaim},
+			},
+			{
+				name: "map value type mismatch",
+				params: parameters.Parameters{
+					parameters.NewMapParameter("tenant_meta", "d", parameters.TypeInt, parameters.WithMapAuth(authSvc)),
+				},
+				claim: map[string]any{secretClaim: "bad"},
+			},
+			{
+				name: "valueFromParam copy from authServices",
+				params: parameters.Parameters{
+					parameters.NewStringParameter("tenant_id", "d", parameters.WithStringAuth(authSvc)),
+					&parameters.StringParameter{
+						CommonParameter: parameters.CommonParameter{
+							Name:           "tenant_copy",
+							Type:           parameters.TypeString,
+							Desc:           "d",
+							ValueFromParam: "tenant_id",
+							AllowedValues:  []any{"tenant-a"},
+						},
+					},
+				},
+				claim: secretClaim,
+			},
+		}
+		for _, tc := range tcs {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := parameters.ParseParams(tc.params, map[string]any{}, map[string]map[string]any{"oidc": {"sub": tc.claim}})
+				if err == nil {
+					t.Fatalf("ParseParams() expected error, got nil")
+				}
+				var csErr *util.ClientServerError
+				if !errors.As(err, &csErr) || csErr.Code != http.StatusUnauthorized {
+					t.Fatalf("ParseParams() error = %T (%v), want 401 *util.ClientServerError", err, err)
+				}
+				if strings.Contains(err.Error(), secretClaim) {
+					t.Fatalf("ParseParams() leaked secret claim %q: %q", secretClaim, err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("transitive valueFromParam sensitivity handles reverse order, cycles, and precedence", func(t *testing.T) {
+		// Reverse-declared chains (leaf before mid before root) plus a plain
+		// source that takes precedence over authServices when valueFromParam is set.
+		ps := parameters.Parameters{
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "leaf_copy", Type: parameters.TypeString, Desc: "d", ValueFromParam: "mid_copy"}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "mid_copy", Type: parameters.TypeString, Desc: "d", ValueFromParam: "root_secret"}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "root_secret", Type: parameters.TypeString, Desc: "d", Secure: true}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "auth_leaf", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_mid"}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "auth_mid", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_root"}},
+			parameters.NewStringParameter("auth_root", "d", parameters.WithStringAuth(authSvc)),
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "plain_override", Type: parameters.TypeString, Desc: "d", ValueFromParam: "plain", AuthServices: authSvc}},
+			parameters.NewStringParameter("plain", "d"),
+		}
+		wantSensitive := map[string]bool{
+			"leaf_copy": true, "mid_copy": true, "root_secret": true,
+			"auth_leaf": true, "auth_mid": true, "auth_root": true,
+			"plain_override": false, "plain": false,
+		}
+		for _, p := range ps {
+			if got := parameters.IsSensitiveParam(ps, p); got != wantSensitive[p.GetName()] {
+				t.Errorf("IsSensitiveParam(%q) = %v, want %v", p.GetName(), got, wantSensitive[p.GetName()])
+			}
+		}
+
+		// Cycles must terminate cleanly without hanging.
+		cyclic := parameters.Parameters{
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "a", Type: parameters.TypeString, Desc: "d", ValueFromParam: "b"}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "b", Type: parameters.TypeString, Desc: "d", ValueFromParam: "a"}},
+		}
+		if parameters.IsSensitiveParam(cyclic, cyclic[0]) {
+			t.Errorf("cyclic non-sensitive params reported sensitive = true")
+		}
+
+		gotGet, err := parameters.GetParams(ps, map[string]any{
+			"root_secret": "s1", "mid_copy": "s1", "leaf_copy": "s1",
+			"auth_root": "s2", "auth_mid": "s2", "auth_leaf": "s2",
+			"plain_override": "ok", "plain": "ok",
+		})
+		if err != nil {
+			t.Fatalf("GetParams() unexpected error: %v", err)
+		}
+		for _, pv := range gotGet {
+			if pv.Secure != wantSensitive[pv.Name] {
+				t.Errorf("GetParams() %q Secure = %v, want %v", pv.Name, pv.Secure, wantSensitive[pv.Name])
+			}
+		}
+
+		// 1-hop ParseParams propagates Secure for both secure and authServices sources.
+		oneHop := parameters.Parameters{
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "root_secret", Type: parameters.TypeString, Desc: "d", Secure: true}},
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "copy_secret", Type: parameters.TypeString, Desc: "d", ValueFromParam: "root_secret"}},
+			parameters.NewStringParameter("auth_root", "d", parameters.WithStringAuth(authSvc)),
+			&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "copy_auth", Type: parameters.TypeString, Desc: "d", ValueFromParam: "auth_root"}},
+			parameters.NewStringParameter("plain", "d"),
+		}
+		gotParse, err := parameters.ParseParams(
+			oneHop,
+			map[string]any{"root_secret": "s1", "plain": "ok"},
+			map[string]map[string]any{"oidc": {"sub": "s2"}},
+		)
+		if err != nil {
+			t.Fatalf("ParseParams() unexpected error: %v", err)
+		}
+		for _, pv := range gotParse {
+			want := pv.Name != "plain"
+			if pv.Secure != want {
+				t.Errorf("ParseParams() %q Secure = %v, want %v", pv.Name, pv.Secure, want)
+			}
 		}
 	})
 }

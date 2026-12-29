@@ -95,7 +95,6 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	allParameters := parameters.Parameters{
 		parameters.NewStringParameter("table_schema", "(Optional) The database where query statistics is to be executed. Check all queries visible to the current user if not specified", parameters.WithStringDefault("")),
 		parameters.NewIntParameter("limit", "(Optional) Max rows to return, default is 10", parameters.WithIntDefault(10)),
-		parameters.NewStringParameter("connected_schema", "(Optional) The database user is connected to, the value is set from env variable CLOUD_SQL_MYSQL_DATABASE or MYSQL_DATABASE", parameters.WithStringRequired(false)),
 	}
 
 	return Tool{
@@ -140,10 +139,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewAgentError("invalid 'limit' parameter; expected an integer", nil)
 	}
 	// Validate connected schema is either skipped or same as queried schema
-	connected_schema, _ := paramsMap["connected_schema"].(string)
-	if connected_schema == "" {
-		connected_schema = source.MySQLDatabase()
-	}
+	connected_schema := source.MySQLDatabase()
 	if table_schema != connected_schema && connected_schema != "" && table_schema != "" {
 		err := fmt.Errorf("error: connected schema '%s' does not match queried schema '%s'", connected_schema, table_schema)
 		return nil, util.NewAgentError("SCHEMA_MATCH_FAILED", err)
