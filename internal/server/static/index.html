@@ -12,13 +12,6 @@
 
     <script src="/ui/js/navbar.js?v=2"></script>
     <script src="/ui/js/mainContent.js?v=2"></script>
-    <script>
-        document.addEventListener('DOMContentLoaded', () => {
-            const navbarContainer = document.getElementById('navbar-container');
-            const activeNav = navbarContainer.getAttribute('data-active-nav');
-            renderNavbar('navbar-container', activeNav);
-            renderMainContent('main-content-container', 'homepage-info', getHomepageInstructions())
-        });
-    </script>
+    <script src="/ui/js/bootstrap.js?v=2"></script>
 </body>
 </html>

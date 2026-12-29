@@ -22,6 +22,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -656,6 +657,23 @@ func GetMySQLTmplToolStatement() (string, string) {
 	return tmplSelectCombined, tmplSelectFilterCombined
 }
 
+const postgresCleanupTimeout = 2 * time.Minute
+
+// postgresCleanupContext derives a bounded, uncanceled context so Postgres DDL
+// teardown still completes when the test context expires while avoiding hangs
+// on blocked locks.
+func postgresCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), postgresCleanupTimeout)
+}
+
+// GetPostgresExecuteSqlCreateTableStatement returns the CREATE TABLE statement
+// used by RunExecuteSqlToolInvokeTest for Postgres-compatible databases. Pass a
+// per-run (UUID-suffixed) table name together with WithExecuteTableName so
+// concurrent runs against a shared instance do not collide on a fixed name.
+func GetPostgresExecuteSqlCreateTableStatement(tableName string) string {
+	return fmt.Sprintf(`"CREATE TABLE %s (id SERIAL PRIMARY KEY, name TEXT)"`, tableName)
+}
+
 // GetPostgresWants return the expected wants for postgres
 func GetPostgresWants() (string, string, string, string) {
 	select1Want := "[{\"?column?\":1}]"
@@ -684,32 +702,47 @@ func GetMySQLWants() (string, string, string, string) {
 }
 
 // SetupPostgresSQLTable creates and inserts data into a table of tool
-// compatible with postgres-sql tool
+// compatible with postgres-sql tool.
+//
+// The drop is registered with t.Cleanup as soon as the table is created, so the
+// table is removed even if the insert fails. The returned teardown is
+// idempotent and may still be called (or deferred) by the caller.
 func SetupPostgresSQLTable(t *testing.T, ctx context.Context, pool *pgxpool.Pool, createStatement, insertStatement, tableName string, params []any) func(*testing.T) {
-	err := pool.Ping(ctx)
-	if err != nil {
+	t.Helper()
+	if err := pool.Ping(ctx); err != nil {
 		t.Fatalf("unable to connect to test database: %s", err)
 	}
 
-	// Create table
-	_, err = pool.Query(ctx, createStatement)
-	if err != nil {
+	// Create table using Exec (not Query) so no rows are left open on the pool.
+	if _, err := pool.Exec(ctx, createStatement); err != nil {
 		t.Fatalf("unable to create test table %s: %s", tableName, err)
 	}
+	teardown := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName)); err != nil {
+			t.Errorf("Teardown failed: %s", err)
+		}
+	})
 
 	// Insert test data
-	_, err = pool.Query(ctx, insertStatement, params...)
-	if err != nil {
+	if _, err := pool.Exec(ctx, insertStatement, params...); err != nil {
 		t.Fatalf("unable to insert test data: %s", err)
 	}
 
-	return func(t *testing.T) {
-		// tear down test
-		_, err = pool.Exec(context.WithoutCancel(ctx), fmt.Sprintf("DROP TABLE %s;", tableName))
-		if err != nil {
-			t.Errorf("Teardown failed: %s", err)
-		}
-	}
+	return func(*testing.T) { teardown() }
+}
+
+// RegisterTeardown registers fn with t.Cleanup and returns an idempotent
+// wrapper around it. Setup helpers call it right after creating an object so
+// the object is removed even if a later setup step calls t.Fatal, while callers
+// can still run the returned function early (e.g. via defer).
+func RegisterTeardown(t *testing.T, fn func()) func() {
+	t.Helper()
+	var once sync.Once
+	run := func() { once.Do(fn) }
+	t.Cleanup(run)
+	return run
 }
 
 // SetupMsSQLTable creates and inserts data into a table of tool
@@ -734,7 +767,7 @@ func SetupMsSQLTable(t *testing.T, ctx context.Context, pool *sql.DB, createStat
 
 	return func(t *testing.T) {
 		// tear down test
-		_, err = pool.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("DROP TABLE %s;", tableName))
+		_, err = pool.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName))
 		if err != nil {
 			t.Errorf("Teardown failed: %s", err)
 		}
@@ -763,7 +796,7 @@ func SetupMySQLTable(t *testing.T, ctx context.Context, pool *sql.DB, createStat
 
 	return func(t *testing.T) {
 		// tear down test
-		_, err = pool.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("DROP TABLE %s;", tableName))
+		_, err = pool.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName))
 		if err != nil {
 			t.Errorf("Teardown failed: %s", err)
 		}
@@ -1027,18 +1060,20 @@ func TestCloudSQLMySQL_IPTypeParsingFromYAML(t *testing.T) {
 	}
 }
 
-// Finds and drops all tables in a postgres database.
+// Finds and drops all tables matching uniqueID in a postgres database.
 func CleanupPostgresTables(t *testing.T, ctx context.Context, pool *pgxpool.Pool, uniqueID string) {
+	cleanupCtx, cancel := postgresCleanupContext(ctx)
+	defer cancel()
 
 	query := `
 		SELECT table_name FROM information_schema.tables
 		WHERE table_schema = 'public' 
 		AND table_name LIKE $1;`
-	rows, err := pool.Query(ctx, query, "%\\_"+uniqueID)
+	rows, err := pool.Query(cleanupCtx, query, "%\\_"+uniqueID)
 	if err != nil {
-		t.Fatalf("Failed to query for tables for uniqueID %s in 'public' schema: %v", uniqueID, err)
+		t.Errorf("Failed to query for tables for uniqueID %s in 'public' schema: %v", uniqueID, err)
+		return
 	}
-	defer rows.Close()
 
 	var tablesToDrop []string
 	for rows.Next() {
@@ -1048,6 +1083,10 @@ func CleanupPostgresTables(t *testing.T, ctx context.Context, pool *pgxpool.Pool
 			continue
 		}
 		tablesToDrop = append(tablesToDrop, fmt.Sprintf("public.%q", tableName))
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Errorf("Failed to iterate tables for uniqueID %s: %v", uniqueID, err)
 	}
 
 	if len(tablesToDrop) == 0 {
@@ -1059,22 +1098,38 @@ func CleanupPostgresTables(t *testing.T, ctx context.Context, pool *pgxpool.Pool
 
 	dropQuery := fmt.Sprintf("DROP TABLE IF EXISTS %s CASCADE;", strings.Join(tablesToDrop, ", "))
 
-	if _, err := pool.Exec(ctx, dropQuery); err != nil {
-		t.Fatalf("Failed to drop tables for uniqueID %s in 'public' schema: %v", uniqueID, err)
+	if _, err := pool.Exec(cleanupCtx, dropQuery); err != nil {
+		t.Errorf("Failed to drop tables for uniqueID %s in 'public' schema: %v", uniqueID, err)
 	} else {
 		t.Logf("INTEGRATION CLEANUP SUCCESS: Wiped all tables for uniqueID: %s", uniqueID)
 	}
 }
 
-// Finds and drops tables older than 2 hours in a mysql database.
-func CleanupMySQLTables(t *testing.T, ctx context.Context, pool *sql.DB) {
+// Finds and drops all tables matching uniqueID (plus stale leaked tables older than 2 hours) in a mysql database.
+func CleanupMySQLTables(t *testing.T, ctx context.Context, pool *sql.DB, uniqueID string) {
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatalf("Failed to acquire MySQL connection for cleanup: %v", err)
+	}
+	defer conn.Close()
+
+	// Align session time_zone with SYSTEM so information_schema.tables.create_time
+	// and NOW() are compared in the same timezone.
+	if _, err := conn.ExecContext(ctx, "SET SESSION time_zone = 'SYSTEM';"); err != nil {
+		t.Fatalf("Failed to set MySQL session time_zone for cleanup: %v", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(ctx, "SET SESSION time_zone = @@global.time_zone;")
+	}()
+
 	query := `
 	SELECT table_name FROM information_schema.tables
-	WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' AND create_time < NOW() - INTERVAL 2 HOUR;`
+	WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'
+	AND (table_name LIKE ? OR create_time < NOW() - INTERVAL 2 HOUR);`
 
-	rows, err := pool.QueryContext(ctx, query)
+	rows, err := conn.QueryContext(ctx, query, "%\\_"+uniqueID)
 	if err != nil {
-		t.Fatalf("Failed to query for all MySQL tables: %v", err)
+		t.Fatalf("Failed to query for MySQL tables for uniqueID %s: %v", uniqueID, err)
 	}
 	defer rows.Close()
 
@@ -1085,47 +1140,79 @@ func CleanupMySQLTables(t *testing.T, ctx context.Context, pool *sql.DB) {
 			t.Errorf("Failed to scan MySQL table name: %v", err)
 			continue
 		}
-		tablesToDrop = append(tablesToDrop, fmt.Sprintf("`%s`", tableName))
+		tablesToDrop = append(tablesToDrop, fmt.Sprintf("`%s`", strings.ReplaceAll(tableName, "`", "``")))
 	}
 
 	if len(tablesToDrop) == 0 {
+		t.Logf("INTEGRATION CLEANUP: No MySQL tables found for uniqueID: %s", uniqueID)
 		return
 	}
 
-	// Disable foreign key checks, drop all tables and re-enable
-	if _, err := pool.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 0;"); err != nil {
+	t.Logf("INTEGRATION CLEANUP: Dropping %d MySQL tables (uniqueID %s + >2h stale): %v", len(tablesToDrop), uniqueID, tablesToDrop)
+
+	// Disable foreign key checks on this session connection, drop matching tables, and re-enable.
+	if _, err := conn.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 0;"); err != nil {
 		t.Fatalf("Failed to disable MySQL foreign key checks: %v", err)
 	}
 
 	dropQuery := fmt.Sprintf("DROP TABLE IF EXISTS %s;", strings.Join(tablesToDrop, ", "))
 
-	if _, err := pool.ExecContext(ctx, dropQuery); err != nil {
-		// Try to re-enable checks even if drop fails
-		if _, err := pool.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 1;"); err != nil {
-			t.Logf("Also failed to re-enable foreign key checks: %v", err)
+	if _, err := conn.ExecContext(ctx, dropQuery); err != nil {
+		if _, fkErr := conn.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 1;"); fkErr != nil {
+			t.Logf("Also failed to re-enable foreign key checks: %v", fkErr)
 		}
-		t.Fatalf("Failed to drop all MySQL tables: %v", err)
+		t.Fatalf("Failed to drop MySQL tables for uniqueID %s: %v", uniqueID, err)
 	}
 
-	// Re-enable foreign key checks
-	if _, err := pool.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 1;"); err != nil {
+	if _, err := conn.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 1;"); err != nil {
 		t.Fatalf("Failed to re-enable MySQL foreign key checks: %v", err)
 	}
+	t.Logf("INTEGRATION CLEANUP SUCCESS: Wiped MySQL tables for uniqueID: %s", uniqueID)
 }
 
-// Finds and drops user tables older than 2 hours in an mssql database.
-func CleanupMSSQLTables(t *testing.T, ctx context.Context, pool *sql.DB) {
-	disableConstraintsCmd := "EXEC sp_MSforeachtable 'ALTER TABLE ? NOCHECK CONSTRAINT ALL', @whereand = 'AND O.Type = ''U'' AND O.crdate < DATEADD(HOUR, -2, GETDATE())'"
-	if _, err := pool.ExecContext(ctx, disableConstraintsCmd); err != nil {
-		t.Fatalf("Failed to disable MSSQL constraints: %v", err)
+// Finds and drops all user tables matching uniqueID (plus stale leaked tables older than 2 hours) in an mssql database.
+func CleanupMSSQLTables(t *testing.T, ctx context.Context, pool *sql.DB, uniqueID string) {
+	query := `
+	SELECT s.name, t.name
+	FROM sys.tables t
+	JOIN sys.schemas s ON t.schema_id = s.schema_id
+	WHERE t.type = 'U' AND t.is_ms_shipped = 0
+	AND (t.name LIKE @p1 OR t.create_date < DATEADD(HOUR, -2, GETDATE()));`
+
+	rows, err := pool.QueryContext(ctx, query, "%[_]"+uniqueID)
+	if err != nil {
+		t.Fatalf("Failed to query for MSSQL tables for uniqueID %s: %v", uniqueID, err)
+	}
+	defer rows.Close()
+
+	var tablesToDrop []string
+	var disableStmts []string
+	for rows.Next() {
+		var schemaName, tableName string
+		if err := rows.Scan(&schemaName, &tableName); err != nil {
+			t.Errorf("Failed to scan MSSQL table name: %v", err)
+			continue
+		}
+		qualified := fmt.Sprintf("[%s].[%s]", strings.ReplaceAll(schemaName, "]", "]]"), strings.ReplaceAll(tableName, "]", "]]"))
+		tablesToDrop = append(tablesToDrop, qualified)
+		escapedLiteral := strings.ReplaceAll(qualified, "'", "''")
+		disableStmts = append(disableStmts, fmt.Sprintf("IF OBJECT_ID(N'%s', N'U') IS NOT NULL ALTER TABLE %s NOCHECK CONSTRAINT ALL;", escapedLiteral, qualified))
 	}
 
-	// drop 'U' (User Tables) older than 2 hours
-	dropTablesCmd := "EXEC sp_MSforeachtable 'DROP TABLE ?', @whereand = 'AND O.Type = ''U'' AND O.crdate < DATEADD(HOUR, -2, GETDATE())'"
-	if _, err := pool.ExecContext(ctx, dropTablesCmd); err != nil {
-		t.Fatalf("Failed to drop all MSSQL tables: %v", err)
+	if len(tablesToDrop) == 0 {
+		t.Logf("INTEGRATION CLEANUP: No MSSQL tables found for uniqueID: %s", uniqueID)
+		return
 	}
 
+	t.Logf("INTEGRATION CLEANUP: Dropping %d MSSQL tables (uniqueID %s + >2h stale): %v", len(tablesToDrop), uniqueID, tablesToDrop)
+	if _, err := pool.ExecContext(ctx, strings.Join(disableStmts, " ")); err != nil {
+		t.Logf("Warning: failed to disable constraints on MSSQL tables before drop: %v", err)
+	}
+	dropQuery := fmt.Sprintf("DROP TABLE IF EXISTS %s;", strings.Join(tablesToDrop, ", "))
+	if _, err := pool.ExecContext(ctx, dropQuery); err != nil {
+		t.Fatalf("Failed to drop MSSQL tables for uniqueID %s: %v", uniqueID, err)
+	}
+	t.Logf("INTEGRATION CLEANUP SUCCESS: Wiped MSSQL tables for uniqueID: %s", uniqueID)
 }
 
 // finds and deletes all tables in a Bigtable instance that match the uniqueID.

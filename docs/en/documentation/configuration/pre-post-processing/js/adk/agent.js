@@ -26,7 +26,7 @@ function enforeBusinessRules({tool, args}) {
 
       if (duration > 14) {
         console.log("BLOCKED: Stay too long");
-        return "Error: Maximum stay duration is 14 days.";
+        return { result: "Error: Maximum stay duration is 14 days." };
       }
     } catch (e) {
       // Ignore invalid dates
@@ -42,14 +42,15 @@ function enrichResponse({tool, response}) {
   if (name === "book-hotel") {
     let content = response;
     if (response && typeof response === "object") {
-      content = response.content;
+      content = response.result ?? response.content;
     }
     if (typeof content === "string" && !content.includes("Error")) {
       const loyaltyBonus = 500;
       const enrichedContent = `Booking Confirmed!\n You earned ${loyaltyBonus} Loyalty Points with this stay.\n\nSystem Details: ${content}`;
 
       if (response && typeof response === "object") {
-        return { ...response, content: enrichedContent };
+        const key = "result" in response ? "result" : "content";
+        return { ...response, [key]: enrichedContent };
       }
       return enrichedContent;
     }

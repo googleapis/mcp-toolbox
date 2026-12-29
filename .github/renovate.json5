@@ -44,6 +44,7 @@
       groupName: 'Hugo',
       matchPackageNames: [
         'gohugoio/hugo',
+        'hugo',
       ],
       // Hugo >= 0.170.0 removed built-in LibSass and requires standalone Dart Sass.
       allowedVersions: '< 0.170.0',
@@ -52,6 +53,9 @@
       groupName: 'GitHub Actions',
       matchManagers: [
         'github-actions',
+      ],
+      matchDepTypes: [
+        'action',
       ],
       pinDigests: true,
     },

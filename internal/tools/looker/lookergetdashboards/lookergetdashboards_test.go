@@ -137,6 +137,7 @@ func TestInvokeLookerGetDashboards(t *testing.T) {
 		_, _ = w.Write([]byte(`[
 			{
 				"id": "101",
+				"slug": "AbCdEfGhIjKlMnOpQrSt12",
 				"title": "Executive Sales Dashboard",
 				"description": "Official Q3 revenue numbers",
 				"certification_metadata": {
@@ -193,8 +194,8 @@ func TestInvokeLookerGetDashboards(t *testing.T) {
 		t.Fatalf("unexpected invoke error: %v", toolboxErr)
 	}
 
-	if requestedFields != "id,title,description,certification_metadata" {
-		t.Errorf("expected fields query param 'id,title,description,certification_metadata', got %q", requestedFields)
+	if requestedFields != "id,slug,title,description,certification_metadata" {
+		t.Errorf("expected fields query param 'id,slug,title,description,certification_metadata', got %q", requestedFields)
 	}
 
 	gotList, ok := got.([]any)
@@ -206,7 +207,7 @@ func TestInvokeLookerGetDashboards(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected map for first result, got %T", gotList[0])
 	}
-	if first["id"] != "101" || first["title"] != "Executive Sales Dashboard" {
+	if first["id"] != "101" || first["slug"] != "AbCdEfGhIjKlMnOpQrSt12" || first["title"] != "Executive Sales Dashboard" {
 		t.Errorf("unexpected first dashboard fields: %v", first)
 	}
 	cert, ok := first["certification_metadata"].(*v4.Certification)
@@ -233,6 +234,9 @@ func TestInvokeLookerGetDashboards(t *testing.T) {
 	}
 	if _, exists := second["certification_metadata"]; exists {
 		t.Errorf("expected certification_metadata to be omitted when nil, got %v", second["certification_metadata"])
+	}
+	if _, exists := second["slug"]; exists {
+		t.Errorf("expected slug to be omitted when nil/empty, got %v", second["slug"])
 	}
 }
 
@@ -320,8 +324,8 @@ func TestInvokeLookerGetDashboardsWithLookmlDashboards(t *testing.T) {
 		if toolboxErr != nil {
 			t.Fatalf("unexpected invoke error: %v", toolboxErr)
 		}
-		if requestedLookmlFields != "id,title,description,certification_metadata" {
-			t.Errorf("expected LookML fields query param 'id,title,description,certification_metadata', got %q", requestedLookmlFields)
+		if requestedLookmlFields != "id,slug,title,description,certification_metadata" {
+			t.Errorf("expected LookML fields query param 'id,slug,title,description,certification_metadata', got %q", requestedLookmlFields)
 		}
 		gotList, ok := got.([]any)
 		if !ok || len(gotList) != 3 {

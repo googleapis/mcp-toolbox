@@ -28,6 +28,7 @@ import (
 // MockSource is a reusable mock implementation of sources.Source for BigQuery tool tests.
 type MockSource struct {
 	sources.Source
+	Project         string
 	CalledSQL       string
 	Client          *bigqueryapi.Client
 	Service         *bigqueryrestapi.Service
@@ -36,6 +37,10 @@ type MockSource struct {
 	RunSQLError     error
 	WriteMode       string
 	Session         *bigqueryds.Session
+}
+
+func (m *MockSource) BigQueryProject() string {
+	return m.Project
 }
 
 func (m *MockSource) BigQueryClient() *bigqueryapi.Client {
@@ -94,4 +99,10 @@ func (m *MockSource) RetrieveClientAndService(tools.AccessToken) (*bigqueryapi.C
 func (m *MockSource) RunSQL(ctx context.Context, client *bigqueryapi.Client, sql string, queryType string, params []bigqueryapi.QueryParameter, connProps []*bigqueryapi.ConnectionProperty, labels map[string]string) (any, error) {
 	m.CalledSQL = sql
 	return m.RunSQLResult, m.RunSQLError
+}
+
+// AppendJobLabels returns the given labels unchanged; the mock does not
+// simulate SQLCommenter attributes.
+func (m *MockSource) AppendJobLabels(_ context.Context, labels map[string]string) map[string]string {
+	return labels
 }

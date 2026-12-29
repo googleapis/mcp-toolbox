@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -208,7 +209,7 @@ func (s *stdioSession) Start(ctx context.Context) error {
 // readInputStream reads requests/notifications from MCP clients through stdin
 func (s *stdioSession) readInputStream(ctx context.Context) error {
 	sessionStart := time.Now()
-	ctx = util.WithUserAgent(ctx, s.server.version)
+	ctx = util.WithUserAgent(ctx, s.server.userAgentVersion)
 	ctx = util.WithSQLCommenterEnabled(ctx, s.server.sqlCommenterEnabled)
 
 	// Define attributes for session metrics
@@ -448,26 +449,26 @@ func sseHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 	s.sseManager.add(sessionId, session)
 	defer s.sseManager.remove(sessionId)
 
-	// https scheme formatting if (forwarded) request is a TLS request
-	proto := r.Header.Get("X-Forwarded-Proto")
-	if proto == "" {
-		if r.TLS == nil {
-			proto = "http"
-		} else {
-			proto = "https"
-		}
+	// https scheme formatting if (forwarded) request is a TLS request. Only an
+	// https X-Forwarded-Proto value is honored, so the header cannot inject
+	// arbitrary content into the endpoint URL or downgrade a TLS request.
+	proto := "http"
+	forwardedProto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(forwardedProto), "https") {
+		proto = "https"
 	}
 
 	// send initial endpoint event
 	toolsetURL := ""
 	if groupName != "" {
-		toolsetURL = fmt.Sprintf("/%s", groupName)
+		// Escape the toolset name so it cannot break out of the endpoint event.
+		toolsetURL = "/" + url.PathEscape(groupName)
 	}
 	// attach url query params to message endpoint
 	q := r.URL.Query()
 	q.Set("sessionId", sessionId)
 	messageEndpoint := fmt.Sprintf("%s://%s/mcp%s?%s", proto, r.Host, toolsetURL, q.Encode())
-	s.logger.DebugContext(ctx, fmt.Sprintf("sending endpoint event: %s", messageEndpoint))
+	s.logger.DebugContext(ctx, fmt.Sprintf("sending endpoint event: %s://%s/mcp%s?[REDACTED]", proto, r.Host, toolsetURL))
 	fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", messageEndpoint)
 	flusher.Flush()
 
@@ -501,7 +502,7 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	ctx = util.WithLogger(ctx, s.logger)
-	ctx = util.WithUserAgent(ctx, s.version)
+	ctx = util.WithUserAgent(ctx, s.userAgentVersion)
 	ctx = util.WithSQLCommenterEnabled(ctx, s.sqlCommenterEnabled)
 
 	queryParams := r.URL.Query()
@@ -637,16 +638,9 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 			var mcpErr *auth.MCPAuthError
 			if errors.As(err, &mcpErr) {
 				switch mcpErr.Code {
-				case http.StatusForbidden:
-					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="insufficient_scope", scope="%s", resource_metadata="%s", error_description="%s"`, strings.Join(mcpErr.ScopesRequired, " "), s.getPRMURL(), mcpErr.Message))
-					render.Status(r, http.StatusForbidden)
-				case http.StatusUnauthorized:
-					scopesArg := ""
-					if len(mcpErr.ScopesRequired) > 0 {
-						scopesArg = fmt.Sprintf(`, scope="%s"`, strings.Join(mcpErr.ScopesRequired, " "))
-					}
-					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s"%s`, s.getPRMURL(), scopesArg))
-					render.Status(r, http.StatusUnauthorized)
+				case http.StatusForbidden, http.StatusUnauthorized:
+					w.Header().Set("WWW-Authenticate", s.wwwAuthenticateHeader(mcpErr))
+					render.Status(r, mcpErr.Code)
 				}
 			}
 		case jsonrpc.METHOD_NOT_FOUND:

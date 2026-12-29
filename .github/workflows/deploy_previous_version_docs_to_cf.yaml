@@ -65,7 +65,7 @@ jobs:
           node-version: "22"
 
       - name: Install Dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: .hugo
 
       - name: Build Hugo Site for Archived Version

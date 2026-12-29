@@ -10,19 +10,23 @@ description: >
 
 A `bigquery-list-dataset-ids` tool returns all dataset IDs from the source.
 
-`bigquery-list-dataset-ids` accepts the following parameter:
+`bigquery-list-dataset-ids` accepts the following parameters:
 
 - **`project`** (optional): Defines the Google Cloud project ID. If not provided,
   the tool defaults to the project from the source configuration.
+- **`limit`** (optional): Maximum number of dataset IDs to return. Defaults to `0`
+  (returns all dataset IDs).
+- **`prefix`** (optional): Only return dataset IDs that start with this prefix
+  (case-sensitive). Defaults to `""` (returns all dataset IDs).
 
-The tool's behavior regarding this parameter is influenced by the
+The tool's behavior regarding the `project` parameter is influenced by the
 `allowedDatasets` restriction on the `bigquery` source:
 
 - **Without `allowedDatasets` restriction:** The tool can list datasets from any
   project specified by the `project` parameter.
 - **With `allowedDatasets` restriction:** The tool directly returns the
-  pre-configured list of dataset IDs from the source, and the `project`
-  parameter is ignored.
+  pre-configured list of dataset IDs from the source (filtered by `prefix` and
+  bounded by `limit` if provided), and the `project` parameter is ignored.
 
 ## Compatible Sources
 
