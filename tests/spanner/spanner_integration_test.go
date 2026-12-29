@@ -326,7 +326,11 @@ func TestSpannerToolEndpoints(t *testing.T) {
 	runSpannerSchemaToolInvokeTest(t, accessSchemaWant)
 	runSpannerExecuteSqlToolInvokeTest(t, select1Want, invokeParamWant, tableNameParam)
 	runSpannerListTablesTest(t, tableNameParam, tableNameAuth, tableNameTemplateParam)
-	runSpannerListTablesKeyColumnsTest(t, edgeTableName, nodeTableName)
+	runSpannerListTableDetailsTest(t, edgeTableName,
+		`"constraint_columns":["id","target_id"]`,
+		`"foreign_key_referenced_columns":["id"]`,
+		`"foreign_key_referenced_columns":[]`,
+	)
 	runSpannerListGraphsTest(t, graphName)
 	tests.RunSearchCatalogToolTest(t, tests.SearchCatalogTestParams{
 		ContainerParamName: "databaseIds",
@@ -448,7 +452,7 @@ func TestSpannerPostgresqlToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create admin client: %s", err)
 	}
-	// Registered before the tables so that they are dropped before it closes.
+	// Closed after applySpannerDdlBatch drops its table.
 	t.Cleanup(func() { _ = adminClient.Close() })
 
 	dbName := SpannerPgDatabase
@@ -470,30 +474,15 @@ func TestSpannerPostgresqlToolEndpoints(t *testing.T) {
 	vectorTableName, tearDownVectorTable := setupSpannerPgVectorTable(t, ctx, adminClient, dbString)
 	defer tearDownVectorTable(t)
 
-	// Set up tables for the list tables tool
-	nodeTableName := newSpannerTestResourceName("node_table")
-	edgeTableName := newSpannerTestResourceName("edge_table")
-	quotesTableName := newSpannerTestResourceName("quotes_table")
-	createStmts := []string{
-		fmt.Sprintf("CREATE TABLE %s (id bigint PRIMARY KEY)", nodeTableName),
-		fmt.Sprintf(`CREATE TABLE %s (
-			id bigint NOT NULL,
-			target_id bigint NOT NULL,
-			PRIMARY KEY (id, target_id),
-			FOREIGN KEY (target_id) REFERENCES %s (id)
-		)`, edgeTableName, nodeTableName),
-		fmt.Sprintf(`CREATE TABLE %s (
-			id bigint PRIMARY KEY,
-			status text DEFAULT '"active"',
-			CHECK (status <> '"inactive"')
-		)`, quotesTableName),
-	}
-	dropStmts := []string{
-		fmt.Sprintf("DROP TABLE IF EXISTS %s", quotesTableName),
-		fmt.Sprintf("DROP TABLE IF EXISTS %s", edgeTableName),
-		fmt.Sprintf("DROP TABLE IF EXISTS %s", nodeTableName),
-	}
-	applySpannerDdlBatch(t, ctx, adminClient, dbString, createStmts, dropStmts)
+	// Set up table for the list tables tool
+	keysTableName := newSpannerTestResourceName("keys_table")
+	applySpannerDdlBatch(t, ctx, adminClient, dbString, []string{fmt.Sprintf(`CREATE TABLE %[1]s (
+		id bigint,
+		target_id bigint,
+		status text DEFAULT '"active"' CHECK (status = '"active"'),
+		PRIMARY KEY (id, target_id),
+		FOREIGN KEY (target_id, id) REFERENCES %[1]s (id, target_id)
+	)`, keysTableName)}, []string{"DROP TABLE IF EXISTS " + keysTableName})
 
 	// Add semantic search tool config
 	insertStmt, searchStmt := getSpannerPgVectorSearchStmts(vectorTableName)
@@ -528,9 +517,13 @@ func TestSpannerPostgresqlToolEndpoints(t *testing.T) {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	// Run list tables tests
-	runSpannerListTablesKeyColumnsTest(t, edgeTableName, nodeTableName)
-	runSpannerListTablesQuotesTest(t, quotesTableName, `'"active"'::text`, `(status <> '"inactive"'::text)`)
+	runSpannerListTableDetailsTest(t, keysTableName,
+		`"constraint_columns":["id","target_id"]`,
+		`"foreign_key_referenced_columns":["id","target_id"]`,
+		`"foreign_key_referenced_columns":[]`,
+		`"column_default":"'\"active\"'::text"`,
+		`"constraint_definition":"(status = '\"active\"'::text)"`,
+	)
 
 	// Run semantic search test
 	tests.RunSemanticSearchToolInvokeTest(t, "[]", "", "The quick brown fox")

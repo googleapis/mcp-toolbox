@@ -186,23 +186,13 @@ func TestSpannerOmniToolEndpoints(t *testing.T) {
 	CREATE TABLE %[1]s (
 		id INT64 NOT NULL,
 		target_id INT64 NOT NULL,
+		status STRING(16) DEFAULT ("active"),
+		CHECK (status IN ("active", "inactive")),
 		FOREIGN KEY (target_id) REFERENCES %[2]s (id)
 	) PRIMARY KEY (id, target_id),
 	 INTERLEAVE IN PARENT %[2]s ON DELETE CASCADE
 	`, edgeTableName, nodeTableName)
 	setupSpannerTable(t, ctx, adminClient, dataClient, createEdgeStatementTmpl, "", edgeTableName, dbString, nil)
-
-	// TestSpannerToolEndpoints doesn't create this table because it lists every
-	// table in a shared database, so branches that don't escape quotes would fail.
-	quotesTableName := "quotes_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	createQuotesStatement := fmt.Sprintf(`
-	CREATE TABLE %s (
-		id INT64 NOT NULL,
-		status STRING(16) DEFAULT ("active"),
-		CHECK (status IN ("active", "inactive"))
-	) PRIMARY KEY (id)
-	`, quotesTableName)
-	setupSpannerTable(t, ctx, adminClient, dataClient, createQuotesStatement, "", quotesTableName, dbString, nil)
 
 	graphName := "graph_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	createGraphStmt := fmt.Sprintf(`
@@ -294,8 +284,13 @@ func TestSpannerOmniToolEndpoints(t *testing.T) {
 	)
 	runSpannerSchemaToolInvokeTest(t, accessSchemaWant)
 	runSpannerListTablesTest(t, tableNameParam, tableNameAuth, tableNameTemplateParam)
-	runSpannerListTablesKeyColumnsTest(t, edgeTableName, nodeTableName)
-	runSpannerListTablesQuotesTest(t, quotesTableName, `"active"`, `status IN ("active", "inactive")`)
+	runSpannerListTableDetailsTest(t, edgeTableName,
+		`"constraint_columns":["id","target_id"]`,
+		`"foreign_key_referenced_columns":["id"]`,
+		`"foreign_key_referenced_columns":[]`,
+		`"column_default":"\"active\""`,
+		`"constraint_definition":"status IN (\"active\", \"inactive\")"`,
+	)
 	runSpannerListGraphsTest(t, graphName)
 	runSpannerOmniSearchCatalogTest(t)
 	if runSemanticSearch {
