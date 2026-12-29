@@ -100,6 +100,10 @@ func (cfg Config) ToolConfigType() string {
 	return resourceType
 }
 
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if cfg.Description == "" {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
@@ -110,7 +114,6 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 		parameters.NewStringParameter("table_name", "(Optional) Name of the table to be checked. Check all tables visible to the current user if not specified.", parameters.WithStringDefault("")),
 		parameters.NewStringParameter("sort_by", "(Optional) The column to sort by", parameters.WithStringDefault("")),
 		parameters.NewIntParameter("limit", "(Optional) Max rows to return, default is 10", parameters.WithIntDefault(10)),
-		parameters.NewStringParameter("connected_schema", "(Optional) The connected db", parameters.WithStringRequired(false)),
 	}
 
 	return Tool{
@@ -154,10 +157,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewAgentError("invalid 'limit' parameter; expected an integer", nil)
 	}
 	// Validate connected schema is either skipped or same as queried schema
-	connected_schema, _ := paramsMap["connected_schema"].(string)
-	if connected_schema == "" {
-		connected_schema = source.MySQLDatabase()
-	}
+	connected_schema := source.MySQLDatabase()
 	if table_schema != connected_schema && connected_schema != "" && table_schema != "" {
 		err := fmt.Errorf("error: connected schema '%s' does not match queried schema '%s'", connected_schema, table_schema)
 		return nil, util.NewClientServerError("schema match failed", http.StatusInternalServerError, err)
@@ -176,10 +176,6 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 
 	return resp, nil
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {

@@ -15,13 +15,19 @@
 package cockroachdblisttables_test
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/tools/cockroachdb/cockroachdblisttables"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestParseFromYamlCockroachDBListTables(t *testing.T) {
@@ -82,5 +88,53 @@ func TestCockroachDBListTablesToolConfigType(t *testing.T) {
 
 	if cfg.ToolConfigType() != "cockroachdb-list-tables" {
 		t.Errorf("expected ToolConfigType 'cockroachdb-list-tables', got %q", cfg.ToolConfigType())
+	}
+}
+
+type emptyRows struct {
+	pgx.Rows
+}
+
+func (emptyRows) Close()                                       {}
+func (emptyRows) Err() error                                   { return nil }
+func (emptyRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (emptyRows) Next() bool                                   { return false }
+
+type fakeCockroachSource struct{}
+
+func (fakeCockroachSource) SourceType() string             { return "cockroachdb" }
+func (fakeCockroachSource) ToConfig() sources.SourceConfig { return nil }
+func (fakeCockroachSource) IsReadOnly() bool               { return false }
+func (fakeCockroachSource) Query(context.Context, string, ...interface{}) (pgx.Rows, error) {
+	return emptyRows{}, nil
+}
+
+func TestCockroachDBListTablesInvokeEmptyResult(t *testing.T) {
+	cfg := cockroachdblisttables.Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "list_tables_tool",
+			Description: "List tables in CockroachDB",
+		},
+		Type:   "cockroachdb-list-tables",
+		Source: "my-crdb-instance",
+	}
+	tool, err := cfg.Initialize(context.Background())
+	if err != nil {
+		t.Fatalf("Initialize() error = %v", err)
+	}
+	params := parameters.ParamValues{
+		{Name: "table_names", Value: "non_existent_table"},
+		{Name: "output_format", Value: "simple"},
+	}
+	res, tbErr := tool.Invoke(context.Background(), fakeCockroachSource{}, params, "")
+	if tbErr != nil {
+		t.Fatalf("Invoke() error = %v", tbErr)
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	if string(b) != "[]" {
+		t.Fatalf("json.Marshal(Invoke(empty)) = %q, want \"[]\"", string(b))
 	}
 }

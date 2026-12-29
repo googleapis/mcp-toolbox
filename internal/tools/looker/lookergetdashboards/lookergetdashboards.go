@@ -67,6 +67,10 @@ func (cfg Config) ToolConfigType() string {
 	return resourceType
 }
 
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if cfg.Description == "" {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
@@ -101,10 +105,6 @@ type Tool struct {
 	tools.BaseTool[Config]
 }
 
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
-}
-
 func (t Tool) ToConfig() tools.ToolConfig {
 	return t.Cfg
 }
@@ -121,6 +121,9 @@ func dashboardToMap(v v4.Dashboard) map[string]any {
 	vMap := make(map[string]any)
 	if v.Id != nil {
 		vMap["id"] = *v.Id
+	}
+	if v.Slug != nil && *v.Slug != "" {
+		vMap["slug"] = *v.Slug
 	}
 	if v.Title != nil {
 		vMap["title"] = *v.Title
@@ -256,7 +259,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if err != nil {
 		return nil, util.NewClientServerError("error getting sdk", http.StatusInternalServerError, err)
 	}
-	fields := "id,title,description,certification_metadata"
+	fields := "id,slug,title,description,certification_metadata"
 	fetchLimit := limit
 	if limit > 0 && offset > 0 {
 		fetchLimit = offset + limit
