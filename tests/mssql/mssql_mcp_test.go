@@ -32,7 +32,7 @@ import (
 // registered with t.Cleanup, so nothing leaks if setup fails partway through.
 // Cleanups run LIFO, so the server stops before the tables it queries are
 // dropped, and the pool is closed last.
-func setupMSSQLMCPServer(t *testing.T, ctx context.Context) (string, string, string) {
+func setupMSSQLMCPServer(t *testing.T, ctx context.Context) (string, string, string, string) {
 	sourceConfig := getMsSQLVars(t)
 
 	pool, err := initMSSQLConnection(MSSQLHost, MSSQLPort, MSSQLUser, MSSQLPass, MSSQLDatabase)
@@ -41,14 +41,16 @@ func setupMSSQLMCPServer(t *testing.T, ctx context.Context) (string, string, str
 	}
 	t.Cleanup(func() { pool.Close() })
 
-	// Clean up orphaned test tables older than 2 hours from previous failed runs.
-	// This is safe for concurrent CI runs as it only targets old tables.
-	tests.CleanupMSSQLTables(t, ctx, pool)
+	// Generate a unique ID for per-run table isolation
+	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
+	t.Cleanup(func() {
+		tests.CleanupMSSQLTables(t, context.Background(), pool, uniqueID)
+	})
 
 	// create table name with UUID
-	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	tableNameAuth := "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	tableNameTemplateParam := "template_param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	tableNameParam := "param_table_" + uniqueID
+	tableNameAuth := "auth_table_" + uniqueID
+	tableNameTemplateParam := "template_param_table_" + uniqueID
 
 	// set up data for param tool
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := tests.GetMSSQLParamToolInfo(tableNameParam)
@@ -72,13 +74,7 @@ func setupMSSQLMCPServer(t *testing.T, ctx context.Context) (string, string, str
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	// Registered last so it runs first. StartCmd's cleanup only removes the
-	// temporary config file, so Close is what stops the server and closes its
-	// pipes, before the tables it queries are dropped.
-	t.Cleanup(func() {
-		cmd.Close()
-		cleanup()
-	})
+	t.Cleanup(cleanup)
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelWait()
@@ -88,7 +84,7 @@ func setupMSSQLMCPServer(t *testing.T, ctx context.Context) (string, string, str
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	return tableNameParam, tableNameAuth, tableNameTemplateParam
+	return tableNameParam, tableNameAuth, tableNameTemplateParam, uniqueID
 }
 
 func TestMSSQLMCPListTools(t *testing.T) {
@@ -134,13 +130,14 @@ func TestMSSQLMCPCallTool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 
-	tableNameParam, tableNameAuth, tableNameTemplateParam := setupMSSQLMCPServer(t, ctx)
+	tableNameParam, tableNameAuth, tableNameTemplateParam, uniqueID := setupMSSQLMCPServer(t, ctx)
 
-	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := tests.GetMSSQLWants()
+	execTable := "t_" + uniqueID
+	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := tests.GetMSSQLWants(execTable)
 
 	tests.RunToolInvokeTest(t, select1Want, tests.DisableArrayTest(), tests.WithMCP())
 	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
-	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithMCPSql())
+	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithExecuteTableName(execTable), tests.WithMCPSql())
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithMCPTemplate())
 
 	// Run the SQL Server specific tool test over MCP

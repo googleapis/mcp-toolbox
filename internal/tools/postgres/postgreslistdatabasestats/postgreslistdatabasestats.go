@@ -49,7 +49,10 @@ const listDatabaseStats = `
             -- Transaction Throughput
             s.xact_commit,
             s.xact_rollback,
-            round(s.xact_rollback * 100.0 / (s.xact_commit + s.xact_rollback + 1), 2) AS rollback_ratio_percent,
+            CASE
+                WHEN (s.xact_commit + s.xact_rollback) = 0 THEN 0
+                ELSE round((s.xact_rollback * 100.0) / (s.xact_commit + s.xact_rollback), 2)
+            END AS rollback_ratio_percent,
 
             -- Tuple Activity
             s.tup_returned AS rows_returned_by_queries,
@@ -126,6 +129,10 @@ func (cfg Config) ToolConfigType() string {
 	return resourceType
 }
 
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	allParameters := parameters.Parameters{
 		parameters.NewStringParameter("database_name", "Optional: A specific database name pattern to search for.", parameters.WithStringDefault("")),
@@ -192,10 +199,6 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.ProcessGeneralError(err)
 	}
 	return resp, nil
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {

@@ -16,17 +16,53 @@ package cloudmonitoring
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/tools/cloudmonitoring"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
+
+type mockCloudMonitoringSource struct {
+	baseURL string
+	client  *http.Client
+}
+
+func (m *mockCloudMonitoringSource) SourceType() string { return "cloud-monitoring" }
+func (m *mockCloudMonitoringSource) ToConfig() sources.SourceConfig {
+	return nil
+}
+func (m *mockCloudMonitoringSource) IsReadOnly() bool     { return false }
+func (m *mockCloudMonitoringSource) Client() *http.Client { return m.client }
+func (m *mockCloudMonitoringSource) RunQuery(projectID, query string) (any, error) {
+	reqURL := fmt.Sprintf("%s/v1/projects/%s/location/global/prometheus/api/v1/query?query=%s", m.baseURL, projectID, url.QueryEscape(query))
+	resp, err := m.client.Get(reqURL)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("request failed with status %d: %s", resp.StatusCode, string(body))
+	}
+	var res any
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
 
 func newTestTool(t *testing.T, ctx context.Context, toolType string) cloudmonitoring.Tool {
 	t.Helper()
@@ -67,8 +103,9 @@ func TestTool_Invoke(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// Create a new observability tool
+	// Create a new observability tool and mock source
 	tool := newTestTool(t, ctx, "cloud-monitoring-query-prometheus")
+	src := &mockCloudMonitoringSource{baseURL: server.URL, client: server.Client()}
 
 	// Define the test parameters
 	params := parameters.ParamValues{
@@ -77,7 +114,7 @@ func TestTool_Invoke(t *testing.T) {
 	}
 
 	// Invoke the tool
-	result, err := tool.Invoke(ctx, nil, params, "")
+	result, err := tool.Invoke(ctx, src, params, "")
 	if err != nil {
 		t.Fatalf("Invoke() error = %v", err)
 	}
@@ -107,8 +144,9 @@ func TestTool_Invoke_Error(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// Create a new observability tool
-	tool := newTestTool(t, ctx, "clou-monitoring-query-prometheus")
+	// Create a new observability tool and mock source
+	tool := newTestTool(t, ctx, "cloud-monitoring-query-prometheus")
+	src := &mockCloudMonitoringSource{baseURL: server.URL, client: server.Client()}
 
 	// Define the test parameters
 	params := parameters.ParamValues{
@@ -117,7 +155,7 @@ func TestTool_Invoke_Error(t *testing.T) {
 	}
 
 	// Invoke the tool
-	_, err := tool.Invoke(ctx, nil, params, "")
+	_, err := tool.Invoke(ctx, src, params, "")
 	if err == nil {
 		t.Fatal("Invoke() error = nil, want error")
 	}

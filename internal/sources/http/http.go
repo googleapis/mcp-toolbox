@@ -17,6 +17,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -121,7 +122,7 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 	// Validate BaseURL
 	parsedURL, err := url.ParseRequestURI(r.BaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse BaseUrl %v", err)
+		return nil, fmt.Errorf("failed to parse BaseUrl: %w", sanitizeRequestError(err))
 	}
 
 	allowedRanges, err := parseCIDRs(r.AllowedIPRanges)
@@ -143,7 +144,7 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 	// Quick fast-fail check for direct IP configurations in the YAML
 	if ip := net.ParseIP(parsedURL.Hostname()); ip != nil {
 		if guard.IsIPBlocked(ip) {
-			return nil, fmt.Errorf("invalid BaseURL %s: points to a blocked internal IP address", r.BaseURL)
+			return nil, fmt.Errorf("invalid BaseURL %s: points to a blocked internal IP address", sanitizeURL(r.BaseURL))
 		}
 	}
 
@@ -212,14 +213,14 @@ func (s *Source) RunRequest(ctx context.Context, req *http.Request) (any, error)
 	// Make request and fetch response
 	resp, err := s.Client().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("error making HTTP request: %s", err)
+		return nil, fmt.Errorf("error making HTTP request: %w", sanitizeRequestError(err))
 	}
 	defer resp.Body.Close()
 
 	var body []byte
 	body, err = io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeRequestError(err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		if s.ReturnFullError {
@@ -255,6 +256,41 @@ func truncateForLog(body []byte, limit int) string {
 		return string(body)
 	}
 	return fmt.Sprintf("%s...(%d bytes truncated)", string(body[:limit]), len(body)-limit)
+}
+
+// sanitizeURL strips credentials, query parameters, and fragments from a URL
+// string before it is surfaced in error messages. If parsing fails or the URL
+// is opaque, it fails closed to "<redacted>".
+func sanitizeURL(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Opaque != "" {
+		return "<redacted>"
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	return parsed.String()
+}
+
+// sanitizeRequestError recursively redacts URL credentials, query parameters,
+// and fragments from any *url.Error in the error chain so configured secrets
+// (such as queryParams API keys or BasicAuth userinfo) are not leaked in
+// transport errors returned to callers.
+func sanitizeRequestError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	return &url.Error{
+		Op:  urlErr.Op,
+		URL: sanitizeURL(urlErr.URL),
+		Err: sanitizeRequestError(urlErr.Err),
+	}
 }
 
 type dnsResolver interface {

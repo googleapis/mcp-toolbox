@@ -195,7 +195,7 @@ func WithSelect1Statement(s string) ExecuteSqlOption {
 	}
 }
 
-// WithExecuteTableName sets the table name used in execute-sql tests.
+// WithExecuteTableName sets the trusted, test-generated table identifier used in execute-sql tests.
 func WithExecuteTableName(name string) ExecuteSqlOption {
 	return func(c *ExecuteSqlTestConfig) {
 		c.tableName = name
