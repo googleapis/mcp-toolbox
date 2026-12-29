@@ -37,6 +37,11 @@ func TestIsCloudGDATestAgent(t *testing.T) {
 	}{
 		{"toolbox-it-1730000000-0123abcd", true},
 		{"test0123456789abcdef0123456789abcdef", true},
+		{"toolbox-it-manual", false},
+		{"toolbox-it-173000000-0123abcd", false},
+		{"toolbox-it-1730000000-0123abcg", false},
+		{"toolbox-it-1730000000-0123abcd-extra", false},
+		{"prefix-toolbox-it-1730000000-0123abcd", false},
 		{"test-manual", false},
 		{"test-eval", false},
 		{"test-1730000000-0123abcd", false},
@@ -77,18 +82,23 @@ func TestIsCloudGDAOrphan(t *testing.T) {
 
 func TestCleanupOldDatasets(t *testing.T) {
 	const (
+		zeroID         = "toolbox_it_cloudgda_0123456789abcdef0123456789abcde0"
+		boundaryID     = "toolbox_it_cloudgda_0123456789abcdef0123456789abcde1"
+		staleID        = "toolbox_it_cloudgda_0123456789abcdef0123456789abcde2"
+		legacyID       = "data_agent_test_0123456789abcdef0123456789abcde3"
+		freshID        = "toolbox_it_cloudgda_0123456789abcdef0123456789abcde4"
 		project        = "test-project"
 		datasetsPrefix = "/projects/" + project + "/datasets"
 	)
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 
 	creationTimes := map[string]time.Time{
-		"toolbox_it_cloudgda_zero":     time.Time{},
-		"toolbox_it_cloudgda_boundary": now.Add(-cloudGDAOrphanTTL),
-		"toolbox_it_cloudgda_stale":    now.Add(-4 * time.Hour),
-		"data_agent_test_legacy":       now.Add(-5 * time.Hour),
-		"toolbox_it_cloudgda_fresh":    now.Add(-15 * time.Minute),
-		"production_dataset":           now.Add(-48 * time.Hour),
+		zeroID:               time.Time{},
+		boundaryID:           now.Add(-cloudGDAOrphanTTL),
+		staleID:              now.Add(-4 * time.Hour),
+		legacyID:             now.Add(-5 * time.Hour),
+		freshID:              now.Add(-15 * time.Minute),
+		"production_dataset": now.Add(-48 * time.Hour),
 	}
 
 	var (
@@ -101,16 +111,14 @@ func TestCleanupOldDatasets(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == datasetsPrefix:
-			resp := &bq.DatasetList{
-				Datasets: []*bq.DatasetListDatasets{
-					{DatasetReference: &bq.DatasetReference{ProjectId: project, DatasetId: "toolbox_it_cloudgda_stale"}},
-					{DatasetReference: &bq.DatasetReference{ProjectId: project, DatasetId: "data_agent_test_legacy"}},
-					{DatasetReference: &bq.DatasetReference{ProjectId: project, DatasetId: "toolbox_it_cloudgda_fresh"}},
-					{DatasetReference: &bq.DatasetReference{ProjectId: project, DatasetId: "production_dataset"}},
-					{DatasetReference: &bq.DatasetReference{ProjectId: project, DatasetId: "toolbox_it_cloudgda_zero"}},
-					{DatasetReference: &bq.DatasetReference{ProjectId: project, DatasetId: "toolbox_it_cloudgda_boundary"}},
-					{DatasetReference: &bq.DatasetReference{ProjectId: project, DatasetId: "toolbox_it_other_suite"}},
-				},
+			resp := &bq.DatasetList{}
+			for _, id := range []string{staleID, legacyID, freshID, zeroID, boundaryID,
+				"production_dataset", "toolbox_it_other_suite", "data_agent_test_manual",
+				"toolbox_it_cloudgda_manual", staleID + "0", legacyID + "-extra",
+				staleID[:len(staleID)-1], legacyID[:len(legacyID)-1] + "g"} {
+				resp.Datasets = append(resp.Datasets, &bq.DatasetListDatasets{
+					DatasetReference: &bq.DatasetReference{ProjectId: project, DatasetId: id},
+				})
 			}
 			_ = json.NewEncoder(w).Encode(resp)
 
@@ -163,10 +171,11 @@ func TestCleanupOldDatasets(t *testing.T) {
 
 	cleanupOldDatasets(ctx, client, now)
 
-	if slices.Contains(metadataFetched, "production_dataset") || slices.Contains(metadataFetched, "toolbox_it_other_suite") {
-		t.Errorf("sweeper fetched metadata for non-test dataset: %v", metadataFetched)
+	wantFetched := []string{staleID, legacyID, freshID, zeroID, boundaryID}
+	if !slices.Equal(metadataFetched, wantFetched) {
+		t.Errorf("fetched dataset metadata = %v, want %v", metadataFetched, wantFetched)
 	}
-	wantDeleted := []string{"toolbox_it_cloudgda_stale", "data_agent_test_legacy"}
+	wantDeleted := []string{staleID, legacyID}
 	if !slices.Equal(deleted, wantDeleted) {
 		t.Errorf("deleted datasets = %v, want %v", deleted, wantDeleted)
 	}

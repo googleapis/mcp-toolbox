@@ -65,10 +65,14 @@ const (
 	cloudGDAOrphanTTL = 3 * time.Hour
 )
 
-var legacyCloudGDAAgentID = regexp.MustCompile(`^test[0-9a-f]{32}$`)
+// Match complete current and legacy IDs before considering shared CI resources for deletion.
+var (
+	cloudGDAAgentID   = regexp.MustCompile(`^(` + cloudGDAAgentPrefix + `[0-9]{10}-[0-9a-f]{8}|test[0-9a-f]{32})$`)
+	cloudGDADatasetID = regexp.MustCompile(`^(` + cloudGDADatasetPrefix + `|data_agent_test_)[0-9a-f]{32}$`)
+)
 
 func isCloudGDATestAgent(id string) bool {
-	return strings.HasPrefix(id, cloudGDAAgentPrefix) || legacyCloudGDAAgentID.MatchString(id)
+	return cloudGDAAgentID.MatchString(id)
 }
 
 func TestMain(m *testing.M) {
@@ -1475,7 +1479,7 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 func isCloudGDATestDataset(id string) bool {
-	return strings.HasPrefix(id, cloudGDADatasetPrefix) || strings.HasPrefix(id, "data_agent_test_")
+	return cloudGDADatasetID.MatchString(id)
 }
 
 func isCloudGDAOrphan(createdAt, now time.Time) bool {
