@@ -1741,15 +1741,6 @@ func runDataplexLookupEntryToolInvokeTest(t *testing.T, tableName string, datase
 	datasetEntry := fmt.Sprintf("projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s", DataplexProject, DataplexProject, datasetName)
 	tableEntry := fmt.Sprintf("%s/tables/%s", datasetEntry, tableName)
 
-	nonExistentDatasetStatus := http.StatusInternalServerError
-	config := &dataplexExecConfig{}
-	for _, option := range options {
-		option(config)
-	}
-	if config.isMCP {
-		nonExistentDatasetStatus = http.StatusOK
-	}
-
 	testCases := []struct {
 		name               string
 		wantStatusCode     int
@@ -1810,7 +1801,7 @@ func runDataplexLookupEntryToolInvokeTest(t *testing.T, tableName string, datase
 			toolName:       "my-dataplex-lookup-entry-tool",
 			requestHeader:  map[string]string{},
 			args:           map[string]any{"entry": fmt.Sprintf("projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s", DataplexProject, DataplexProject, "non-existent-dataset")},
-			wantStatusCode: nonExistentDatasetStatus,
+			wantStatusCode: 500,
 			expectResult:   false,
 		},
 		{
