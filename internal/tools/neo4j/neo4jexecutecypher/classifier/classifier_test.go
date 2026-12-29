@@ -365,3 +365,153 @@ func TestNormalizeQuery(t *testing.T) {
 		}
 	})
 }
+
+func TestQueryClassifier_CommentMarkersInStringLiterals(t *testing.T) {
+	classifier := NewQueryClassifier()
+
+	tests := []struct {
+		name          string
+		query         string
+		expectedType  QueryType
+		expectedWrite []string
+		expectedRead  []string
+	}{
+		{
+			name:          "line comment marker in string does not hide write",
+			query:         `MATCH (n) WHERE n.x = 'a //b' CREATE (m:Pwned) RETURN m`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "control write without comment marker",
+			query:         `MATCH (n) WHERE n.x = 'ab' CREATE (m:Pwned) RETURN m`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "block comment markers in string do not hide write",
+			query:         `MATCH (n) WHERE n.x = 'a /* b */ c' CREATE (m) RETURN m`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "unterminated block comment marker in string does not hide write",
+			query:         `MATCH (n) WHERE n.x = 'a /* b' CREATE (m) RETURN m`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "line comment marker in double-quoted string does not hide write",
+			query:         `MATCH (n) WHERE n.x = "a //b" DELETE n`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"DELETE"},
+			expectedRead:  []string{"MATCH", "WHERE"},
+		},
+		{
+			name:          "escaped quote before comment marker in string",
+			query:         `MATCH (n) WHERE n.x = 'a\' //b' CREATE (m) RETURN m`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "escaped backslash does not escape closing quote",
+			query:         `MATCH (n) WHERE n.x = 'a\\' CREATE (m) RETURN m`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "URL string in read query stays read",
+			query:         `MATCH (n) WHERE n.url = 'https://example.com/a' RETURN n`,
+			expectedType:  ReadQuery,
+			expectedWrite: []string{},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "write keyword inside string with comment marker stays read",
+			query:         `MATCH (n) WHERE n.x = '// CREATE (m)' RETURN n`,
+			expectedType:  ReadQuery,
+			expectedWrite: []string{},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "legit line comment hides write keyword",
+			query:         "MATCH (n) // CREATE (m)\nRETURN n",
+			expectedType:  ReadQuery,
+			expectedWrite: []string{},
+			expectedRead:  []string{"MATCH", "RETURN"},
+		},
+		{
+			name:          "legit block comment hides write keyword",
+			query:         `MATCH (n) /* CREATE (m) */ RETURN n`,
+			expectedType:  ReadQuery,
+			expectedWrite: []string{},
+			expectedRead:  []string{"MATCH", "RETURN"},
+		},
+		{
+			name:          "quote inside line comment does not start string",
+			query:         "MATCH (n) // don't\nCREATE (m) RETURN m",
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "RETURN"},
+		},
+		{
+			name:          "quote inside block comment does not start string",
+			query:         `MATCH (n) /* don't */ CREATE (m) RETURN m`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "RETURN"},
+		},
+		{
+			name:          "comment marker in backtick identifier does not hide write",
+			query:         "MATCH (n:`a//b`) CREATE (m) RETURN m",
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "RETURN"},
+		},
+		{
+			name:          "carriage return ends line comment",
+			query:         "MATCH (n) // comment\rCREATE (m) RETURN m",
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "RETURN"},
+		},
+		{
+			name:          "comment between multi-word keyword parts",
+			query:         `MATCH (n) DETACH/**/DELETE n`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"DETACH_DELETE"},
+			expectedRead:  []string{"MATCH"},
+		},
+		{
+			name:          "merge after URL string",
+			query:         `MATCH (n) WHERE n.url = 'https://example.com' MERGE (m) RETURN m`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"MERGE"},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "write keyword as backtick identifier stays read",
+			query:         "MATCH (n:`CREATE`) RETURN n",
+			expectedType:  ReadQuery,
+			expectedWrite: []string{},
+			expectedRead:  []string{"MATCH", "RETURN"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := classifier.Classify(tt.query)
+			if tt.expectedType != result.Type {
+				t.Errorf("Query type mismatch: expected %v, got %v", tt.expectedType, result.Type)
+			}
+			assertElementsMatch(t, tt.expectedWrite, result.WriteTokens, "Write tokens mismatch")
+			assertElementsMatch(t, tt.expectedRead, result.ReadTokens, "Read tokens mismatch")
+		})
+	}
+}

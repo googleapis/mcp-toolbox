@@ -83,8 +83,6 @@ type QueryClassifier struct {
 	readProcedures         map[string]struct{}
 	multiWordWriteKeywords []string
 	multiWordReadKeywords  []string
-	commentPattern         *regexp.Regexp
-	stringLiteralPattern   *regexp.Regexp
 	procedureCallPattern   *regexp.Regexp
 	subqueryPattern        *regexp.Regexp
 	whitespacePattern      *regexp.Regexp
@@ -100,8 +98,6 @@ func NewQueryClassifier() *QueryClassifier {
 		readKeywords:         make(map[string]struct{}),
 		writeProcedures:      make(map[string]struct{}),
 		readProcedures:       make(map[string]struct{}),
-		commentPattern:       regexp.MustCompile(`(?m)//.*?$|/\*[\s\S]*?\*/`),
-		stringLiteralPattern: regexp.MustCompile(`'[^']*'|"[^"]*"`),
 		procedureCallPattern: regexp.MustCompile(`(?i)\bCALL\s+([a-zA-Z0-9_.]+)`),
 		subqueryPattern:      regexp.MustCompile(`(?i)\bCALL\s*\{`),
 		whitespacePattern:    regexp.MustCompile(`\s+`),
@@ -172,14 +168,15 @@ func (c *QueryClassifier) populateProcedures(procedures []string, procedureMap m
 // It is the main method for this package.
 //
 // The process is as follows:
-// 1. Normalize the query by removing comments and extra whitespace.
-// 2. Replace string literals to prevent keywords inside them from being classified.
-// 3. Unify multi-word keywords (e.g., "DETACH DELETE" becomes "DETACH_DELETE").
-// 4. Extract all procedure calls (e.g., `CALL db.labels`).
-// 5. Tokenize the remaining query string.
-// 6. Check tokens and procedures against known read/write lists.
-// 7. If a subquery `CALL { ... }` exists, check its contents for write operations.
-// 8. Assign a final classification and confidence score.
+//   - Normalize the query in a single string-aware pass: comments are removed
+//     and string literals and quoted identifiers are replaced with placeholders,
+//     so comment markers or keywords inside them are never classified.
+//   - Unify multi-word keywords (e.g., "DETACH DELETE" becomes "DETACH_DELETE").
+//   - Extract all procedure calls (e.g., `CALL db.labels`).
+//   - Tokenize the remaining query string.
+//   - Check tokens and procedures against known read/write lists.
+//   - If a subquery `CALL { ... }` exists, check its contents for write operations.
+//   - Assign a final classification and confidence score.
 //
 // Usage example:
 //
@@ -205,10 +202,8 @@ func (c *QueryClassifier) Classify(query string) QueryClassification {
 	result.HasSubquery = c.subqueryPattern.MatchString(normalizedQuery)
 	procedures := c.extractProcedureCalls(normalizedQuery)
 
-	// Sanitize the query by replacing string literals to avoid misinterpreting their contents.
-	sanitizedQuery := c.stringLiteralPattern.ReplaceAllString(normalizedQuery, "STRING_LITERAL")
 	// Unify multi-word keywords to treat them as single tokens.
-	unifiedQuery := c.unifyMultiWordKeywords(sanitizedQuery)
+	unifiedQuery := c.unifyMultiWordKeywords(normalizedQuery)
 	tokens := c.extractTokens(unifiedQuery)
 
 	// Classify based on standard keywords.
@@ -285,14 +280,81 @@ func (c *QueryClassifier) unifyMultiWordKeywords(query string) string {
 	return upperQuery
 }
 
-// normalizeQuery cleans a query string by removing comments and collapsing
-// all whitespace into single spaces.
+// normalizeQuery cleans a query string by removing comments, replacing
+// string literals and backtick-quoted identifiers with placeholders, and
+// collapsing all whitespace into single spaces.
+//
+// The scan is a single left-to-right pass that tracks whether it is inside a
+// string literal, a quoted identifier, or a comment. This ordering matters:
+// stripping comments with a regular expression before handling strings would
+// treat a comment marker inside a string (for example the "//" in
+// 'a //b' or in a URL) as the start of a comment and silently drop the rest
+// of the line, which could hide a write clause from classification.
+// Symmetrically, a quote inside a comment must not start a string literal.
 func (c *QueryClassifier) normalizeQuery(query string) string {
-	// Remove single-line and multi-line comments.
-	query = c.commentPattern.ReplaceAllString(query, " ")
+	var b strings.Builder
+	b.Grow(len(query))
+
+	for i := 0; i < len(query); {
+		switch {
+		case query[i] == '\'' || query[i] == '"':
+			// String literal: consume up to the matching quote, honouring
+			// backslash escapes so an escaped quote does not end it early.
+			quote := query[i]
+			i++
+			for i < len(query) {
+				if query[i] == '\\' {
+					i += 2
+					continue
+				}
+				if query[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+			b.WriteString(" STRING_LITERAL ")
+		case query[i] == '`':
+			// Backtick-quoted identifier: a doubled backtick is an escaped
+			// backtick inside the identifier.
+			i++
+			for i < len(query) {
+				if query[i] == '`' {
+					if i+1 < len(query) && query[i+1] == '`' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			b.WriteString(" IDENTIFIER ")
+		case query[i] == '/' && i+1 < len(query) && query[i+1] == '/':
+			// Line comment: consume up to (but not including) the end of
+			// the line. Both '\n' and '\r' terminate it, so a query using
+			// carriage returns alone cannot hide a clause after a comment.
+			for i < len(query) && query[i] != '\n' && query[i] != '\r' {
+				i++
+			}
+			b.WriteByte(' ')
+		case query[i] == '/' && i+1 < len(query) && query[i+1] == '*':
+			// Block comment: consume up to the closing marker, or to the
+			// end of the query if it is unterminated.
+			i += 2
+			for i+1 < len(query) && (query[i] != '*' || query[i+1] != '/') {
+				i++
+			}
+			i = min(i+2, len(query))
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(query[i])
+			i++
+		}
+	}
+
 	// Collapse consecutive whitespace characters into a single space.
-	query = c.whitespacePattern.ReplaceAllString(query, " ")
-	return strings.TrimSpace(query)
+	return strings.TrimSpace(c.whitespacePattern.ReplaceAllString(b.String(), " "))
 }
 
 // extractTokens splits a query string into a slice of individual tokens.
