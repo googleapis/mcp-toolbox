@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 
 	bigqueryapi "cloud.google.com/go/bigquery"
 	yaml "github.com/goccy/go-yaml"
@@ -31,6 +32,8 @@ import (
 
 const resourceType string = "bigquery-list-dataset-ids"
 const projectKey string = "project"
+const limitKey string = "limit"
+const prefixKey string = "prefix"
 
 func init() {
 	if !tools.Register(resourceType, newConfig) {
@@ -111,10 +114,47 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if !ok {
 		return nil, util.NewClientServerError("source used is not compatible with the tool", http.StatusInternalServerError, nil)
 	}
-	if len(source.BigQueryAllowedDatasets()) > 0 {
-		return source.BigQueryAllowedDatasets(), nil
-	}
 	mapParams := params.AsMap()
+
+	limit := 0
+	if rawLimit, exists := mapParams[limitKey]; exists && rawLimit != nil {
+		limit, ok = rawLimit.(int)
+		if !ok {
+			return nil, util.NewAgentError(fmt.Sprintf("invalid '%s' parameter; expected an integer", limitKey), nil)
+		}
+	}
+	if limit < 0 {
+		return nil, util.NewAgentError(fmt.Sprintf("invalid '%s' parameter: %d must be >= 0 (use 0 for no limit)", limitKey, limit), nil)
+	}
+	prefix := ""
+	if rawPrefix, exists := mapParams[prefixKey]; exists && rawPrefix != nil {
+		prefix, ok = rawPrefix.(string)
+		if !ok {
+			return nil, util.NewAgentError(fmt.Sprintf("invalid '%s' parameter; expected a string", prefixKey), nil)
+		}
+	}
+
+	if allowed := source.BigQueryAllowedDatasets(); len(allowed) > 0 {
+		if prefix == "" && (limit == 0 || limit >= len(allowed)) {
+			return allowed, nil
+		}
+		filtered := make([]string, 0, len(allowed))
+		for _, ds := range allowed {
+			if limit > 0 && len(filtered) >= limit {
+				break
+			}
+			dsID := ds
+			if idx := strings.LastIndex(ds, "."); idx != -1 {
+				dsID = ds[idx+1:]
+			}
+			if prefix != "" && !strings.HasPrefix(dsID, prefix) && !strings.HasPrefix(ds, prefix) {
+				continue
+			}
+			filtered = append(filtered, ds)
+		}
+		return filtered, nil
+	}
+
 	projectId, ok := mapParams[projectKey].(string)
 	if !ok {
 		return nil, util.NewAgentError(fmt.Sprintf("invalid or missing '%s' parameter; expected a string", projectKey), nil)
@@ -132,9 +172,12 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	datasetIterator := bqClient.Datasets(ctx)
 	datasetIterator.ProjectID = projectId
+	if limit > 0 && prefix == "" {
+		datasetIterator.PageInfo().MaxSize = limit
+	}
 
-	var datasetIds []any
-	for {
+	datasetIds := []any{}
+	for limit == 0 || len(datasetIds) < limit {
 		dataset, err := datasetIterator.Next()
 		if err == iterator.Done {
 			break
@@ -147,6 +190,9 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		id := dataset.DatasetID
 		if len(id) >= 2 && id[0] == '"' && id[len(id)-1] == '"' {
 			id = id[1 : len(id)-1]
+		}
+		if prefix != "" && !strings.HasPrefix(id, prefix) {
+			continue
 		}
 		datasetIds = append(datasetIds, id)
 	}
@@ -178,7 +224,9 @@ func buildParams(allowedDatasets []string, defaultProject string) parameters.Par
 		projectParameterDescription = "This parameter will be ignored. The list of datasets is restricted to a pre-configured list; No need to provide a project ID."
 	}
 	projectParameter := parameters.NewStringParameter(projectKey, projectParameterDescription, parameters.WithStringDefault(defaultProject))
-	return parameters.Parameters{projectParameter}
+	limitParameter := parameters.NewIntParameter(limitKey, "Maximum number of dataset ids to return. A value of 0 (the default) returns every dataset id in the project.", parameters.WithIntDefault(0))
+	prefixParameter := parameters.NewStringParameter(prefixKey, "Only return dataset ids that start with this prefix (case-sensitive). Empty (the default) returns every dataset id.", parameters.WithStringDefault(""))
+	return parameters.Parameters{projectParameter, limitParameter, prefixParameter}
 }
 
 // resolveParams builds the tool's parameters using the source's allowed-dataset configuration.

@@ -46,6 +46,7 @@ var expectedToolSources = []string{
 	"falkordb",
 	"firestore",
 	"elasticsearch",
+	"looker-agents",
 	"looker-conversational-analytics",
 	"looker-dev",
 	"looker",
@@ -133,6 +134,7 @@ func TestGetPrebuiltTool(t *testing.T) {
 	falkordb_config := getOrFatal(t, "falkordb")
 	firestoreconfig := getOrFatal(t, "firestore")
 	looker_config := getOrFatal(t, "looker")
+	looker_agents_config := getOrFatal(t, "looker-agents")
 	lookerca_config := getOrFatal(t, "looker-conversational-analytics")
 	mysql_config := getOrFatal(t, "mysql")
 	mssql_config := getOrFatal(t, "mssql")
@@ -211,6 +213,9 @@ func TestGetPrebuiltTool(t *testing.T) {
 	}
 	if len(looker_config) <= 0 {
 		t.Fatalf("unexpected error: could not fetch looker prebuilt tools yaml")
+	}
+	if len(looker_agents_config) <= 0 {
+		t.Fatalf("unexpected error: could not fetch looker-agents prebuilt tools yaml")
 	}
 	if len(lookerca_config) <= 0 {
 		t.Fatalf("unexpected error: could not fetch looker-conversational-analytics prebuilt tools yaml")

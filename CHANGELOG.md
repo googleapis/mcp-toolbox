@@ -1,5 +1,111 @@
 # Changelog
 
+## [1.21.0](https://github.com/googleapis/mcp-toolbox/compare/v1.20.0...v1.21.0) (2026-12-18)
+
+
+### Features
+
+* Secret Manager integration ([#4518](https://github.com/googleapis/mcp-toolbox/issues/4518)) ([b096f24](https://github.com/googleapis/mcp-toolbox/commit/b096f24697c1379672373404be5037e168694ff1))
+* **server:** Add support for filtering tools with an allowlist file ([#4818](https://github.com/googleapis/mcp-toolbox/issues/4818)) ([d4a0e8c](https://github.com/googleapis/mcp-toolbox/commit/d4a0e8c85f64a75371ac09ed568485e14e960d86))
+* **tool/looker-delete-agent:** Return explicit confirmation payload on successful deletion ([#4830](https://github.com/googleapis/mcp-toolbox/issues/4830)) ([762caf9](https://github.com/googleapis/mcp-toolbox/commit/762caf9e2b24345316432a2e6abb4cac071b4581))
+* **tools:** Add gda-tool token to X-Goog-API-Client header ([#4742](https://github.com/googleapis/mcp-toolbox/issues/4742)) ([6ff334e](https://github.com/googleapis/mcp-toolbox/commit/6ff334ef3b50ac3713b1eb28a383c844e40412e1))
+
+
+### Bug Fixes
+
+* **auth/generic:** Harden JWKS HTTP client and close refresh goroutines ([#4769](https://github.com/googleapis/mcp-toolbox/issues/4769)) ([3b58c51](https://github.com/googleapis/mcp-toolbox/commit/3b58c51af9f93ab5faa4329694efa3afdbf5aa35))
+* **cmd/skills:** Prevent flag injection, path traversal, env clobbering, and secret leaks ([#4702](https://github.com/googleapis/mcp-toolbox/issues/4702)) ([4c539ff](https://github.com/googleapis/mcp-toolbox/commit/4c539ff46aad7bb2b0d330d7f0ff66a5c83e750d))
+* **falkordb,scylladb,cockroachdb,tests:** Return empty slice for zero-row results and remove MCP null fallback ([#4759](https://github.com/googleapis/mcp-toolbox/issues/4759)) ([4a3c059](https://github.com/googleapis/mcp-toolbox/commit/4a3c0599c3879f95175dec5e24e9e23bb7704fa1))
+* **parameters:** Accept integral float64 values in IntParameter.Parse ([#4714](https://github.com/googleapis/mcp-toolbox/issues/4714)) ([c0ab04f](https://github.com/googleapis/mcp-toolbox/commit/c0ab04faf08287e0641a65e307bc2ad0b63401f6))
+* **parameters:** Close excludedValues and valueFromParam validation gaps ([#4737](https://github.com/googleapis/mcp-toolbox/issues/4737)) ([9ba17b0](https://github.com/googleapis/mcp-toolbox/commit/9ba17b0e1be2c5feafe75d437e388a0b7de84752))
+* **prompt/custom:** Parse typed MCP argument strings ([#4433](https://github.com/googleapis/mcp-toolbox/issues/4433)) ([01f615c](https://github.com/googleapis/mcp-toolbox/commit/01f615c96e3e383a895eca340fa53cb6f450afe7))
+* **server/mcp:** Escape toolset name and validate forwarded proto in SSE endpoint ([#4729](https://github.com/googleapis/mcp-toolbox/issues/4729)) ([938e4f9](https://github.com/googleapis/mcp-toolbox/commit/938e4f9a93327b3470f74768ed684e54ead61793))
+* **server/web,resources:** Harden MCP App CSP injection, origin validation, and /ui security headers ([#4703](https://github.com/googleapis/mcp-toolbox/issues/4703)) ([f9f6ace](https://github.com/googleapis/mcp-toolbox/commit/f9f6acee31011b1daa90858fe7ac3df42a7ee2f1))
+* **server:** Preserve --user-agent-metadata in MCP request contexts ([#4833](https://github.com/googleapis/mcp-toolbox/issues/4833)) ([64a286b](https://github.com/googleapis/mcp-toolbox/commit/64a286bf17b100b562b3ecb012b1983a2c2cc347))
+* **source/http:** Redact URL credentials and query params in transport errors ([#4836](https://github.com/googleapis/mcp-toolbox/issues/4836)) ([d762bb7](https://github.com/googleapis/mcp-toolbox/commit/d762bb7bac374493fa11960643040acf67dea2a5))
+* **sources/bigquery:** Pad INTERVAL fractional seconds to BigQuery's canonical width ([#4817](https://github.com/googleapis/mcp-toolbox/issues/4817)) ([fb97a89](https://github.com/googleapis/mcp-toolbox/commit/fb97a89b1814ecaed4b8f0ee74c459cc92e56e95))
+* **sources/cloudsqladmin,alloydbadmin:** Parse Bearer prefix before oauth2 token source ([#4675](https://github.com/googleapis/mcp-toolbox/issues/4675)) ([d71b57f](https://github.com/googleapis/mcp-toolbox/commit/d71b57f767d36c2814a882e504e1f65471adb5d0))
+* **tool/arcadedb-execute-sql:** Send dry_run requests to the read-only endpoint ([#4752](https://github.com/googleapis/mcp-toolbox/issues/4752)) ([8630fbb](https://github.com/googleapis/mcp-toolbox/commit/8630fbb86049507b450d5b08f67be596e5dffec7))
+* **tool/http:** Prevent query and fragment injection via path parameters ([#4768](https://github.com/googleapis/mcp-toolbox/issues/4768)) ([dafefcb](https://github.com/googleapis/mcp-toolbox/commit/dafefcbc639f5c542e5641d2d37bcacf5e7380fb))
+* **tool/looker-run-look,tool/looker-run-dashboard:** Keep saved query options ([#4745](https://github.com/googleapis/mcp-toolbox/issues/4745)) ([e880c07](https://github.com/googleapis/mcp-toolbox/commit/e880c07254bfd1d87a89b6168f3e0539619f2f67))
+* **tool/looker-update-agent:** Handle omitted optional sources and code_interpreter ([#4826](https://github.com/googleapis/mcp-toolbox/issues/4826)) ([eb68327](https://github.com/googleapis/mcp-toolbox/commit/eb683273c0dbbc34dab660e7abbd45a4e1b66e0d))
+* **tool/looker:** Return AgentError instead of ClientServerError on input validation errors in agent tools ([#4828](https://github.com/googleapis/mcp-toolbox/issues/4828)) ([965c757](https://github.com/googleapis/mcp-toolbox/commit/965c75718471369cdf2a2ae57be700308f821efa))
+* **tool/looker:** Set required parameters in inputSchema and fix descriptions for agent tools ([#4827](https://github.com/googleapis/mcp-toolbox/issues/4827)) ([d5b816f](https://github.com/googleapis/mcp-toolbox/commit/d5b816ff602d04a8d2372b871ee67f342007205b))
+* **tool/postgres-list-roles:** List each member once when a membership has several grantors ([#4683](https://github.com/googleapis/mcp-toolbox/issues/4683)) ([1aef270](https://github.com/googleapis/mcp-toolbox/commit/1aef270b459ef1d5a3e7c102e7361a78d4d4f8f1))
+* **tool/postgres-list-schemas:** Count partitioned tables in tables ([#4658](https://github.com/googleapis/mcp-toolbox/issues/4658)) ([e4a7e25](https://github.com/googleapis/mcp-toolbox/commit/e4a7e25e738db02b2bfa00d3cb9ae393377e370d))
+
+
+### Miscellaneous Chores
+
+* Update hugo for release v1.21.0 ([#4871](https://github.com/googleapis/mcp-toolbox/issues/4871)) ([a036f59](https://github.com/googleapis/mcp-toolbox/commit/a036f59fb255558903925ba030b9894e25a3c51c))
+
+## [1.20.0](https://github.com/googleapis/mcp-toolbox/compare/v1.19.0...v1.20.0) (2026-12-11)
+
+
+### Features
+
+* **bigquery:** Add limit/prefix to list_dataset_ids and list_table_ids ([#3993](https://github.com/googleapis/mcp-toolbox/issues/3993)) ([854fbb7](https://github.com/googleapis/mcp-toolbox/commit/854fbb72e0ec22cafbd0d413692e496d46feb636))
+* **prebuilt/looker-agents:** Add looker-agents prebuilt configuration ([#4774](https://github.com/googleapis/mcp-toolbox/issues/4774)) ([daba3d9](https://github.com/googleapis/mcp-toolbox/commit/daba3d9e518bbcb6018d463f29644db873eddb62))
+* **server:** Add support for restricting sources and tools via env vars ([#4409](https://github.com/googleapis/mcp-toolbox/issues/4409)) ([505be10](https://github.com/googleapis/mcp-toolbox/commit/505be10063e0fa4e455d4c84935000a629cc1bba))
+* **source/bigquery:** Apply SQLCommenter labels to analyze-contribution model creation ([#4005](https://github.com/googleapis/mcp-toolbox/issues/4005)) ([5aa88a9](https://github.com/googleapis/mcp-toolbox/commit/5aa88a990634ed582c5d1c6342bdec8ad22eaa04))
+* **tool/looker-get-explore:** Expose certification_metadata for explores ([#4482](https://github.com/googleapis/mcp-toolbox/issues/4482)) ([09d1a13](https://github.com/googleapis/mcp-toolbox/commit/09d1a138b80047274567d1a4149b1aad047dbea1))
+* **tool/looker-get-models:** Add show_selfservice_models parameter ([#4780](https://github.com/googleapis/mcp-toolbox/issues/4780)) ([45a8002](https://github.com/googleapis/mcp-toolbox/commit/45a8002eca8234e9318c41ed113d03263a034c22))
+
+
+### Bug Fixes
+
+* **bigquery:** Verify authorized views fail-closed in allowedDatasets ([#4527](https://github.com/googleapis/mcp-toolbox/issues/4527)) ([496ac84](https://github.com/googleapis/mcp-toolbox/commit/496ac84e31e9f79c7dd827f8b864c5061612ba9f))
+* **ci:** Enforce failures and coverage in CI test gates ([#4669](https://github.com/googleapis/mcp-toolbox/issues/4669)) ([dabaa45](https://github.com/googleapis/mcp-toolbox/commit/dabaa455541b53fd0bb9808a7682b960651939a8))
+* **ci:** Harden Cloudflare docs preview and release config workflows ([#4662](https://github.com/googleapis/mcp-toolbox/issues/4662)) ([bcbb717](https://github.com/googleapis/mcp-toolbox/commit/bcbb7171f4faa2504eb7f268e69f9b4e91d4208b))
+* **parameters,server:** Redact secure parameters and return protocol errors ([#4681](https://github.com/googleapis/mcp-toolbox/issues/4681)) ([b9101f1](https://github.com/googleapis/mcp-toolbox/commit/b9101f110b73c3f0166bb576c364acc211dd8e17))
+* **server/mcp:** Propagate client IP in v20260728 toolsCallHandler ([#4678](https://github.com/googleapis/mcp-toolbox/issues/4678)) ([80626b4](https://github.com/googleapis/mcp-toolbox/commit/80626b4c57ea454a488368ec4fd7309196d8aa3c))
+* **source/bigquery:** Accept relative Dataplex resource paths in allowedDatasets search-catalog filter ([#4787](https://github.com/googleapis/mcp-toolbox/issues/4787)) ([9c997f9](https://github.com/googleapis/mcp-toolbox/commit/9c997f9a8ae3fb8495596435ada96be7d2de9814))
+* **source/bigquery:** Enforce allowedDatasets in the search-catalog tool ([#3604](https://github.com/googleapis/mcp-toolbox/issues/3604)) ([219bea6](https://github.com/googleapis/mcp-toolbox/commit/219bea6f6846a2c0f1a00c9fd1e7a4f5c7630fa3))
+* **source/bigquery:** Keep STRUCT field names in query results ([#4628](https://github.com/googleapis/mcp-toolbox/issues/4628)) ([f392f97](https://github.com/googleapis/mcp-toolbox/commit/f392f97b11bbd44057bedb7a0ce5af7069b60f60))
+* **source/bigquery:** Return INTERVAL values in canonical format ([#4630](https://github.com/googleapis/mcp-toolbox/issues/4630)) ([e0ade60](https://github.com/googleapis/mcp-toolbox/commit/e0ade6000f02d9d805e7ff736084b19a0671eedf))
+* **source/bigquery:** Return NaN and Infinity values as strings ([#4699](https://github.com/googleapis/mcp-toolbox/issues/4699)) ([c685d50](https://github.com/googleapis/mcp-toolbox/commit/c685d501f992e6fa8b8abc83047e907349864ee4))
+* **source/bigquery:** Warn that writeMode protected shares one session across callers ([#4552](https://github.com/googleapis/mcp-toolbox/issues/4552)) ([699e16b](https://github.com/googleapis/mcp-toolbox/commit/699e16bc57a090fb8b4a2d8ee4fafc8b909c117e))
+* **source/cockroachdb:** Reflect readOnlyMode in IsReadOnly and add session read-only tests ([#4680](https://github.com/googleapis/mcp-toolbox/issues/4680)) ([17528a4](https://github.com/googleapis/mcp-toolbox/commit/17528a4f28eca4a492bb28deb3ceac9b115c46e1))
+* **source/elasticsearch:** Return an error for Elasticsearch error responses ([#4717](https://github.com/googleapis/mcp-toolbox/issues/4717)) ([9a072f9](https://github.com/googleapis/mcp-toolbox/commit/9a072f9d11edbcb0b2b45712b613334c74ab5a23))
+* **source/neo4j:** Run readOnly Cypher in read access mode ([#4553](https://github.com/googleapis/mcp-toolbox/issues/4553)) ([5d0e5c9](https://github.com/googleapis/mcp-toolbox/commit/5d0e5c98bfafe8ce8812b7e9e2d0687ae5c3fd0e))
+* **source/oracle:** Enforce read-only transactions and block write statements ([#4547](https://github.com/googleapis/mcp-toolbox/issues/4547)) ([b3b7964](https://github.com/googleapis/mcp-toolbox/commit/b3b79642d86fea770566072436de51173ee1bd63))
+* **tool/bigquery-sql:** Enforce allowedDatasets and writeMode restrictions ([#4740](https://github.com/googleapis/mcp-toolbox/issues/4740)) ([4d8a52d](https://github.com/googleapis/mcp-toolbox/commit/4d8a52d32d29de96b2328058432e374ec7940052))
+* **tool/bigquery:** Always dry-run query inputs to forecast and analyze-contribution ([#4548](https://github.com/googleapis/mcp-toolbox/issues/4548)) ([c33c008](https://github.com/googleapis/mcp-toolbox/commit/c33c0085e4a654ab089fc544fe24508c93532b47))
+* **tool/bigquery:** Parse table names after IF [NOT] EXISTS ([#4741](https://github.com/googleapis/mcp-toolbox/issues/4741)) ([5e2ede2](https://github.com/googleapis/mcp-toolbox/commit/5e2ede27dc31cf0289676b22ff75facae437ea43))
+* **tool/neo4j-schema:** Enforce read access mode and parameterize schema queries ([#4679](https://github.com/googleapis/mcp-toolbox/issues/4679)) ([84bcbab](https://github.com/googleapis/mcp-toolbox/commit/84bcbab75bd2a62810e53bd82a5abd47bed1729f))
+* **tools/looker:** Add database to parameters for create_view_from_table ([#2651](https://github.com/googleapis/mcp-toolbox/issues/2651)) ([89979ed](https://github.com/googleapis/mcp-toolbox/commit/89979edb96353f36d1344314a905c4611e9fd5ba))
+* **tools/looker:** Align parameter names in descriptions with the declared schema ([#3789](https://github.com/googleapis/mcp-toolbox/issues/3789)) ([f3d56c1](https://github.com/googleapis/mcp-toolbox/commit/f3d56c1e422d7e0b96b05655ce92a649f62df500))
+* **tools/spanner:** Inherit Authorization header name in spanner-search-catalog ([#4674](https://github.com/googleapis/mcp-toolbox/issues/4674)) ([47d157a](https://github.com/googleapis/mcp-toolbox/commit/47d157a01ec1f2726d79fbeb2313d733dab17b31))
+* **util:** Extract rightmost client IP from X-Forwarded-For ([#4758](https://github.com/googleapis/mcp-toolbox/issues/4758)) ([8486cdc](https://github.com/googleapis/mcp-toolbox/commit/8486cdc05aa81363bf7df1247cc4c7672ad3bbc6))
+* **util:** Map gRPC auth status codes in ProcessGcpError ([#4536](https://github.com/googleapis/mcp-toolbox/issues/4536)) ([1e79823](https://github.com/googleapis/mcp-toolbox/commit/1e79823c2ee686828e1ecd7ddee5d28697caa8df))
+* **util:** Store client IP getter in context to prevent CodeQL false positives ([#4764](https://github.com/googleapis/mcp-toolbox/issues/4764)) ([3177c33](https://github.com/googleapis/mcp-toolbox/commit/3177c33bc1addce113f5796462f701f5198a9db9))
+
+## [1.19.0](https://github.com/googleapis/mcp-toolbox/compare/v1.18.0...v1.19.0) (2026-12-04)
+
+
+### Features
+
+* Add workflow for automated triage system ([#4579](https://github.com/googleapis/mcp-toolbox/issues/4579)) ([e53787c](https://github.com/googleapis/mcp-toolbox/commit/e53787c5227f161476a07495f6d5fd05ecf9597d))
+
+
+### Bug Fixes
+
+* **ci:** Harden publish-mcp and nightly tier assessment workflows ([#4663](https://github.com/googleapis/mcp-toolbox/issues/4663)) ([27ab7ec](https://github.com/googleapis/mcp-toolbox/commit/27ab7ecbb0eeb5d08d586f1b18e9c1cd3b5cea30))
+* **ci:** Pin @dataform/cli to 3.1.10 for dataform integration tests ([#4665](https://github.com/googleapis/mcp-toolbox/issues/4665)) ([3149474](https://github.com/googleapis/mcp-toolbox/commit/31494746887a2166ce5a406409b2d1276859064e))
+* **ci:** Remove replaced type label before adding new labels ([#4641](https://github.com/googleapis/mcp-toolbox/issues/4641)) ([02b5ddc](https://github.com/googleapis/mcp-toolbox/commit/02b5ddca2d2bdb7280fe803cc9f4225d494567fd))
+* **config:** Treat empty value as missing for required ${VAR} ([#3966](https://github.com/googleapis/mcp-toolbox/issues/3966)) ([b90bc33](https://github.com/googleapis/mcp-toolbox/commit/b90bc333792362c7dade1cbfa316f01150b5bc84))
+* **prebuilt/postgres:** Return autovacuum settings on PostgreSQL 18 in list_autovacuum_configurations ([#4449](https://github.com/googleapis/mcp-toolbox/issues/4449)) ([fd4d52a](https://github.com/googleapis/mcp-toolbox/commit/fd4d52aea550ff1dcb3235729de75b5f978ec4f4))
+* **server:** Don't close stdio read channels while the reader can still send ([#4575](https://github.com/googleapis/mcp-toolbox/issues/4575)) ([b1bf3e5](https://github.com/googleapis/mcp-toolbox/commit/b1bf3e507069d3cb2b8dbeaf0eaba970c5c41718))
+* **source/cockroachdb:** Enforce readOnlyMode with read-only sessions ([#4551](https://github.com/googleapis/mcp-toolbox/issues/4551)) ([02a5052](https://github.com/googleapis/mcp-toolbox/commit/02a505202a71cf503d64e6f66985e27462875aea))
+* **sources/cassandra,sources/neo4j:** Return empty slice instead of nil for empty query results ([#3446](https://github.com/googleapis/mcp-toolbox/issues/3446)) ([a57806c](https://github.com/googleapis/mcp-toolbox/commit/a57806c3f2804437682490923d7daa31b3e8fa1f))
+* **tool/postgres-list-stored-procedure:** Delegate query execution to source.RunSQL to check rows.Err() ([#4520](https://github.com/googleapis/mcp-toolbox/issues/4520)) ([86df414](https://github.com/googleapis/mcp-toolbox/commit/86df414d9c6c381e9945d73799dcc15a82cb0b6f))
+* **tools/dgraph-dql:** Set default annotations based on isQuery ([#4652](https://github.com/googleapis/mcp-toolbox/issues/4652)) ([a60ed45](https://github.com/googleapis/mcp-toolbox/commit/a60ed45b1f09e08817a1d0a121bb0b1414ab8e47))
+* **tools/falkordb-cypher:** Default annotations to destructive instead of read-only ([#4655](https://github.com/googleapis/mcp-toolbox/issues/4655)) ([fc6c726](https://github.com/googleapis/mcp-toolbox/commit/fc6c7263b478e830b4465270e45ef15774437b75))
+* **tools/firestore:** Validate collection path in firestore-query ([#4147](https://github.com/googleapis/mcp-toolbox/issues/4147)) ([5e4b968](https://github.com/googleapis/mcp-toolbox/commit/5e4b968b08ab43e698085576b78dc48fb6606536))
+* **tools/looker-dev-mode:** Use WriteAnnotations instead of ReadOnlyAnnotations ([#4656](https://github.com/googleapis/mcp-toolbox/issues/4656)) ([8ef9daf](https://github.com/googleapis/mcp-toolbox/commit/8ef9daf67e1df4af9577dab3a1fdafb06b3cb432))
+* **tools/mongodb-aggregate:** Set default annotations based on readOnly ([#4653](https://github.com/googleapis/mcp-toolbox/issues/4653)) ([c130a6e](https://github.com/googleapis/mcp-toolbox/commit/c130a6e13cc54c27b531fba319b5888a82cedf47))
+* **tools/neo4j-cypher:** Default annotations to destructive instead of read-only ([#4654](https://github.com/googleapis/mcp-toolbox/issues/4654)) ([62421af](https://github.com/googleapis/mcp-toolbox/commit/62421afc360e2cdc61b3da62ca30391c2ee5ea0b))
+
 ## [1.18.0](https://github.com/googleapis/mcp-toolbox/compare/v1.17.0...v1.18.0) (2026-11-20)
 
 
