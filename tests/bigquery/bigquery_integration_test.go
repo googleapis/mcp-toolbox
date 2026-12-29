@@ -2399,9 +2399,11 @@ func runBigQueryConversationalAnalyticsInvokeTest(t *testing.T, datasetName, tab
 		t.Run(tc.name, func(t *testing.T) {
 			var failed bool
 			var errText, got, describe string
+			var statusCode int
 
 			for i := 0; i < maxRetries; i++ {
-				statusCode, timedOut := 0, false
+				statusCode = 0
+				timedOut := false
 
 				var api string
 				var headers map[string]string
@@ -2462,9 +2464,6 @@ func runBigQueryConversationalAnalyticsInvokeTest(t *testing.T, datasetName, tab
 						} else {
 							failed, errText, got, describe = parseMCPToolResponse(statusCode, &mcpResp, nil)
 						}
-						if statusCode == http.StatusUnauthorized && !tc.isAuthErr {
-							t.Fatalf("%s returned unexpected HTTP 401 Unauthorized: %s", tc.toolName, describe)
-						}
 						if failed && (strings.Contains(errText, "503") || strings.Contains(errText, "Service Unavailable")) {
 							statusCode = http.StatusServiceUnavailable
 						}
@@ -2475,9 +2474,20 @@ func runBigQueryConversationalAnalyticsInvokeTest(t *testing.T, datasetName, tab
 								t.Fatalf("error parsing response body: %v", err)
 							}
 						}
-						got, _ = body["result"].(string)
-						failed = statusCode != http.StatusOK || strings.Contains(got, `{"error":`)
 						errText, describe = string(bodyBytes), string(bodyBytes)
+						failed = statusCode != http.StatusOK
+						if !failed {
+							result, ok := body["result"].(string)
+							if !ok {
+								t.Fatalf("unable to find 'result' as a string in response body: %s", describe)
+							}
+							got = result
+							// The /api endpoint reports tool errors as a JSON object inside the result string.
+							var inner map[string]any
+							if err := json.Unmarshal([]byte(got), &inner); err == nil {
+								_, failed = inner["error"]
+							}
+						}
 					}
 				}
 
@@ -2494,6 +2504,9 @@ func runBigQueryConversationalAnalyticsInvokeTest(t *testing.T, datasetName, tab
 				break
 			}
 
+			if (statusCode == http.StatusUnauthorized) != tc.isAuthErr {
+				t.Fatalf("%s: got HTTP status %d, want auth failure %t: %s", tc.toolName, statusCode, tc.isAuthErr, describe)
+			}
 			if tc.isErr || tc.isAuthErr {
 				if !failed {
 					t.Fatalf("expected %s to fail, got %s", tc.toolName, describe)

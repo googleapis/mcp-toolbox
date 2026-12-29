@@ -93,6 +93,12 @@ func runBigQueryInvokeTestCases(t *testing.T, tcs []bigQueryInvokeTestCase, opts
 					t.Fatalf("error marshalling request body: %v", err)
 				}
 				resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer(reqBytes), tc.requestHeader)
+				if tc.isAuthErr {
+					if resp.StatusCode != http.StatusUnauthorized {
+						t.Fatalf("expected %s to return HTTP 401, got status %d: %s", tc.toolName, resp.StatusCode, string(respBody))
+					}
+					return
+				}
 				if resp.StatusCode != http.StatusOK {
 					if tc.isErr {
 						return
