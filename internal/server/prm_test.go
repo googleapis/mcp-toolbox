@@ -164,13 +164,13 @@ func TestWWWAuthenticateHeader(t *testing.T) {
 			want: `Bearer error="insufficient_scope", scope="execute:sql", resource_metadata="https://toolbox.example.com/.well-known/oauth-protected-resource", error_description="insufficient scopes"`,
 		},
 		{
-			name: "403 escapes quotes, backslashes, and newlines",
+			name: "403 escapes quotes and backslashes and strips control chars",
 			mcpErr: &auth.MCPAuthError{
 				Code:           http.StatusForbidden,
-				Message:        "bad \"quote\" \\ path\r\nInjected: hdr",
+				Message:        "bad \"quote\" \\ path\r\nInjected:\x00\x7f hdr",
 				ScopesRequired: []string{`scope"quoted`},
 			},
-			want: `Bearer error="insufficient_scope", scope="scope\"quoted", resource_metadata="https://toolbox.example.com/.well-known/oauth-protected-resource", error_description="bad \"quote\" \\ path\r\nInjected: hdr"`,
+			want: `Bearer error="insufficient_scope", scope="scope\"quoted", resource_metadata="https://toolbox.example.com/.well-known/oauth-protected-resource", error_description="bad \"quote\" \\ path Injected: hdr"`,
 		},
 		{
 			name: "500 returns empty header",
