@@ -3086,8 +3086,17 @@ func runLookerCallTools(t *testing.T, options ...lookerExecOption) {
 	tests.RunToolInvokeParametersTest(t, "create_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s"}`, randstr)), wantResult, toolOpts...)
 
 	time.Sleep(5 * time.Second)
-	wantResult = "d2d4eafdf8932837b2a12b773282c165a43fb0c0"
-	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s", "ref": "d2d4eafdf8932837b2a12b773282c165a43fb0c0"}`, randstr)), wantResult, toolOpts...)
+	var currentBranch v4.GitBranch
+	branchBytes := invokeLookerTool(t, "get_git_branch", map[string]any{"project_id": "the_look"}, options...)
+	if err := json.Unmarshal(branchBytes, &currentBranch); err != nil {
+		t.Fatalf("failed to unmarshal get_git_branch result: %v. Body: %s", err, string(branchBytes))
+	}
+	if currentBranch.Ref == nil || *currentBranch.Ref == "" {
+		t.Fatalf("expected non-empty git branch ref, got: %s", string(branchBytes))
+	}
+	branchRef := *currentBranch.Ref
+	wantResult = fmt.Sprintf(`"ref":"%s"`, branchRef)
+	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(fmt.Sprintf(`{"project_id": "the_look", "branch": "test_branch_%s", "ref": "%s"}`, randstr, branchRef)), wantResult, toolOpts...)
 
 	wantResult = fmt.Sprintf("test_branch_%s", randstr)
 	tests.RunToolInvokeParametersTest(t, "get_git_branch", []byte(`{"project_id": "the_look"}`), wantResult, toolOpts...)
