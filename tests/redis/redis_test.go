@@ -133,11 +133,13 @@ func TestRedisToolEndpoints(t *testing.T) {
 	}
 	t.Cleanup(func() { client.Close() })
 
+	prefix := fmt.Sprintf("test-redis-%d-", time.Now().UnixNano())
+
 	// set up data for param tool
-	setupRedisDB(t, ctx, client)
+	setupRedisDB(t, ctx, client, prefix)
 
 	// Write config into a file and pass it to command
-	toolsFile := tests.GetRedisValkeyToolsConfig(sourceConfig, RedisToolType)
+	toolsFile := tests.GetRedisValkeyToolsConfigWithPrefix(sourceConfig, RedisToolType, prefix)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
@@ -164,6 +166,7 @@ func TestRedisToolEndpoints(t *testing.T) {
 	tests.RunToolInvokeTest(t, select1Want,
 		tests.WithMyToolId3NameAliceWant(invokeParamWant),
 		tests.WithMyArrayToolWant(invokeParamWant),
+		tests.WithMyArrayToolArgs(map[string]any{"idArray": []any{1, 2, 3}, "nameArray": []any{"Alice", "Sid", "RandomName"}, "cmdArray": []any{"HGETALL", prefix + "row3"}}),
 		tests.WithMyToolById4Want(invokeIdNullWant),
 		tests.WithNullWant(nullWant),
 	)
@@ -173,11 +176,13 @@ func TestRedisToolEndpoints(t *testing.T) {
 	)
 }
 
-func setupRedisDB(t *testing.T, ctx context.Context, client *redis.Client) {
-	keys := []string{"row1", "row2", "row3", "row4", "null", tests.ServiceAccountEmail}
+func setupRedisDB(t *testing.T, ctx context.Context, client *redis.Client, prefix string) {
+	keys := []string{prefix + "row1", prefix + "row2", prefix + "row3", prefix + "row4", prefix + "null", prefix + tests.ServiceAccountEmail}
 	t.Cleanup(func() {
 		// tear down test
-		_, err := client.Del(context.WithoutCancel(ctx), keys...).Result()
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_, err := client.Del(cleanupCtx, keys...).Result()
 		if err != nil {
 			t.Errorf("Teardown failed: %s", err)
 		}
