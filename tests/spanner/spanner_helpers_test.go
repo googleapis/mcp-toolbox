@@ -511,10 +511,10 @@ type spannerTable struct {
 	Constraints []spannerConstraint `json:"constraints"`
 }
 
-// getSpannerTable returns what a list tables tool reports for a single table.
-func getSpannerTable(t *testing.T, toolName, tableName string) spannerTable {
+// getSpannerTable returns what list-tables-tool reports for a single table.
+func getSpannerTable(t *testing.T, tableName string) spannerTable {
 	t.Helper()
-	api := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
+	api := "http://127.0.0.1:5000/api/tool/list-tables-tool/invoke"
 	requestBody := bytes.NewBuffer([]byte(fmt.Sprintf(`{"table_names": %q}`, tableName)))
 	resp, respBody := tests.RunRequest(t, http.MethodPost, api, requestBody, nil)
 	if resp.StatusCode != http.StatusOK {
@@ -539,14 +539,14 @@ func getSpannerTable(t *testing.T, toolName, tableName string) spannerTable {
 	return tables[0].Details
 }
 
-// runSpannerListTablesKeyColumnsTest checks that a list tables tool returns one
+// runSpannerListTablesKeyColumnsTest checks that list-tables-tool returns one
 // array element per key column. The table must have the primary key
 // (id, target_id) and a foreign key from target_id to the id column of
 // refTableName.
-func runSpannerListTablesKeyColumnsTest(t *testing.T, toolName, tableName, refTableName string) {
+func runSpannerListTablesKeyColumnsTest(t *testing.T, tableName, refTableName string) {
 	t.Run("list tables returns one element per key column", func(t *testing.T) {
 		got := map[string]spannerConstraint{}
-		for _, c := range getSpannerTable(t, toolName, tableName).Constraints {
+		for _, c := range getSpannerTable(t, tableName).Constraints {
 			if c.Type == "PRIMARY KEY" || c.Type == "FOREIGN KEY" {
 				got[c.Type] = c
 			}
@@ -568,6 +568,29 @@ func runSpannerListTablesKeyColumnsTest(t *testing.T, toolName, tableName, refTa
 		}
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("constraints mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
+// runSpannerListTablesQuotesTest checks that double quotes in the default and
+// the check constraint of the status column are escaped in the JSON output.
+func runSpannerListTablesQuotesTest(t *testing.T, tableName, wantDefault, wantCheck string) {
+	t.Run("list tables escapes double quotes", func(t *testing.T) {
+		var got []string
+		table := getSpannerTable(t, tableName)
+		for _, c := range table.Columns {
+			if c.Name == "status" {
+				got = append(got, c.Default)
+			}
+		}
+		for _, c := range table.Constraints {
+			if c.Type == "CHECK" && strings.Contains(c.Definition, "status") {
+				got = append(got, c.Definition)
+			}
+		}
+		want := []string{wantDefault, wantCheck}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("default and check mismatch (-want +got):\n%s", diff)
 		}
 	})
 }
