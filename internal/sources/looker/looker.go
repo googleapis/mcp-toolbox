@@ -40,6 +40,7 @@ const SourceType string = "looker"
 
 // validate interface
 var _ sources.SourceConfig = Config{}
+var _ sources.ClientOAuthConfig = Config{}
 
 func init() {
 	if !sources.Register(SourceType, newConfig) {
@@ -87,6 +88,13 @@ func (r Config) SourceConfigType() string {
 	return SourceType
 }
 
+// UseClientAuthorization reports whether the source authenticates with the
+// caller's OAuth token. It reads only the config, so it can be checked before
+// the source is initialized.
+func (r Config) UseClientAuthorization() bool {
+	return strings.ToLower(r.UseClientOAuth) != "false"
+}
+
 // Initialize initializes a Looker Source instance.
 func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.Source, error) {
 	logger, err := util.LoggerFromContext(ctx)
@@ -127,7 +135,7 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 		AuthTokenHeaderName: "Authorization",
 	}
 
-	if strings.ToLower(r.UseClientOAuth) == "false" {
+	if !r.UseClientAuthorization() {
 		if r.ClientId == "" || r.ClientSecret == "" {
 			return nil, fmt.Errorf("client_id and client_secret need to be specified")
 		}
@@ -176,10 +184,6 @@ func (s *Source) SourceType() string {
 
 func (s *Source) ToConfig() sources.SourceConfig {
 	return s.Config
-}
-
-func (s *Source) UseClientAuthorization() bool {
-	return strings.ToLower(s.UseClientOAuth) != "false"
 }
 
 // ClientOAuthEnabled implements sources.OAuthProxySource. It reports whether

@@ -200,6 +200,10 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 			_ = render.Render(w, r, newErrResponse(err, http.StatusUnauthorized))
 			return
 		}
+	} else {
+		// Only a tool that uses client authorization receives the caller's
+		// token.
+		accessToken = ""
 	}
 
 	// Tool authentication

@@ -45,6 +45,7 @@ var (
 
 // validate interface
 var _ sources.SourceConfig = Config{}
+var _ sources.ClientOAuthConfig = Config{}
 
 func init() {
 	if !sources.Register(SourceType, newConfig) {
@@ -70,6 +71,13 @@ type Config struct {
 
 func (r Config) SourceConfigType() string {
 	return SourceType
+}
+
+// UseClientAuthorization reports whether the source authenticates with the
+// caller's OAuth token. It reads only the config, so it can be checked before
+// the source is initialized.
+func (r Config) UseClientAuthorization() bool {
+	return r.UseClientOAuth
 }
 
 // Initialize initializes a CloudSQL Admin Source instance.
@@ -148,10 +156,6 @@ func (s *Source) GetService(ctx context.Context, accessToken string) (*sqladmin.
 		return service, nil
 	}
 	return s.Service, nil
-}
-
-func (s *Source) UseClientAuthorization() bool {
-	return s.UseClientOAuth
 }
 
 func (s *Source) CloneInstance(ctx context.Context, project, sourceInstanceName, destinationInstanceName, pointInTime, preferredZone, preferredSecondaryZone, accessToken string) (any, error) {

@@ -37,6 +37,7 @@ const SourceType string = "alloydb-admin"
 
 // validate interface
 var _ sources.SourceConfig = Config{}
+var _ sources.ClientOAuthConfig = Config{}
 
 func init() {
 	if !sources.Register(SourceType, newConfig) {
@@ -62,6 +63,13 @@ type Config struct {
 
 func (r Config) SourceConfigType() string {
 	return SourceType
+}
+
+// UseClientAuthorization reports whether the source authenticates with the
+// caller's OAuth token. It reads only the config, so it can be checked before
+// the source is initialized.
+func (r Config) UseClientAuthorization() bool {
+	return r.UseClientOAuth
 }
 
 func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.Source, error) {
@@ -139,10 +147,6 @@ func (s *Source) getService(ctx context.Context, accessToken string) (*alloydbre
 		return service, nil
 	}
 	return s.Service, nil
-}
-
-func (s *Source) UseClientAuthorization() bool {
-	return s.UseClientOAuth
 }
 
 func (s *Source) CreateCluster(ctx context.Context, project, location, network, user, password, cluster, accessToken string) (any, error) {

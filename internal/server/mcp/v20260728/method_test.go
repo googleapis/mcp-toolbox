@@ -1036,6 +1036,81 @@ func TestToolsCallHandlerClientIPPropagation(t *testing.T) {
 	}
 }
 
+// TestToolsCallHandlerAccessToken checks that only a tool that uses client
+// authorization receives the caller's access token.
+func TestToolsCallHandlerAccessToken(t *testing.T) {
+	ctx := util.WithToolboxVersionKey(context.Background(), "v0.0.0")
+	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
+	if err != nil {
+		t.Fatalf("unable to initialize logger: %s", err)
+	}
+	ctx = util.WithLogger(ctx, testLogger)
+
+	const (
+		toolName    = "token_tool"
+		callerToken = tools.AccessToken("Bearer caller-token")
+		notInvoked  = tools.AccessToken("tool was not invoked")
+	)
+	body, err := json.Marshal(CallToolRequest{
+		Request: jsonrpc.Request{
+			Method: TOOLS_CALL,
+		},
+		Params: CallToolRequestParams{
+			Name: toolName,
+			RequestParams: RequestParams{
+				Meta: &RequestMetaObject{
+					ProtocolVersion: PROTOCOL_VERSION,
+					ClientInfo: Implementation{
+						BaseMetadata: BaseMetadata{Name: "TestClient"},
+						Version:      "1.0",
+					},
+					MetaClientCapabilities: &ClientCapabilities{},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error during marshaling: %v", err)
+	}
+	header := http.Header{}
+	header.Set("Mcp-Method", TOOLS_CALL)
+	header.Set("Mcp-Name", toolName)
+	header.Set("Authorization", string(callerToken))
+
+	tests := []struct {
+		name       string
+		clientAuth bool
+		wantToken  tools.AccessToken
+	}{
+		{
+			name:       "tool without client authorization does not receive the token",
+			clientAuth: false,
+			wantToken:  "",
+		},
+		{
+			name:       "tool with client authorization receives the token",
+			clientAuth: true,
+			wantToken:  callerToken,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotToken := notInvoked
+			tool := testutils.NewMockTool(toolName, "", "", nil, false, tt.clientAuth)
+			tool.InvokeToken = &gotToken
+			g := group.NewGroup(group.GroupConfig{Name: "", ToolNames: []string{toolName}})
+			primitiveMgr := primitives.NewPrimitiveManager(nil, nil, nil, map[string]tools.Tool{toolName: tool}, nil, nil, nil, map[string]group.Group{"": g})
+
+			if _, err := toolsCallHandler(ctx, dummyID, g, primitiveMgr, body, header); err != nil {
+				t.Fatalf("toolsCallHandler() unexpected error: %v", err)
+			}
+			if gotToken != tt.wantToken {
+				t.Errorf("tool.Invoke() access token = %q, want %q", gotToken, tt.wantToken)
+			}
+		})
+	}
+}
+
 func TestPromptsListHandler(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

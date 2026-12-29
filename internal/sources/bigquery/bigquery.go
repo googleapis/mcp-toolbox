@@ -63,6 +63,7 @@ const (
 
 // validate interface
 var _ sources.SourceConfig = Config{}
+var _ sources.ClientOAuthConfig = Config{}
 
 type BigqueryClientCreator func(tokenString string, wantRestService bool) (*bigqueryapi.Client, *bigqueryrestapi.Service, error)
 
@@ -141,6 +142,13 @@ func (r Config) SourceConfigType() string {
 	return SourceType
 }
 
+// UseClientAuthorization reports whether the source authenticates with the
+// caller's OAuth token. It reads only the config, so it can be checked before
+// the source is initialized.
+func (r Config) UseClientAuthorization() bool {
+	return strings.ToLower(r.UseClientOAuth) != "false" && r.UseClientOAuth != ""
+}
+
 func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.Source, error) {
 	if r.WriteMode == "" {
 		r.WriteMode = WriteModeAllowed
@@ -167,7 +175,7 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 		r.MaxQueryResultRows = 50
 	}
 
-	if r.WriteMode == WriteModeProtected && strings.ToLower(r.UseClientOAuth) != "false" && r.UseClientOAuth != "" {
+	if r.WriteMode == WriteModeProtected && r.UseClientAuthorization() {
 		// The protected mode only allows write operations to the session's temporary datasets.
 		// when using client OAuth, a new session is created every
 		// time a BigQuery tool is invoked. Therefore, no session data can
@@ -175,7 +183,7 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 		return nil, fmt.Errorf("writeMode 'protected' cannot be used with useClientOAuth enabled")
 	}
 
-	if strings.ToLower(r.UseClientOAuth) != "false" && r.UseClientOAuth != "" && r.ImpersonateServiceAccount != "" {
+	if r.UseClientAuthorization() && r.ImpersonateServiceAccount != "" {
 		return nil, fmt.Errorf("useClientOAuth cannot be used with impersonateServiceAccount")
 	}
 
@@ -196,7 +204,7 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 		AuthTokenHeaderName: "Authorization",
 	}
 
-	if strings.ToLower(r.UseClientOAuth) == "false" || r.UseClientOAuth == "" {
+	if !r.UseClientAuthorization() {
 		// Initializes a BigQuery Google SQL source
 		client, restService, tokenSource, err = initBigQueryConnection(ctx, tracer, r.Name, r.Project, r.Location, r.QuotaProject, r.ImpersonateServiceAccount, r.Scopes, endpoint)
 		if err != nil {
@@ -466,10 +474,6 @@ func (s *Source) newBigQuerySessionProvider() BigQuerySessionProvider {
 		}
 		return s.Session, nil
 	}
-}
-
-func (s *Source) UseClientAuthorization() bool {
-	return strings.ToLower(s.UseClientOAuth) != "false" && s.UseClientOAuth != ""
 }
 
 func (s *Source) GetAuthTokenHeaderName() string {

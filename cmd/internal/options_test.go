@@ -332,3 +332,141 @@ func TestLoadRestrictionsFromEnv(t *testing.T) {
 		})
 	}
 }
+
+// TestDisableClientOAuthYAMLConfig checks that YAML ${ENV_VAR} expansion and
+// decoder defaults (such as Looker's default "false") feed into server
+// client-OAuth restriction checks before any source initializes.
+func TestDisableClientOAuthYAMLConfig(t *testing.T) {
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
+
+	tcs := []struct {
+		desc    string
+		env     map[string]string
+		rawYAML string
+		wantErr string
+	}{
+		{
+			desc: "env var expanding to true rejects bigquery source",
+			env: map[string]string{
+				"TEST_BQ_OAUTH": "true",
+			},
+			rawYAML: `
+kind: source
+name: bq-src
+type: bigquery
+project: test-proj
+useClientOAuth: ${TEST_BQ_OAUTH}
+`,
+			wantErr: strings.Join([]string{
+				"config contains disallowed sources or tools:",
+				"  sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"    - bq-src (type: bigquery)",
+			}, "\n"),
+		},
+		{
+			desc: "env vars expanding to custom headers reject bigquery and looker sources",
+			env: map[string]string{
+				"TEST_BQ_OAUTH":     "X-BQ-Token",
+				"TEST_LOOKER_OAUTH": "X-Looker-Token",
+			},
+			rawYAML: `
+kind: source
+name: lk-src
+type: looker
+base_url: https://looker.example.com
+use_client_oauth: ${TEST_LOOKER_OAUTH}
+---
+kind: source
+name: bq-src
+type: bigquery
+project: test-proj
+useClientOAuth: ${TEST_BQ_OAUTH}
+`,
+			wantErr: strings.Join([]string{
+				"config contains disallowed sources or tools:",
+				"  sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"    - bq-src (type: bigquery)",
+				"    - lk-src (type: looker)",
+			}, "\n"),
+		},
+		{
+			desc: "env var default false and omitted looker use_client_oauth are allowed",
+			env: map[string]string{
+				"TEST_BQ_OAUTH": "",
+			},
+			rawYAML: `
+kind: source
+name: bq-src
+type: bigquery
+project: test-proj
+useClientOAuth: ${TEST_BQ_OAUTH:false}
+---
+kind: source
+name: lk-src
+type: looker
+base_url: https://looker.example.com
+`,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			parser := &ConfigParser{}
+			parsed, err := parser.ParseConfig(ctx, []byte(tc.rawYAML))
+			if err != nil {
+				t.Fatalf("ParseConfig() unexpected error: %v", err)
+			}
+			cfg := server.ServerConfig{
+				Version:            "0.0.0",
+				DisableClientOAuth: true,
+				SourceConfigs:      parsed.Sources,
+				ToolConfigs:        parsed.Tools,
+			}
+			if tc.wantErr != "" {
+				_, _, _, _, _, _, _, _, err = server.InitializeConfigs(ctx, cfg)
+				if err == nil {
+					t.Fatalf("InitializeConfigs() error = nil, want %q", tc.wantErr)
+				}
+				if err.Error() != tc.wantErr {
+					t.Errorf("InitializeConfigs() error = %q, want %q", err.Error(), tc.wantErr)
+				}
+				return
+			}
+			if _, _, err := server.InitializeOfflineConfigs(ctx, cfg); err != nil {
+				t.Errorf("InitializeOfflineConfigs() unexpected error: %v", err)
+			}
+		})
+	}
+
+	t.Run("prebuilt bigquery config with BIGQUERY_USE_CLIENT_OAUTH=true is rejected", func(t *testing.T) {
+		t.Setenv(disableClientOAuthEnvVar, "true")
+		t.Setenv("BIGQUERY_PROJECT", "test-proj")
+		t.Setenv("BIGQUERY_USE_CLIENT_OAUTH", "true")
+
+		opts := NewToolboxOptions()
+		opts.PrebuiltConfigs = []string{"bigquery"}
+		if err := opts.loadRestrictionsFromEnv(); err != nil {
+			t.Fatalf("loadRestrictionsFromEnv() unexpected error: %v", err)
+		}
+		if _, err := opts.LoadConfig(ctx, &ConfigParser{}); err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		opts.Cfg.Version = "0.0.0"
+
+		_, _, _, _, _, _, _, _, err := server.InitializeConfigs(ctx, opts.Cfg)
+		wantPrefix := strings.Join([]string{
+			"config contains disallowed sources or tools:",
+			"  sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+			"    - bigquery-source (type: bigquery), used by tools: ",
+		}, "\n")
+		if err == nil {
+			t.Fatalf("InitializeConfigs() error = nil, want prefix %q", wantPrefix)
+		}
+		if !strings.HasPrefix(err.Error(), wantPrefix) {
+			t.Errorf("InitializeConfigs() error = %q, want prefix %q", err.Error(), wantPrefix)
+		}
+	})
+}

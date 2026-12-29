@@ -301,6 +301,56 @@ func TestToolInvokeEndpoint(t *testing.T) {
 	}
 }
 
+// TestToolInvokeEndpointAccessToken checks that only a tool that uses client
+// authorization receives the caller's access token.
+func TestToolInvokeEndpointAccessToken(t *testing.T) {
+	const (
+		callerToken = tools.AccessToken("Bearer caller-token")
+		notInvoked  = tools.AccessToken("tool was not invoked")
+	)
+	testCases := []struct {
+		name       string
+		clientAuth bool
+		wantToken  tools.AccessToken
+	}{
+		{
+			name:       "tool without client authorization does not receive the token",
+			clientAuth: false,
+			wantToken:  "",
+		},
+		{
+			name:       "tool with client authorization receives the token",
+			clientAuth: true,
+			wantToken:  callerToken,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			const toolName = "token_tool"
+			gotToken := notInvoked
+			tool := testutils.NewMockTool(toolName, "", "", nil, false, tc.clientAuth)
+			tool.InvokeToken = &gotToken
+			g := group.NewGroup(group.GroupConfig{Name: "", ToolNames: []string{toolName}})
+			r, shutdown := setUpServer(t, "api", map[string]tools.Tool{toolName: tool}, nil, nil, nil, map[string]group.Group{"": g})
+			defer shutdown()
+			ts := runServer(r, false)
+			defer ts.Close()
+
+			header := map[string]string{"Authorization": string(callerToken)}
+			resp, body, err := runRequest(ts, http.MethodPost, fmt.Sprintf("/tool/%s/invoke", toolName), strings.NewReader(`{}`), header)
+			if err != nil {
+				t.Fatalf("unexpected error during request: %s", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status code = %d, want %d; body = %s", resp.StatusCode, http.StatusOK, string(body))
+			}
+			if gotToken != tc.wantToken {
+				t.Errorf("tool.Invoke() access token = %q, want %q", gotToken, tc.wantToken)
+			}
+		})
+	}
+}
+
 func TestApiRequestBodyLimit(t *testing.T) {
 	mockTools := []testutils.MockTool{testutils.MockTool1, testutils.MockTool2}
 	toolsMap, _, _, _, groups := testutils.SetUpPrimitives(t, mockTools, nil, nil, nil)

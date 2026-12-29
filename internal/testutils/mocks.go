@@ -103,6 +103,8 @@ type MockTool struct {
 	tools.BaseTool[MockToolConfig]
 	requireClientAuthorization bool
 	ReturnParamsInInvoke       bool
+	// InvokeToken, if set, records the access token passed to Invoke.
+	InvokeToken *tools.AccessToken
 }
 
 var _ tools.Tool = MockTool{}
@@ -167,6 +169,9 @@ func (t MockTool) RequiresClientAuthorization(sources.Source) (bool, error) {
 }
 
 func (t MockTool) Invoke(ctx context.Context, s sources.Source, params parameters.ParamValues, token tools.AccessToken) (any, util.ToolboxError) {
+	if t.InvokeToken != nil {
+		*t.InvokeToken = token
+	}
 	mock := []any{t.Cfg.Name}
 	if t.ReturnParamsInInvoke && len(params) > 0 {
 		for _, p := range params {

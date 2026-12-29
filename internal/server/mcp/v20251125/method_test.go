@@ -17,6 +17,7 @@ package v20251125
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	mcputil "github.com/googleapis/mcp-toolbox/internal/server/mcp/util"
 	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 )
 
@@ -1117,4 +1119,56 @@ func TestGetResourceOrTemplateByURI(t *testing.T) {
 			t.Fatal("expected error for unknown URI")
 		}
 	})
+}
+
+// TestToolsCallHandlerAccessToken checks that only a tool that uses client
+// authorization receives the caller's access token.
+func TestToolsCallHandlerAccessToken(t *testing.T) {
+	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
+	if err != nil {
+		t.Fatalf("unable to initialize logger: %s", err)
+	}
+	ctx := util.WithLogger(context.Background(), testLogger)
+
+	const (
+		toolName    = "token_tool"
+		callerToken = tools.AccessToken("Bearer caller-token")
+		notInvoked  = tools.AccessToken("tool was not invoked")
+	)
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"token_tool"}}`)
+	header := http.Header{}
+	header.Set("Authorization", string(callerToken))
+
+	tests := []struct {
+		name       string
+		clientAuth bool
+		wantToken  tools.AccessToken
+	}{
+		{
+			name:       "tool without client authorization does not receive the token",
+			clientAuth: false,
+			wantToken:  "",
+		},
+		{
+			name:       "tool with client authorization receives the token",
+			clientAuth: true,
+			wantToken:  callerToken,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotToken := notInvoked
+			tool := testutils.NewMockTool(toolName, "", "", nil, false, tt.clientAuth)
+			tool.InvokeToken = &gotToken
+			g := group.NewGroup(group.GroupConfig{Name: "", ToolNames: []string{toolName}})
+			primitiveMgr := primitives.NewPrimitiveManager(nil, nil, nil, map[string]tools.Tool{toolName: tool}, nil, nil, nil, map[string]group.Group{"": g})
+
+			if _, err := toolsCallHandler(ctx, dummyID, g, primitiveMgr, body, header); err != nil {
+				t.Fatalf("toolsCallHandler() unexpected error: %v", err)
+			}
+			if gotToken != tt.wantToken {
+				t.Errorf("tool.Invoke() access token = %q, want %q", gotToken, tt.wantToken)
+			}
+		})
+	}
 }

@@ -35,6 +35,7 @@ const SourceType string = "spanner"
 
 // validate interface
 var _ sources.SourceConfig = Config{}
+var _ sources.ClientOAuthConfig = Config{}
 
 func init() {
 	if !sources.Register(SourceType, newConfig) {
@@ -126,6 +127,13 @@ func (r Config) SourceConfigType() string {
 	return SourceType
 }
 
+// UseClientAuthorization reports whether the source authenticates with the
+// caller's OAuth token. It reads only the config, so it can be checked before
+// the source is initialized.
+func (r Config) UseClientAuthorization() bool {
+	return r.UseClientOAuth
+}
+
 func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.Source, error) {
 	client, err := initSpannerClient(ctx, tracer, r)
 	if err != nil {
@@ -179,10 +187,6 @@ func (s *Source) DatabaseDialect() string {
 
 func (s *Source) ProjectID() string {
 	return s.Project
-}
-
-func (s *Source) UseClientAuthorization() bool {
-	return s.UseClientOAuth
 }
 
 func (s *Source) GetCatalogClient(ctx context.Context, tokenString string) (*dataplexapi.CatalogClient, error) {

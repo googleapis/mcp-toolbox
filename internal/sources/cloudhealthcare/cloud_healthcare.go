@@ -47,6 +47,7 @@ var allowedFHIRHosts = map[string]struct{}{
 
 // validate interface
 var _ sources.SourceConfig = Config{}
+var _ sources.ClientOAuthConfig = Config{}
 
 type HealthcareServiceCreator func(tokenString string) (*healthcare.Service, error)
 
@@ -78,6 +79,13 @@ type Config struct {
 
 func (c Config) SourceConfigType() string {
 	return SourceType
+}
+
+// UseClientAuthorization reports whether the source authenticates with the
+// caller's OAuth token. It reads only the config, so it can be checked before
+// the source is initialized.
+func (c Config) UseClientAuthorization() bool {
+	return c.UseClientOAuth
 }
 
 func (c Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.Source, error) {
@@ -267,10 +275,6 @@ func (s *Source) IsDICOMStoreAllowed(storeID string) bool {
 	}
 	_, ok := s.allowedDICOMStores[storeID]
 	return ok
-}
-
-func (s *Source) UseClientAuthorization() bool {
-	return s.UseClientOAuth
 }
 
 func parseResults(resp *http.Response) (any, error) {

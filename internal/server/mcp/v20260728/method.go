@@ -435,6 +435,10 @@ func toolsCallHandler(ctx context.Context, id jsonrpc.RequestId, g group.Group, 
 			)
 			return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
 		}
+	} else {
+		// Only a tool that uses client authorization receives the caller's
+		// token.
+		accessToken = ""
 	}
 
 	var data map[string]any
