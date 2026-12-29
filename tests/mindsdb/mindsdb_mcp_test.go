@@ -194,7 +194,7 @@ func TestMindsDBMCPListTools(t *testing.T) {
 	}
 
 	// Create connection pool and test tables with sample data
-	pool, err := initMindsDBConnectionPool(MindsDBHost, MindsDBPort, MindsDBUser, MindsDBPass, MindsDBDatabase)
+	pool, err := initMindsDBConnectionPool(sourceConfig)
 	if err != nil {
 		t.Fatalf("unable to create MindsDB connection pool: %s", err)
 	}
@@ -403,7 +403,7 @@ func TestMindsDBMCPCallTool(t *testing.T) {
 	}
 
 	// Create connection pool and test tables with sample data
-	pool, err := initMindsDBConnectionPool(MindsDBHost, MindsDBPort, MindsDBUser, MindsDBPass, MindsDBDatabase)
+	pool, err := initMindsDBConnectionPool(sourceConfig)
 	if err != nil {
 		t.Fatalf("unable to create MindsDB connection pool: %s", err)
 	}

@@ -132,7 +132,12 @@ func getMindsDBVars(t *testing.T) map[string]any {
 }
 
 // initMindsDBConnectionPool creates a connection pool using MySQL protocol
-func initMindsDBConnectionPool(host, port, user, pass, dbname string) (*sql.DB, error) {
+func initMindsDBConnectionPool(sourceConfig map[string]any) (*sql.DB, error) {
+	host := sourceConfig["host"].(string)
+	port := sourceConfig["port"].(string)
+	user := sourceConfig["user"].(string)
+	pass := sourceConfig["password"].(string)
+	dbname := sourceConfig["database"].(string)
 	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true", user, pass, host, port, dbname)
 	pool, err := sql.Open("mysql", dsn)
 	if err != nil {
@@ -309,13 +314,7 @@ func TestMindsDBToolEndpoints(t *testing.T) {
 	}
 
 	// Create connection pool and test tables with sample data
-	pool, err := initMindsDBConnectionPool(
-		sourceConfig["host"].(string),
-		sourceConfig["port"].(string),
-		sourceConfig["user"].(string),
-		sourceConfig["password"].(string),
-		sourceConfig["database"].(string),
-	)
+	pool, err := initMindsDBConnectionPool(sourceConfig)
 	if err != nil {
 		t.Fatalf("unable to create MindsDB connection pool: %s", err)
 	}
