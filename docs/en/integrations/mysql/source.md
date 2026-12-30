@@ -44,6 +44,11 @@ password: ${PASSWORD}
 # queryParams:
 #     tls: preferred
 queryTimeout: 30s # Optional: query timeout duration
+# Optional connection pool settings (defaults: unlimited open, 2 idle, no lifetime limit)
+# maxOpenConns: 20
+# maxIdleConns: 10
+# connMaxLifetime: 30m
+# connMaxIdleTime: 5m
 ```
 
 {{< notice tip >}}
@@ -63,4 +68,8 @@ instead of hardcoding your secrets into the configuration file.
 | database     |       string       |    false     | Name of the MySQL database to connect to (e.g. "my_db").                                                                                        |
 | queryTimeout |       string       |    false     | Maximum time to wait for query execution (e.g. "30s", "2m"). By default, no timeout is applied.                                                 |
 | queryParams  | map<string,string> |    false     | Arbitrary DSN parameters passed to the driver (e.g. `tls: preferred`, `charset: utf8mb4`). Useful for enabling TLS or other connection options. |
+| maxOpenConns |      integer       |    false     | Maximum number of open connections to the database (e.g. 20). `0` or omitted means unlimited.                                                   |
+| maxIdleConns |      integer       |    false     | Maximum number of idle connections kept in the pool (e.g. 10). Omitted uses the Go default of 2.                                                |
+| connMaxLifetime |     string      |    false     | Maximum time a connection may be reused (e.g. "30m"). Omitted means connections are not closed due to age.                                      |
+| connMaxIdleTime |     string      |    false     | Maximum time a connection may sit idle before being closed (e.g. "5m"). Omitted means no idle timeout.                                          |
 | sqlCommenter |      boolean       |    false     | Overrides the global `--sql-commenter` flag for this source. When set, it takes priority; when omitted, the global flag applies.                 |

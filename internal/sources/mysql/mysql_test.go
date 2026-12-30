@@ -27,6 +27,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/sources/mysql"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 )
 
 func TestParseFromYamlCloudSQLMySQL(t *testing.T) {
@@ -107,6 +108,32 @@ func TestParseFromYamlCloudSQLMySQL(t *testing.T) {
 						"tls":     "preferred",
 						"charset": "utf8mb4",
 					},
+				},
+			},
+		},
+		{
+			desc: "with pool settings",
+			in: `
+			kind: source
+			name: my-mysql-instance
+			type: mysql
+			host: 0.0.0.0
+			port: my-port
+			maxOpenConns: 20
+			maxIdleConns: 10
+			connMaxLifetime: 30m
+			connMaxIdleTime: 5m
+			`,
+			want: map[string]sources.SourceConfig{
+				"my-mysql-instance": mysql.Config{
+					Name:            "my-mysql-instance",
+					Type:            mysql.SourceType,
+					Host:            "0.0.0.0",
+					Port:            "my-port",
+					MaxOpenConns:    intPtr(20),
+					MaxIdleConns:    intPtr(10),
+					ConnMaxLifetime: "30m",
+					ConnMaxIdleTime: "5m",
 				},
 			},
 		},
@@ -211,5 +238,33 @@ func TestFailInitialization(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "invalid queryTimeout") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func intPtr(i int) *int { return &i }
+
+func TestFailInitializationPoolSettings(t *testing.T) {
+	t.Parallel()
+
+	tcs := []struct {
+		desc string
+		mod  func(*mysql.Config)
+		want string
+	}{
+		{"negative maxOpenConns", func(c *mysql.Config) { c.MaxOpenConns = intPtr(-1) }, "invalid maxOpenConns"},
+		{"negative maxIdleConns", func(c *mysql.Config) { c.MaxIdleConns = intPtr(-1) }, "invalid maxIdleConns"},
+		{"bad connMaxLifetime", func(c *mysql.Config) { c.ConnMaxLifetime = "abc" }, "invalid connMaxLifetime"},
+		{"negative connMaxIdleTime", func(c *mysql.Config) { c.ConnMaxIdleTime = "-5m" }, "invalid connMaxIdleTime"},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			t.Parallel()
+			cfg := mysql.Config{Name: "instance", Type: "mysql", Host: "localhost", Port: "3306"}
+			tc.mod(&cfg)
+			_, err := cfg.Initialize(util.WithUserAgent(context.Background(), "test"), noop.NewTracerProvider().Tracer("test"))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got error %v, want substring %q", err, tc.want)
+			}
+		})
 	}
 }
