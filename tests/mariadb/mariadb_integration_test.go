@@ -20,7 +20,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"regexp"
@@ -33,6 +32,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/log"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+const (
+	mariadbImage             = "mariadb:11.8"
+	mariadbContainerDatabase = "test_database"
 )
 
 var (
@@ -81,35 +88,115 @@ func initMariaDB(host, port, user, pass, dbname string) (*sql.DB, error) {
 	return pool, nil
 }
 
+func setupMariaDBContainer(ctx context.Context, t *testing.T) (host, port, user, pass, database string) {
+	t.Helper()
+
+	user = "root"
+	pass = strings.ReplaceAll(uuid.New().String(), "-", "")
+	database = mariadbContainerDatabase
+	req := testcontainers.ContainerRequest{
+		Image:        mariadbImage,
+		ExposedPorts: []string{"3306/tcp"},
+		Env: map[string]string{
+			"MARIADB_ROOT_PASSWORD": pass,
+			"MARIADB_DATABASE":      database,
+		},
+		WaitingFor: wait.ForAll(
+			wait.ForListeningPort("3306/tcp"),
+			wait.ForLog("ready for connections").WithOccurrence(2),
+		).WithStartupTimeoutDefault(3 * time.Minute).WithDeadline(3 * time.Minute),
+	}
+
+	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: req,
+		Started:          true,
+		Logger:           log.TestLogger(t),
+	})
+	testcontainers.CleanupContainer(t, container)
+	if err != nil {
+		t.Fatalf("failed to start MariaDB container: %s", err)
+	}
+
+	host, err = container.Host(ctx)
+	if err != nil {
+		t.Fatalf("failed to get MariaDB container host: %s", err)
+	}
+	mappedPort, err := container.MappedPort(ctx, "3306/tcp")
+	if err != nil {
+		t.Fatalf("failed to get MariaDB container mapped port: %s", err)
+	}
+	return host, mappedPort.Port(), user, pass, database
+}
+
+func useMariaDB(ctx context.Context, t *testing.T) {
+	t.Helper()
+	if MariaDBHost != "" {
+		return
+	}
+	t.Logf("MARIADB_HOST not set; starting ephemeral %s container", mariadbImage)
+	host, port, user, pass, database := setupMariaDBContainer(ctx, t)
+	origHost, origPort, origUser, origPass, origDatabase := MariaDBHost, MariaDBPort, MariaDBUser, MariaDBPass, MariaDBDatabase
+	t.Cleanup(func() {
+		MariaDBHost, MariaDBPort, MariaDBUser, MariaDBPass, MariaDBDatabase = origHost, origPort, origUser, origPass, origDatabase
+	})
+	MariaDBHost, MariaDBPort, MariaDBUser, MariaDBPass, MariaDBDatabase = host, port, user, pass, database
+}
+
+func registerMariaDBTableDrop(t *testing.T, pool *sql.DB, tableName string) {
+	t.Helper()
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanupCancel()
+		if _, err := pool.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`;", tableName)); err != nil {
+			t.Errorf("failed to drop table %s: %v", tableName, err)
+		}
+	})
+}
+
 func TestMySQLToolEndpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancel)
+
+	useMariaDB(ctx, t)
 	sourceConfig := getMariaDBVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
 
 	args := []string{"--enable-api"}
 
 	pool, err := initMariaDB(MariaDBHost, MariaDBPort, MariaDBUser, MariaDBPass, MariaDBDatabase)
 	if err != nil {
-		t.Fatalf("unable to create MySQL connection pool: %s", err)
+		t.Fatalf("unable to create MariaDB connection pool: %s", err)
 	}
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("failed to close MariaDB connection pool: %v", err)
+		}
+	})
 
-	// cleanup test environment
-	tests.CleanupMySQLTables(t, ctx, pool)
+	// Generate a unique ID for per-run table isolation
+	uniqueID := strings.ReplaceAll(uuid.New().String(), "-", "")
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanupCancel()
+		tests.CleanupMySQLTables(t, cleanupCtx, pool, uniqueID)
+	})
 
 	// create table name with UUID
-	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	tableNameAuth := "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	tableNameTemplateParam := "template_param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	tableNameParam := "param_table_" + uniqueID
+	tableNameAuth := "auth_table_" + uniqueID
+	tableNameTemplateParam := "template_param_table_" + uniqueID
+
+	registerMariaDBTableDrop(t, pool, tableNameParam)
+	registerMariaDBTableDrop(t, pool, tableNameAuth)
+	registerMariaDBTableDrop(t, pool, tableNameTemplateParam)
+	registerMariaDBTableDrop(t, pool, "t")
 
 	// set up data for param tool
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := tests.GetMySQLParamToolInfo(tableNameParam)
-	teardownTable1 := tests.SetupMySQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
-	defer teardownTable1(t)
+	_ = tests.SetupMySQLTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
 
 	// set up data for auth tool
 	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := tests.GetMySQLAuthToolInfo(tableNameAuth)
-	teardownTable2 := tests.SetupMySQLTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
-	defer teardownTable2(t)
+	_ = tests.SetupMySQLTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, MariaDBToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
@@ -123,7 +210,7 @@ func TestMySQLToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -150,8 +237,24 @@ func TestMySQLToolEndpoints(t *testing.T) {
 	tests.RunMySQLListTableFragmentationTest(t, MariaDBDatabase, tableNameParam, tableNameAuth)
 }
 
+type mariaDBExecConfig struct {
+	isMCP bool
+}
+
+type mariaDBExecOption func(*mariaDBExecConfig)
+
+func withMCPExec() mariaDBExecOption {
+	return func(c *mariaDBExecConfig) {
+		c.isMCP = true
+	}
+}
+
 // RunMariDBListTablesTest run tests against the mysql-list-tables tool
-func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNameAuth string) {
+func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNameAuth string, options ...mariaDBExecOption) {
+	config := &mariaDBExecConfig{}
+	for _, opt := range options {
+		opt(config)
+	}
 	type tableInfo struct {
 		ObjectName    string `json:"object_name"`
 		SchemaName    string `json:"schema_name"`
@@ -208,7 +311,7 @@ func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNa
 
 	invokeTcs := []struct {
 		name           string
-		requestBody    io.Reader
+		arguments      map[string]any
 		wantStatusCode int
 		want           any
 		isSimple       bool
@@ -216,72 +319,97 @@ func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNa
 	}{
 		{
 			name:           "invoke list_tables for all tables detailed output",
-			requestBody:    bytes.NewBufferString(`{"table_names":""}`),
+			arguments:      map[string]any{"table_names": ""},
 			wantStatusCode: http.StatusOK,
 			want:           []objectDetails{authTableWant, paramTableWant},
 			isAllTables:    true,
 		},
 		{
 			name:           "invoke list_tables detailed output",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_names": "%s"}`, tableNameAuth)),
+			arguments:      map[string]any{"table_names": tableNameAuth},
 			wantStatusCode: http.StatusOK,
 			want:           []objectDetails{authTableWant},
 		},
 		{
 			name:           "invoke list_tables simple output",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_names": "%s", "output_format": "simple"}`, tableNameAuth)),
+			arguments:      map[string]any{"table_names": tableNameAuth, "output_format": "simple"},
 			wantStatusCode: http.StatusOK,
 			want:           []map[string]any{{"name": tableNameAuth}},
 			isSimple:       true,
 		},
 		{
 			name:           "invoke list_tables with multiple table names",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_names": "%s,%s"}`, tableNameParam, tableNameAuth)),
+			arguments:      map[string]any{"table_names": tableNameParam + "," + tableNameAuth},
 			wantStatusCode: http.StatusOK,
 			want:           []objectDetails{authTableWant, paramTableWant},
 		},
 		{
 			name:           "invoke list_tables with one existing and one non-existent table",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_names": "%s,non_existent_table"}`, tableNameAuth)),
+			arguments:      map[string]any{"table_names": tableNameAuth + ",non_existent_table"},
 			wantStatusCode: http.StatusOK,
 			want:           []objectDetails{authTableWant},
 		},
 		{
 			name:           "invoke list_tables with non-existent table",
-			requestBody:    bytes.NewBufferString(`{"table_names": "non_existent_table"}`),
+			arguments:      map[string]any{"table_names": "non_existent_table"},
 			wantStatusCode: http.StatusOK,
 			want:           []objectDetails{},
 		},
 	}
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			const api = "http://127.0.0.1:5000/api/tool/list_tables/invoke"
-			resp, body := tests.RunRequest(t, http.MethodPost, api, tc.requestBody, nil)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, tc.wantStatusCode, string(body))
-			}
-			if tc.wantStatusCode != http.StatusOK {
-				return
-			}
-
-			var bodyWrapper struct {
-				Result json.RawMessage `json:"result"`
-			}
-			if err := json.Unmarshal(body, &bodyWrapper); err != nil {
-				t.Fatalf("error decoding response wrapper: %v", err)
-			}
-
-			var resultString string
-			if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
-				resultString = string(bodyWrapper.Result)
+			var tables []tableInfo
+			if config.isMCP {
+				status, response, err := tests.InvokeMCPTool(t, "list_tables", tc.arguments, nil)
+				if err != nil {
+					t.Fatalf("list_tables request failed: %v", err)
+				}
+				if status != tc.wantStatusCode {
+					t.Fatalf("wrong status code: got %d, want %d", status, tc.wantStatusCode)
+				}
+				if response.Error != nil || response.Result.IsError {
+					t.Fatalf("list_tables returned an error: %+v", response)
+				}
+				if response.Result.Content == nil {
+					t.Fatal("list_tables response is missing the content array")
+				}
+				tables = make([]tableInfo, 0, len(response.Result.Content))
+				for _, content := range response.Result.Content {
+					if content.Type != "text" {
+						t.Fatalf("unexpected content type: %q", content.Type)
+					}
+					var table tableInfo
+					if err := json.Unmarshal([]byte(content.Text), &table); err != nil {
+						t.Fatalf("failed to decode table content: %v", err)
+					}
+					tables = append(tables, table)
+				}
+			} else {
+				args, err := json.Marshal(tc.arguments)
+				if err != nil {
+					t.Fatal(err)
+				}
+				response, body := tests.RunRequest(t, http.MethodPost, "http://127.0.0.1:5000/api/tool/list_tables/invoke", bytes.NewReader(args), nil)
+				if response.StatusCode != tc.wantStatusCode {
+					t.Fatalf("wrong status code: got %d, want %d; body: %s", response.StatusCode, tc.wantStatusCode, body)
+				}
+				var wrapper struct {
+					Result json.RawMessage `json:"result"`
+				}
+				if err := json.Unmarshal(body, &wrapper); err != nil {
+					t.Fatal(err)
+				}
+				var result string
+				if err := json.Unmarshal(wrapper.Result, &result); err != nil {
+					result = string(wrapper.Result)
+				}
+				if err := json.Unmarshal([]byte(result), &tables); err != nil {
+					t.Fatalf("failed to decode tables: %v", err)
+				}
 			}
 
 			var got any
 			if tc.isSimple {
-				var tables []tableInfo
-				if err := json.Unmarshal([]byte(resultString), &tables); err != nil {
-					t.Fatalf("failed to unmarshal outer JSON array into []tableInfo: %v", err)
-				}
 				details := []map[string]any{}
 				for _, table := range tables {
 					var d map[string]any
@@ -292,10 +420,6 @@ func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNa
 				}
 				got = details
 			} else {
-				var tables []tableInfo
-				if err := json.Unmarshal([]byte(resultString), &tables); err != nil {
-					t.Fatalf("failed to unmarshal outer JSON array into []tableInfo: %v", err)
-				}
 				details := []objectDetails{}
 				for _, table := range tables {
 					var d objectDetails
@@ -313,12 +437,13 @@ func RunMariDBListTablesTest(t *testing.T, databaseName, tableNameParam, tableNa
 				cmpopts.SortSlices(func(a, b map[string]any) bool { return a["name"].(string) < b["name"].(string) }),
 			}
 
-			// Checking only the current database where the test tables are created to avoid brittle tests.
+			// Checking only the tables created by this test run to avoid brittle tests.
+			// The database is shared, so other test runs may have their own tables in it.
 			if tc.isAllTables {
 				filteredGot := []objectDetails{}
 				if got != nil {
 					for _, item := range got.([]objectDetails) {
-						if item.SchemaName == databaseName {
+						if item.SchemaName == databaseName && (item.ObjectName == tableNameParam || item.ObjectName == tableNameAuth) {
 							filteredGot = append(filteredGot, item)
 						}
 					}

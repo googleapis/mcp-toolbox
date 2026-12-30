@@ -20,11 +20,59 @@ user: ${USER_NAME}
 password: ${PASSWORD}
 ```
 
-A default value can be specified like `${ENV_NAME:default}`.
+A variable referenced as `${ENV_NAME}` is required: Toolbox fails to start if it
+is unset or set to an empty value (`""`).
+
+A default value can be specified like `${ENV_NAME:default}`. The default is used
+when the variable is unset or set to an empty value (`""`). Use `${ENV_NAME:}`
+to make a variable optional and allow an empty value.
 
 ```yaml
 port: ${DB_PORT:3306}
+role: ${DB_ROLE:}
 ```
+
+### Using Google Cloud Secret Manager
+
+You can reference global or regional secrets (for example, a source password or an authService clientId) directly in any configuration field of `tools.yaml` instead of storing plaintext credentials or exporting environment variables. For global secrets, use `__REF__("//secretmanager.googleapis.com/projects/<project>/secrets/<secret>/versions/<version>")`. For regional secrets, use `__REF__("//secretmanager.googleapis.com/projects/<project>/locations/<location>/secrets/<secret>/versions/<version>")`.
+
+```yaml
+kind: source
+name: pg-default
+type: postgres
+host: 127.0.0.1
+port: 5432
+database: flights
+user: app_user
+password: __REF__("//secretmanager.googleapis.com/projects/project1/secrets/pass/versions/latest")
+---
+kind: source
+name: pg-pinned
+type: postgres
+host: 127.0.0.2
+port: 5432
+database: flights
+user: app_user
+password: __REF__("//secretmanager.googleapis.com/projects/project1/secrets/pass/versions/3")
+---
+kind: source
+name: pg-regional
+type: postgres
+host: 127.0.0.3
+port: 5432
+database: flights
+user: app_user
+password: __REF__("//secretmanager.googleapis.com/projects/project1/locations/us-central1/secrets/pass/versions/latest")
+```
+
+At startup, Toolbox evaluates ${ENV_NAME} placeholders first and then fetches each unique __REF__(...) secret payload using Application Default Credentials (ADC). For regional secret references, Toolbox routes requests directly to the regional endpoint (secretmanager.<location>.rep.googleapis.com). Toolbox compares the CRC32C checksum of each secret payload and substitutes the value in memory. Make sure that the runtime identity has the roles/secretmanager.secretAccessor IAM role on each referenced secret.
+
+A __REF__(...) reference resolves to a string. Secret values are inserted as-is. You do not have to escape characters such as ", #, \, or newlines in the secret.
+
+Toolbox fetches secrets only when it loads tools.yaml (at startup, and when a changed file is reloaded). Toolbox does not poll Secret Manager. When a secret is rotated, running instances continue to use the old value until they restart. In production, use a pinned version number (for example, versions/3) instead of latest. Then all instances use the same value, and a rotation is an intentional config change.
+
+Warning: Use __REF__(...) only in credential fields of source and authService configs. Do not use it in kind, type, description, default, prompt, or resource fields. Toolbox does not block these fields, and it sends their values to MCP clients and LLMs. A secret in one of these fields is exposed.
+
 
 ### Sources
 

@@ -98,6 +98,10 @@ func (cfg Config) ToolConfigType() string {
 	return resourceType
 }
 
+func (cfg Config) GetSourceName() string {
+	return cfg.Source
+}
+
 func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if cfg.Description == "" {
 		return nil, fmt.Errorf("description is required for tool %q", cfg.Name)
@@ -131,10 +135,8 @@ var _ tools.Tool = Tool{}
 
 type Tool struct {
 	tools.BaseTool[Config]
-}
-
-func (t Tool) GetSourceName() string {
-	return t.Cfg.Source
+	endpoint   string
+	httpClient *http.Client
 }
 
 func (t Tool) ToConfig() tools.ToolConfig {
@@ -187,11 +189,19 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 
 	// Construct URL, headers, and payload
 	projectID := source.GetProjectID()
-	caURL := fmt.Sprintf("%s/v1/projects/%s/locations/%s:chat", util.GetGDAEndpoint(), projectID, t.Cfg.Location)
+	endpoint := t.endpoint
+	if endpoint == "" {
+		endpoint = util.GetGDAEndpoint()
+	}
+	caURL := fmt.Sprintf("%s/v1/projects/%s/locations/%s:chat", endpoint, projectID, t.Cfg.Location)
 
+	apiClientHeader, tbErr := util.GDAAPIClientHeader(resourceType)
+	if tbErr != nil {
+		return nil, tbErr
+	}
 	headers := map[string]string{
 		"Content-Type":      "application/json",
-		"X-Goog-API-Client": util.GDAClientID,
+		"X-Goog-API-Client": apiClientHeader,
 	}
 
 	dataAgentName := fmt.Sprintf("projects/%s/locations/%s/dataAgents/%s", projectID, t.Cfg.Location, dataAgentId)
@@ -204,11 +214,14 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		ClientIdEnum: util.GDAClientID,
 	}
 
-	client, err := util.NewGDAClient(ctx, option.WithTokenSource(tokenSource))
-	if err != nil {
-		return nil, util.NewClientServerError("failed to create GDA client", http.StatusInternalServerError, err)
+	client := t.httpClient
+	if client == nil {
+		client, err = util.NewGDAClient(ctx, option.WithTokenSource(tokenSource))
+		if err != nil {
+			return nil, util.NewClientServerError("failed to create GDA client", http.StatusInternalServerError, err)
+		}
+		client.Timeout = 330 * time.Second
 	}
-	client.Timeout = 330 * time.Second
 
 	// Call the streaming API
 	response, err := getStream(client, caURL, payload, headers, t.Cfg.MaxResults)

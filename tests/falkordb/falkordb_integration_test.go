@@ -625,6 +625,12 @@ func getFalkorDBInvokeTestCases(ctx context.Context, client *falkordb.FalkorDB, 
 			want:     "[{\"a\":1}]",
 		},
 		{
+			name:     "invoke my-simple-execute-cypher-tool with no matching rows returns empty slice",
+			toolName: "my-simple-execute-cypher-tool",
+			args:     map[string]any{"cypher": "MATCH (n:NoSuchLabel) RETURN n"},
+			want:     "[]",
+		},
+		{
 			name:     "invoke my-simple-execute-cypher-tool with write query",
 			toolName: "my-simple-execute-cypher-tool",
 			args:     map[string]any{"cypher": fmt.Sprintf("CREATE (:%s {x: 1})", writeLabel)},

@@ -40,9 +40,11 @@ jobs:
         with:
           ref: cloudflare-pages
           path: cf-pages-branch
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Prune old versions from cloudflare-pages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           
@@ -82,6 +84,10 @@ jobs:
             git config user.name "release-please[bot]"
             git config user.email "55107282+release-please[bot]@users.noreply.github.com"
             git commit -m "chore: prune older versions from cloudflare-pages"
+            AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="$AUTH_HEADER" \
             git push origin cloudflare-pages
           else
             echo "No old versions to prune."
@@ -94,7 +100,7 @@ jobs:
         run: echo "VERSION=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Hugo
-        uses: peaceiris/actions-hugo@2752ce1d29631191ea3f27c23495fa06139a5b78 # v3.2.1
+        uses: peaceiris/actions-hugo@d1c81a15d4e6dca7086a17b9c2565cb70fd576bf # v3.3.0
         with:
           hugo-version: "0.169.0"
           extended: true
@@ -102,12 +108,12 @@ jobs:
       - name: Setup Node
         # zizmor flags setup-node for cache-poisoning on releases, but since we don't pass `cache: npm`, no caching occurs. Safe to ignore.
         # zizmor: ignore[cache-poisoning]
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "26"
 
       - name: Install Dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: .hugo
 
       - name: Build Hugo Site
