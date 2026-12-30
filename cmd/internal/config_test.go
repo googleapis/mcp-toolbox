@@ -35,6 +35,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	cloudgdasrc "github.com/googleapis/mcp-toolbox/internal/sources/cloudgda"
 	cloudsqlpgsrc "github.com/googleapis/mcp-toolbox/internal/sources/cloudsqlpg"
+	cloudstoragesrc "github.com/googleapis/mcp-toolbox/internal/sources/cloudstorage"
 	httpsrc "github.com/googleapis/mcp-toolbox/internal/sources/http"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
@@ -2023,6 +2024,7 @@ func TestPrebuiltTools(t *testing.T) {
 	t.Setenv("CLOUD_HEALTHCARE_DATASET", "your_healthcare_dataset")
 
 	t.Setenv("CLOUD_STORAGE_PROJECT", "your_gcp_project_id")
+	t.Setenv("CLOUD_STORAGE_ALLOWED_LOCAL_ROOTS", "[]")
 
 	t.Setenv("SNOWFLAKE_ACCOUNT", "your_account")
 	t.Setenv("SNOWFLAKE_USER", "your_username")
@@ -2706,6 +2708,73 @@ func TestPrebuiltTools(t *testing.T) {
 					}
 				}
 			})
+		})
+	}
+}
+
+func TestPrebuiltCloudStorageAllowedLocalRoots(t *testing.T) {
+	raw, err := prebuiltconfigs.Get("cloud-storage")
+	if err != nil {
+		t.Fatalf("failed to load prebuilt config: %v", err)
+	}
+	t.Setenv("CLOUD_STORAGE_PROJECT", "test-project")
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	const env = "CLOUD_STORAGE_ALLOWED_LOCAL_ROOTS"
+	tcs := []struct {
+		name    string
+		setEnv  bool
+		value   string
+		want    []string
+		wantErr bool
+	}{
+		{name: "unset disables local access"},
+		{name: "empty list disables local access", setEnv: true, value: "[]"},
+		{name: "empty value disables local access", setEnv: true, value: ""},
+		{name: "one root", setEnv: true, value: `["/workspace/uploads"]`, want: []string{"/workspace/uploads"}},
+		{name: "multiple roots", setEnv: true, value: `["/workspace/uploads", "/workspace/download files"]`, want: []string{"/workspace/uploads", "/workspace/download files"}},
+		{name: "invalid scalar rejected", setEnv: true, value: "/workspace/uploads", wantErr: true},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(env, tc.value)
+			if !tc.setEnv {
+				if err := os.Unsetenv(env); err != nil {
+					t.Fatalf("failed to unset %s: %v", env, err)
+				}
+			}
+			parser := ConfigParser{}
+			cfg, err := parser.ParseConfig(ctx, raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected invalid roots configuration to be rejected")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("failed to parse cloud-storage prebuilt config: %v", err)
+			}
+			src, ok := cfg.Sources["cloud-storage-source"].(cloudstoragesrc.Config)
+			if !ok {
+				t.Fatalf("cloud-storage source config not found or has incorrect type")
+			}
+			if len(src.AllowedLocalRoots) != len(tc.want) {
+				t.Fatalf("AllowedLocalRoots = %v, want %v", src.AllowedLocalRoots, tc.want)
+			}
+			for i, root := range tc.want {
+				if src.AllowedLocalRoots[i] != root {
+					t.Errorf("AllowedLocalRoots[%d] = %q, want %q", i, src.AllowedLocalRoots[i], root)
+				}
+			}
+			for _, name := range []string{"upload_object", "download_object", "list_objects"} {
+				if _, ok := cfg.Tools[name]; !ok {
+					t.Errorf("prebuilt tool %q missing", name)
+				}
+			}
 		})
 	}
 }

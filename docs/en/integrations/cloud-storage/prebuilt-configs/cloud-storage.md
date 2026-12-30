@@ -9,6 +9,13 @@ description: "Details of the Cloud Storage prebuilt configuration."
 *   `--prebuilt` value: `cloud-storage`
 *   **Environment Variables:**
     *   `CLOUD_STORAGE_PROJECT`: The GCP project ID that owns the buckets.
+    *   `CLOUD_STORAGE_ALLOWED_LOCAL_ROOTS` (optional): A YAML flow sequence
+        of absolute directories on the Toolbox server filesystem. For example,
+        `export CLOUD_STORAGE_ALLOWED_LOCAL_ROOTS='["/workspace/uploads", "/workspace/downloads"]'`.
+        When unset or an empty list (`[]`), local file access is disabled:
+        `upload_object` and `download_object` reject local paths. Other tools
+        are unaffected. Only explicitly permitted directories are accessible,
+        subject to the source's path confinement checks and OS permissions.
 *   **Permissions:**
     *   **Storage Object User** (`roles/storage.objectUser`) for object reads and
         writes (`list_objects`, `read_object`, `download_object`,

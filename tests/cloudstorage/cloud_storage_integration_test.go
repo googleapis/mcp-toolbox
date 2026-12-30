@@ -55,18 +55,22 @@ const (
 	largeObjectSize = (8 << 20) + 1024
 )
 
-func getCloudStorageVars(t *testing.T) map[string]any {
+func getCloudStorageVars(t *testing.T, localRoots []string) map[string]any {
 	if CloudStorageProject == "" {
 		t.Fatal("'CLOUD_STORAGE_PROJECT' not set")
 	}
 	return map[string]any{
-		"type":    CloudStorageSourceType,
-		"project": CloudStorageProject,
+		"type":              CloudStorageSourceType,
+		"project":           CloudStorageProject,
+		"allowedLocalRoots": localRoots,
 	}
 }
 
 func TestCloudStorageToolEndpoints(t *testing.T) {
-	sourceConfig := getCloudStorageVars(t)
+	configuredDownloadDir := t.TempDir()
+	downloadDir := t.TempDir()
+	uploadDir := t.TempDir()
+	sourceConfig := getCloudStorageVars(t, []string{configuredDownloadDir, downloadDir, uploadDir})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
@@ -83,7 +87,6 @@ func TestCloudStorageToolEndpoints(t *testing.T) {
 	teardown := setupCloudStorageTestData(t, ctx, client, CloudStorageProject, bucketName)
 	defer teardown(t)
 
-	configuredDownloadDir := t.TempDir()
 	toolsFile := getCloudStorageToolsConfig(sourceConfig, bucketName, configuredDownloadDir)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, "--enable-api")
@@ -840,15 +843,15 @@ func TestCloudStorageToolEndpoints(t *testing.T) {
 	runCloudStorageReadObjectTest(t, bucketName)
 	runCloudStorageListBucketsTest(t, bucketName)
 	runCloudStorageGetObjectMetadataTest(t, bucketName)
-	runCloudStorageConfiguredParamsTest(ctx, t, client, bucketName, configuredDownloadDir)
+	runCloudStorageConfiguredParamsTest(ctx, t, client, bucketName, configuredDownloadDir, uploadDir)
 	bucketToolName := "toolbox-it-bucket-" + strings.ReplaceAll(uuid.New().String(), "-", "")[:17]
 	defer cleanupGCSBucket(ctx, t, client, bucketToolName)
 	runCloudStorageCreateBucketTest(ctx, t, client, bucketToolName)
 	runCloudStorageGetBucketMetadataTest(t, bucketToolName)
 	runCloudStorageGetBucketIAMPolicyTest(t, bucketToolName)
 	runCloudStorageDeleteBucketTest(ctx, t, client, bucketToolName)
-	runCloudStorageDownloadObjectTest(t, bucketName)
-	runCloudStorageUploadObjectTest(ctx, t, client, bucketName)
+	runCloudStorageDownloadObjectTest(t, bucketName, downloadDir)
+	runCloudStorageUploadObjectTest(ctx, t, client, bucketName, uploadDir)
 	runCloudStorageWriteObjectTest(ctx, t, client, bucketName)
 	runCloudStorageCopyObjectTest(ctx, t, client, bucketName)
 	runCloudStorageMoveObjectTest(ctx, t, client, bucketName)
@@ -1572,7 +1575,7 @@ func runCloudStorageGetObjectMetadataTest(t *testing.T, bucket string) {
 // parameters (they are absent from the schema) and relies on the configured
 // values instead. The seeded `bucket` is the configured bucket for the
 // bucket-scoped tools.
-func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, client *storage.Client, bucket, configuredDownloadDir string) {
+func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, client *storage.Client, bucket, configuredDownloadDir, uploadDir string) {
 	t.Run("list_objects uses configured bucket and prefix", func(t *testing.T) {
 		result, status := invokeTool(t, "my_list_objects_configured", `{}`)
 		if status != http.StatusOK {
@@ -1689,7 +1692,7 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 	})
 
 	t.Run("upload_object uses configured bucket", func(t *testing.T) {
-		srcPath := filepath.Join(t.TempDir(), "configured-upload.txt")
+		srcPath := filepath.Join(uploadDir, "configured-upload.txt")
 		content := "configured upload"
 		if err := os.WriteFile(srcPath, []byte(content), 0o644); err != nil {
 			t.Fatalf("setup: %v", err)
@@ -1774,9 +1777,9 @@ func runCloudStorageConfiguredParamsTest(ctx context.Context, t *testing.T, clie
 	})
 }
 
-func runCloudStorageDownloadObjectTest(t *testing.T, bucket string) {
+func runCloudStorageDownloadObjectTest(t *testing.T, bucket, downloadDir string) {
 	t.Run("happy path writes expected bytes", func(t *testing.T) {
-		dest := filepath.Join(t.TempDir(), "downloaded.txt")
+		dest := filepath.Join(downloadDir, "downloaded.txt")
 		body := fmt.Sprintf(`{"bucket": %q, "object": %q, "destination": %q}`, bucket, downloadObject, dest)
 		result, status := invokeTool(t, "my_download_object", body)
 		if status != http.StatusOK {
@@ -1795,7 +1798,7 @@ func runCloudStorageDownloadObjectTest(t *testing.T, bucket string) {
 	})
 
 	t.Run("overwrite=false on existing file returns agent error", func(t *testing.T) {
-		dest := filepath.Join(t.TempDir(), "existing.txt")
+		dest := filepath.Join(downloadDir, "existing-no-overwrite.txt")
 		if err := os.WriteFile(dest, []byte("pre-existing"), 0o644); err != nil {
 			t.Fatalf("setup: %v", err)
 		}
@@ -1814,7 +1817,7 @@ func runCloudStorageDownloadObjectTest(t *testing.T, bucket string) {
 	})
 
 	t.Run("overwrite=true replaces existing file", func(t *testing.T) {
-		dest := filepath.Join(t.TempDir(), "existing.txt")
+		dest := filepath.Join(downloadDir, "existing-overwrite.txt")
 		if err := os.WriteFile(dest, []byte("pre-existing"), 0o644); err != nil {
 			t.Fatalf("setup: %v", err)
 		}
@@ -1853,8 +1856,13 @@ func runCloudStorageDownloadObjectTest(t *testing.T, bucket string) {
 			wantSubstrings: []string{"destination"},
 		},
 		{
+			name:           "destination outside allowed roots returns agent error",
+			body:           fmt.Sprintf(`{"bucket": %q, "object": %q, "destination": %q}`, bucket, downloadObject, filepath.Join(t.TempDir(), "outside.txt")),
+			wantSubstrings: []string{"allowed local roots"},
+		},
+		{
 			name:           "nonexistent object returns error",
-			body:           fmt.Sprintf(`{"bucket": %q, "object": "does/not/exist.bin", "destination": "/tmp/nope-should-not-be-created-%s.bin"}`, bucket, uuid.New().String()[:8]),
+			body:           fmt.Sprintf(`{"bucket": %q, "object": "does/not/exist.bin", "destination": %q}`, bucket, filepath.Join(downloadDir, "nope-should-not-be-created-"+uuid.New().String()[:8]+".bin")),
 			wantSubstrings: []string{"does/not/exist.bin"},
 		},
 	}
@@ -1873,10 +1881,9 @@ func runCloudStorageDownloadObjectTest(t *testing.T, bucket string) {
 	}
 }
 
-func runCloudStorageUploadObjectTest(ctx context.Context, t *testing.T, client *storage.Client, bucket string) {
+func runCloudStorageUploadObjectTest(ctx context.Context, t *testing.T, client *storage.Client, bucket, srcDir string) {
 	// Seed a local file that the explicit-content-type and MIME-auto-detect
 	// cases both read from.
-	srcDir := t.TempDir()
 	csvPath := filepath.Join(srcDir, "data.csv")
 	if err := os.WriteFile(csvPath, []byte("a,b\n1,2\n"), 0o644); err != nil {
 		t.Fatalf("setup: %v", err)
@@ -1954,8 +1961,13 @@ func runCloudStorageUploadObjectTest(ctx context.Context, t *testing.T, client *
 			wantSubstrings: []string{"source"},
 		},
 		{
+			name:           "source outside allowed roots returns agent error",
+			body:           fmt.Sprintf(`{"bucket": %q, "object": "uploaded/nope.bin", "source": %q}`, bucket, filepath.Join(t.TempDir(), "outside.txt")),
+			wantSubstrings: []string{"allowed local roots"},
+		},
+		{
 			name:           "nonexistent local source returns error",
-			body:           fmt.Sprintf(`{"bucket": %q, "object": "uploaded/nope.bin", "source": "/tmp/definitely-not-a-real-source-%s"}`, bucket, uuid.New().String()[:8]),
+			body:           fmt.Sprintf(`{"bucket": %q, "object": "uploaded/nope.bin", "source": %q}`, bucket, filepath.Join(srcDir, "definitely-not-a-real-source-"+uuid.New().String()[:8])),
 			wantSubstrings: []string{"source", "no such"},
 		},
 		{

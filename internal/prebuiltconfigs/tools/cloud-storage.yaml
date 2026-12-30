@@ -16,6 +16,7 @@ kind: source
 name: cloud-storage-source
 type: cloud-storage
 project: ${CLOUD_STORAGE_PROJECT}
+allowedLocalRoots: ${CLOUD_STORAGE_ALLOWED_LOCAL_ROOTS:[]}
 ---
 kind: tool
 name: list_buckets
