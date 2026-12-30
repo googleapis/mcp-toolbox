@@ -16,9 +16,11 @@ package http
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	nethttp "net/http"
 	"net/http/httptest"
@@ -133,6 +135,17 @@ func TestFailParseFromYaml(t *testing.T) {
 			baseUrl: http://test_server/
 			`,
 			err: "error unmarshaling source: missing 'type' field or it is not a string",
+		},
+		{
+			desc: "negative maxResponseBytes",
+			in: `
+			kind: source
+			name: my-http-instance
+			type: http
+			baseUrl: http://test_server/
+			maxResponseBytes: -1
+			`,
+			err: "error unmarshaling source: unable to parse source \"my-http-instance\" as \"http\": [2:19] Key: 'Config.MaxResponseBytes' Error:Field validation for 'MaxResponseBytes' failed on the 'gte' tag\n   1 | baseUrl: http://test_server/\n>  2 | maxResponseBytes: -1\n                         ^\n   3 | name: my-http-instance\n   4 | type: http",
 		},
 	}
 	for _, tc := range tcs {
@@ -347,6 +360,70 @@ func TestSanitizeRequestError(t *testing.T) {
 			t.Fatalf("expected sanitized URLs to be preserved in %q", gotStr)
 		}
 	})
+}
+
+func TestRunRequestMaxResponseBytes(t *testing.T) {
+	tcs := []struct {
+		desc     string
+		limit    int64
+		bodySize int
+		gzip     bool
+		status   int
+		wantErr  string
+	}{
+		{desc: "at the limit", limit: 1000, bodySize: 1000, status: nethttp.StatusOK},
+		{desc: "over the limit", limit: 1000, bodySize: 1001, status: nethttp.StatusOK, wantErr: "response body exceeds the source's maxResponseBytes (1000), status code: 200"},
+		{desc: "over the default limit", bodySize: defaultMaxResponseBytes + 1, status: nethttp.StatusOK, wantErr: "response body exceeds the source's maxResponseBytes (10485760), status code: 200"},
+		{desc: "over the limit once decompressed", limit: 1000, bodySize: 1001, gzip: true, status: nethttp.StatusOK, wantErr: "response body exceeds the source's maxResponseBytes (1000), status code: 200"},
+		{desc: "error status is reported", limit: 1000, bodySize: 1001, status: nethttp.StatusBadGateway, wantErr: "response body exceeds the source's maxResponseBytes (1000), status code: 502"},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			want := strings.Repeat("x", tc.bodySize)
+			server := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+				body := io.Writer(w)
+				if tc.gzip {
+					w.Header().Set("Content-Encoding", "gzip")
+					zw := gzip.NewWriter(w)
+					defer zw.Close()
+					body = zw
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(body, want)
+			}))
+			defer server.Close()
+
+			logger, err := log.NewLogger("standard", log.Debug, io.Discard, io.Discard)
+			if err != nil {
+				t.Fatalf("failed to create logger: %v", err)
+			}
+			ctx := util.WithLogger(context.Background(), logger)
+			source, err := Config{
+				BaseURL:              server.URL,
+				Timeout:              "30s",
+				AllowPrivateNetworks: true,
+				MaxResponseBytes:     tc.limit,
+			}.Initialize(ctx, nil)
+			if err != nil {
+				t.Fatalf("failed to initialize source: %v", err)
+			}
+			req, err := nethttp.NewRequestWithContext(ctx, nethttp.MethodGet, server.URL, nil)
+			if err != nil {
+				t.Fatalf("failed to build request: %v", err)
+			}
+
+			got, err := source.(*Source).RunRequest(ctx, req)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("RunRequest() error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != want {
+				t.Fatalf("RunRequest() error = %v, want the %d byte body", err, tc.bodySize)
+			}
+		})
+	}
 }
 
 func TestRunRequestRedactsTransportErrorURL(t *testing.T) {

@@ -57,6 +57,7 @@ instead of hardcoding your secrets into the configuration file.
 | allowPrivateNetworks   |       bool        |    false     | Allow requests and redirects to loopback and private networks (RFC 1918 / link-local). Defaults to `false`.                         |
 | allowedIpRanges        |     []string      |    false     | List of IP addresses or CIDR blocks to explicitly allow (whitelisted overrides).                                                   |
 | customBlockedIpRanges  |     []string      |    false     | List of IP addresses or CIDR blocks to explicitly block.                                                                           |
+| maxResponseBytes       |      integer      |    false     | Maximum size in bytes of a response body, after decompression. Larger responses fail. Defaults to 10485760 (10 MiB), also for `0`. |
 
 ## Advanced Usage
 
