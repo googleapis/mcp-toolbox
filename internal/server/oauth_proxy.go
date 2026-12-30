@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -159,12 +160,14 @@ func oauthCapabilitiesFor(src sources.OAuthProxySource) oauthCapabilities {
 
 // requestBaseURL reconstructs the scheme+host the client used to reach this
 // toolbox instance, honoring X-Forwarded-Proto for deployments behind a
-// reverse proxy or load balancer that terminates TLS.
+// reverse proxy or load balancer that terminates TLS. Only an https
+// X-Forwarded-Proto value is honored (using the first comma-separated entry
+// for multi-hop proxies), so the header cannot inject arbitrary content into
+// the discovery URLs or downgrade a TLS request.
 func requestBaseURL(req *http.Request) string {
 	scheme := "http"
-	if proto := req.Header.Get("X-Forwarded-Proto"); proto != "" {
-		scheme = proto
-	} else if req.TLS != nil {
+	forwardedProto, _, _ := strings.Cut(req.Header.Get("X-Forwarded-Proto"), ",")
+	if req.TLS != nil || strings.EqualFold(strings.TrimSpace(forwardedProto), "https") {
 		scheme = "https"
 	}
 	return fmt.Sprintf("%s://%s", scheme, req.Host)

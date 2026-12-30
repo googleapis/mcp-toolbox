@@ -712,3 +712,133 @@ func TestNewOAuthProxyHTTPClient_InvalidCAFileReturnsError(t *testing.T) {
 		t.Fatal("expected an error for a malformed CA cert file, got nil")
 	}
 }
+
+func TestRequestBaseURL_ForwardedProto(t *testing.T) {
+	testCases := []struct {
+		name           string
+		tls            bool
+		forwardedProto string
+		want           string
+	}{
+		{
+			name: "plain http without header",
+			want: "http://toolbox.example.com",
+		},
+		{
+			name:           "plain http with https forwarded proto",
+			forwardedProto: "https",
+			want:           "https://toolbox.example.com",
+		},
+		{
+			name:           "uppercase and padded https forwarded proto",
+			forwardedProto: "  HTTPS  ",
+			want:           "https://toolbox.example.com",
+		},
+		{
+			name:           "multi-hop proxy uses leftmost entry",
+			forwardedProto: "https, http",
+			want:           "https://toolbox.example.com",
+		},
+		{
+			name:           "multi-hop proxy with leftmost http stays http",
+			forwardedProto: "http, https",
+			want:           "http://toolbox.example.com",
+		},
+		{
+			name:           "injected scheme and authority is ignored",
+			forwardedProto: "https://attacker.example/?",
+			want:           "http://toolbox.example.com",
+		},
+		{
+			name: "direct tls without header",
+			tls:  true,
+			want: "https://toolbox.example.com",
+		},
+		{
+			name:           "forwarded http proto does not downgrade tls",
+			tls:            true,
+			forwardedProto: "http",
+			want:           "https://toolbox.example.com",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://toolbox.example.com/.well-known/oauth-authorization-server/oauth-proxy/looker", nil)
+			if tc.tls {
+				req.TLS = &tls.ConnectionState{}
+			}
+			if tc.forwardedProto != "" {
+				req.Header.Set("X-Forwarded-Proto", tc.forwardedProto)
+			}
+			if got := requestBaseURL(req); got != tc.want {
+				t.Errorf("requestBaseURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOAuthDiscoveryHandler_ForwardedProtoHardening(t *testing.T) {
+	r := chi.NewRouter()
+	err := mountOAuthProxyRoutes(context.Background(), r, map[string]sources.Source{
+		"looker": fakeOAuthProxySource{
+			clientOAuthEnabled: true,
+			authEndpoint:       "https://looker.example.com/auth",
+			tokenEndpoint:      "https://looker.example.com/api/token",
+		},
+	}, "", testLogger(t))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+	host := strings.TrimPrefix(ts.URL, "http://")
+
+	testCases := []struct {
+		name           string
+		forwardedProto string
+		wantScheme     string
+	}{
+		{
+			name:           "multi-hop proxy header produces valid https discovery URLs",
+			forwardedProto: "https, http",
+			wantScheme:     "https",
+		},
+		{
+			name:           "injected forwarded proto cannot hijack issuer or token_endpoint",
+			forwardedProto: "https://attacker.example/?",
+			wantScheme:     "http",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, ts.URL+"/.well-known/oauth-authorization-server/oauth-proxy/looker", nil)
+			if err != nil {
+				t.Fatalf("NewRequest failed: %v", err)
+			}
+			req.Header.Set("X-Forwarded-Proto", tc.forwardedProto)
+
+			resp, err := ts.Client().Do(req)
+			if err != nil {
+				t.Fatalf("GET failed: %v", err)
+			}
+			defer resp.Body.Close()
+
+			var metadata oauthAuthorizationServerMetadata
+			if err := json.NewDecoder(resp.Body).Decode(&metadata); err != nil {
+				t.Fatalf("failed to decode response: %v", err)
+			}
+
+			wantIssuer := tc.wantScheme + "://" + host + "/oauth-proxy/looker"
+			wantToken := wantIssuer + "/token"
+			if metadata.Issuer != wantIssuer {
+				t.Errorf("issuer = %q, want %q", metadata.Issuer, wantIssuer)
+			}
+			if metadata.TokenEndpoint != wantToken {
+				t.Errorf("token_endpoint = %q, want %q", metadata.TokenEndpoint, wantToken)
+			}
+		})
+	}
+}
