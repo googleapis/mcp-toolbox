@@ -46,9 +46,7 @@ func startDatabaseInsightsMCPServer(t *testing.T, ctx context.Context) {
 }
 
 func TestDatabaseInsightsMCPListTools(t *testing.T) {
-	if Project == "" || Region == "" || Cluster == "" || Instance == "" {
-		t.Skip("Skipping Database Insights integration test: DATABASE_INSIGHTS_* environment variables not set")
-	}
+	requireDatabaseInsightsEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
@@ -60,9 +58,7 @@ func TestDatabaseInsightsMCPListTools(t *testing.T) {
 }
 
 func TestDatabaseInsightsMCPCallTool(t *testing.T) {
-	if Project == "" || Region == "" || Cluster == "" || Instance == "" {
-		t.Skip("Skipping Database Insights integration test: DATABASE_INSIGHTS_* environment variables not set")
-	}
+	requireDatabaseInsightsEnv(t)
 	vars := getDatabaseInsightsVars()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()

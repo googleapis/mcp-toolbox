@@ -856,6 +856,7 @@ func RunExecuteSqlToolInvokeTest(t *testing.T, createTableStatement, select1Want
 		createWant:       "[]",
 		dropWant:         "[]",
 		selectEmptyWant:  "[]",
+		tableName:        "t",
 	}
 
 	// Apply provided options
@@ -899,7 +900,7 @@ func RunExecuteSqlToolInvokeTest(t *testing.T, createTableStatement, select1Want
 			name:          "invoke my-exec-sql-tool select table",
 			toolName:      "my-exec-sql-tool",
 			requestHeader: map[string]string{},
-			args:          map[string]any{"sql": "SELECT * FROM t"},
+			args:          map[string]any{"sql": "SELECT * FROM " + configs.tableName},
 			want:          configs.selectEmptyWant,
 			isErr:         false,
 		},
@@ -907,7 +908,7 @@ func RunExecuteSqlToolInvokeTest(t *testing.T, createTableStatement, select1Want
 			name:          "invoke my-exec-sql-tool drop table",
 			toolName:      "my-exec-sql-tool",
 			requestHeader: map[string]string{},
-			args:          map[string]any{"sql": "DROP TABLE t"},
+			args:          map[string]any{"sql": "DROP TABLE " + configs.tableName},
 			want:          configs.dropWant,
 			isErr:         false,
 		},
@@ -951,7 +952,7 @@ func RunExecuteSqlToolInvokeTest(t *testing.T, createTableStatement, select1Want
 			name:          "invoke my-exec-sql-tool with invalid ALTER SQL",
 			toolName:      "my-exec-sql-tool",
 			requestHeader: map[string]string{},
-			args:          map[string]any{"sql": "ALTER TALE t ALTER COLUMN id DROP NOT NULL"},
+			args:          map[string]any{"sql": "ALTER TALE " + configs.tableName + " ALTER COLUMN id DROP NOT NULL"},
 			isAgentErr:    true,
 		},
 	}
@@ -1376,19 +1377,20 @@ func RunMCPToolCallMethod(t *testing.T, myFailToolWant, select1Want string, opti
 }
 
 func setupPostgresSchemas(t *testing.T, ctx context.Context, pool *pgxpool.Pool, schemaName string) func() {
+	t.Helper()
 	createSchemaStmt := fmt.Sprintf("CREATE SCHEMA %s", schemaName)
-	_, err := pool.Exec(ctx, createSchemaStmt)
-	if err != nil {
+	if _, err := pool.Exec(ctx, createSchemaStmt); err != nil {
 		t.Fatalf("failed to create schema: %v", err)
 	}
 
-	return func() {
-		dropSchemaStmt := fmt.Sprintf("DROP SCHEMA %s CASCADE", schemaName)
-		_, err := pool.Exec(context.WithoutCancel(ctx), dropSchemaStmt)
-		if err != nil {
-			t.Fatalf("failed to drop schema: %v", err)
+	return RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		dropSchemaStmt := fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schemaName)
+		if _, err := pool.Exec(cleanupCtx, dropSchemaStmt); err != nil {
+			t.Errorf("failed to drop schema: %v", err)
 		}
-	}
+	})
 }
 
 // invokeToolForResult invokes toolName with args through the legacy REST API
@@ -1626,18 +1628,19 @@ func RunPostgresListTablesTest(t *testing.T, tableNameParam, tableNameAuth, user
 }
 
 func setUpPostgresViews(t *testing.T, ctx context.Context, pool *pgxpool.Pool, viewName string) func() {
+	t.Helper()
 	createView := fmt.Sprintf("CREATE VIEW %s AS SELECT 1 AS col", viewName)
-	_, err := pool.Exec(ctx, createView)
-	if err != nil {
+	if _, err := pool.Exec(ctx, createView); err != nil {
 		t.Fatalf("failed to create view: %v", err)
 	}
-	return func() {
-		dropView := fmt.Sprintf("DROP VIEW %s", viewName)
-		_, err := pool.Exec(context.WithoutCancel(ctx), dropView)
-		if err != nil {
-			t.Fatalf("failed to drop view: %v", err)
+	return RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		dropView := fmt.Sprintf("DROP VIEW IF EXISTS %s", viewName)
+		if _, err := pool.Exec(cleanupCtx, dropView); err != nil {
+			t.Errorf("failed to drop view: %v", err)
 		}
-	}
+	})
 }
 
 func RunPostgresListViewsTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, opts ...ToolExecOption) {
@@ -1802,6 +1805,88 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 			}
 		})
 	}
+
+	// A schema privilege that a role received from two grantors appears
+	// twice in nspacl, once per grantor. The privilege must still be listed
+	// once in "grants".
+	t.Run("list_schemas lists a privilege granted by two grantors once", func(t *testing.T) {
+		suffix := strings.ReplaceAll(uuid.New().String(), "-", "")
+		grantorRole := "test_role_grantor_" + suffix
+		memberRole := "test_role_member_" + suffix
+		// Registered before the roles are created, so a role that was
+		// created is dropped even if creating the other one fails. Runs
+		// after the schema is dropped, so the roles hold no privileges.
+		defer func() {
+			cleanupCtx := context.WithoutCancel(ctx)
+			for _, role := range []string{memberRole, grantorRole} {
+				if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", role)); err != nil {
+					t.Errorf("unable to drop role %s: %v", role, err)
+				}
+			}
+		}()
+		for _, role := range []string{grantorRole, memberRole} {
+			if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s NOLOGIN;", role)); err != nil {
+				t.Fatalf("unable to create role %s: %v", role, err)
+			}
+		}
+
+		grantsSchemaName := "test_schema_grants_" + uniqueID
+		cleanupGrants := setupPostgresSchemas(t, ctx, pool, grantsSchemaName)
+		defer cleanupGrants()
+
+		if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s WITH GRANT OPTION;", grantsSchemaName, grantorRole)); err != nil {
+			t.Fatalf("unable to grant USAGE to %s: %v", grantorRole, err)
+		}
+		if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s;", grantsSchemaName, memberRole)); err != nil {
+			t.Fatalf("unable to grant USAGE to %s: %v", memberRole, err)
+		}
+
+		// Grant the same privilege again as the grantor role, on one
+		// connection, and reset the role before the connection goes back to
+		// the pool.
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("unable to acquire a connection: %v", err)
+		}
+		defer conn.Release()
+		if _, err := conn.Exec(ctx, fmt.Sprintf("GRANT %s TO CURRENT_USER;", grantorRole)); err != nil {
+			t.Skipf("unable to grant %s to the test user: %v", grantorRole, err)
+		}
+		if _, err := conn.Exec(ctx, fmt.Sprintf("SET ROLE %s;", grantorRole)); err != nil {
+			t.Skipf("unable to set role %s: %v", grantorRole, err)
+		}
+		_, grantErr := conn.Exec(ctx, fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s;", grantsSchemaName, memberRole))
+		if _, err := conn.Exec(context.WithoutCancel(ctx), "RESET ROLE;"); err != nil {
+			// Close the connection so that the deferred Release destroys it
+			// instead of returning it to the pool with the role still set.
+			_ = conn.Conn().Close(context.WithoutCancel(ctx))
+			t.Fatalf("unable to reset role: %v", err)
+		}
+		if grantErr != nil {
+			t.Fatalf("unable to grant USAGE to %s as %s: %v", memberRole, grantorRole, grantErr)
+		}
+
+		statusCode, resultString, _ := invokeToolForResult(t, "list_schemas", map[string]any{"schema_name": grantsSchemaName}, config.isMCP)
+		if statusCode != http.StatusOK {
+			t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, http.StatusOK, resultString)
+		}
+		var got []map[string]any
+		if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+			t.Fatalf("failed to unmarshal nested result string: %v, resultString: %s", err, resultString)
+		}
+		if len(got) != 1 {
+			t.Fatalf("expected 1 schema, got %d: %s", len(got), resultString)
+		}
+		grants, ok := got[0]["grants"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected grants to be an object, got: %s", resultString)
+		}
+		for _, role := range []string{grantorRole, memberRole} {
+			if diff := cmp.Diff([]any{"USAGE"}, grants[role]); diff != "" {
+				t.Errorf("unexpected grants for %s (-want +got):\n%s", role, diff)
+			}
+		}
+	})
 }
 
 func RunPostgresDatabaseOverviewTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, opts ...ToolExecOption) {
@@ -1900,6 +1985,16 @@ func setupPostgresTrigger(t *testing.T, ctx context.Context, pool *pgxpool.Pool,
 	if _, err := pool.Exec(ctx, createSchemaStmt); err != nil {
 		t.Fatalf("failed to create schema %s: %v", schemaName, err)
 	}
+	// Register schema drop immediately so failures creating child objects below
+	// do not leak the schema on shared instances.
+	teardown := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		dropSchemaStmt := fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schemaName)
+		if _, err := pool.Exec(cleanupCtx, dropSchemaStmt); err != nil {
+			t.Errorf("failed to drop schema %s: %v", schemaName, err)
+		}
+	})
 
 	createTableStmt := fmt.Sprintf("CREATE TABLE %s.%s (id SERIAL PRIMARY KEY, name TEXT)", schemaName, tableName)
 	if _, err := pool.Exec(ctx, createTableStmt); err != nil {
@@ -1927,12 +2022,7 @@ func setupPostgresTrigger(t *testing.T, ctx context.Context, pool *pgxpool.Pool,
 		t.Fatalf("failed to create trigger %s: %v", triggerName, err)
 	}
 
-	return func() {
-		dropSchemaStmt := fmt.Sprintf("DROP SCHEMA %s CASCADE", schemaName)
-		if _, err := pool.Exec(context.WithoutCancel(ctx), dropSchemaStmt); err != nil {
-			t.Fatalf("failed to drop schema %s: %v", schemaName, err)
-		}
-	}
+	return teardown
 }
 
 func RunPostgresListTriggersTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, opts ...ToolExecOption) {
@@ -1952,8 +2042,7 @@ func RunPostgresListTriggersTest(t *testing.T, ctx context.Context, pool *pgxpoo
 
 	// Definition can vary slightly based on server version/settings, so we fetch it to compare.
 	var expectedDef string
-	getDefQuery := fmt.Sprintf("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = '%s'", triggerName)
-	err := pool.QueryRow(ctx, getDefQuery).Scan(&expectedDef)
+	err := pool.QueryRow(ctx, "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = $1", triggerName).Scan(&expectedDef)
 	if err != nil {
 		t.Fatalf("failed to fetch trigger definition: %v", err)
 	}
@@ -2068,36 +2157,32 @@ func RunPostgresListTriggersTest(t *testing.T, ctx context.Context, pool *pgxpoo
 	}
 }
 
+// setupPostgresPublicationTable creates tableName and a publication pubName for
+// it. Callers must pass per-run (UUID-suffixed) names so concurrent runs on a
+// shared instance never collide or drop each other's publications/tables.
 func setupPostgresPublicationTable(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tableName string, pubName string) func(t *testing.T) {
 	t.Helper()
-	if _, err := pool.Exec(ctx, fmt.Sprintf("DROP PUBLICATION IF EXISTS %s;", pubName)); err != nil {
-		t.Errorf("unable to drop publication %s: %v", pubName, err)
-	}
-	if _, err := pool.Exec(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName)); err != nil {
-		t.Errorf("unable to drop table %s: %v", tableName, err)
-	}
 	createTableStmt := fmt.Sprintf("CREATE TABLE %s (id SERIAL PRIMARY KEY, name TEXT);", tableName)
 	if _, err := pool.Exec(ctx, createTableStmt); err != nil {
 		t.Fatalf("unable to create table %s: %v", tableName, err)
 	}
+	teardown := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP PUBLICATION IF EXISTS %s;", pubName)); err != nil {
+			t.Errorf("unable to drop publication %s: %v", pubName, err)
+		}
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName)); err != nil {
+			t.Errorf("unable to drop table %s: %v", tableName, err)
+		}
+	})
 
 	createPubStmt := fmt.Sprintf("CREATE PUBLICATION %s FOR TABLE %s;", pubName, tableName)
 	if _, err := pool.Exec(ctx, createPubStmt); err != nil {
-		if _, dropErr := pool.Exec(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName)); dropErr != nil {
-			t.Errorf("unable to drop table after failing to create publication: %v", dropErr)
-		}
 		t.Fatalf("unable to create publication %s: %v", pubName, err)
 	}
 
-	return func(t *testing.T) {
-		t.Helper()
-		if _, err := pool.Exec(context.WithoutCancel(ctx), fmt.Sprintf("DROP PUBLICATION IF EXISTS %s;", pubName)); err != nil {
-			t.Errorf("unable to drop publication %s: %v", pubName, err)
-		}
-		if _, err := pool.Exec(context.WithoutCancel(ctx), fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName)); err != nil {
-			t.Errorf("unable to drop table %s: %v", tableName, err)
-		}
-	}
+	return func(*testing.T) { teardown() }
 }
 
 func RunPostgresListPublicationTablesTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, opts ...ToolExecOption) {
@@ -2106,11 +2191,13 @@ func RunPostgresListPublicationTablesTest(t *testing.T, ctx context.Context, poo
 		opt(config)
 	}
 
-	table1Name := "pub_table_1"
-	pub1Name := "pub_1"
+	suffix := strings.ReplaceAll(uuid.New().String(), "-", "")
+	table1Name := "pub_table_1_" + suffix
+	pub1Name := "pub_1_" + suffix
 
-	table2Name := "pub_table_2"
-	pub2Name := "pub_2"
+	table2Name := "pub_table_2_" + suffix
+	pub2Name := "pub_2_" + suffix
+	ownPubs := map[string]bool{pub1Name: true, pub2Name: true}
 
 	cleanup := setupPostgresPublicationTable(t, ctx, pool, table1Name, pub1Name)
 	defer cleanup(t)
@@ -2154,6 +2241,9 @@ func RunPostgresListPublicationTablesTest(t *testing.T, ctx context.Context, poo
 		args           map[string]any
 		wantStatusCode int
 		want           []map[string]any
+		// onlyOwn restricts comparison to publications created by this run so
+		// concurrent runs on shared instances do not cause false mismatches.
+		onlyOwn bool
 	}{
 		{
 			name:           "list all publication tables",
@@ -2161,6 +2251,7 @@ func RunPostgresListPublicationTablesTest(t *testing.T, ctx context.Context, poo
 			args:           map[string]any{},
 			wantStatusCode: http.StatusOK,
 			want:           []map[string]any{wantTable1, wantTable2},
+			onlyOwn:        true,
 		},
 		{
 			name:           "list all tables for the created publication",
@@ -2211,6 +2302,15 @@ func RunPostgresListPublicationTablesTest(t *testing.T, ctx context.Context, poo
 			var got []map[string]any
 			if err := json.Unmarshal([]byte(resultString), &got); err != nil {
 				t.Fatalf("failed to unmarshal nested result string: %v, content: %s", err, resultString)
+			}
+			if tc.onlyOwn {
+				own := []map[string]any{}
+				for _, row := range got {
+					if name, _ := row["publication_name"].(string); ownPubs[name] {
+						own = append(own, row)
+					}
+				}
+				got = own
 			}
 
 			if diff := cmp.Diff(tc.want, got); diff != "" {
@@ -2436,10 +2536,17 @@ func RunPostgresListInstalledExtensionsTest(t *testing.T, opts ...ToolExecOption
 
 func setupPostgresIndex(t *testing.T, ctx context.Context, pool *pgxpool.Pool, schemaName string, tableName string) func(t *testing.T) {
 	t.Helper()
-	createSchemaStmt := fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s;", schemaName)
+	createSchemaStmt := fmt.Sprintf("CREATE SCHEMA %s;", schemaName)
 	if _, err := pool.Exec(ctx, createSchemaStmt); err != nil {
 		t.Fatalf("unable to create schema %s: %v", schemaName, err)
 	}
+	teardown := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE;", schemaName)); err != nil {
+			t.Errorf("unable to drop schema: %v", err)
+		}
+	})
 
 	fullTableName := fmt.Sprintf("%s.%s", schemaName, tableName)
 	createTableStmt := fmt.Sprintf("CREATE TABLE %s (id SERIAL PRIMARY KEY, name TEXT, email TEXT);", fullTableName)
@@ -2459,12 +2566,7 @@ func setupPostgresIndex(t *testing.T, ctx context.Context, pool *pgxpool.Pool, s
 		t.Fatalf("unable to create index %s_name_idx: %v", tableName, err)
 	}
 
-	return func(t *testing.T) {
-		t.Helper()
-		if _, err := pool.Exec(context.WithoutCancel(ctx), fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE;", schemaName)); err != nil {
-			t.Errorf("unable to drop schema: %v", err)
-		}
-	}
+	return func(*testing.T) { teardown() }
 }
 
 func RunPostgresListIndexesTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, opts ...ToolExecOption) {
@@ -2628,16 +2730,17 @@ func setupListSequencesTest(t *testing.T, ctx context.Context, pool *pgxpool.Poo
 	sequenceName := "list_sequences_seq1_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	createSequence1Stmt := fmt.Sprintf("CREATE SEQUENCE %s INCREMENT 1 START 1;", sequenceName)
 
-	_, err := pool.Exec(ctx, createSequence1Stmt)
-	if err != nil {
+	if _, err := pool.Exec(ctx, createSequence1Stmt); err != nil {
 		t.Fatalf("unable to create sequence %s: %s", sequenceName, err)
 	}
-	return sequenceName, func(t *testing.T) {
-		_, err := pool.Exec(ctx, fmt.Sprintf("DROP SEQUENCE IF EXISTS %s;", sequenceName))
-		if err != nil {
+	teardown := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP SEQUENCE IF EXISTS %s;", sequenceName)); err != nil {
 			t.Errorf("unable to drop sequences: %v", err)
 		}
-	}
+	})
+	return sequenceName, func(*testing.T) { teardown() }
 }
 
 func RunPostgresListSequencesTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, opts ...ToolExecOption) {
@@ -3011,30 +3114,29 @@ func RunPostgresListDatabaseStatsTest(t *testing.T, ctx context.Context, pool *p
 }
 
 func setUpDatabase(t *testing.T, ctx context.Context, pool *pgxpool.Pool, dbName, dbOwner string) func() {
-	_, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD 'password';", dbOwner))
-	if err != nil {
-		_, _ = pool.Exec(ctx, fmt.Sprintf("DROP ROLE %s;", dbOwner))
+	t.Helper()
+	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD 'password';", dbOwner)); err != nil {
 		t.Fatalf("failed to create %s: %v", dbOwner, err)
 	}
-	_, err = pool.Exec(ctx, fmt.Sprintf("GRANT %s TO current_user;", dbOwner))
-	if err != nil {
-		_, _ = pool.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", dbOwner))
-		t.Fatalf("failed to grant %s to current_user: %v", dbOwner, err)
-	}
-	_, err = pool.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s OWNER %s;", dbName, dbOwner))
-	if err != nil {
-		_, _ = pool.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", dbOwner))
-		t.Fatalf("failed to create %s: %v", dbName, err)
-	}
-	return func() {
-		cleanupCtx := context.WithoutCancel(ctx)
+	// Roles and databases are cluster-wide; register teardown right after role
+	// creation so a later failure still removes both the database and role.
+	teardown := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
 		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", dbName)); err != nil {
 			t.Errorf("failed to drop database %s: %v", dbName, err)
 		}
 		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", dbOwner)); err != nil {
 			t.Errorf("failed to drop role %s: %v", dbOwner, err)
 		}
+	})
+	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO current_user;", dbOwner)); err != nil {
+		t.Fatalf("failed to grant %s to current_user: %v", dbOwner, err)
 	}
+	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s OWNER %s;", dbName, dbOwner)); err != nil {
+		t.Fatalf("failed to create %s: %v", dbName, err)
+	}
+	return teardown
 }
 
 func setupPostgresRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (string, string, string, func(t *testing.T)) {
@@ -3044,6 +3146,22 @@ func setupPostgresRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (
 	adminUser := "test_role_admin_" + suffix
 	superUser := "test_role_super_" + suffix
 	normalUser := "test_role_normal_" + suffix
+
+	// Register cluster-wide role drops before creating any role so partial setup
+	// failures cannot leak roles on shared instances.
+	teardown := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", normalUser)); err != nil {
+			t.Errorf("failed to drop role %s: %v", normalUser, err)
+		}
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", superUser)); err != nil {
+			t.Errorf("failed to drop role %s: %v", superUser, err)
+		}
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", adminUser)); err != nil {
+			t.Errorf("failed to drop role %s: %v", adminUser, err)
+		}
+	})
 
 	createAdminStmt := fmt.Sprintf("CREATE ROLE %s NOLOGIN;", adminUser)
 	if _, err := pool.Exec(ctx, createAdminStmt); err != nil {
@@ -3068,19 +3186,7 @@ func setupPostgresRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (
 		t.Fatalf("unable to grant %s to %s: %v", superUser, normalUser, err)
 	}
 
-	return adminUser, superUser, normalUser, func(t *testing.T) {
-		t.Helper()
-		cleanupCtx := context.WithoutCancel(ctx)
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", normalUser)); err != nil {
-			t.Errorf("failed to drop role %s: %v", normalUser, err)
-		}
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", superUser)); err != nil {
-			t.Errorf("failed to drop role %s: %v", superUser, err)
-		}
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", adminUser)); err != nil {
-			t.Errorf("failed to drop role %s: %v", adminUser, err)
-		}
-	}
+	return adminUser, superUser, normalUser, func(*testing.T) { teardown() }
 }
 
 func RunPostgresListRolesTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, opts ...ToolExecOption) {
@@ -3218,11 +3324,14 @@ func RunPostgresListRolesTest(t *testing.T, ctx context.Context, pool *pgxpool.P
 	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s NOLOGIN;", pgPrefixedRole)); err != nil {
 		t.Fatalf("unable to create role %s: %v", pgPrefixedRole, err)
 	}
-	defer func() {
-		if _, err := pool.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", pgPrefixedRole)); err != nil {
+	dropPgPrefixedRole := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", pgPrefixedRole)); err != nil {
 			t.Errorf("unable to drop role %s: %v", pgPrefixedRole, err)
 		}
-	}()
+	})
+	defer dropPgPrefixedRole()
 
 	t.Run("list_roles includes roles starting with pg but not pg_", func(t *testing.T) {
 		statusCode, resultString, mcpResp := invokeToolForResult(t, "list_roles", map[string]any{"role_name": pgPrefixedRole}, config.isMCP)
@@ -4159,23 +4268,21 @@ func RunMySQLListTableStatsTest(t *testing.T, ctx context.Context, pool *sql.DB,
 
 				statusCode, mcpResp, err := InvokeMCPTool(t, "list_table_stats", args, nil)
 
-				// For the error case (expecting 500 in REST), we expect 200 OK in MCP with IsError=true
-				expectedStatus := tc.wantStatusCode
-				if tc.wantStatusCode == http.StatusInternalServerError {
-					expectedStatus = http.StatusOK
+				if err != nil {
+					t.Fatalf("invoking list_table_stats: %v", err)
 				}
-
-				if statusCode != expectedStatus {
-					t.Fatalf("wrong status code: got %d, want %d, err: %v", statusCode, expectedStatus, err)
+				if statusCode != tc.wantStatusCode {
+					t.Fatalf("wrong status code: got %d, want %d", statusCode, tc.wantStatusCode)
 				}
-
 				if tc.wantStatusCode == http.StatusInternalServerError {
-					if !mcpResp.Result.IsError {
-						t.Fatalf("expected error result for list_table_stats")
+					if mcpResp.Error == nil || mcpResp.Error.Code != jsonrpc.INTERNAL_ERROR || !strings.Contains(mcpResp.Error.Message, "schema match failed") {
+						t.Fatalf("expected a schema mismatch JSON-RPC error, got %v", mcpResp.Error)
 					}
-					return // Error case, no need to check result body
+					return
 				}
-
+				if mcpResp.Error != nil {
+					t.Fatalf("list_table_stats returned RPC error: %v", mcpResp.Error)
+				}
 				if mcpResp.Result.IsError {
 					t.Fatalf("list_table_stats returned error result: %v", mcpResp.Result)
 				}
@@ -4556,7 +4663,11 @@ func RunMySQLGetQueryPlanTest(t *testing.T, ctx context.Context, pool *sql.DB, d
 	}
 }
 
-func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, databaseName string) {
+func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, databaseName string, opts ...ToolExecOption) {
+	config := &ToolExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
 
 	// Generating stats for query
 	selectStmt := "SELECT 1"
@@ -4566,28 +4677,28 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 
 	invokeTcs := []struct {
 		name           string
-		requestBody    io.Reader
+		requestBody    string
 		wantStatusCode int
 		wantError      string
 	}{
 		{
 			name:           "list query stats with default limit",
-			requestBody:    bytes.NewBufferString(`{}`),
+			requestBody:    `{}`,
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list query stats with custom limit",
-			requestBody:    bytes.NewBufferString(`{"limit": 1}`),
+			requestBody:    `{"limit": 1}`,
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list query stats for specific database",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)),
+			requestBody:    fmt.Sprintf(`{"table_schema": "%s"}`, databaseName),
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list query stats with with schema other than connected schema, expected error",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_schema": "%s"}`, "some_random_db_name_foo_bar")),
+			requestBody:    fmt.Sprintf(`{"table_schema": "%s"}`, "some_random_db_name_foo_bar"),
 			wantStatusCode: http.StatusOK,
 			wantError:      "SCHEMA_MATCH_FAILED",
 		},
@@ -4595,38 +4706,33 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			const api = "http://127.0.0.1:5000/api/tool/show_query_stats/invoke"
-			resp, respBody := RunRequest(t, http.MethodPost, api, tc.requestBody, nil)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, tc.wantStatusCode, string(respBody))
+			var args map[string]any
+			if tc.requestBody != "" {
+				if err := json.Unmarshal([]byte(tc.requestBody), &args); err != nil {
+					t.Fatalf("failed to unmarshal request body: %v", err)
+				}
+			}
+
+			statusCode, resultString, mcpResp := invokeToolForResult(t, "show_query_stats", args, config.isMCP)
+			if statusCode != tc.wantStatusCode {
+				t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, tc.wantStatusCode, resultString)
 			}
 			if tc.wantStatusCode != http.StatusOK {
 				return
 			}
 
-			var bodyWrapper struct {
-				Result json.RawMessage `json:"result"`
-			}
-			if err := json.Unmarshal(respBody, &bodyWrapper); err != nil {
-				t.Fatalf("error decoding response wrapper: %v", err)
-			}
-
-			var resultString string
-			if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
-				resultString = string(bodyWrapper.Result)
-			}
-
 			if tc.wantError != "" {
-				var got map[string]any
-				if err := json.Unmarshal([]byte(resultString), &got); err != nil {
-					t.Fatalf("failed to unmarshal error result: %v, resultString: %s", err, resultString)
-				}
-				errVal, ok := got["error"].(string)
-				if !ok {
-					t.Fatalf("expected error key in response, got: %v", got)
-				}
-				if !strings.Contains(errVal, tc.wantError) {
-					t.Fatalf("expected error containing %q, got: %q", tc.wantError, errVal)
+				if config.isMCP {
+					AssertMCPError(t, mcpResp, tc.wantError)
+				} else {
+					var got map[string]any
+					if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+						t.Fatalf("failed to unmarshal error result: %v, resultString: %s", err, resultString)
+					}
+					errVal, ok := got["error"].(string)
+					if !ok || !strings.Contains(errVal, tc.wantError) {
+						t.Fatalf("expected error containing %q, got: %q", tc.wantError, errVal)
+					}
 				}
 				return
 			}
@@ -4636,7 +4742,7 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 				t.Fatalf("failed to unmarshal nested result string: %v, resultString: %s", err, resultString)
 			}
 
-			//verify if results have expected fields
+			// verify if results have expected fields
 			if len(got) > 0 {
 				requiredFields := []string{"db", "query", "execution_count", "total_latency_ms", "average_latency_ms", "max_latency_ms", "total_rows_sent", "total_rows_examined", "full_table_scan_count", "inefficient_index_used_count", "last_executed"}
 				for _, field := range requiredFields {
@@ -4645,12 +4751,15 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 					}
 				}
 			}
-
 		})
 	}
 }
 
-func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, databaseName string) {
+func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, databaseName string, opts ...ToolExecOption) {
+	config := &ToolExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
 
 	// Create table and lock the table for test
 	testTableName := "test_list_table_stats_" + strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -4665,12 +4774,12 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 	if _, err := pool.ExecContext(ctx, createTableStmt); err != nil {
 		t.Fatalf("unable to create test table: %s", err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		dropTableStmt := fmt.Sprintf("DROP TABLE IF EXISTS %s", testTableName)
-		if _, err := pool.ExecContext(ctx, dropTableStmt); err != nil {
+		if _, err := pool.ExecContext(context.WithoutCancel(ctx), dropTableStmt); err != nil {
 			t.Logf("warning: unable to drop test table: %v", err)
 		}
-	}()
+	})
 
 	// insert sample data
 	insertStmt := fmt.Sprintf(`
@@ -4685,6 +4794,7 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 	// Generating stats for query
 	var wg sync.WaitGroup
 	wg.Add(1)
+
 	go func() {
 		defer wg.Done()
 		tx, err := pool.BeginTx(ctx, nil)
@@ -4711,28 +4821,28 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 
 	invokeTcs := []struct {
 		name           string
-		requestBody    io.Reader
+		requestBody    string
 		wantStatusCode int
 		wantError      string
 	}{
 		{
 			name:           "list all locks with default limit",
-			requestBody:    bytes.NewBufferString(`{}`),
+			requestBody:    `{}`,
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list all locks with custom limit",
-			requestBody:    bytes.NewBufferString(`{"limit": 1}`),
+			requestBody:    `{"limit": 1}`,
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list all locks for specific database",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)),
+			requestBody:    fmt.Sprintf(`{"table_schema": "%s"}`, databaseName),
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list all locks with with schema other than connected schema, expected error",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_schema": "%s"}`, "some_random_db_name_foo_bar")),
+			requestBody:    fmt.Sprintf(`{"table_schema": "%s"}`, "some_random_db_name_foo_bar"),
 			wantStatusCode: http.StatusOK,
 			wantError:      "SCHEMA_MATCH_FAILED",
 		},
@@ -4740,38 +4850,33 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			const api = "http://127.0.0.1:5000/api/tool/list_all_locks/invoke"
-			resp, respBody := RunRequest(t, http.MethodPost, api, tc.requestBody, nil)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, tc.wantStatusCode, string(respBody))
+			var args map[string]any
+			if tc.requestBody != "" {
+				if err := json.Unmarshal([]byte(tc.requestBody), &args); err != nil {
+					t.Fatalf("failed to unmarshal request body: %v", err)
+				}
+			}
+
+			statusCode, resultString, mcpResp := invokeToolForResult(t, "list_all_locks", args, config.isMCP)
+			if statusCode != tc.wantStatusCode {
+				t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, tc.wantStatusCode, resultString)
 			}
 			if tc.wantStatusCode != http.StatusOK {
 				return
 			}
 
-			var bodyWrapper struct {
-				Result json.RawMessage `json:"result"`
-			}
-			if err := json.Unmarshal(respBody, &bodyWrapper); err != nil {
-				t.Fatalf("error decoding response wrapper: %v", err)
-			}
-
-			var resultString string
-			if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
-				resultString = string(bodyWrapper.Result)
-			}
-
 			if tc.wantError != "" {
-				var got map[string]any
-				if err := json.Unmarshal([]byte(resultString), &got); err != nil {
-					t.Fatalf("failed to unmarshal error result: %v, resultString: %s", err, resultString)
-				}
-				errVal, ok := got["error"].(string)
-				if !ok {
-					t.Fatalf("expected error key in response, got: %v", got)
-				}
-				if !strings.Contains(errVal, tc.wantError) {
-					t.Fatalf("expected error containing %q, got: %q", tc.wantError, errVal)
+				if config.isMCP {
+					AssertMCPError(t, mcpResp, tc.wantError)
+				} else {
+					var got map[string]any
+					if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+						t.Fatalf("failed to unmarshal error result: %v, resultString: %s", err, resultString)
+					}
+					errVal, ok := got["error"].(string)
+					if !ok || !strings.Contains(errVal, tc.wantError) {
+						t.Fatalf("expected error containing %q, got: %q", tc.wantError, errVal)
+					}
 				}
 				return
 			}
@@ -4781,16 +4886,15 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 				t.Fatalf("failed to unmarshal nested result string: %v, resultString: %s", err, resultString)
 			}
 
-			//verify if results have expected fields
+			// verify if results have expected fields
 			if len(got) > 0 {
 				requiredFields := []string{"thread_id", "process_id", "table_schema", "table_name", "lock_type", "lock_mode", "lock_status", "transaction_state", "current_operation", "query"}
 				for _, field := range requiredFields {
 					if _, ok := got[0][field]; !ok {
-						t.Errorf("missing expected field: %s in result: %v", field, got[0])
+						t.Errorf("missing expected field in result: %s", field)
 					}
 				}
 			}
-
 		})
 	}
 	wg.Wait()
@@ -5161,27 +5265,43 @@ func RunMSSQLGetDatabaseObjectSourceCodeTest(t *testing.T, tableNameParam, table
 	}
 }
 
+// CreateAndLockPostgresTable creates tableName and holds an ACCESS EXCLUSIVE
+// lock on it in an open transaction. Callers should pass a per-run
+// (UUID-suffixed) name. Both the rollback and drop are registered via t.Cleanup
+// in LIFO order so locks release before DROP TABLE executes.
 func CreateAndLockPostgresTable(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tableName string) func() {
-	_, err := pool.Exec(ctx, fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (id INT PRIMARY KEY)", pgx.Identifier{tableName}.Sanitize()))
-	if err != nil {
+	t.Helper()
+	quoted := pgx.Identifier{tableName}.Sanitize()
+	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY)", quoted)); err != nil {
 		t.Fatalf("unable to create table: %s", err)
 	}
+	dropTable := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s", quoted)); err != nil {
+			t.Errorf("unable to drop table: %s", err)
+		}
+	})
 
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		t.Fatalf("unable to create transaction: %s", err)
 	}
-	if _, err := tx.Exec(ctx, fmt.Sprintf("LOCK TABLE %s IN ACCESS EXCLUSIVE MODE", pgx.Identifier{tableName}.Sanitize())); err != nil {
+	// Registered after dropTable so t.Cleanup (LIFO) rolls back the lock first.
+	rollback := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		if err := tx.Rollback(cleanupCtx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Errorf("unable to rollback transaction: %s", err)
+		}
+	})
+	if _, err := tx.Exec(ctx, fmt.Sprintf("LOCK TABLE %s IN ACCESS EXCLUSIVE MODE", quoted)); err != nil {
 		t.Fatalf("unable to acquire lock: %s", err)
 	}
 
 	return func() {
-		if err := tx.Rollback(context.WithoutCancel(ctx)); err != nil {
-			t.Fatalf("unable to rollback transaction: %s", err)
-		}
-		if _, err := pool.Exec(context.WithoutCancel(ctx), fmt.Sprintf("DROP TABLE IF EXISTS %s", pgx.Identifier{tableName}.Sanitize())); err != nil {
-			t.Fatalf("unable to drop table: %s", err)
-		}
+		rollback()
+		dropTable()
 	}
 }
 
@@ -5192,8 +5312,9 @@ func RunPostgresListLocksTest(t *testing.T, ctx context.Context, pool *pgxpool.P
 		opt(config)
 	}
 
-	// Create and lock a test table
-	cleanup := CreateAndLockPostgresTable(t, ctx, pool, "test_postgres_list_locks_table")
+	// Create and lock a per-run test table
+	tableName := "test_postgres_list_locks_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	cleanup := CreateAndLockPostgresTable(t, ctx, pool, tableName)
 	defer cleanup()
 
 	type lockDetails struct {
@@ -5554,19 +5675,30 @@ func RunPostgresGetColumnCardinalityTest(t *testing.T, ctx context.Context, pool
 	}
 }
 
+// createPostgresExtension ensures extensionName is installed and drops it on
+// teardown only when this call installed it, preserving pre-existing extensions
+// on shared instances.
 func createPostgresExtension(t *testing.T, ctx context.Context, pool *pgxpool.Pool, extensionName string) func() {
-	createExtensionCmd := fmt.Sprintf("CREATE EXTENSION IF NOT EXISTS %s", extensionName)
-	_, err := pool.Exec(ctx, createExtensionCmd)
-	if err != nil {
+	t.Helper()
+	var exists bool
+	if err := pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = $1)", extensionName).Scan(&exists); err != nil {
+		t.Fatalf("failed to check for extension %s: %v", extensionName, err)
+	}
+	if exists {
+		return func() {}
+	}
+
+	quoted := pgx.Identifier{extensionName}.Sanitize()
+	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE EXTENSION IF NOT EXISTS %s", quoted)); err != nil {
 		t.Fatalf("failed to create extension: %v", err)
 	}
-	return func() {
-		dropExtensionCmd := fmt.Sprintf("DROP EXTENSION IF EXISTS %s", extensionName)
-		_, err := pool.Exec(context.WithoutCancel(ctx), dropExtensionCmd)
-		if err != nil {
-			t.Fatalf("failed to drop extension: %v", err)
+	return RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP EXTENSION IF EXISTS %s", quoted)); err != nil {
+			t.Errorf("failed to drop extension: %v", err)
 		}
-	}
+	})
 }
 
 func RunPostgresListQueryStatsTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, opts ...ToolExecOption) {
@@ -5716,12 +5848,15 @@ func RunPostgresListTableStatsTest(t *testing.T, ctx context.Context, pool *pgxp
 	if _, err := pool.Exec(ctx, createTableStmt); err != nil {
 		t.Fatalf("unable to create test table: %s", err)
 	}
-	defer func() {
+	dropTestTable := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
 		dropTableStmt := fmt.Sprintf("DROP TABLE IF EXISTS %s", testTableName)
-		if _, err := pool.Exec(ctx, dropTableStmt); err != nil {
-			t.Logf("warning: unable to drop test table: %v", err)
+		if _, err := pool.Exec(cleanupCtx, dropTableStmt); err != nil {
+			t.Errorf("unable to drop test table %s: %v", testTableName, err)
 		}
-	}()
+	})
+	defer dropTestTable()
 
 	// Insert some data to generate statistics
 	insertStmt := fmt.Sprintf(`
@@ -5927,14 +6062,17 @@ func RunPostgresListTableStatsTest(t *testing.T, ctx context.Context, pool *pgxp
 
 // cleanupOldSchemas cleans up schemas that were created more than 1 hour ago
 func cleanupOldSchemas(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
-	rows, err := pool.Query(ctx, "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'test_proc_%'")
+	rows, err := pool.Query(ctx, "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'test\\_proc\\_%'")
 	if err != nil {
+		t.Logf("warning: unable to list old test schemas: %v", err)
 		return
 	}
-	defer rows.Close()
 
 	oneHourAgo := time.Now().Add(-1 * time.Hour).Unix()
 
+	// Collect stale names and close rows before issuing DROPs so the sweep does
+	// not hold a pooled connection while running follow-up statements.
+	var stale []string
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
@@ -5952,11 +6090,20 @@ func cleanupOldSchemas(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 		}
 
 		if timestamp < oneHourAgo {
-			_, err := pool.Exec(ctx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", name))
-			if err == nil {
-				t.Logf("Cleaned up schema: %s", name)
-			}
+			stale = append(stale, name)
 		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Logf("warning: unable to iterate old test schemas: %v", err)
+	}
+
+	for _, name := range stale {
+		if _, err := pool.Exec(ctx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", pgx.Identifier{name}.Sanitize())); err != nil {
+			t.Logf("warning: unable to drop old schema %s: %v", name, err)
+			continue
+		}
+		t.Logf("Cleaned up schema: %s", name)
 	}
 }
 
@@ -5986,12 +6133,15 @@ func RunPostgresListStoredProcedureTest(t *testing.T, ctx context.Context, pool 
 	if _, err := pool.Exec(ctx, createSchemaStmt); err != nil {
 		t.Fatalf("unable to create test schema: %v", err)
 	}
-	defer func() {
+	dropTestSchema := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
 		dropSchemaStmt := fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", testSchemaName)
-		if _, err := pool.Exec(context.WithoutCancel(ctx), dropSchemaStmt); err != nil {
-			t.Logf("warning: unable to drop test schema: %v", err)
+		if _, err := pool.Exec(cleanupCtx, dropSchemaStmt); err != nil {
+			t.Errorf("unable to drop test schema %s: %v", testSchemaName, err)
 		}
-	}()
+	})
+	defer dropTestSchema()
 
 	// Create test procedures
 	proc1Name := "test_proc_1_" + strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -6236,13 +6386,21 @@ func RunStatementToolsTest(t *testing.T, tools map[string]string, opts ...ToolEx
 			if statusCode != http.StatusOK {
 				t.Fatalf("response status code is not 200, got %d: %s", statusCode, result)
 			}
-			// Match REST's existing status-code-only check (agent-level tool errors
-			// return HTTP 200 over REST and Result.IsError over MCP, e.g. AlloyDB
-			// Omni's list_columnar_recommended_columns when columnar engine is off).
-			// Only fail on JSON-RPC protocol errors here; enforcing agent errors
-			// alongside enabling the columnar engine is tracked separately.
-			if mcpResp != nil && mcpResp.Error != nil {
-				t.Fatalf("tool %s returned a JSON-RPC error: %v", toolName, mcpResp.Error)
+			if mcpResp != nil {
+				if mcpResp.Error != nil {
+					t.Fatalf("tool %s returned a JSON-RPC error: %v", toolName, mcpResp.Error)
+				}
+				if mcpResp.Result.IsError {
+					t.Fatalf("tool %s returned an error: %s", toolName, result)
+				}
+				return
+			}
+
+			var errPayload struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(result), &errPayload); err == nil && errPayload.Error != "" {
+				t.Fatalf("tool %s returned an error: %s", toolName, errPayload.Error)
 			}
 		})
 	}

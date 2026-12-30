@@ -897,16 +897,12 @@ func mcpAuthMiddleware(s *Server) func(http.Handler) http.Handler {
 				if errors.As(err, &mcpErr) {
 					switch mcpErr.Code {
 					case http.StatusUnauthorized:
-						scopesArg := ""
-						if len(mcpErr.ScopesRequired) > 0 {
-							scopesArg = fmt.Sprintf(`, scope="%s"`, strings.Join(mcpErr.ScopesRequired, " "))
-						}
-						w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s"%s`, s.getPRMURL(), scopesArg))
+						w.Header().Set("WWW-Authenticate", s.wwwAuthenticateHeader(mcpErr))
 						render.Status(r, http.StatusUnauthorized)
 						render.JSON(w, r, jsonrpc.NewError(nil, jsonrpc.UNAUTHORIZED, mcpErr.Message, nil))
 						return
 					case http.StatusForbidden:
-						w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="insufficient_scope", scope="%s", resource_metadata="%s", error_description="%s"`, strings.Join(mcpErr.ScopesRequired, " "), s.getPRMURL(), mcpErr.Message))
+						w.Header().Set("WWW-Authenticate", s.wwwAuthenticateHeader(mcpErr))
 						render.Status(r, http.StatusForbidden)
 						render.JSON(w, r, jsonrpc.NewError(nil, jsonrpc.FORBIDDEN, mcpErr.Message, nil))
 						return

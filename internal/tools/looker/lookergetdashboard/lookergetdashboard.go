@@ -136,6 +136,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	// We request specific sub-fields to trim the output size.
 	fields := strings.Join([]string{
 		"id",
+		"slug",
 		"title",
 		"description",
 		"view_count",
