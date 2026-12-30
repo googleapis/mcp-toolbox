@@ -241,8 +241,12 @@ func (t *pulseTool) checkDBConnections(ctx context.Context, source compatibleSou
 			errors = append(errors, err.Error())
 		} else {
 			for _, r := range resp {
-				if *r.Status == "error" {
-					errors = append(errors, *r.Message)
+				if r.Status != nil && *r.Status == "error" {
+					message := "connection test failed"
+					if r.Message != nil {
+						message = *r.Message
+					}
+					errors = append(errors, message)
 				}
 			}
 		}

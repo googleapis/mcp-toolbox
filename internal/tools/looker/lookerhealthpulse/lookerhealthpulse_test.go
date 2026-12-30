@@ -136,7 +136,7 @@ func TestInvokeReportsLookerErrors(t *testing.T) {
 		"/api/4.0/login":                    `{"access_token": "mock-token", "token_type": "Bearer", "expires_in": 3600}`,
 		"/api/4.0/connections":              `[{"name": "healthy"}, {"name": "failing"}, {"name": "forbidden"}]`,
 		"/api/4.0/connections/healthy/test": `[{"name": "connect", "status": "success", "message": "Can connect"}]`,
-		"/api/4.0/connections/failing/test": `[{"name": "connect", "status": "error", "message": "Cannot connect"}]`,
+		"/api/4.0/connections/failing/test": `[{"name": "connect", "status": "error", "message": "Cannot connect"}, {"name": "query", "status": "error"}, {"name": "kill"}]`,
 		"/api/4.0/queries/run_inline":       `[{"history.query_run_count": 5}]`,
 	}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -173,7 +173,7 @@ func TestInvokeReportsLookerErrors(t *testing.T) {
 			action: "check_db_connections",
 			want: []map[string]any{
 				{"Connection": "healthy", "Status": "OK", "Errors": []string(nil), "Query Count": float64(5)},
-				{"Connection": "failing", "Status": "ERROR", "Errors": []string{"Cannot connect"}, "Query Count": float64(5)},
+				{"Connection": "failing", "Status": "ERROR", "Errors": []string{"Cannot connect", "connection test failed"}, "Query Count": float64(5)},
 				{"Connection": "forbidden", "Status": "ERROR", "Errors": []string{notFound}, "Query Count": float64(5)},
 			},
 		},
