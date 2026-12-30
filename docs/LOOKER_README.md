@@ -55,8 +55,10 @@ The Looker MCP server provides a wide range of tools. Here are some of the key c
 | `get_explore`           | Retrieves detailed metadata and filters for an explore.   |
 | `query`                 | Run a query against the LookML model.                     |
 | `query_sql`             | Generate the SQL that Looker would run.                   |
+| `render_visualization`  | Renders an interactive Looker visualization via MCP Apps. |
 | `run_look`              | Runs a saved look.                                        |
 | `run_dashboard`         | Runs all tiles in a dashboard.                            |
+| `render_dashboard`      | Renders an interactive Looker dashboard via MCP Apps.     |
 | `make_dashboard`        | Creates a new dashboard.                                  |
 | `import_dashboard_from_lookml` | Imports a dashboard from a LookML YAML definition. |
 | `add_dashboard_element` | Adds a tile to a dashboard.                               |
@@ -74,6 +76,7 @@ The MCP server is configured using environment variables.
 
 ```bash
 export LOOKER_BASE_URL="<your-looker-instance-url>"  # e.g. `https://looker.example.com`. You may need to add the port, i.e. `:19999`.
+export LOOKER_UI_URL="<optional-looker-ui-url>"  # Optional: browser-facing Looker UI origin for MCP Apps when different from LOOKER_BASE_URL
 export LOOKER_CLIENT_ID="<your-looker-client-id>"
 export LOOKER_CLIENT_SECRET="<your-looker-client-secret>"
 export LOOKER_VERIFY_SSL="true" # Optional, defaults to true

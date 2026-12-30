@@ -9,6 +9,7 @@ description: "Details of the Looker prebuilt configuration."
 *   `--prebuilt` value: `looker`
 *   **Environment Variables:**
     *   `LOOKER_BASE_URL`: The URL of your Looker instance.
+    *   `LOOKER_UI_URL`: Optional browser-facing Looker UI URL used for MCP Apps UI asset and CSP origin resolution when it differs from `LOOKER_BASE_URL` (see `looker-render-visualization` and `looker-render-dashboard` for origin precedence).
     *   `LOOKER_CLIENT_ID`: The client ID for the Looker API.
     *   `LOOKER_CLIENT_SECRET`: The client secret for the Looker API.
     *   `LOOKER_VERIFY_SSL`: Whether to verify SSL certificates.
@@ -32,11 +33,13 @@ description: "Details of the Looker prebuilt configuration."
     *   `query`: Runs an inline query against the LookML model or executes a saved query by ID/slug.
     *   `query_sql`: Generates the SQL for a query.
     *   `query_url`: Generates a URL for a query in Looker.
+    *   `render_visualization`: Executes a query or saved query and renders an interactive visualization UI via MCP Apps.
     *   `get_looks`: Searches for saved looks.
     *   `run_look`: Runs the query associated with a look.
     *   `make_look`: Creates a new look.
     *   `get_dashboards`: Searches for saved dashboards.
     *   `run_dashboard`: Runs the queries associated with a dashboard.
+    *   `render_dashboard`: Retrieves a dashboard and renders an interactive dashboard UI via MCP Apps.
     *   `make_dashboard`: Creates a new dashboard.
     *   `update_dashboard`: Updates a dashboard container and appearance settings.
     *   `update_dashboard_layout`: Updates a dashboard layout (tab).
