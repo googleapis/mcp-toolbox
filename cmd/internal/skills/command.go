@@ -601,10 +601,9 @@ func collectRelativeFileAssets(ctx context.Context, opts *internal.ToolboxOption
 		}
 
 		key := assetTargetKey(cleanRel)
-		if prevSrc, exists := seenTargets[key]; exists {
-			if sameFile(prevSrc, resolvedSrc) {
-				continue
-			}
+		// Copy the same file again if it is listed twice: the names may differ in
+		// case, and case-sensitive file systems need both.
+		if prevSrc, exists := seenTargets[key]; exists && !sameFile(prevSrc, resolvedSrc) {
 			return nil, fmt.Errorf("file resource %q path %q conflicts with bundled asset from %q", name, cleanRel, prevSrc)
 		}
 		seenTargets[key] = resolvedSrc

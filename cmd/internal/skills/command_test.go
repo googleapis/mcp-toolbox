@@ -1859,6 +1859,52 @@ resources:
 		}
 	})
 
+	t.Run("bundles both names when two resources differ only in case", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(cfgDir, "Doc.md"), []byte("# Doc"), 0644); err != nil {
+			t.Fatalf("write Doc.md: %v", err)
+		}
+		if err := os.Symlink("Doc.md", filepath.Join(cfgDir, "doc.md")); err != nil {
+			t.Skipf("needs symlinks and a case-sensitive file system: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "tools.yaml"), []byte(`
+sources:
+  my-sqlite:
+    kind: sqlite
+    database: ":memory:"
+tools:
+  hello-sqlite:
+    kind: sqlite-sql
+    source: my-sqlite
+    description: "hello tool"
+    statement: "SELECT 'hello'"
+resources:
+  doc_upper:
+    type: file
+    uri: "file:///Doc.md"
+    description: "doc"
+    path: "Doc.md"
+  doc_lower:
+    type: file
+    uri: "file:///doc.md"
+    description: "doc"
+    path: "doc.md"
+`), 0644); err != nil {
+			t.Fatalf("write tools.yaml: %v", err)
+		}
+
+		t.Chdir(cfgDir)
+		outDir := t.TempDir()
+		if got, err := invokeCommand([]string{"skills-generate", "--output-dir", outDir, "--name", "case-skill"}); err != nil {
+			t.Fatalf("skills-generate failed: %v\nOutput: %s", err, got)
+		}
+		for _, name := range []string{"Doc.md", "doc.md"} {
+			if _, err := os.Stat(filepath.Join(outDir, "case-skill", "assets", name)); err != nil {
+				t.Errorf("expected %s to be bundled: %v", name, err)
+			}
+		}
+	})
+
 	t.Run("combining --prebuilt with --config-folder still bundles folder configs and relative resources", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		cfgDir := filepath.Join(tmpDir, "cfgs")
