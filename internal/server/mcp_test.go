@@ -2437,6 +2437,8 @@ func TestStdioSession(t *testing.T) {
 		instrumentation: instrumentation,
 		sseManager:      sseManager,
 		PrimitiveMgr:    primitiveManager,
+
+		httpMaxRequestBytes: DefaultHTTPMaxRequestBytes,
 	}
 
 	in := bufio.NewReader(pr)
@@ -2474,6 +2476,44 @@ func TestStdioSession(t *testing.T) {
 	}
 }
 
+// TestStdioMessageLimit checks that a message over the limit is rejected and that
+// the session still answers the next message.
+func TestStdioMessageLimit(t *testing.T) {
+	testLogger, err := log.NewStdLogger(io.Discard, io.Discard, "error")
+	if err != nil {
+		t.Fatalf("unable to initialize logger: %s", err)
+	}
+	instrumentation, err := telemetry.CreateTelemetryInstrumentation(testutils.MockVersionString)
+	if err != nil {
+		t.Fatalf("unable to create custom metrics: %s", err)
+	}
+	ctx := util.WithInstrumentation(util.WithLogger(context.Background(), testLogger), instrumentation)
+
+	const limit = 10_000 // larger than the read buffer of the session
+	server, err := NewServer(ctx, ServerConfig{Version: testutils.MockVersionString, HttpMaxRequestBytes: limit})
+	if err != nil {
+		t.Fatalf("unable to create server: %s", err)
+	}
+
+	// ping returns a ping request that is padded to size bytes.
+	ping := func(id, size int) string {
+		msg := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping"}`, id)
+		return msg + strings.Repeat(" ", size-len(msg)-1) + "\n"
+	}
+	in := strings.NewReader(ping(1, limit+1) + ping(2, limit))
+	var out bytes.Buffer
+	if err := NewStdioSession(server, in, &out).Start(ctx); err != nil {
+		t.Fatalf("stdio session failed: %s", err)
+	}
+
+	want := `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"message too large: limit is 10000 bytes"}}
+{"jsonrpc":"2.0","id":2,"result":{}}
+`
+	if got := out.String(); got != want {
+		t.Fatalf("unexpected output:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
 // notifyingReader closes started on its first Read.
 type notifyingReader struct {
 	r       io.Reader
@@ -2492,7 +2532,8 @@ func TestStdioSessionReadLineAfterCancel(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		pr, pw := io.Pipe()
 		reader := &notifyingReader{r: pr, started: make(chan struct{})}
-		session := &stdioSession{reader: bufio.NewReader(reader)}
+		server := &Server{httpMaxRequestBytes: DefaultHTTPMaxRequestBytes}
+		session := &stdioSession{server: server, reader: bufio.NewReader(reader)}
 
 		ctx, cancel := context.WithCancel(context.Background())
 		errc := make(chan error, 1)
@@ -2501,7 +2542,7 @@ func TestStdioSessionReadLineAfterCancel(t *testing.T) {
 			errc <- err
 		}()
 
-		// Cancel only once the reading goroutine is blocked in ReadString.
+		// Cancel only once the reading goroutine is blocked in Read.
 		<-reader.started
 		cancel()
 		if err := <-errc; !errors.Is(err, context.Canceled) {
