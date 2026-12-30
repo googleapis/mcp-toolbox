@@ -231,10 +231,11 @@ func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...sqliteExec
 	}
 	// Table-driven test cases
 	testCases := []struct {
-		name       string
-		sql        string
-		wantStatus int
-		wantBody   string
+		name         string
+		sql          string
+		wantStatus   int
+		wantBody     string
+		contentError bool
 	}{
 		{
 			name:       "select existing row",
@@ -255,10 +256,11 @@ func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...sqliteExec
 			wantBody:   "[]",
 		},
 		{
-			name:       "invalid SQL",
-			sql:        "SELEC name FROM not_a_table",
-			wantStatus: 200,
-			wantBody:   "error processing request: unable to execute query: SQL logic error",
+			name:         "invalid SQL",
+			contentError: true,
+			sql:          "SELEC name FROM not_a_table",
+			wantStatus:   200,
+			wantBody:     "error processing request: unable to execute query: SQL logic error",
 		},
 	}
 
@@ -298,19 +300,16 @@ func runSQLiteExecuteSQLTests(t *testing.T, tableName string, opts ...sqliteExec
 			if status != 200 {
 				t.Fatalf("unexpected HTTP status: got %d, want 200", status)
 			}
-			if tc.wantStatus != 200 {
-				tests.AssertMCPError(t, resp, tc.wantBody)
-				return
-			}
-			if tc.wantBody != "" && strings.Contains(tc.wantBody, "error processing request") {
+			if tc.wantStatus != 200 || tc.contentError {
 				tests.AssertMCPError(t, resp, tc.wantBody)
 				return
 			}
 
-			if resp.Error == nil {
-				if got, want := resp.Result.IsError, false; got != want {
-					t.Fatalf("unexpected isError: got %t, want %t; content: %+v", got, want, resp.Result.Content)
-				}
+			if resp.Error != nil {
+				t.Fatalf("unexpected JSON-RPC error: %+v", resp.Error)
+			}
+			if resp.Result.IsError {
+				t.Fatalf("unexpected isError: true; content: %+v", resp.Result.Content)
 			}
 
 			if len(resp.Result.Content) == 0 && tc.wantBody == "[]" {
