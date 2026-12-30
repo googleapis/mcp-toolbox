@@ -12,7 +12,12 @@ The `looker-list-agents` tool allows LLMs to list Looker Agents using the Looker
 
 ```json
 {
-  "name": "looker-list-agents"
+  "name": "looker-list-agents",
+  "parameters": {
+    "name": "%Sales%",
+    "limit": 20,
+    "offset": 0
+  }
 }
 ```
 
@@ -30,8 +35,11 @@ name: list_agents
 type: looker-list-agents
 source: my-looker-instance
 description: |
-  List all Looker agents.
-  This tool takes no parameters.
+  List Looker agents with summary fields.
+  - `name` (string): Optional. Filter agents by name (supports `%` wildcard).
+  - `description` (string): Optional. Filter agents by description (supports `%` wildcard).
+  - `limit` (integer): Optional. Maximum number of agents to return (must be > 0). Default 100.
+  - `offset` (integer): Optional. Number of agents to skip before returning. Default 0.
 ```
 
 ## Reference
