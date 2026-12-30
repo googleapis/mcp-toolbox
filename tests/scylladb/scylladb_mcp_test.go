@@ -16,6 +16,7 @@ package scylladb
 
 import (
 	"context"
+	"net/http"
 	"regexp"
 	"testing"
 	"time"
@@ -154,4 +155,24 @@ func TestScyllaDBMCPCallTools(t *testing.T) {
 		tests.WithMcpMyToolId3NameAliceWant(mcpMyToolIdWant),
 		tests.WithMcpMySecureToolWant(selectIdNameWant),
 		tests.DisableMcpSelect1AuthTest())
+
+	// Regression: a query that matches no rows must serialize as an empty JSON array, not null.
+	t.Run("invoke my-tool-by-id with no matching row returns an empty slice", func(t *testing.T) {
+		statusCode, mcpResp, err := tests.InvokeMCPTool(t, "my-tool-by-id", map[string]any{"id": 9999}, nil)
+		if err != nil {
+			t.Fatalf("native error executing my-tool-by-id: %s", err)
+		}
+		if statusCode != http.StatusOK {
+			t.Fatalf("expected status 200, got %d", statusCode)
+		}
+		if mcpResp.Error != nil {
+			t.Fatalf("my-tool-by-id returned JSON-RPC error: %v", mcpResp.Error)
+		}
+		if mcpResp.Result.IsError {
+			t.Fatalf("my-tool-by-id returned error result: %v", mcpResp.Result)
+		}
+		if len(mcpResp.Result.Content) != 1 || mcpResp.Result.Content[0].Text != "[]" {
+			t.Fatalf("a no-match query should serialize as an empty slice, got %+v", mcpResp.Result.Content)
+		}
+	})
 }
