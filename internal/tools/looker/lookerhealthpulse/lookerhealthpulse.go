@@ -238,13 +238,17 @@ func (t *pulseTool) checkDBConnections(ctx context.Context, source compatibleSou
 		// Test connection (simulate test_connection endpoint)
 		resp, err := t.SdkClient.TestConnection(*conn.Name, nil, source.LookerApiSettings())
 		if err != nil {
-			errors = append(errors, "API JSONDecode Error")
+			errors = append(errors, err.Error())
 		} else {
 			for _, r := range resp {
 				if *r.Status == "error" {
 					errors = append(errors, *r.Message)
 				}
 			}
+		}
+		status := "OK"
+		if len(errors) > 0 {
+			status = "ERROR"
 		}
 
 		// Run inline query for connection activity
@@ -273,7 +277,7 @@ func (t *pulseTool) checkDBConnections(ctx context.Context, source compatibleSou
 
 		results = append(results, map[string]interface{}{
 			"Connection":  *conn.Name,
-			"Status":      "OK",
+			"Status":      status,
 			"Errors":      errors,
 			"Query Count": queryRunCount,
 		})
@@ -433,7 +437,7 @@ func (t *pulseTool) checkLegacyFeatures(ctx context.Context, source compatibleSo
 			return []map[string]string{{"Feature": "Unsupported in Looker (Google Cloud core)"}}, nil
 		}
 		logger.ErrorContext(ctx, err.Error())
-		return []map[string]string{{"Feature": "Unable to pull legacy features due to SDK error"}}, nil
+		return []map[string]string{{"Feature": fmt.Sprintf("Unable to pull legacy features due to SDK error: %v", err)}}, nil
 	}
 	legacyFeatures := []map[string]string{}
 	for _, f := range features {
