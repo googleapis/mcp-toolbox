@@ -65,6 +65,18 @@ database is isolated from the others and has its own set of documents and
 collections. If you don't specify a database in your configuration, the default
 database named `(default)` will be used.
 
+### Firestore Emulator
+
+To use the [Firestore emulator][firestore-emulator] instead of a Google Cloud
+database, set the `FIRESTORE_EMULATOR_HOST` environment variable (for example,
+`localhost:8080`) before starting Toolbox.
+
+The emulator doesn't provide the Firebase Rules API, so the
+`firestore-get-rules` and `firestore-validate-rules` tools return an error while
+`FIRESTORE_EMULATOR_HOST` is set.
+
+[firestore-emulator]: https://cloud.google.com/firestore/docs/emulator
+
 ## Example
 
 ```yaml
