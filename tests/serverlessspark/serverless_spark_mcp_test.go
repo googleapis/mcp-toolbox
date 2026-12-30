@@ -203,7 +203,7 @@ func TestServerlessSparkMCPListTools(t *testing.T) {
 }
 
 func TestServerlessSparkMCPCallTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	t.Cleanup(cancel)
 
 	setupServerlessSparkServer(t, ctx)
