@@ -122,7 +122,7 @@ func TestServe(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox")
+	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
@@ -239,7 +239,7 @@ func TestHealthz(t *testing.T) {
 		AllowedHosts: []string{"*"},
 	}
 
-	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox")
+	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
@@ -325,7 +325,7 @@ func TestHealthzBypassesHostCheck(t *testing.T) {
 		AllowedHosts: []string{"toolbox.example.com"},
 	}
 
-	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox")
+	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
@@ -842,7 +842,7 @@ func TestPRMEndpoint(t *testing.T) {
 	defer cancel()
 
 	// Setup telemetry and logging
-	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox")
+	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
@@ -1171,7 +1171,7 @@ func TestMCPAuthMiddleware(t *testing.T) {
 	defer cancel()
 
 	// Setup telemetry and logging
-	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox")
+	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}

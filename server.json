@@ -116,7 +116,14 @@
                 {
                     "type": "named",
                     "name": "--telemetry-gcp",
-                    "description": "Enable exporting directly to Google Cloud Monitoring.",
+                    "description": "Enable exporting directly to Google Cloud Monitoring. Deprecated: use --telemetry-gcp-otlp. Cannot be used with --telemetry-gcp-otlp.",
+                    "format": "boolean",
+                    "isRequired": false
+                },
+                {
+                    "type": "named",
+                    "name": "--telemetry-gcp-otlp",
+                    "description": "Enable exporting traces and metrics to the Google Cloud Telemetry API over OTLP/gRPC. Cannot be used with --telemetry-gcp.",
                     "format": "boolean",
                     "isRequired": false
                 },

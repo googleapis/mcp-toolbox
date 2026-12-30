@@ -29,6 +29,9 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric"
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	metricscollector "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	tracecollector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/api/option"
 	metricpb "google.golang.org/genproto/googleapis/api/metric"
 	"google.golang.org/grpc"
@@ -96,6 +99,8 @@ func TestGCPExportersDoNotSelfTrace(t *testing.T) {
 	grpcSrv := grpc.NewServer()
 	tracepb.RegisterTraceServiceServer(grpcSrv, traceSrv)
 	monitoringpb.RegisterMetricServiceServer(grpcSrv, metricSrv)
+	tracecollector.RegisterTraceServiceServer(grpcSrv, &otlpTraceReceiver{})
+	metricscollector.RegisterMetricsServiceServer(grpcSrv, &batchReceiver{})
 	go func() {
 		_ = grpcSrv.Serve(lis)
 	}()
@@ -132,6 +137,22 @@ func TestGCPExportersDoNotSelfTrace(t *testing.T) {
 		_ = mp.Shutdown(context.Background())
 		_ = metricExporter.Shutdown(context.Background())
 	}()
+
+	// Export through the --telemetry-gcp-otlp exporters as well. They are
+	// built after the global provider is set, so a span recorded for either
+	// call would reach traceSrv through tp.
+	otlpTraceExporter := newLocalGCPOTLPTraceExporter(t, lis.Addr().String())
+	defer func() { _ = otlpTraceExporter.Shutdown(context.Background()) }()
+	otlpSpans := tracetest.SpanStubs{{Name: "otlp-span"}}.Snapshots()
+	if err := otlpTraceExporter.ExportSpans(context.Background(), otlpSpans); err != nil {
+		t.Fatalf("failed to export spans over OTLP: %v", err)
+	}
+	otlpMetricExporter := newLocalGCPOTLPMetricExporter(t, lis.Addr().String())
+	defer func() { _ = otlpMetricExporter.Shutdown(context.Background()) }()
+	otlpMetrics, _ := batchHistograms([]int{1})
+	if err := otlpMetricExporter.Export(context.Background(), &otlpMetrics); err != nil {
+		t.Fatalf("failed to export metrics over OTLP: %v", err)
+	}
 
 	// Emit a single application span and metric.
 	_, span := tp.Tracer("test").Start(context.Background(), "app-span")
