@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package http_test
+package http
 
 import (
 	"context"
@@ -28,7 +28,6 @@ import (
 	httpsource "github.com/googleapis/mcp-toolbox/internal/sources/http"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
-	http "github.com/googleapis/mcp-toolbox/internal/tools/http"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
@@ -54,7 +53,7 @@ func TestParseFromYamlHTTP(t *testing.T) {
 			path: search
 			`,
 			want: server.ToolConfigs{
-				"example_tool": http.Config{
+				"example_tool": Config{
 					ConfigBase: tools.ConfigBase{
 						Name:         "example_tool",
 						Description:  "some description",
@@ -115,7 +114,7 @@ func TestParseFromYamlHTTP(t *testing.T) {
 				  description: language string
 			`,
 			want: server.ToolConfigs{
-				"example_tool": http.Config{
+				"example_tool": Config{
 					ConfigBase: tools.ConfigBase{
 						Name:         "example_tool",
 						Description:  "some description",
@@ -253,7 +252,7 @@ func (s *headerCaptureSource) RunRequest(_ context.Context, req *nethttp.Request
 }
 
 func TestInvokeOptionalHeaderParams(t *testing.T) {
-	cfg := http.Config{
+	cfg := Config{
 		ConfigBase: tools.ConfigBase{
 			Name:        "example_tool",
 			Description: "some description",
@@ -315,13 +314,33 @@ func TestInvokeOptionalHeaderParams(t *testing.T) {
 	}
 }
 
+func TestGetHeadersNonStringValueNamesType(t *testing.T) {
+	headerParams := parameters.Parameters{parameters.NewStringParameter("X-Token", "token header")}
+	paramsMap := map[string]any{"X-Token": 42}
+
+	_, err := getHeaders(headerParams, map[string]string{}, paramsMap)
+	if err == nil {
+		t.Fatal("expected an error for a non-string header value, got nil")
+	}
+
+	msg := err.Error()
+	// The message should name the real type (e.g. "int"); a wrong format verb
+	// would instead emit a malformed token like "%!t(int=42)".
+	if strings.Contains(msg, "%!") {
+		t.Errorf("error message has a malformed format verb: %q", msg)
+	}
+	if !strings.Contains(msg, "type int,") {
+		t.Errorf("error message should name the type as int, got: %q", msg)
+	}
+}
+
 func TestInvokeRedactsSourceSecretsOnTransportError(t *testing.T) {
 	ctx, err := testutils.ContextWithNewLogger()
 	if err != nil {
 		t.Fatalf("unexpected error creating logger context: %s", err)
 	}
 
-	toolCfg := http.Config{
+	toolCfg := Config{
 		ConfigBase: tools.ConfigBase{
 			Name:        "weather_tool",
 			Description: "fetch weather",
