@@ -282,6 +282,7 @@ import (
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/looker/lookergetfieldvaluesuggestions"
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/looker/lookergetfilters"
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/looker/lookergetgitbranch"
+	_ "github.com/googleapis/mcp-toolbox/internal/tools/looker/lookergetlook"
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/looker/lookergetlookmltests"
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/looker/lookergetlooks"
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/looker/lookergetmeasures"

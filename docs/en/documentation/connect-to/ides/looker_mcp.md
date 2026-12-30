@@ -513,6 +513,7 @@ These tools get saved content (Looks and Dashboards) from a Looker
 instance and create new saved content.
 
 1. **get_looks**: Return the saved Looks that match a title or description
+1. **get_look**: Return the metadata and full query definition of a saved Look by ID
 1. **run_look**: Run a saved Look and return the data
 1. **make_look**: Create a saved Look in Looker and return the URL
 1. **get_dashboards**: Return the saved dashboards that match a title or
