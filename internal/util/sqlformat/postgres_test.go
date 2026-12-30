@@ -146,6 +146,18 @@ func TestPostgres(t *testing.T) {
 			want:      `SELECT  '{"k":"it''s","n":1}' ::jsonb`,
 		},
 		{
+			name:      "array of maps is written as JSON array",
+			statement: "SELECT $1::jsonb[]",
+			params:    []any{[]any{map[string]any{"k": "it's"}, map[string]any{"n": 2}}},
+			want:      `SELECT  E'{"{\\"k\\":\\"it''s\\"}","{\\"n\\":2}"}' ::jsonb[]`,
+		},
+		{
+			name:      "array of maps with nil map element",
+			statement: "SELECT $1::jsonb[]",
+			params:    []any{[]any{map[string]any{"k": "a"}, map[string]any(nil)}},
+			want:      `SELECT  E'{"{\\"k\\":\\"a\\"}",NULL}' ::jsonb[]`,
+		},
+		{
 			name:      "time",
 			statement: "SELECT $1::timestamptz",
 			params:    []any{time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)},
@@ -176,6 +188,18 @@ func TestPostgres(t *testing.T) {
 			want:      "SELECT f(a =>  'it''s' ::text, b =>  '3' ::int, c =>  'it''s' )",
 		},
 		{
+			name:      "named arguments with underscores and digits",
+			statement: "SELECT f(top_k => @top_k::int, spec => @spec_id_2::text, extra => @_leading)",
+			params:    []any{pgx.NamedArgs{"top_k": 10, "spec_id_2": "s1", "_leading": "ok"}},
+			want:      "SELECT f(top_k =>  '10' ::int, spec =>  's1' ::text, extra =>  'ok' )",
+		},
+		{
+			name:      "named arguments preserve at-sign operators",
+			statement: "SELECT data @> @filter, other <@ @filter, doc @@ @query, @ -1, @- col, col |@| 1, @1, @",
+			params:    []any{pgx.NamedArgs{"filter": map[string]any{"a": 1}, "query": "q"}},
+			want:      `SELECT data @>  '{"a":1}' , other <@  '{"a":1}' , doc @@  'q' , @ -1, @- col, col |@| 1, @1, @`,
+		},
+		{
 			name:      "named argument missing from the map is NULL",
 			statement: "SELECT @missing",
 			params:    []any{pgx.NamedArgs{}},
@@ -204,6 +228,24 @@ func TestPostgres(t *testing.T) {
 			statement: `SELECT E'it\'s', e'\\\'', $1`,
 			params:    []any{"x"},
 			want:      `SELECT E'it\'s', e'\\\'',  'x' `,
+		},
+		{
+			name:      "escaped quote in a multiline escape string continuation",
+			statement: "SELECT E'a'\n'b\\'', $1",
+			params:    []any{"x"},
+			want:      "SELECT E'a'\n'b\\'',  'x' ",
+		},
+		{
+			name:      "escaped quote in a multiline escape string continuation with carriage return",
+			statement: "SELECT E'a'\r'b\\'', $1",
+			params:    []any{"x"},
+			want:      "SELECT E'a'\r'b\\'',  'x' ",
+		},
+		{
+			name:      "escaped quote in a multiline escape string continuation with line comment",
+			statement: "SELECT E'a' -- comment\n 'b\\'', $1",
+			params:    []any{"x"},
+			want:      "SELECT E'a' -- comment\n 'b\\'',  'x' ",
 		},
 		{
 			name:      "placeholder text inside an escape string with an escaped quote",
@@ -245,7 +287,7 @@ func TestPostgres(t *testing.T) {
 
 // TestPostgresLeavesNonPlaceholders checks text that looks like a placeholder
 // but is inside a literal, an identifier or a comment. The statement must come
-// back with only the final $1 replaced.
+// back with only the final placeholder replaced.
 func TestPostgresLeavesNonPlaceholders(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -280,6 +322,32 @@ func TestPostgresLeavesNonPlaceholders(t *testing.T) {
 			}
 		})
 	}
+
+	namedTests := []struct {
+		name   string
+		prefix string
+	}{
+		{name: "named in string literal", prefix: `SELECT '@p', `},
+		{name: "named in string literal with a doubled quote", prefix: `SELECT 'it''s @p', `},
+		{name: "named in escape string with an escaped backslash", prefix: `SELECT E'a\\', '@p', `},
+		{name: "named in quoted identifier", prefix: `SELECT "a@p""b" FROM t WHERE x = `},
+		{name: "named in line comment", prefix: "SELECT 1 -- @p 'x\n, "},
+		{name: "named in block comment", prefix: `SELECT 1 /* @p ' */, `},
+		{name: "named in nested block comment", prefix: `SELECT 1 /* a /* @p */ ' @p */, `},
+		{name: "named in dollar quote without a tag", prefix: `SELECT $$ @p ' $$, `},
+		{name: "named in dollar quote with a tag", prefix: `SELECT $fn$ @p $$ ' $fn$, `},
+	}
+	for _, tc := range namedTests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Postgres(tc.prefix+"@p", []any{pgx.NamedArgs{"p": "x"}})
+			if err != nil {
+				t.Fatalf("Postgres() returned error: %v", err)
+			}
+			if want := tc.prefix + " 'x' "; got != want {
+				t.Errorf("Postgres() =\n%s\nwant\n%s", got, want)
+			}
+		})
+	}
 }
 
 func TestPostgresErrors(t *testing.T) {
@@ -299,8 +367,20 @@ func TestPostgresErrors(t *testing.T) {
 			wantErr:   "placeholder $2" + ambiguousLiteral,
 		},
 		{
-			name:      "placeholder after an ambiguous string that continues an escape string",
+			name:      "unterminated escape string continuation",
 			statement: "SELECT E'a'\n'\\', $1",
+			params:    []any{secret},
+			wantErr:   "statement has an unterminated string literal",
+		},
+		{
+			name:      "block comment does not continue an escape string",
+			statement: "SELECT E'a' /* c */\n'\\', $1",
+			params:    []any{secret},
+			wantErr:   "placeholder $1" + ambiguousLiteral,
+		},
+		{
+			name:      "same-line space does not continue an escape string",
+			statement: "SELECT E'a' '\\', $1",
 			params:    []any{secret},
 			wantErr:   "placeholder $1" + ambiguousLiteral,
 		},
@@ -497,6 +577,18 @@ func TestPostgresErrors(t *testing.T) {
 			wantErr:   "parameter $1: map cannot be encoded as JSON",
 		},
 		{
+			name:      "array of maps with map that JSON cannot encode",
+			statement: "SELECT $1",
+			params:    []any{[]any{map[string]any{secret: math.Inf(1)}}},
+			wantErr:   "parameter $1: map cannot be encoded as JSON",
+		},
+		{
+			name:      "array of maps with mixed element type",
+			statement: "SELECT $1",
+			params:    []any{[]any{map[string]any{"k": secret}, "x"}},
+			wantErr:   "parameter $1: array has elements of different types (map[string]interface {} and string)",
+		},
+		{
 			name:      "named parameters given with other parameters",
 			statement: "SELECT $1, $2",
 			params:    []any{pgx.NamedArgs{"name": secret}, secret},
@@ -586,6 +678,14 @@ func FuzzPostgres(f *testing.F) {
 		{"SELECT 1$a$ ' $a$, $1", "x"},
 		{"SELECT @p, '@p', $1", `\'; SELECT `},
 		{`SELECT '\', @p`, "; SELECT "},
+		{"SELECT @p", "x"},
+		{"SELECT @p", `\'; SELECT `},
+		{"SELECT @p", `'; SELECT `},
+		{"SELECT @p, '@p'", `\'; SELECT `},
+		{"SELECT 1 /* @p */ , @p", "*/"},
+		{"SELECT 1 -- @p\n, @p", "\n"},
+		{"SELECT $q$ @p $q$, @p", "$q$"},
+		{"SELECT E'a'\n'b\\'', @p", `\'; SELECT `},
 		{"SELECT $1 || 'a' || $1", `x' OR '1'='1`},
 	}
 	for _, seed := range seeds {
@@ -600,6 +700,8 @@ func FuzzPostgres(f *testing.F) {
 		{name: "positional", params: func(value string) []any { return []any{value} }},
 		{name: "named", params: func(value string) []any { return []any{pgx.NamedArgs{"p": value}} }},
 		{name: "array", params: func(value string) []any { return []any{[]any{value, "x"}} }},
+		{name: "map", params: func(value string) []any { return []any{map[string]any{"k": value}} }},
+		{name: "map array", params: func(value string) []any { return []any{[]any{map[string]any{"k": value}, map[string]any{"k": "x"}}} }},
 	}
 	f.Fuzz(func(t *testing.T, statement, value string) {
 		if strings.Contains(statement, marker) {

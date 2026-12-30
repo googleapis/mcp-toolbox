@@ -307,11 +307,42 @@ func (e *pgEncoder) scanString(start int, escape bool) (int, error) {
 				i++ // a doubled quote
 				break
 			}
+			if next, ok := scanPgStringContinuation(src, i+1); ok {
+				i = next - 1
+				break
+			}
 			return i + 1, nil
 		}
 		backslashes = 0
 	}
 	return 0, errors.New("statement has an unterminated string literal")
+}
+
+// scanPgStringContinuation reports whether src[start:], right after the
+// closing quote of a string literal, continues that literal per PostgreSQL's
+// scan.l {quotecontinue} rule (whitespace and '--' line comments containing at
+// least one line break, followed by '\''). If so, it returns the index just
+// past that opening quote.
+func scanPgStringContinuation(src string, start int) (int, bool) {
+	i := start
+	seenNewline := false
+	for i < len(src) {
+		c := src[i]
+		switch {
+		case c == '\n' || c == '\r':
+			seenNewline = true
+			i++
+		case isPgSpace(c):
+			i++
+		case c == '-' && strings.HasPrefix(src[i:], "--"):
+			i = scanPgLineComment(src, i+2)
+		case c == '\'' && seenNewline:
+			return i + 1, true
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
 }
 
 // scanPgQuotedIdentifier returns the index just past the quoted identifier
@@ -473,9 +504,9 @@ func pgText(types *pgtype.Map, value any) (text string, isNull bool, err error) 
 	return string(encoded), false, nil
 }
 
-// typedSlice converts a []any whose elements all have one of the scalar types
-// a tool parameter can have into a slice of that type, which pgx encodes as a
-// PostgreSQL array.
+// typedSlice converts a []any whose elements all have one of the types a tool
+// parameter can have (scalar types or map[string]any) into a typed slice (or
+// []json.RawMessage for map[string]any) that pgx encodes as a PostgreSQL array.
 func typedSlice(values []any) (any, error) {
 	if len(values) == 0 {
 		return []string{}, nil
@@ -491,8 +522,29 @@ func typedSlice(values []any) (any, error) {
 		return convertSlice[float64](values)
 	case bool:
 		return convertSlice[bool](values)
+	case map[string]any:
+		return convertMapSlice(values)
 	}
 	return nil, fmt.Errorf("unsupported array element type %T", values[0])
+}
+
+func convertMapSlice(values []any) ([]json.RawMessage, error) {
+	converted := make([]json.RawMessage, len(values))
+	for i, value := range values {
+		m, ok := value.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("array has elements of different types (%T and %T)", values[0], value)
+		}
+		if m == nil {
+			continue
+		}
+		encoded, err := json.Marshal(m)
+		if err != nil {
+			return nil, errors.New("map cannot be encoded as JSON")
+		}
+		converted[i] = encoded
+	}
+	return converted, nil
 }
 
 func convertSlice[T any](values []any) ([]T, error) {
