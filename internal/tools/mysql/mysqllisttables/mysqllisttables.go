@@ -89,24 +89,30 @@ const listTablesStatement = `
                                             'constraint_definition', '',
                                             'constraint_columns', (
                                                 SELECT
-                                                    IFNULL(JSON_ARRAYAGG(KCU.COLUMN_NAME), JSON_ARRAY())
+                                                    IFNULL(
+                                                        IF(LENGTH(GROUP_CONCAT(JSON_QUOTE(KCU.COLUMN_NAME) ORDER BY KCU.ORDINAL_POSITION)) < @@group_concat_max_len,
+                                                            CAST(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(KCU.COLUMN_NAME) ORDER BY KCU.ORDINAL_POSITION), ']') AS JSON),
+                                                            JSON_ARRAYAGG(KCU.COLUMN_NAME)),
+                                                        JSON_ARRAY())
                                                 FROM
                                                     INFORMATION_SCHEMA.KEY_COLUMN_USAGE KCU
                                                 WHERE
                                                     KCU.CONSTRAINT_SCHEMA = TC.CONSTRAINT_SCHEMA
                                                     AND KCU.CONSTRAINT_NAME = TC.CONSTRAINT_NAME
                                                     AND KCU.TABLE_NAME = TC.TABLE_NAME
-                                                ORDER BY KCU.ORDINAL_POSITION
                                             ),
                                             'foreign_key_referenced_table', IF(TC.CONSTRAINT_TYPE = 'FOREIGN KEY', RC.REFERENCED_TABLE_NAME, NULL),
                                             'foreign_key_referenced_columns', IF(TC.CONSTRAINT_TYPE = 'FOREIGN KEY',
-                                                (SELECT IFNULL(JSON_ARRAYAGG(FKCU.REFERENCED_COLUMN_NAME), JSON_ARRAY())
+                                                (SELECT IFNULL(
+                                                        IF(LENGTH(GROUP_CONCAT(JSON_QUOTE(FKCU.REFERENCED_COLUMN_NAME) ORDER BY FKCU.ORDINAL_POSITION)) < @@group_concat_max_len,
+                                                            CAST(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(FKCU.REFERENCED_COLUMN_NAME) ORDER BY FKCU.ORDINAL_POSITION), ']') AS JSON),
+                                                            JSON_ARRAYAGG(FKCU.REFERENCED_COLUMN_NAME)),
+                                                        JSON_ARRAY())
                                                 FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE FKCU
                                                 WHERE FKCU.CONSTRAINT_SCHEMA = TC.CONSTRAINT_SCHEMA
                                                     AND FKCU.CONSTRAINT_NAME = TC.CONSTRAINT_NAME
                                                     AND FKCU.TABLE_NAME = TC.TABLE_NAME
-                                                    AND FKCU.REFERENCED_TABLE_NAME IS NOT NULL
-                                                ORDER BY FKCU.ORDINAL_POSITION),
+                                                    AND FKCU.REFERENCED_TABLE_NAME IS NOT NULL),
                                                 NULL
                                             )
                                         )
@@ -142,7 +148,11 @@ const listTablesStatement = `
                                     S.TABLE_NAME,
                                     S.INDEX_NAME,
                                     MIN(S.NON_UNIQUE) AS NON_UNIQUE,
-                                    JSON_ARRAYAGG(S.COLUMN_NAME) AS INDEX_COLUMNS_ARRAY
+                                    -- JSON_ARRAYAGG does not take ORDER BY in MySQL, so build the array from an
+                                    -- ordered GROUP_CONCAT; fall back to JSON_ARRAYAGG if group_concat_max_len would truncate it.
+                                    IF(LENGTH(GROUP_CONCAT(IFNULL(JSON_QUOTE(S.COLUMN_NAME), 'null') ORDER BY S.SEQ_IN_INDEX)) < @@group_concat_max_len,
+                                        CAST(CONCAT('[', GROUP_CONCAT(IFNULL(JSON_QUOTE(S.COLUMN_NAME), 'null') ORDER BY S.SEQ_IN_INDEX), ']') AS JSON),
+                                        JSON_ARRAYAGG(S.COLUMN_NAME)) AS INDEX_COLUMNS_ARRAY
                                 FROM
                                     INFORMATION_SCHEMA.STATISTICS S
                                 GROUP BY
