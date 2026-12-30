@@ -15,10 +15,14 @@
 package tidb
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -257,4 +261,47 @@ func TestTiDBToolEndpoints(t *testing.T) {
 	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
 	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want)
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam)
+	runTiDBExecuteSqlValueTypesTest(t, ctx, pool)
+}
+
+// runTiDBExecuteSqlValueTypesTest checks that DECIMAL, TIME, CHAR and ENUM
+// values are returned as text and not as base64-encoded bytes.
+func runTiDBExecuteSqlValueTypesTest(t *testing.T, ctx context.Context, pool *sql.DB) {
+	tableName := "value_types_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	stmts := []string{
+		fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, dec_col DECIMAL(10,2), time_col TIME, char_col CHAR(2), enum_col ENUM('small', 'large'))", tableName),
+		fmt.Sprintf("INSERT INTO %s VALUES (1, 12.50, '10:30:00', 'ab', 'small')", tableName),
+	}
+	for _, stmt := range stmts {
+		if _, err := pool.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("unable to execute %q: %v", stmt, err)
+		}
+	}
+	t.Cleanup(func() {
+		if _, err := pool.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName)); err != nil {
+			t.Errorf("unable to drop table %s: %v", tableName, err)
+		}
+	})
+
+	api := "http://127.0.0.1:5000/api/tool/my-exec-sql-tool/invoke"
+	reqBytes, _ := json.Marshal(map[string]any{"sql": fmt.Sprintf("SELECT dec_col, time_col, char_col, enum_col FROM %s WHERE id = 1", tableName)})
+	resp, respBytes := tests.RunRequest(t, http.MethodPost, api, bytes.NewBuffer(reqBytes), nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBytes))
+	}
+
+	var bodyWrapper struct {
+		Result string `json:"result"`
+	}
+	if err := json.Unmarshal(respBytes, &bodyWrapper); err != nil {
+		t.Fatalf("error parsing response body: %s, body: %s", err, string(respBytes))
+	}
+	var got []map[string]any
+	if err := json.Unmarshal([]byte(bodyWrapper.Result), &got); err != nil {
+		t.Fatalf("failed to unmarshal result: %v, result: %s", err, bodyWrapper.Result)
+	}
+	want := []map[string]any{{"dec_col": "12.50", "time_col": "10:30:00", "char_col": "ab", "enum_col": "small"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("unexpected result: got %v, want %v", got, want)
+	}
 }
