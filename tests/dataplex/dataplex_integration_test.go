@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path"
@@ -77,8 +76,9 @@ var (
 )
 
 const (
-	dataplexDatasetPrefix = "temp_toolbox_dataplex_test_"
-	dataplexBucketPrefix  = "temp-toolbox-test-"
+	dataplexDatasetPrefix   = "temp_toolbox_dataplex_test_"
+	dataplexBucketPrefix    = "temp-toolbox-test-"
+	dataplexTeardownTimeout = 3 * time.Minute
 )
 
 func getDataplexVars(t *testing.T) map[string]any {
@@ -124,34 +124,133 @@ type pollableDeleteOperation interface {
 	Done() bool
 }
 
-// waitSlowlyForDeletion blocks and polls the deletion operation status using
-// an exponential backoff, polling for the first time after 3s, doubling up to
-// a maximum of 60s.
-// We use our own function for polling LROs during the aspect type and data
-// product cleanup since the default op.Wait(ctx) method polls too quickly,
-// hitting rate limits (sending ~3 poll requests per call).
-func waitSlowlyForDeletion(ctx context.Context, op pollableDeleteOperation) error {
-	backoff := 3 * time.Second
-	const maxBackoff = 60 * time.Second
+var dataplexSleep = gax.Sleep
+
+func isTransientDataplexQuotaErr(err error) bool {
+	code := grpcstatus.Code(err)
+	return code == grpccodes.ResourceExhausted || code == grpccodes.Unavailable
+}
+
+func isDataProductNestedResourcesErr(err error) bool {
+	return grpcstatus.Code(err) == grpccodes.FailedPrecondition &&
+		strings.Contains(err.Error(), "has nested resources")
+}
+
+func retryDataplexDeleteOp[T any](
+	ctx context.Context,
+	retryNestedResources bool,
+	call func(context.Context) (T, error),
+) (T, error) {
+	const (
+		initialBackoff     = 5 * time.Second
+		quotaMinBackoff    = 15 * time.Second
+		maxBackoff         = 30 * time.Second
+		maxNonQuotaRetries = 5
+	)
+	backoff := initialBackoff
+	nonQuotaRetries := 0
 
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(backoff):
+		op, err := call(ctx)
+		if err == nil {
+			return op, nil
 		}
 
-		if err := op.Poll(ctx); err != nil {
+		if isTransientDataplexQuotaErr(err) {
+			wait := backoff
+			if wait < quotaMinBackoff {
+				wait = quotaMinBackoff
+			}
+			if wait > maxBackoff {
+				wait = maxBackoff
+			}
+			if sleepErr := dataplexSleep(ctx, wait); sleepErr != nil {
+				var zero T
+				return zero, fmt.Errorf("%w (last delete error: %v)", sleepErr, err)
+			}
+			backoff = wait * 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+
+		if retryNestedResources && isDataProductNestedResourcesErr(err) && nonQuotaRetries < maxNonQuotaRetries {
+			nonQuotaRetries++
+			wait := backoff
+			if wait > maxBackoff {
+				wait = maxBackoff
+			}
+			if sleepErr := dataplexSleep(ctx, wait); sleepErr != nil {
+				var zero T
+				return zero, fmt.Errorf("%w (last delete error: %v)", sleepErr, err)
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+
+		var zero T
+		return zero, err
+	}
+}
+
+// waitSlowlyForDeletion blocks and polls the deletion operation status using
+// an exponential backoff, polling for the first time after 3s and capping at
+// 30s. If Poll fails with a transient quota/availability error before the LRO
+// completes (!op.Done()), polling continues after backing off at least 15s so
+// the per-minute Dataplex API quota window can replenish.
+// We use our own function for polling deletion LROs since the default
+// op.Wait(ctx) method polls too quickly (hitting the 60 req/min/region limit)
+// and immediately aborts on ResourceExhausted.
+func waitSlowlyForDeletion(ctx context.Context, op pollableDeleteOperation) error {
+	const (
+		initialBackoff  = 3 * time.Second
+		quotaMinBackoff = 15 * time.Second
+		maxBackoff      = 30 * time.Second
+	)
+	backoff := initialBackoff
+	var lastErr error
+
+	for {
+		if err := dataplexSleep(ctx, backoff); err != nil {
+			if lastErr != nil {
+				return fmt.Errorf("%w (last poll error: %v)", err, lastErr)
+			}
 			return err
 		}
-		if op.Done() {
-			return nil
+
+		err := op.Poll(ctx)
+		if err == nil {
+			lastErr = nil
+			if op.Done() {
+				return nil
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
 		}
 
-		backoff *= 2
-		if backoff > maxBackoff {
-			backoff = maxBackoff
+		// Per cloud.google.com/go/longrunning.Operation.Poll, if Poll fails
+		// with a transport/quota RPC error, op is unmodified and op.Done()
+		// remains false. Only retry while the LRO itself has not completed.
+		if !op.Done() && isTransientDataplexQuotaErr(err) {
+			lastErr = err
+			backoff *= 2
+			if backoff < quotaMinBackoff {
+				backoff = quotaMinBackoff
+			}
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
 		}
+
+		return err
 	}
 }
 
@@ -195,7 +294,9 @@ func cleanupOldAspectTypes(t *testing.T, ctx context.Context, client *dataplex.C
 
 	for _, aspectTypeName := range aspectTypesToDelete {
 		deleteReq := &dataplexpb.DeleteAspectTypeRequest{Name: aspectTypeName}
-		op, err := client.DeleteAspectType(ctx, deleteReq)
+		op, err := retryDataplexDeleteOp(ctx, false, func(ctx context.Context) (*dataplex.DeleteAspectTypeOperation, error) {
+			return client.DeleteAspectType(ctx, deleteReq)
+		})
 		if err != nil {
 			t.Logf("Warning: Failed to delete aspect type %s: %v", aspectTypeName, err)
 			continue // Skip to the next item if initiation fails
@@ -252,6 +353,7 @@ func cleanupOldDataProducts(t *testing.T, ctx context.Context, client *dataplex.
 			Parent:   dpName,
 			PageSize: 50, // Max Data Assets per Data Product.
 		})
+		retryNestedResources := true
 		for {
 			asset, err := assetIt.Next()
 			if err == iterator.Done {
@@ -259,21 +361,33 @@ func cleanupOldDataProducts(t *testing.T, ctx context.Context, client *dataplex.
 			}
 			if err != nil {
 				t.Logf("Warning: Failed to list data assets for %s: %v", dpName, err)
+				retryNestedResources = false
 				break
 			}
-			op, err := client.DeleteDataAsset(ctx, &dataplexpb.DeleteDataAssetRequest{Name: asset.GetName()})
+			assetName := asset.GetName()
+			op, err := retryDataplexDeleteOp(ctx, false, func(ctx context.Context) (*dataplex.DeleteDataAssetOperation, error) {
+				return client.DeleteDataAsset(ctx, &dataplexpb.DeleteDataAssetRequest{Name: assetName})
+			})
 			if err != nil {
-				t.Logf("Warning: Failed to initiate DeleteDataAsset for %s: %v", asset.GetName(), err)
+				t.Logf("Warning: Failed to initiate DeleteDataAsset for %s: %v", assetName, err)
+				if grpcstatus.Code(err) != grpccodes.NotFound {
+					retryNestedResources = false
+				}
 				continue
 			}
 			if err := waitSlowlyForDeletion(ctx, op); err != nil {
-				t.Logf("Warning: Failed to wait for DeleteDataAsset %s: %v", asset.GetName(), err)
+				t.Logf("Warning: Failed to wait for DeleteDataAsset %s: %v", assetName, err)
+				if op.Done() && grpcstatus.Code(err) != grpccodes.NotFound {
+					retryNestedResources = false
+				}
 			} else {
-				t.Logf("cleanupOldDataProducts: Successfully deleted asset %s", asset.GetName())
+				t.Logf("cleanupOldDataProducts: Successfully deleted asset %s", assetName)
 			}
 		}
 
-		op, err := client.DeleteDataProduct(ctx, &dataplexpb.DeleteDataProductRequest{Name: dpName})
+		op, err := retryDataplexDeleteOp(ctx, retryNestedResources, func(ctx context.Context) (*dataplex.DeleteDataProductOperation, error) {
+			return client.DeleteDataProduct(ctx, &dataplexpb.DeleteDataProductRequest{Name: dpName})
+		})
 		if err != nil {
 			t.Logf("Warning: Failed to initiate DeleteDataProduct for %s: %v", dpName, err)
 			continue
@@ -326,14 +440,15 @@ func cleanupOldDataScans(t *testing.T, ctx context.Context, client *dataplex.Dat
 
 	for _, scanName := range dataScansToDelete {
 		deleteReq := &dataplexpb.DeleteDataScanRequest{Name: scanName, Force: true}
-		op, err := client.DeleteDataScan(ctx, deleteReq)
+		op, err := retryDataplexDeleteOp(ctx, false, func(ctx context.Context) (*dataplex.DeleteDataScanOperation, error) {
+			return client.DeleteDataScan(ctx, deleteReq)
+		})
 		if err != nil {
 			t.Logf("Warning: Failed to delete data scan %s: %v", scanName, err)
 			continue
 		}
 
-		err = op.Wait(ctx)
-		if err != nil {
+		if err := waitSlowlyForDeletion(ctx, op); err != nil {
 			t.Logf("Warning: Failed to wait for DeleteDataScan %s: %v", scanName, err)
 		} else {
 			t.Logf("cleanupOldDataScans: Successfully deleted data scan %s", scanName)
@@ -479,20 +594,25 @@ func setupDataplexSearchDataQualityScan(t *testing.T, ctx context.Context, clien
 	}
 
 	teardown := func(t *testing.T) {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 		defer cleanupCancel()
 		deleteDataScanReq := &dataplexpb.DeleteDataScanRequest{
 			Name:  fmt.Sprintf("%s/dataScans/%s", parent, dataScanId),
 			Force: true,
 		}
-		op, err := client.DeleteDataScan(cleanupCtx, deleteDataScanReq)
+		op, err := retryDataplexDeleteOp(cleanupCtx, false, func(ctx context.Context) (*dataplex.DeleteDataScanOperation, error) {
+			return client.DeleteDataScan(ctx, deleteDataScanReq)
+		})
 		if err != nil {
 			if grpcstatus.Code(err) != grpccodes.NotFound {
 				t.Errorf("Failed to delete data scan %s: %v", dataScanId, err)
 			}
 			return
 		}
-		if err := op.Wait(cleanupCtx); err != nil {
+		if err := waitSlowlyForDeletion(cleanupCtx, op); err != nil {
+			if grpcstatus.Code(err) == grpccodes.NotFound {
+				return
+			}
 			if op.Done() {
 				t.Errorf("Failed to delete data scan %s: %v", dataScanId, err)
 			} else {
@@ -536,12 +656,119 @@ func initDataplexDataProductConnection(ctx context.Context) (*dataplex.DataProdu
 	return client, nil
 }
 
+type dataplexExecConfig struct {
+	isMCP bool
+}
+
+type dataplexExecOption func(*dataplexExecConfig)
+
+// withMCPExec runs tool calls over /mcp instead of the legacy /api endpoint.
+func withMCPExec() dataplexExecOption {
+	return func(c *dataplexExecConfig) {
+		c.isMCP = true
+	}
+}
+
+// invokeDataplexTool calls a tool over /api, or over /mcp with withMCPExec(), and
+// checks the HTTP status. It returns the JSON result and any error the tool reported.
+func invokeDataplexTool(t *testing.T, toolName string, args map[string]any, headers map[string]string, wantStatusCode int, options ...dataplexExecOption) (result, toolErr string) {
+	t.Helper()
+	config := &dataplexExecConfig{}
+	for _, option := range options {
+		option(config)
+	}
+
+	if config.isMCP {
+		statusCode, resp, err := tests.InvokeMCPTool(t, toolName, args, headers)
+		if statusCode != wantStatusCode {
+			t.Fatalf("response status code got %d, want %d: err=%v resp=%+v", statusCode, wantStatusCode, err, resp)
+		}
+		if statusCode != http.StatusOK {
+			return "", ""
+		}
+		if err != nil || resp == nil || resp.Error != nil {
+			t.Fatalf("unexpected MCP response from %s: err=%v resp=%+v", toolName, err, resp)
+		}
+		texts := make([]string, 0, len(resp.Result.Content))
+		for _, content := range resp.Result.Content {
+			texts = append(texts, content.Text)
+		}
+		if resp.Result.IsError {
+			return "", strings.Join(texts, "\n")
+		}
+		// MCP returns one content block per list element; join them back into the
+		// single JSON value that /api returns.
+		if len(texts) == 1 {
+			return texts[0], ""
+		}
+		return "[" + strings.Join(texts, ",") + "]", ""
+	}
+
+	body, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("error marshalling arguments for %s: %s", toolName, err)
+	}
+	url := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", toolName)
+	resp, respBody := tests.RunRequest(t, http.MethodPost, url, bytes.NewBuffer(body), headers)
+	if resp.StatusCode != wantStatusCode {
+		t.Fatalf("response status code got %d, want %d\nResponse body: %s", resp.StatusCode, wantStatusCode, string(respBody))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", ""
+	}
+	var payload struct {
+		Result string `json:"result"`
+	}
+	if err := json.Unmarshal(respBody, &payload); err != nil {
+		t.Fatalf("error parsing response body: %s\nResponse body: %s", err, string(respBody))
+	}
+	// /api reports tool errors as {"error": "..."} inside the result.
+	var errResult map[string]any
+	if err := json.Unmarshal([]byte(payload.Result), &errResult); err == nil && len(errResult) == 1 {
+		if msg, ok := errResult["error"].(string); ok {
+			return "", msg
+		}
+	}
+	return payload.Result, ""
+}
+
+// unmarshalDataplexList decodes a JSON array result, wrapping a single JSON
+// object into a 1-element slice when MCP returns one content block for a list.
+func unmarshalDataplexList(resultStr string) ([]interface{}, error) {
+	var entries []interface{}
+	if err := json.Unmarshal([]byte(resultStr), &entries); err == nil {
+		return entries, nil
+	}
+	var single interface{}
+	if err := json.Unmarshal([]byte(resultStr), &single); err != nil {
+		return nil, err
+	}
+	return []interface{}{single}, nil
+}
+
 func TestDataplexToolEndpoints(t *testing.T) {
+	runDataplexToolEndpointsTest(t)
+}
+
+// runDataplexToolEndpointsTest provisions the Dataplex test resources, starts
+// Toolbox and runs the shared tool invocation tests over the selected protocol.
+func runDataplexToolEndpointsTest(t *testing.T, options ...dataplexExecOption) {
+	config := &dataplexExecConfig{}
+	for _, option := range options {
+		option(config)
+	}
 	sourceConfig := getDataplexVars(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	args := []string{"--enable-api"}
+	var args []string
+	if config.isMCP {
+		// The /api test uses up the Dataplex quota (60 requests per minute). Wait for it
+		// to reset so that creating the test resources doesn't fail.
+		time.Sleep(1 * time.Minute)
+	} else {
+		args = append(args, "--enable-api")
+	}
 	bigqueryClient, err := initBigQueryConnection(ctx, DataplexProject)
 	if err != nil {
 		t.Fatalf("unable to create Cloud SQL connection pool: %s", err)
@@ -673,20 +900,23 @@ func TestDataplexToolEndpoints(t *testing.T) {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	runDataplexToolGetTest(t)
-	runDataplexSearchEntriesToolInvokeTest(t, tableName1, datasetName1)
-	runDataplexLookupEntryToolInvokeTest(t, tableName1, datasetName1)
-	runDataplexSearchAspectTypesToolInvokeTest(t, aspectTypeId)
-	runDataplexLookupContextToolInvokeTest(t, tableName1, datasetName1)
-	runDataplexSearchDataQualityScansToolInvokeTest(t, dataScanId, tableName1, datasetName1)
-	runDataplexListDataProductsToolInvokeTest(t, dataProductId1, dataProductId2)
-	runDataplexGetDataProductToolInvokeTest(t, dataProductId1)
-	runDataplexListDataAssetsToolInvokeTest(t, dataProductId1, dataAssetId1)
-	runDataplexGetDataAssetToolInvokeTest(t, dataProductId1, dataAssetId1)
-	runDataplexCreateAndUpdateDataProductToolsInvokeTest(t, dataplexDataProductClient, dataProductId3, dataProductId4)
-	runDataplexCreateAndUpdateDataAssetToolsInvokeTest(t, dataplexDataProductClient, dataProductId2, dataAssetId2, dataAssetId3, datasetName1, tableName1, datasetName2, tableName2)
-	runDataplexUpdateDataProductAspectsToolInvokeTest(t, dataProductId1, aspectTypeId)
-	runDataplexEnrichmentToolInvokeTest(t, tableName1, datasetName1, bucketName, dataplexDataScanClient)
+	// The tool manifests are checked by TestDataplexMCPListTools over MCP.
+	if !config.isMCP {
+		runDataplexToolGetTest(t)
+	}
+	runDataplexSearchEntriesToolInvokeTest(t, tableName1, datasetName1, options...)
+	runDataplexLookupEntryToolInvokeTest(t, tableName1, datasetName1, options...)
+	runDataplexSearchAspectTypesToolInvokeTest(t, aspectTypeId, options...)
+	runDataplexLookupContextToolInvokeTest(t, tableName1, datasetName1, options...)
+	runDataplexSearchDataQualityScansToolInvokeTest(t, dataScanId, tableName1, datasetName1, options...)
+	runDataplexListDataProductsToolInvokeTest(t, dataProductId1, dataProductId2, options...)
+	runDataplexGetDataProductToolInvokeTest(t, dataProductId1, options...)
+	runDataplexListDataAssetsToolInvokeTest(t, dataProductId1, dataAssetId1, options...)
+	runDataplexGetDataAssetToolInvokeTest(t, dataProductId1, dataAssetId1, options...)
+	runDataplexCreateAndUpdateDataProductToolsInvokeTest(t, dataplexDataProductClient, dataProductId3, dataProductId4, options...)
+	runDataplexCreateAndUpdateDataAssetToolsInvokeTest(t, dataplexDataProductClient, dataProductId2, dataAssetId2, dataAssetId3, datasetName1, tableName1, datasetName2, tableName2, options...)
+	runDataplexUpdateDataProductAspectsToolInvokeTest(t, dataProductId1, aspectTypeId, options...)
+	runDataplexEnrichmentToolInvokeTest(t, tableName1, datasetName1, bucketName, dataplexDataScanClient, options...)
 }
 
 func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.Client, datasetName string, tableName string) func(*testing.T) {
@@ -768,12 +998,14 @@ func setupBigQueryTable(t *testing.T, ctx context.Context, client *bigqueryapi.C
 }
 
 func teardownDataProduct(t *testing.T, client *dataplex.DataProductClient, dataProductId string) {
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 	defer cleanupCancel()
 	deleteReq := &dataplexpb.DeleteDataProductRequest{
 		Name: fmt.Sprintf("projects/%s/locations/us/dataProducts/%s", DataplexProject, dataProductId),
 	}
-	op, err := client.DeleteDataProduct(cleanupCtx, deleteReq)
+	op, err := retryDataplexDeleteOp(cleanupCtx, true, func(ctx context.Context) (*dataplex.DeleteDataProductOperation, error) {
+		return client.DeleteDataProduct(ctx, deleteReq)
+	})
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			t.Logf("Data Product %s was not found, skipping deletion", dataProductId)
@@ -782,7 +1014,7 @@ func teardownDataProduct(t *testing.T, client *dataplex.DataProductClient, dataP
 		t.Errorf("Failed to initiate DeleteDataProduct for %s: %v", dataProductId, err)
 		return
 	}
-	err = op.Wait(cleanupCtx)
+	err = waitSlowlyForDeletion(cleanupCtx, op)
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			t.Logf("Data Product %s was not found during wait, skipping deletion", dataProductId)
@@ -841,12 +1073,14 @@ func setupDataplexDataProduct(t *testing.T, ctx context.Context, client *dataple
 }
 
 func teardownDataAsset(t *testing.T, client *dataplex.DataProductClient, dataProductId string, dataAssetId string) {
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 	defer cleanupCancel()
 	deleteReq := &dataplexpb.DeleteDataAssetRequest{
 		Name: fmt.Sprintf("projects/%s/locations/us/dataProducts/%s/dataAssets/%s", DataplexProject, dataProductId, dataAssetId),
 	}
-	op, err := client.DeleteDataAsset(cleanupCtx, deleteReq)
+	op, err := retryDataplexDeleteOp(cleanupCtx, false, func(ctx context.Context) (*dataplex.DeleteDataAssetOperation, error) {
+		return client.DeleteDataAsset(ctx, deleteReq)
+	})
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			t.Logf("Data Asset %s was not found, skipping deletion", dataAssetId)
@@ -855,7 +1089,7 @@ func teardownDataAsset(t *testing.T, client *dataplex.DataProductClient, dataPro
 		t.Errorf("Failed to initiate DeleteDataAsset for %s: %v", dataAssetId, err)
 		return
 	}
-	err = op.Wait(cleanupCtx)
+	err = waitSlowlyForDeletion(cleanupCtx, op)
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			t.Logf("Data Asset %s was not found during wait, skipping deletion", dataAssetId)
@@ -944,14 +1178,16 @@ func setupDataplexThirdPartyAspectType(t *testing.T, ctx context.Context, client
 	}
 
 	teardown := func(t *testing.T) {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 		defer cleanupCancel()
 
 		// tear down aspect type
 		deleteAspectTypeReq := &dataplexpb.DeleteAspectTypeRequest{
 			Name: fmt.Sprintf("%s/aspectTypes/%s", parent, aspectTypeId),
 		}
-		op, err := client.DeleteAspectType(cleanupCtx, deleteAspectTypeReq)
+		op, err := retryDataplexDeleteOp(cleanupCtx, false, func(ctx context.Context) (*dataplex.DeleteAspectTypeOperation, error) {
+			return client.DeleteAspectType(ctx, deleteAspectTypeReq)
+		})
 		if err != nil {
 			if grpcstatus.Code(err) != grpccodes.NotFound {
 				t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
@@ -959,6 +1195,9 @@ func setupDataplexThirdPartyAspectType(t *testing.T, ctx context.Context, client
 			return
 		}
 		if err := waitSlowlyForDeletion(cleanupCtx, op); err != nil {
+			if grpcstatus.Code(err) == grpccodes.NotFound {
+				return
+			}
 			if op.Done() {
 				t.Errorf("Failed to delete aspect type %s: %v", aspectTypeId, err)
 			} else {
@@ -1375,7 +1614,7 @@ func runDataplexToolGetTest(t *testing.T) {
 	}
 }
 
-func runDataplexSearchEntriesToolInvokeTest(t *testing.T, tableName string, datasetName string) {
+func runDataplexSearchEntriesToolInvokeTest(t *testing.T, tableName string, datasetName string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -1383,9 +1622,9 @@ func runDataplexSearchEntriesToolInvokeTest(t *testing.T, tableName string, data
 
 	testCases := []struct {
 		name           string
-		api            string
+		toolName       string
 		requestHeader  map[string]string
-		requestBody    io.Reader
+		args           map[string]any
 		wantStatusCode int
 		expectResult   bool
 		wantContentKey string
@@ -1393,27 +1632,27 @@ func runDataplexSearchEntriesToolInvokeTest(t *testing.T, tableName string, data
 	}{
 		{
 			name:           "Success - Entry Found",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-search-entries-tool/invoke",
+			toolName:       "my-dataplex-search-entries-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"query\":\"displayname=%s system=bigquery parent:%s\"}", tableName, datasetName))),
+			args:           map[string]any{"query": fmt.Sprintf("displayname=%s system=bigquery parent:%s", tableName, datasetName)},
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "dataplex_entry",
 		},
 		{
 			name:           "Success - Entry Found with Scope",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-search-entries-tool/invoke",
+			toolName:       "my-dataplex-search-entries-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"query\":\"displayname=%s system=bigquery parent:%s\", \"scope\":\"projects/%s\"}", tableName, datasetName, DataplexProject))),
+			args:           map[string]any{"query": fmt.Sprintf("displayname=%s system=bigquery parent:%s", tableName, datasetName), "scope": fmt.Sprintf("projects/%s", DataplexProject)},
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "dataplex_entry",
 		},
 		{
 			name:           "Success - Limit Results by PageSize",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-search-entries-tool/invoke",
+			toolName:       "my-dataplex-search-entries-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte("{\"query\":\"system=bigquery\", \"pageSize\": 2}")),
+			args:           map[string]any{"query": "system=bigquery", "pageSize": 2},
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "dataplex_entry",
@@ -1421,36 +1660,36 @@ func runDataplexSearchEntriesToolInvokeTest(t *testing.T, tableName string, data
 		},
 		{
 			name:           "Success with Authorization - Entry Found",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-search-entries-tool/invoke",
+			toolName:       "my-auth-dataplex-search-entries-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": idToken},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"query\":\"displayname=%s system=bigquery parent:%s\"}", tableName, datasetName))),
+			args:           map[string]any{"query": fmt.Sprintf("displayname=%s system=bigquery parent:%s", tableName, datasetName)},
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "dataplex_entry",
 		},
 		{
 			name:           "Failure - Invalid Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-search-entries-tool/invoke",
+			toolName:       "my-auth-dataplex-search-entries-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"query\":\"displayname=%s system=bigquery parent:%s\"}", tableName, datasetName))),
+			args:           map[string]any{"query": fmt.Sprintf("displayname=%s system=bigquery parent:%s", tableName, datasetName)},
 			wantStatusCode: 401,
 			expectResult:   false,
 			wantContentKey: "dataplex_entry",
 		},
 		{
 			name:           "Failure - Without Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-search-entries-tool/invoke",
+			toolName:       "my-auth-dataplex-search-entries-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"query\":\"displayname=%s system=bigquery parent:%s\"}", tableName, datasetName))),
+			args:           map[string]any{"query": fmt.Sprintf("displayname=%s system=bigquery parent:%s", tableName, datasetName)},
 			wantStatusCode: 401,
 			expectResult:   false,
 			wantContentKey: "dataplex_entry",
 		},
 		{
 			name:           "Failure - Entry Not Found",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-search-entries-tool/invoke",
+			toolName:       "my-dataplex-search-entries-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(`{"query":"displayname=\"\" system=bigquery parent:\"\""}`)),
+			args:           map[string]any{"query": `displayname="" system=bigquery parent:""`},
 			wantStatusCode: 200,
 			expectResult:   false,
 			wantContentKey: "",
@@ -1459,26 +1698,15 @@ func runDataplexSearchEntriesToolInvokeTest(t *testing.T, tableName string, data
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("response status code got %d, want %d\nResponse body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
-			var result map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &result); err != nil {
-				t.Fatalf("error parsing response body: %s", err)
-			}
-			resultStr, ok := result["result"].(string)
-			if !ok {
-				if result["result"] == nil && !tc.expectResult {
-					return
-				}
-				t.Fatalf("expected 'result' field to be a string, got %T", result["result"])
-			}
-			if !tc.expectResult && (resultStr == "" || resultStr == "[]") {
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
+			if tc.wantStatusCode != http.StatusOK {
 				return
 			}
-			var entries []interface{}
-			if err := json.Unmarshal([]byte(resultStr), &entries); err != nil {
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
+			entries, err := unmarshalDataplexList(resultStr)
+			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
 			}
 
@@ -1497,93 +1725,90 @@ func runDataplexSearchEntriesToolInvokeTest(t *testing.T, tableName string, data
 				if _, ok := entry[tc.wantContentKey]; !ok {
 					t.Fatalf("expected entry to have key '%s', but it was not found in %v", tc.wantContentKey, entry)
 				}
-			} else {
-				isResultEmpty := resultStr == "" || resultStr == "[]" || resultStr == "null"
-				hasError := strings.Contains(resultStr, `"error":`)
-
-				if !isResultEmpty && !hasError {
-					t.Fatalf("expected an empty result or error message, but got: %s", resultStr)
-				}
+			} else if len(entries) != 0 {
+				t.Fatalf("expected an empty result, but got: %s", resultStr)
 			}
 		})
 	}
 }
 
-func runDataplexLookupEntryToolInvokeTest(t *testing.T, tableName string, datasetName string) {
+func runDataplexLookupEntryToolInvokeTest(t *testing.T, tableName string, datasetName string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
 	}
 
+	datasetEntry := fmt.Sprintf("projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s", DataplexProject, DataplexProject, datasetName)
+	tableEntry := fmt.Sprintf("%s/tables/%s", datasetEntry, tableName)
+
 	testCases := []struct {
 		name               string
 		wantStatusCode     int
-		api                string
+		toolName           string
 		requestHeader      map[string]string
-		requestBody        io.Reader
+		args               map[string]any
 		expectResult       bool
 		wantContentKey     string
 		dontWantContentKey string
 		aspectCheck        bool
-		reqBodyMap         map[string]any
 	}{
 		{
 			name:           "Success - Entry Found",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-lookup-entry-tool/invoke",
+			toolName:       "my-dataplex-lookup-entry-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"name\":\"projects/%s/locations/us\", \"entry\":\"projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s\"}", DataplexProject, DataplexProject, DataplexProject, datasetName))),
+			args:           map[string]any{"name": fmt.Sprintf("projects/%s/locations/us", DataplexProject), "entry": datasetEntry},
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "name",
 		},
 		{
 			name:           "Success - Entry Found with Authorization",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-lookup-entry-tool/invoke",
+			toolName:       "my-auth-dataplex-lookup-entry-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": idToken},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"entry\":\"projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s\"}", DataplexProject, DataplexProject, datasetName))),
+			args:           map[string]any{"entry": datasetEntry},
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "name",
 		},
 		{
 			name:           "Failure - Invalid Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-lookup-entry-tool/invoke",
+			toolName:       "my-auth-dataplex-lookup-entry-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"entry\":\"projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s\"}", DataplexProject, DataplexProject, datasetName))),
+			args:           map[string]any{"entry": datasetEntry},
 			wantStatusCode: 401,
 			expectResult:   false,
 			wantContentKey: "name",
 		},
 		{
 			name:           "Failure - Without Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-lookup-entry-tool/invoke",
+			toolName:       "my-auth-dataplex-lookup-entry-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"entry\":\"projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s\"}", DataplexProject, DataplexProject, datasetName))),
+			args:           map[string]any{"entry": datasetEntry},
 			wantStatusCode: 401,
 			expectResult:   false,
 			wantContentKey: "name",
 		},
 		{
 			name:           "Failure - Invalid Entry Format",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-lookup-entry-tool/invoke",
+			toolName:       "my-dataplex-lookup-entry-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(`{"entry":"invalid/entry/format"}`)),
+			args:           map[string]any{"entry": "invalid/entry/format"},
 			wantStatusCode: 200,
 			expectResult:   false,
 		},
 		{
 			name:           "Failure - Entry Not Found or Permission Denied",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-lookup-entry-tool/invoke",
+			toolName:       "my-dataplex-lookup-entry-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"entry\":\"projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s\"}", DataplexProject, DataplexProject, "non-existent-dataset"))),
+			args:           map[string]any{"entry": fmt.Sprintf("projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s", DataplexProject, DataplexProject, "non-existent-dataset")},
 			wantStatusCode: 500,
 			expectResult:   false,
 		},
 		{
 			name:               "Success - Entry Found with Basic View",
-			api:                "http://127.0.0.1:5000/api/tool/my-dataplex-lookup-entry-tool/invoke",
+			toolName:           "my-dataplex-lookup-entry-tool",
 			requestHeader:      map[string]string{},
-			requestBody:        bytes.NewBuffer([]byte(fmt.Sprintf("{\"entry\":\"projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s\", \"view\": %d}", DataplexProject, DataplexProject, datasetName, tableName, 1))),
+			args:               map[string]any{"entry": tableEntry, "view": 1},
 			wantStatusCode:     200,
 			expectResult:       true,
 			wantContentKey:     "name",
@@ -1591,17 +1816,17 @@ func runDataplexLookupEntryToolInvokeTest(t *testing.T, tableName string, datase
 		},
 		{
 			name:           "Failure - Entry with Custom View without Aspect Types",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-lookup-entry-tool/invoke",
+			toolName:       "my-dataplex-lookup-entry-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"entry\":\"projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s\", \"view\": %d}", DataplexProject, DataplexProject, datasetName, tableName, 3))),
+			args:           map[string]any{"entry": tableEntry, "view": 3},
 			wantStatusCode: 200,
 			expectResult:   false,
 		},
 		{
 			name:           "Success - Entry Found with only Schema Aspect",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-lookup-entry-tool/invoke",
+			toolName:       "my-dataplex-lookup-entry-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"entry\":\"projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s\", \"aspectTypes\":[\"projects/dataplex-types/locations/global/aspectTypes/schema\"], \"view\": %d}", DataplexProject, DataplexProject, datasetName, tableName, 3))),
+			args:           map[string]any{"entry": tableEntry, "aspectTypes": []string{"projects/dataplex-types/locations/global/aspectTypes/schema"}, "view": 3},
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "aspects",
@@ -1611,21 +1836,14 @@ func runDataplexLookupEntryToolInvokeTest(t *testing.T, tableName string, datase
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("Response status code got %d, want %d\nResponse body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
-
-			var result map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &result); err != nil {
-				t.Fatalf("Error parsing response body: %v", err)
-			}
-
-			resultStr, hasResult := result["result"].(string)
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 
 			if tc.expectResult {
-				if !hasResult || resultStr == "" || resultStr == "{}" || resultStr == "null" {
-					t.Fatalf("Expected a result, but got: %v", result)
+				if toolErr != "" {
+					t.Fatalf("unexpected tool error: %s", toolErr)
+				}
+				if resultStr == "" || resultStr == "{}" || resultStr == "null" {
+					t.Fatalf("Expected a result, but got: %q", resultStr)
 				}
 
 				var entry map[string]interface{}
@@ -1649,23 +1867,15 @@ func runDataplexLookupEntryToolInvokeTest(t *testing.T, tableName string, datase
 						t.Fatalf("Expected exactly one aspect, but got %d", len(aspects))
 					}
 				}
-			} else {
-				foundError := false
-				if _, ok := result["error"]; ok {
-					foundError = true
-				} else if hasResult && strings.Contains(resultStr, `"error"`) {
-					foundError = true
-				}
-
-				if !foundError {
-					t.Fatalf("Expected an error in response, but none was found. Response: %v", result)
-				}
+			} else if tc.wantStatusCode == http.StatusOK && toolErr == "" {
+				// Non-200 responses carry their own error; a 200 must report a tool error.
+				t.Fatalf("Expected an error in response, but none was found. Response: %s", resultStr)
 			}
 		})
 	}
 }
 
-func runDataplexSearchAspectTypesToolInvokeTest(t *testing.T, aspectTypeId string) {
+func runDataplexSearchAspectTypesToolInvokeTest(t *testing.T, aspectTypeId string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -1673,52 +1883,52 @@ func runDataplexSearchAspectTypesToolInvokeTest(t *testing.T, aspectTypeId strin
 
 	testCases := []struct {
 		name           string
-		api            string
+		toolName       string
 		requestHeader  map[string]string
-		requestBody    io.Reader
+		args           map[string]any
 		wantStatusCode int
 		expectResult   bool
 		wantContentKey string
 	}{
 		{
 			name:           "Success - Aspect Type Found",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-search-aspect-types-tool/invoke",
+			toolName:       "my-dataplex-search-aspect-types-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"query\":\"name:%s\"}", aspectTypeId))),
+			args:           map[string]any{"query": fmt.Sprintf("name:%s", aspectTypeId)},
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "metadata_template",
 		},
 		{
 			name:           "Success - Aspect Type Found with Authorization",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-search-aspect-types-tool/invoke",
+			toolName:       "my-auth-dataplex-search-aspect-types-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": idToken},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"query\":\"name:%s\"}", aspectTypeId))),
+			args:           map[string]any{"query": fmt.Sprintf("name:%s", aspectTypeId)},
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "metadata_template",
 		},
 		{
 			name:           "Failure - Aspect Type Not Found",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-search-aspect-types-tool/invoke",
+			toolName:       "my-dataplex-search-aspect-types-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(`{"query":"name:non-existent-aspect-type"}`)),
+			args:           map[string]any{"query": "name:non-existent-aspect-type"},
 			wantStatusCode: 200,
 			expectResult:   false,
 		},
 		{
 			name:           "Failure - Invalid Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-search-aspect-types-tool/invoke",
+			toolName:       "my-auth-dataplex-search-aspect-types-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"query\":\"name:%s\"}", aspectTypeId))),
+			args:           map[string]any{"query": fmt.Sprintf("name:%s", aspectTypeId)},
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
 		{
 			name:           "Failure - No Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-search-aspect-types-tool/invoke",
+			toolName:       "my-auth-dataplex-search-aspect-types-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"query\":\"name:%s\"}", aspectTypeId))),
+			args:           map[string]any{"query": fmt.Sprintf("name:%s", aspectTypeId)},
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
@@ -1726,26 +1936,15 @@ func runDataplexSearchAspectTypesToolInvokeTest(t *testing.T, aspectTypeId strin
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("response status code got %d, want %d\nResponse body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
-			var result map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &result); err != nil {
-				t.Fatalf("error parsing response body: %s", err)
-			}
-			resultStr, ok := result["result"].(string)
-			if !ok {
-				if result["result"] == nil && !tc.expectResult {
-					return
-				}
-				t.Fatalf("expected 'result' field to be a string, got %T", result["result"])
-			}
-			if !tc.expectResult && (resultStr == "" || resultStr == "[]") {
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
+			if tc.wantStatusCode != http.StatusOK {
 				return
 			}
-			var entries []interface{}
-			if err := json.Unmarshal([]byte(resultStr), &entries); err != nil {
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
+			entries, err := unmarshalDataplexList(resultStr)
+			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
 			}
 
@@ -1769,65 +1968,65 @@ func runDataplexSearchAspectTypesToolInvokeTest(t *testing.T, aspectTypeId strin
 	}
 }
 
-func runDataplexLookupContextToolInvokeTest(t *testing.T, tableName string, datasetName string) {
+func runDataplexLookupContextToolInvokeTest(t *testing.T, tableName string, datasetName string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
 	}
 
 	resourceName := fmt.Sprintf("projects/%s/locations/us/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s", DataplexProject, DataplexProject, datasetName, tableName)
-	requestBodyFmt := fmt.Sprintf(`{"resources":["%s"]}`, resourceName)
+	resourceArgs := map[string]any{"resources": []string{resourceName}}
 
 	testCases := []struct {
 		name           string
 		wantStatusCode int
-		api            string
+		toolName       string
 		requestHeader  map[string]string
-		requestBody    io.Reader
+		args           map[string]any
 		expectResult   bool
 		wantContentKey string
 	}{
 		{
 			name:           "Success - Context Found",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-lookup-context-tool/invoke",
+			toolName:       "my-dataplex-lookup-context-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBufferString(requestBodyFmt),
+			args:           resourceArgs,
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "context",
 		},
 		{
 			name:           "Success with Authorization - Context Found",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-lookup-context-tool/invoke",
+			toolName:       "my-auth-dataplex-lookup-context-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": idToken},
-			requestBody:    bytes.NewBufferString(requestBodyFmt),
+			args:           resourceArgs,
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "context",
 		},
 		{
 			name:           "Failure - Invalid Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-lookup-context-tool/invoke",
+			toolName:       "my-auth-dataplex-lookup-context-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody:    bytes.NewBufferString(requestBodyFmt),
+			args:           resourceArgs,
 			wantStatusCode: 401,
 			expectResult:   false,
 			wantContentKey: "context",
 		},
 		{
 			name:           "Failure - Invalid Resource Format",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-lookup-context-tool/invoke",
+			toolName:       "my-dataplex-lookup-context-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBufferString(`{"resources":["projects/test-project/invalid-format"]}`),
+			args:           map[string]any{"resources": []string{"projects/test-project/invalid-format"}},
 			wantStatusCode: 200,
 			expectResult:   false,
 			wantContentKey: "context",
 		},
 		{
 			name:           "Failure - Resources with different locations",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-lookup-context-tool/invoke",
+			toolName:       "my-dataplex-lookup-context-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBufferString(`{"resources":["projects/test-project/locations/us/entryGroups/g1/entries/e1", "projects/test-project/locations/europe-west1/entryGroups/g2/entries/e2"]}`),
+			args:           map[string]any{"resources": []string{"projects/test-project/locations/us/entryGroups/g1/entries/e1", "projects/test-project/locations/europe-west1/entryGroups/g2/entries/e2"}},
 			wantStatusCode: 200,
 			expectResult:   false,
 			wantContentKey: "context",
@@ -1836,30 +2035,15 @@ func runDataplexLookupContextToolInvokeTest(t *testing.T, tableName string, data
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("Response status code got %d, want %d\nResponse body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 
 			if !tc.expectResult {
 				return
 			}
 
-			var response map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &response); err != nil {
-				t.Fatalf("Error parsing response body: %v\nRaw body: %s", err, string(bodyBytes))
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
 			}
-
-			resultPayload, ok := response["result"]
-			if !ok {
-				t.Fatalf("Expected to find 'result' key in API response, got: %v", response)
-			}
-
-			resultStr, ok := resultPayload.(string)
-			if !ok {
-				t.Fatalf("Expected 'result' payload to be a JSON string, got: %T", resultPayload)
-			}
-
 			var innerResult map[string]interface{}
 			if err := json.Unmarshal([]byte(resultStr), &innerResult); err != nil {
 				t.Fatalf("Error parsing inner result string: %v\nRaw string: %s", err, resultStr)
@@ -1878,7 +2062,7 @@ func runDataplexLookupContextToolInvokeTest(t *testing.T, tableName string, data
 	}
 }
 
-func runDataplexSearchDataQualityScansToolInvokeTest(t *testing.T, dataScanId string, tableName string, datasetName string) {
+func runDataplexSearchDataQualityScansToolInvokeTest(t *testing.T, dataScanId string, tableName string, datasetName string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -1889,63 +2073,63 @@ func runDataplexSearchDataQualityScansToolInvokeTest(t *testing.T, dataScanId st
 
 	testCases := []struct {
 		name           string
-		api            string
+		toolName       string
 		requestHeader  map[string]string
-		requestBody    io.Reader
+		args           map[string]any
 		wantStatusCode int
 		expectResult   bool
 		wantContentKey string
 	}{
 		{
 			name:           "Success - Scan Found",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-search-dq-scans-tool/invoke",
+			toolName:       "my-dataplex-search-dq-scans-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"dataScanId\":\"%s\"}", fullDataScanId))),
+			args:           map[string]any{"dataScanId": fullDataScanId},
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "name",
 		},
 		{
 			name:           "Success - Scan Found by Table Name",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-search-dq-scans-tool/invoke",
+			toolName:       "my-dataplex-search-dq-scans-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"resourcePath\":\"%s\"}", fullTableName))),
+			args:           map[string]any{"resourcePath": fullTableName},
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "name",
 		},
 		{
 			name:           "Success with Authorization - Scan Found",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-search-dq-scans-tool/invoke",
+			toolName:       "my-auth-dataplex-search-dq-scans-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": idToken},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"dataScanId\":\"%s\"}", fullDataScanId))),
+			args:           map[string]any{"dataScanId": fullDataScanId},
 			wantStatusCode: 200,
 			expectResult:   true,
 			wantContentKey: "name",
 		},
 		{
 			name:           "Failure - Invalid Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-search-dq-scans-tool/invoke",
+			toolName:       "my-auth-dataplex-search-dq-scans-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"dataScanId\":\"%s\"}", fullDataScanId))),
+			args:           map[string]any{"dataScanId": fullDataScanId},
 			wantStatusCode: 401,
 			expectResult:   false,
 			wantContentKey: "name",
 		},
 		{
 			name:           "Failure - Without Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-search-dq-scans-tool/invoke",
+			toolName:       "my-auth-dataplex-search-dq-scans-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"dataScanId\":\"%s\"}", fullDataScanId))),
+			args:           map[string]any{"dataScanId": fullDataScanId},
 			wantStatusCode: 401,
 			expectResult:   false,
 			wantContentKey: "name",
 		},
 		{
 			name:           "Failure - Scan Not Found",
-			api:            "http://127.0.0.1:5000/api/tool/my-dataplex-search-dq-scans-tool/invoke",
+			toolName:       "my-dataplex-search-dq-scans-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(`{"dataScanId":"projects/pso-dev-ayala/locations/us-central1/dataScans/non-existent-scan"}`)),
+			args:           map[string]any{"dataScanId": "projects/pso-dev-ayala/locations/us-central1/dataScans/non-existent-scan"},
 			wantStatusCode: 200,
 			expectResult:   false,
 			wantContentKey: "",
@@ -1954,26 +2138,15 @@ func runDataplexSearchDataQualityScansToolInvokeTest(t *testing.T, dataScanId st
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("response status code got %d, want %d\nResponse body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
-			var result map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &result); err != nil {
-				t.Fatalf("error parsing response body: %s", err)
-			}
-			resultStr, ok := result["result"].(string)
-			if !ok {
-				if result["result"] == nil && !tc.expectResult {
-					return
-				}
-				t.Fatalf("expected 'result' field to be a string, got %T", result["result"])
-			}
-			if !tc.expectResult && (resultStr == "" || resultStr == "[]") {
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
+			if tc.wantStatusCode != http.StatusOK {
 				return
 			}
-			var entries []interface{}
-			if err := json.Unmarshal([]byte(resultStr), &entries); err != nil {
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
+			}
+			entries, err := unmarshalDataplexList(resultStr)
+			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
 			}
 
@@ -1997,7 +2170,7 @@ func runDataplexSearchDataQualityScansToolInvokeTest(t *testing.T, dataScanId st
 	}
 }
 
-func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 string, dataProductId2 string) {
+func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 string, dataProductId2 string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -2005,9 +2178,9 @@ func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 stri
 
 	testCases := []struct {
 		name              string
-		api               string
+		toolName          string
 		requestHeader     map[string]string
-		requestBody       io.Reader
+		args              map[string]any
 		wantStatusCode    int
 		expectResult      bool
 		wantLocationID    string
@@ -2015,9 +2188,9 @@ func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 stri
 	}{
 		{
 			name:              "Success - Filter Extracts One Product (Authorized)",
-			api:               "http://127.0.0.1:5000/api/tool/my-auth-dataplex-list-data-products-tool/invoke",
+			toolName:          "my-auth-dataplex-list-data-products-tool",
 			requestHeader:     map[string]string{"my-google-auth_token": idToken},
-			requestBody:       bytes.NewBuffer([]byte(fmt.Sprintf("{\"filter\":\"display_name:\\\"%s\\\"\"}", dataProductId1))),
+			args:              map[string]any{"filter": fmt.Sprintf("display_name:%q", dataProductId1)},
 			wantStatusCode:    200,
 			expectResult:      true,
 			wantLocationID:    "us",
@@ -2025,9 +2198,9 @@ func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 stri
 		},
 		{
 			name:              "Success - PageSize Limits to One (Un-authorized)",
-			api:               "http://127.0.0.1:5000/api/tool/my-dataplex-list-data-products-tool/invoke",
+			toolName:          "my-dataplex-list-data-products-tool",
 			requestHeader:     map[string]string{},
-			requestBody:       bytes.NewBuffer([]byte(fmt.Sprintf("{\"pageSize\":1, \"filter\":\"display_name:\\\"%s\\\" OR display_name:\\\"%s\\\"\"}", dataProductId1, dataProductId2))),
+			args:              map[string]any{"pageSize": 1, "filter": fmt.Sprintf("display_name:%q OR display_name:%q", dataProductId1, dataProductId2)},
 			wantStatusCode:    200,
 			expectResult:      true,
 			wantLocationID:    "us",
@@ -2035,17 +2208,17 @@ func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 stri
 		},
 		{
 			name:           "Failure - Invalid Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-list-data-products-tool/invoke",
+			toolName:       "my-auth-dataplex-list-data-products-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"filter\":\"display_name:\\\"%s\\\"\"}", dataProductId1))),
+			args:           map[string]any{"filter": fmt.Sprintf("display_name:%q", dataProductId1)},
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
 		{
 			name:           "Failure - Without Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-list-data-products-tool/invoke",
+			toolName:       "my-auth-dataplex-list-data-products-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"filter\":\"display_name:\\\"%s\\\"\"}", dataProductId1))),
+			args:           map[string]any{"filter": fmt.Sprintf("display_name:%q", dataProductId1)},
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
@@ -2053,23 +2226,15 @@ func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 stri
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("response status code got %d, want %d\nResponse body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
-			var result map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &result); err != nil {
-				t.Fatalf("error parsing response body: %s", err)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
 			}
-			resultStr, ok := result["result"].(string)
-			if !ok {
-				t.Fatalf("expected 'result' field to be a string, got %T", result["result"])
-			}
-			var entries []interface{}
-			if err := json.Unmarshal([]byte(resultStr), &entries); err != nil {
+			entries, err := unmarshalDataplexList(resultStr)
+			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
 			}
 
@@ -2108,17 +2273,19 @@ func runDataplexListDataProductsToolInvokeTest(t *testing.T, dataProductId1 stri
 	}
 }
 
-func runDataplexGetDataProductToolInvokeTest(t *testing.T, dataProductId string) {
+func runDataplexGetDataProductToolInvokeTest(t *testing.T, dataProductId string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
 	}
 
+	dataProductArgs := map[string]any{"locationId": "us", "dataProductId": dataProductId}
+
 	testCases := []struct {
 		name              string
-		api               string
+		toolName          string
 		requestHeader     map[string]string
-		requestBody       io.Reader
+		args              map[string]any
 		wantStatusCode    int
 		expectResult      bool
 		wantLocationID    string
@@ -2126,9 +2293,9 @@ func runDataplexGetDataProductToolInvokeTest(t *testing.T, dataProductId string)
 	}{
 		{
 			name:              "Success - Get Product (Authorized)",
-			api:               "http://127.0.0.1:5000/api/tool/my-auth-dataplex-get-data-product-tool/invoke",
+			toolName:          "my-auth-dataplex-get-data-product-tool",
 			requestHeader:     map[string]string{"my-google-auth_token": idToken},
-			requestBody:       bytes.NewBuffer([]byte(fmt.Sprintf("{\"locationId\":\"us\",\"dataProductId\":\"%s\"}", dataProductId))),
+			args:              dataProductArgs,
 			wantStatusCode:    200,
 			expectResult:      true,
 			wantLocationID:    "us",
@@ -2136,9 +2303,9 @@ func runDataplexGetDataProductToolInvokeTest(t *testing.T, dataProductId string)
 		},
 		{
 			name:              "Success - Get Product (Un-authorized)",
-			api:               "http://127.0.0.1:5000/api/tool/my-dataplex-get-data-product-tool/invoke",
+			toolName:          "my-dataplex-get-data-product-tool",
 			requestHeader:     map[string]string{},
-			requestBody:       bytes.NewBuffer([]byte(fmt.Sprintf("{\"locationId\":\"us\",\"dataProductId\":\"%s\"}", dataProductId))),
+			args:              dataProductArgs,
 			wantStatusCode:    200,
 			expectResult:      true,
 			wantLocationID:    "us",
@@ -2146,17 +2313,17 @@ func runDataplexGetDataProductToolInvokeTest(t *testing.T, dataProductId string)
 		},
 		{
 			name:           "Failure - Invalid Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-get-data-product-tool/invoke",
+			toolName:       "my-auth-dataplex-get-data-product-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"locationId\":\"us\",\"dataProductId\":\"%s\"}", dataProductId))),
+			args:           dataProductArgs,
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
 		{
 			name:           "Failure - Without Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-get-data-product-tool/invoke",
+			toolName:       "my-auth-dataplex-get-data-product-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"locationId\":\"us\",\"dataProductId\":\"%s\"}", dataProductId))),
+			args:           dataProductArgs,
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
@@ -2164,20 +2331,12 @@ func runDataplexGetDataProductToolInvokeTest(t *testing.T, dataProductId string)
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("response status code got %d, want %d\nResponse body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
-			var result map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &result); err != nil {
-				t.Fatalf("error parsing response body: %s", err)
-			}
-			resultStr, ok := result["result"].(string)
-			if !ok {
-				t.Fatalf("expected 'result' field to be a string, got %T", result["result"])
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
 			}
 			var entry map[string]interface{}
 			if err := json.Unmarshal([]byte(resultStr), &entry); err != nil {
@@ -2209,17 +2368,19 @@ func runDataplexGetDataProductToolInvokeTest(t *testing.T, dataProductId string)
 	}
 }
 
-func runDataplexListDataAssetsToolInvokeTest(t *testing.T, dataProductId string, dataAssetId string) {
+func runDataplexListDataAssetsToolInvokeTest(t *testing.T, dataProductId string, dataAssetId string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
 	}
 
+	dataAssetArgs := map[string]any{"locationId": "us", "dataProductId": dataProductId, "dataAssetId": dataAssetId}
+
 	testCases := []struct {
 		name              string
-		api               string
+		toolName          string
 		requestHeader     map[string]string
-		requestBody       io.Reader
+		args              map[string]any
 		wantStatusCode    int
 		expectResult      bool
 		wantLocationID    string
@@ -2228,9 +2389,9 @@ func runDataplexListDataAssetsToolInvokeTest(t *testing.T, dataProductId string,
 	}{
 		{
 			name:              "Success - List Data Assets (Authorized)",
-			api:               "http://127.0.0.1:5000/api/tool/my-auth-dataplex-list-data-assets-tool/invoke",
+			toolName:          "my-auth-dataplex-list-data-assets-tool",
 			requestHeader:     map[string]string{"my-google-auth_token": idToken},
-			requestBody:       bytes.NewBuffer([]byte(fmt.Sprintf("{\"locationId\":\"us\",\"dataProductId\":\"%s\",\"dataAssetId\":\"%s\"}", dataProductId, dataAssetId))),
+			args:              dataAssetArgs,
 			wantStatusCode:    200,
 			expectResult:      true,
 			wantLocationID:    "us",
@@ -2239,9 +2400,9 @@ func runDataplexListDataAssetsToolInvokeTest(t *testing.T, dataProductId string,
 		},
 		{
 			name:              "Success - List Data Assets (Un-authorized)",
-			api:               "http://127.0.0.1:5000/api/tool/my-dataplex-list-data-assets-tool/invoke",
+			toolName:          "my-dataplex-list-data-assets-tool",
 			requestHeader:     map[string]string{},
-			requestBody:       bytes.NewBuffer([]byte(fmt.Sprintf("{\"locationId\":\"us\",\"dataProductId\":\"%s\",\"dataAssetId\":\"%s\"}", dataProductId, dataAssetId))),
+			args:              dataAssetArgs,
 			wantStatusCode:    200,
 			expectResult:      true,
 			wantLocationID:    "us",
@@ -2250,17 +2411,17 @@ func runDataplexListDataAssetsToolInvokeTest(t *testing.T, dataProductId string,
 		},
 		{
 			name:           "Failure - Invalid Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-list-data-assets-tool/invoke",
+			toolName:       "my-auth-dataplex-list-data-assets-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"locationId\":\"us\",\"dataProductId\":\"%s\",\"dataAssetId\":\"%s\"}", dataProductId, dataAssetId))),
+			args:           dataAssetArgs,
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
 		{
 			name:           "Failure - Without Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-list-data-assets-tool/invoke",
+			toolName:       "my-auth-dataplex-list-data-assets-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"locationId\":\"us\",\"dataProductId\":\"%s\",\"dataAssetId\":\"%s\"}", dataProductId, dataAssetId))),
+			args:           dataAssetArgs,
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
@@ -2268,23 +2429,15 @@ func runDataplexListDataAssetsToolInvokeTest(t *testing.T, dataProductId string,
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("response status code got %d, want %d\nResponse body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
-			var result map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &result); err != nil {
-				t.Fatalf("error parsing response body: %s", err)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
 			}
-			resultStr, ok := result["result"].(string)
-			if !ok {
-				t.Fatalf("expected 'result' field to be a string, got %T", result["result"])
-			}
-			var entries []interface{}
-			if err := json.Unmarshal([]byte(resultStr), &entries); err != nil {
+			entries, err := unmarshalDataplexList(resultStr)
+			if err != nil {
 				t.Fatalf("error unmarshalling result string: %v", err)
 			}
 
@@ -2331,17 +2484,19 @@ func runDataplexListDataAssetsToolInvokeTest(t *testing.T, dataProductId string,
 	}
 }
 
-func runDataplexGetDataAssetToolInvokeTest(t *testing.T, dataProductId string, dataAssetId string) {
+func runDataplexGetDataAssetToolInvokeTest(t *testing.T, dataProductId string, dataAssetId string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
 	}
 
+	dataAssetArgs := map[string]any{"locationId": "us", "dataProductId": dataProductId, "dataAssetId": dataAssetId}
+
 	testCases := []struct {
 		name              string
-		api               string
+		toolName          string
 		requestHeader     map[string]string
-		requestBody       io.Reader
+		args              map[string]any
 		wantStatusCode    int
 		expectResult      bool
 		wantLocationID    string
@@ -2350,9 +2505,9 @@ func runDataplexGetDataAssetToolInvokeTest(t *testing.T, dataProductId string, d
 	}{
 		{
 			name:              "Success - Get Data Asset (Authorized)",
-			api:               "http://127.0.0.1:5000/api/tool/my-auth-dataplex-get-data-asset-tool/invoke",
+			toolName:          "my-auth-dataplex-get-data-asset-tool",
 			requestHeader:     map[string]string{"my-google-auth_token": idToken},
-			requestBody:       bytes.NewBuffer([]byte(fmt.Sprintf("{\"locationId\":\"us\",\"dataProductId\":\"%s\",\"dataAssetId\":\"%s\"}", dataProductId, dataAssetId))),
+			args:              dataAssetArgs,
 			wantStatusCode:    200,
 			expectResult:      true,
 			wantLocationID:    "us",
@@ -2361,9 +2516,9 @@ func runDataplexGetDataAssetToolInvokeTest(t *testing.T, dataProductId string, d
 		},
 		{
 			name:              "Success - Get Data Asset (Un-authorized)",
-			api:               "http://127.0.0.1:5000/api/tool/my-dataplex-get-data-asset-tool/invoke",
+			toolName:          "my-dataplex-get-data-asset-tool",
 			requestHeader:     map[string]string{},
-			requestBody:       bytes.NewBuffer([]byte(fmt.Sprintf("{\"locationId\":\"us\",\"dataProductId\":\"%s\",\"dataAssetId\":\"%s\"}", dataProductId, dataAssetId))),
+			args:              dataAssetArgs,
 			wantStatusCode:    200,
 			expectResult:      true,
 			wantLocationID:    "us",
@@ -2372,17 +2527,17 @@ func runDataplexGetDataAssetToolInvokeTest(t *testing.T, dataProductId string, d
 		},
 		{
 			name:           "Failure - Invalid Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-get-data-asset-tool/invoke",
+			toolName:       "my-auth-dataplex-get-data-asset-tool",
 			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"locationId\":\"us\",\"dataProductId\":\"%s\",\"dataAssetId\":\"%s\"}", dataProductId, dataAssetId))),
+			args:           dataAssetArgs,
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
 		{
 			name:           "Failure - Without Authorization Token",
-			api:            "http://127.0.0.1:5000/api/tool/my-auth-dataplex-get-data-asset-tool/invoke",
+			toolName:       "my-auth-dataplex-get-data-asset-tool",
 			requestHeader:  map[string]string{},
-			requestBody:    bytes.NewBuffer([]byte(fmt.Sprintf("{\"locationId\":\"us\",\"dataProductId\":\"%s\",\"dataAssetId\":\"%s\"}", dataProductId, dataAssetId))),
+			args:           dataAssetArgs,
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
@@ -2390,21 +2545,13 @@ func runDataplexGetDataAssetToolInvokeTest(t *testing.T, dataProductId string, d
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("response status code got %d, want %d\nResponse body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
 
-			var result map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &result); err != nil {
-				t.Fatalf("error parsing response body: %s", err)
-			}
-			resultStr, ok := result["result"].(string)
-			if !ok {
-				t.Fatalf("expected 'result' field to be a string, got %T", result["result"])
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
 			}
 			var entry map[string]interface{}
 			if err := json.Unmarshal([]byte(resultStr), &entry); err != nil {
@@ -2447,7 +2594,7 @@ func runDataplexGetDataAssetToolInvokeTest(t *testing.T, dataProductId string, d
 	}
 }
 
-func runDataplexCreateAndUpdateDataProductToolsInvokeTest(t *testing.T, client *dataplex.DataProductClient, dataProductIdAuth string, dataProductIdUnauth string) {
+func runDataplexCreateAndUpdateDataProductToolsInvokeTest(t *testing.T, client *dataplex.DataProductClient, dataProductIdAuth string, dataProductIdUnauth string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
@@ -2459,11 +2606,13 @@ func runDataplexCreateAndUpdateDataProductToolsInvokeTest(t *testing.T, client *
 	newDisplayNameUnauth := dataProductIdUnauth + "-updated-unauth"
 	newDescriptionUnauth := "Updated description unauthorized"
 
+	accessGroups := []map[string]any{{"id": "test-group", "displayName": "Test Group", "description": "Test Group Desc", "googleGroup": tests.ServiceAccountEmail}}
+
 	testCases := []struct {
 		name                string
-		api                 string
+		toolName            string
 		requestHeader       map[string]string
-		requestBody         io.Reader
+		args                map[string]any
 		wantStatusCode      int
 		expectResult        bool
 		isUpdate            bool
@@ -2473,58 +2622,74 @@ func runDataplexCreateAndUpdateDataProductToolsInvokeTest(t *testing.T, client *
 	}{
 		{
 			name:          "Success - Create Data Product (Authorized)",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-create-data-product-tool/invoke",
+			toolName:      "my-auth-dataplex-create-data-product-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","displayName":"%s","description":"Temporary Data Product for create integration test","ownerEmails":["%s"],"accessGroups":[{"id":"test-group","displayName":"Test Group","description":"Test Group Desc","googleGroup":"%s"}]}`,
-				dataProductIdAuth, dataProductIdAuth, tests.ServiceAccountEmail, tests.ServiceAccountEmail,
-			))),
+			args: map[string]any{
+				"locationId":    "us",
+				"dataProductId": dataProductIdAuth,
+				"displayName":   dataProductIdAuth,
+				"description":   "Temporary Data Product for create integration test",
+				"ownerEmails":   []string{tests.ServiceAccountEmail},
+				"accessGroups":  accessGroups,
+			},
 			wantStatusCode: 200,
 			expectResult:   true,
 			isUpdate:       false,
 		},
 		{
 			name:          "Success - Create Data Product (Un-authorized)",
-			api:           "http://127.0.0.1:5000/api/tool/my-dataplex-create-data-product-tool/invoke",
+			toolName:      "my-dataplex-create-data-product-tool",
 			requestHeader: map[string]string{},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","displayName":"%s","description":"Temporary Data Product for create integration test","ownerEmails":["%s"],"accessGroups":[{"id":"test-group","displayName":"Test Group","description":"Test Group Desc","googleGroup":"%s"}]}`,
-				dataProductIdUnauth, dataProductIdUnauth, tests.ServiceAccountEmail, tests.ServiceAccountEmail,
-			))),
+			args: map[string]any{
+				"locationId":    "us",
+				"dataProductId": dataProductIdUnauth,
+				"displayName":   dataProductIdUnauth,
+				"description":   "Temporary Data Product for create integration test",
+				"ownerEmails":   []string{tests.ServiceAccountEmail},
+				"accessGroups":  accessGroups,
+			},
 			wantStatusCode: 200,
 			expectResult:   true,
 			isUpdate:       false,
 		},
 		{
 			name:          "Failure - Create Data Product Without Authorization Token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-create-data-product-tool/invoke",
+			toolName:      "my-auth-dataplex-create-data-product-tool",
 			requestHeader: map[string]string{},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","displayName":"%s","ownerEmails":["%s"]}`,
-				dataProductIdAuth, dataProductIdAuth, tests.ServiceAccountEmail,
-			))),
+			args: map[string]any{
+				"locationId":    "us",
+				"dataProductId": dataProductIdAuth,
+				"displayName":   dataProductIdAuth,
+				"ownerEmails":   []string{tests.ServiceAccountEmail},
+			},
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
 		{
 			name:          "Failure - Create Data Product With Invalid Authorization Token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-create-data-product-tool/invoke",
+			toolName:      "my-auth-dataplex-create-data-product-tool",
 			requestHeader: map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","displayName":"%s","ownerEmails":["%s"]}`,
-				dataProductIdAuth, dataProductIdAuth, tests.ServiceAccountEmail,
-			))),
+			args: map[string]any{
+				"locationId":    "us",
+				"dataProductId": dataProductIdAuth,
+				"displayName":   dataProductIdAuth,
+				"ownerEmails":   []string{tests.ServiceAccountEmail},
+			},
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
 		{
 			name:          "Success - Update Data Product (Authorized)",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-update-data-product-tool/invoke",
+			toolName:      "my-auth-dataplex-update-data-product-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","displayName":"%s","description":"%s","ownerEmails":["different-owner@google.com"],"updateMask":["displayName","description"]}`,
-				dataProductIdAuth, newDisplayNameAuth, newDescriptionAuth,
-			))),
+			args: map[string]any{
+				"locationId":    "us",
+				"dataProductId": dataProductIdAuth,
+				"displayName":   newDisplayNameAuth,
+				"description":   newDescriptionAuth,
+				"ownerEmails":   []string{"different-owner@google.com"},
+				"updateMask":    []string{"displayName", "description"},
+			},
 			wantStatusCode:      200,
 			expectResult:        true,
 			isUpdate:            true,
@@ -2534,12 +2699,16 @@ func runDataplexCreateAndUpdateDataProductToolsInvokeTest(t *testing.T, client *
 		},
 		{
 			name:          "Success - Update Data Product (Un-authorized)",
-			api:           "http://127.0.0.1:5000/api/tool/my-dataplex-update-data-product-tool/invoke",
+			toolName:      "my-dataplex-update-data-product-tool",
 			requestHeader: map[string]string{},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","displayName":"%s","description":"%s","ownerEmails":["different-owner-unauth@google.com"],"updateMask":["displayName","description"]}`,
-				dataProductIdUnauth, newDisplayNameUnauth, newDescriptionUnauth,
-			))),
+			args: map[string]any{
+				"locationId":    "us",
+				"dataProductId": dataProductIdUnauth,
+				"displayName":   newDisplayNameUnauth,
+				"description":   newDescriptionUnauth,
+				"ownerEmails":   []string{"different-owner-unauth@google.com"},
+				"updateMask":    []string{"displayName", "description"},
+			},
 			wantStatusCode:      200,
 			expectResult:        true,
 			isUpdate:            true,
@@ -2548,24 +2717,18 @@ func runDataplexCreateAndUpdateDataProductToolsInvokeTest(t *testing.T, client *
 			expectedDescription: newDescriptionUnauth,
 		},
 		{
-			name:          "Failure - Update Data Product Without Authorization Token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-update-data-product-tool/invoke",
-			requestHeader: map[string]string{},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","displayName":"%s"}`,
-				dataProductIdAuth, newDisplayNameAuth,
-			))),
+			name:           "Failure - Update Data Product Without Authorization Token",
+			toolName:       "my-auth-dataplex-update-data-product-tool",
+			requestHeader:  map[string]string{},
+			args:           map[string]any{"locationId": "us", "dataProductId": dataProductIdAuth, "displayName": newDisplayNameAuth},
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
 		{
-			name:          "Failure - Update Data Product With Invalid Authorization Token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-update-data-product-tool/invoke",
-			requestHeader: map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","displayName":"%s"}`,
-				dataProductIdAuth, newDisplayNameAuth,
-			))),
+			name:           "Failure - Update Data Product With Invalid Authorization Token",
+			toolName:       "my-auth-dataplex-update-data-product-tool",
+			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
+			args:           map[string]any{"locationId": "us", "dataProductId": dataProductIdAuth, "displayName": newDisplayNameAuth},
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
@@ -2573,20 +2736,12 @@ func runDataplexCreateAndUpdateDataProductToolsInvokeTest(t *testing.T, client *
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("response status code got %d, want %d\nResponse body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
-			var result map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &result); err != nil {
-				t.Fatalf("error parsing response body: %s", err)
-			}
-			resultStr, ok := result["result"].(string)
-			if !ok {
-				t.Fatalf("expected 'result' field to be a string, got %T", result["result"])
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
 			}
 			var invokeResp map[string]interface{}
 			if err := json.Unmarshal([]byte(resultStr), &invokeResp); err != nil {
@@ -2652,17 +2807,21 @@ func runDataplexCreateAndUpdateDataAssetToolsInvokeTest(
 	tableNameAuth string,
 	datasetNameUnauth string,
 	tableNameUnauth string,
+	options ...dataplexExecOption,
 ) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
 	}
 
+	resourceUriAuth := fmt.Sprintf("//bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s", DataplexProject, datasetNameAuth, tableNameAuth)
+	resourceUriUnauth := fmt.Sprintf("//bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s", DataplexProject, datasetNameUnauth, tableNameUnauth)
+
 	testCases := []struct {
 		name               string
-		api                string
+		toolName           string
 		requestHeader      map[string]string
-		requestBody        io.Reader
+		args               map[string]any
 		wantStatusCode     int
 		expectResult       bool
 		isUpdate           bool
@@ -2672,58 +2831,64 @@ func runDataplexCreateAndUpdateDataAssetToolsInvokeTest(
 	}{
 		{
 			name:          "Success - Create Data Asset (Authorized)",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-create-data-asset-tool/invoke",
+			toolName:      "my-auth-dataplex-create-data-asset-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","dataAssetId":"%s","resourceUri":"//bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s","labels":{"env":"test"},"accessGroupConfigs":{"test-group":["roles/bigquery.dataViewer"]}}`,
-				dataProductId, dataAssetIdAuth, DataplexProject, datasetNameAuth, tableNameAuth,
-			))),
+			args: map[string]any{
+				"locationId":         "us",
+				"dataProductId":      dataProductId,
+				"dataAssetId":        dataAssetIdAuth,
+				"resourceUri":        resourceUriAuth,
+				"labels":             map[string]any{"env": "test"},
+				"accessGroupConfigs": map[string]any{"test-group": []string{"roles/bigquery.dataViewer"}},
+			},
 			wantStatusCode: 200,
 			expectResult:   true,
 			isUpdate:       false,
 		},
 		{
 			name:          "Success - Create Data Asset (Un-authorized)",
-			api:           "http://127.0.0.1:5000/api/tool/my-dataplex-create-data-asset-tool/invoke",
+			toolName:      "my-dataplex-create-data-asset-tool",
 			requestHeader: map[string]string{},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","dataAssetId":"%s","resourceUri":"//bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s","labels":{"env":"test"},"accessGroupConfigs":{"test-group":["roles/bigquery.dataViewer"]}}`,
-				dataProductId, dataAssetIdUnauth, DataplexProject, datasetNameUnauth, tableNameUnauth,
-			))),
+			args: map[string]any{
+				"locationId":         "us",
+				"dataProductId":      dataProductId,
+				"dataAssetId":        dataAssetIdUnauth,
+				"resourceUri":        resourceUriUnauth,
+				"labels":             map[string]any{"env": "test"},
+				"accessGroupConfigs": map[string]any{"test-group": []string{"roles/bigquery.dataViewer"}},
+			},
 			wantStatusCode: 200,
 			expectResult:   true,
 			isUpdate:       false,
 		},
 		{
-			name:          "Failure - Create Data Asset Without Authorization Token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-create-data-asset-tool/invoke",
-			requestHeader: map[string]string{},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","dataAssetId":"%s","resourceUri":"//bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s"}`,
-				dataProductId, dataAssetIdAuth, DataplexProject, datasetNameAuth, tableNameAuth,
-			))),
+			name:           "Failure - Create Data Asset Without Authorization Token",
+			toolName:       "my-auth-dataplex-create-data-asset-tool",
+			requestHeader:  map[string]string{},
+			args:           map[string]any{"locationId": "us", "dataProductId": dataProductId, "dataAssetId": dataAssetIdAuth, "resourceUri": resourceUriAuth},
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
 		{
-			name:          "Failure - Create Data Asset With Invalid Authorization Token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-create-data-asset-tool/invoke",
-			requestHeader: map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","dataAssetId":"%s","resourceUri":"//bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s"}`,
-				dataProductId, dataAssetIdAuth, DataplexProject, datasetNameAuth, tableNameAuth,
-			))),
+			name:           "Failure - Create Data Asset With Invalid Authorization Token",
+			toolName:       "my-auth-dataplex-create-data-asset-tool",
+			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
+			args:           map[string]any{"locationId": "us", "dataProductId": dataProductId, "dataAssetId": dataAssetIdAuth, "resourceUri": resourceUriAuth},
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
 		{
 			name:          "Success - Update Data Asset (Authorized)",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-update-data-asset-tool/invoke",
+			toolName:      "my-auth-dataplex-update-data-asset-tool",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","dataAssetId":"%s","labels":{"env":"prod"},"accessGroupConfigs":{"test-group":["roles/bigquery.dataViewer"]},"updateMask":["labels","accessGroupConfigs"]}`,
-				dataProductId, dataAssetIdAuth,
-			))),
+			args: map[string]any{
+				"locationId":         "us",
+				"dataProductId":      dataProductId,
+				"dataAssetId":        dataAssetIdAuth,
+				"labels":             map[string]any{"env": "prod"},
+				"accessGroupConfigs": map[string]any{"test-group": []string{"roles/bigquery.dataViewer"}},
+				"updateMask":         []string{"labels", "accessGroupConfigs"},
+			},
 			wantStatusCode:     200,
 			expectResult:       true,
 			isUpdate:           true,
@@ -2733,12 +2898,16 @@ func runDataplexCreateAndUpdateDataAssetToolsInvokeTest(
 		},
 		{
 			name:          "Success - Update Data Asset (Un-authorized)",
-			api:           "http://127.0.0.1:5000/api/tool/my-dataplex-update-data-asset-tool/invoke",
+			toolName:      "my-dataplex-update-data-asset-tool",
 			requestHeader: map[string]string{},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","dataAssetId":"%s","labels":{"env":"prod-unauth"},"accessGroupConfigs":{"test-group":["roles/bigquery.metadataViewer"]},"updateMask":["labels"]}`,
-				dataProductId, dataAssetIdUnauth,
-			))),
+			args: map[string]any{
+				"locationId":         "us",
+				"dataProductId":      dataProductId,
+				"dataAssetId":        dataAssetIdUnauth,
+				"labels":             map[string]any{"env": "prod-unauth"},
+				"accessGroupConfigs": map[string]any{"test-group": []string{"roles/bigquery.metadataViewer"}},
+				"updateMask":         []string{"labels"},
+			},
 			wantStatusCode:     200,
 			expectResult:       true,
 			isUpdate:           true,
@@ -2747,24 +2916,18 @@ func runDataplexCreateAndUpdateDataAssetToolsInvokeTest(
 			expectedViewerRole: "roles/bigquery.dataViewer", // should remain dataViewer (omitted from updateMask)
 		},
 		{
-			name:          "Failure - Update Data Asset Without Authorization Token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-update-data-asset-tool/invoke",
-			requestHeader: map[string]string{},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","dataAssetId":"%s","labels":{"env":"prod"}}`,
-				dataProductId, dataAssetIdAuth,
-			))),
+			name:           "Failure - Update Data Asset Without Authorization Token",
+			toolName:       "my-auth-dataplex-update-data-asset-tool",
+			requestHeader:  map[string]string{},
+			args:           map[string]any{"locationId": "us", "dataProductId": dataProductId, "dataAssetId": dataAssetIdAuth, "labels": map[string]any{"env": "prod"}},
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
 		{
-			name:          "Failure - Update Data Asset With Invalid Authorization Token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-update-data-asset-tool/invoke",
-			requestHeader: map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","dataAssetId":"%s","labels":{"env":"prod"}}`,
-				dataProductId, dataAssetIdAuth,
-			))),
+			name:           "Failure - Update Data Asset With Invalid Authorization Token",
+			toolName:       "my-auth-dataplex-update-data-asset-tool",
+			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
+			args:           map[string]any{"locationId": "us", "dataProductId": dataProductId, "dataAssetId": dataAssetIdAuth, "labels": map[string]any{"env": "prod"}},
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
@@ -2772,21 +2935,13 @@ func runDataplexCreateAndUpdateDataAssetToolsInvokeTest(
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("response status code got %d, want %d\nResponse body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
 
-			var result map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &result); err != nil {
-				t.Fatalf("error parsing response body: %s", err)
-			}
-			resultStr, ok := result["result"].(string)
-			if !ok {
-				t.Fatalf("expected 'result' field to be a string, got %T", result["result"])
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
 			}
 			var invokeResp map[string]interface{}
 			if err := json.Unmarshal([]byte(resultStr), &invokeResp); err != nil {
@@ -2851,21 +3006,20 @@ func runDataplexCreateAndUpdateDataAssetToolsInvokeTest(
 	}
 }
 
-func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, datasetName string, bucketName string, client *dataplex.DataScanClient) {
-	ctx := context.Background()
+func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, datasetName string, bucketName string, client *dataplex.DataScanClient, options ...dataplexExecOption) {
 	tableResource := fmt.Sprintf("//bigquery.googleapis.com/projects/%s/datasets/%s/tables/%s", DataplexProject, datasetName, tableName)
 	bucketResource := fmt.Sprintf("//storage.googleapis.com/projects/%s/buckets/%s", DataplexProject, bucketName)
 
 	testCases := []struct {
 		name              string
 		generateToolName  string
-		generateReqBody   map[string]any
+		generateArgs      map[string]any
 		getResultToolName string
 	}{
 		{
 			name:             "Generate Data Profile Lifecycle",
 			generateToolName: "my-dataplex-generate-data-profile-tool",
-			generateReqBody: map[string]any{
+			generateArgs: map[string]any{
 				"resourcePath": tableResource,
 				"location":     "us-central1",
 				"publish":      false,
@@ -2875,7 +3029,7 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 		{
 			name:             "Generate Data Insights Lifecycle",
 			generateToolName: "my-dataplex-generate-data-insights-tool",
-			generateReqBody: map[string]any{
+			generateArgs: map[string]any{
 				"resourcePath": tableResource,
 				"location":     "us-central1",
 				"publish":      false,
@@ -2885,7 +3039,7 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 		{
 			name:             "Discover Metadata Lifecycle",
 			generateToolName: "my-dataplex-discover-metadata-tool",
-			generateReqBody: map[string]any{
+			generateArgs: map[string]any{
 				"resourcePath": bucketResource,
 				"location":     "us-central1",
 			},
@@ -2894,7 +3048,7 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 		{
 			name:             "Check Data Quality Lifecycle",
 			generateToolName: "my-dataplex-check-data-quality-tool",
-			generateReqBody: map[string]any{
+			generateArgs: map[string]any{
 				"resourcePath": tableResource,
 				"location":     "us-central1",
 				"specJSON":     `{"rules": [{"column": "col1", "dimension": "COMPLETENESS", "nonNullExpectation": {}}]}`,
@@ -2904,32 +3058,18 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 		},
 	}
 
-	getOpURL := "http://127.0.0.1:5000/api/tool/my-dataplex-get-operation-tool/invoke"
-	runStatusURL := "http://127.0.0.1:5000/api/tool/my-dataplex-get-run-status-tool/invoke"
+	const getOperationToolName = "my-dataplex-get-operation-tool"
+	const getRunStatusToolName = "my-dataplex-get-run-status-tool"
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Step 1: Invoke Generate/Discover/Check Tool
-			generateURL := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.generateToolName)
-			reqBytes, _ := json.Marshal(tc.generateReqBody)
-			resp, err := http.Post(generateURL, "application/json", bytes.NewBuffer(reqBytes))
-			if err != nil {
-				t.Fatalf("failed to invoke %s: %v", tc.generateToolName, err)
+			resultStr, toolErr := invokeDataplexTool(t, tc.generateToolName, tc.generateArgs, nil, http.StatusOK, options...)
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
 			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
-				body, _ := io.ReadAll(resp.Body)
-				t.Fatalf("%s response status got %d, want 200. Body: %s", tc.generateToolName, resp.StatusCode, string(body))
-			}
-
-			var invokeResult map[string]any
-			if err := json.NewDecoder(resp.Body).Decode(&invokeResult); err != nil {
-				t.Fatalf("failed to decode response from %s: %v", tc.generateToolName, err)
-			}
-			resultStr, ok := invokeResult["result"].(string)
-			if !ok || resultStr == "" {
-				t.Fatalf("expected string result from %s, got: %v", tc.generateToolName, invokeResult)
+			if resultStr == "" {
+				t.Fatalf("expected string result from %s, got: %s", tc.generateToolName, resultStr)
 			}
 
 			var resMap map[string]string
@@ -2945,8 +3085,7 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 			}
 
 			// Step 2: Poll Operation Status
-			opReqBody := map[string]any{"operationName": operationName}
-			opReqBytes, _ := json.Marshal(opReqBody)
+			opArgs := map[string]any{"operationName": operationName}
 
 			var scanID string
 			var opDone bool
@@ -2954,21 +3093,26 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 				if scanID == "" {
 					return
 				}
-				cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 2*time.Minute)
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), dataplexTeardownTimeout)
 				defer cleanupCancel()
 				parent := fmt.Sprintf("projects/%s/locations/us-central1", DataplexProject)
 				deleteReq := &dataplexpb.DeleteDataScanRequest{
 					Name:  fmt.Sprintf("%s/dataScans/%s", parent, scanID),
 					Force: true,
 				}
-				op, err := client.DeleteDataScan(cleanupCtx, deleteReq)
+				op, err := retryDataplexDeleteOp(cleanupCtx, false, func(ctx context.Context) (*dataplex.DeleteDataScanOperation, error) {
+					return client.DeleteDataScan(ctx, deleteReq)
+				})
 				if err != nil {
 					if grpcstatus.Code(err) != grpccodes.NotFound {
 						t.Errorf("Failed to delete scan template %s: %v", scanID, err)
 					}
 					return
 				}
-				if err := op.Wait(cleanupCtx); err != nil {
+				if err := waitSlowlyForDeletion(cleanupCtx, op); err != nil {
+					if grpcstatus.Code(err) == grpccodes.NotFound {
+						return
+					}
 					if op.Done() {
 						t.Errorf("Failed to delete scan template %s: %v", scanID, err)
 					} else {
@@ -2979,51 +3123,37 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 				t.Logf("cleanup: successfully deleted scan template %s", scanID)
 			}()
 			for i := 0; i < 90; i++ {
-				opResp, err := http.Post(getOpURL, "application/json", bytes.NewBuffer(opReqBytes))
-				if err != nil {
-					t.Fatalf("failed to invoke get_operation: %v", err)
-				}
-				if opResp.StatusCode != http.StatusOK {
-					body, _ := io.ReadAll(opResp.Body)
-					opResp.Body.Close()
-					t.Fatalf("get_operation response status got %d, want 200. Body: %s", opResp.StatusCode, string(body))
-				}
-				var opResult map[string]any
-				if err := json.NewDecoder(opResp.Body).Decode(&opResult); err != nil {
-					opResp.Body.Close()
-					t.Fatalf("failed to decode response from get_operation: %v", err)
-				}
-				opResp.Body.Close()
+				opResultStr, opErr := invokeDataplexTool(t, getOperationToolName, opArgs, nil, http.StatusOK, options...)
 
-				opResultStr, ok := opResult["result"].(string)
-				if !ok {
-					t.Fatalf("get_operation returned invalid result field: %v", opResult)
-				}
-				var innerOp map[string]any
-				if err := json.Unmarshal([]byte(opResultStr), &innerOp); err != nil {
-					t.Fatalf("failed to unmarshal inner operation details: %v", err)
-				}
+				// A tool error is retried like an operation that is not done yet.
+				if opErr == "" {
+					var innerOp map[string]any
+					if err := json.Unmarshal([]byte(opResultStr), &innerOp); err != nil {
+						t.Fatalf("failed to unmarshal inner operation details: %v", err)
+					}
 
-				if scanID == "" {
-					if metadata, ok := innerOp["metadata"].(map[string]any); ok {
-						if target, ok := metadata["target"].(string); ok && strings.Contains(target, "/dataScans/") {
-							scanID = path.Base(target)
+					if scanID == "" {
+						if metadata, ok := innerOp["metadata"].(map[string]any); ok {
+							if target, ok := metadata["target"].(string); ok && strings.Contains(target, "/dataScans/") {
+								scanID = path.Base(target)
+							}
 						}
 					}
-				}
-				if done, _ := innerOp["done"].(bool); done {
-					opDone = true
-					responseMap, ok := innerOp["response"].(map[string]any)
-					if !ok {
-						t.Fatalf("operation done but response missing or invalid: %s", opResultStr)
+
+					if done, _ := innerOp["done"].(bool); done {
+						opDone = true
+						responseMap, ok := innerOp["response"].(map[string]any)
+						if !ok {
+							t.Fatalf("operation done but response missing or invalid: %s", opResultStr)
+						}
+						name, ok := responseMap["name"].(string)
+						if !ok {
+							t.Fatalf("DataScan response missing name: %v", responseMap)
+						}
+						parts := strings.Split(name, "/")
+						scanID = parts[len(parts)-1]
+						break
 					}
-					name, ok := responseMap["name"].(string)
-					if !ok {
-						t.Fatalf("DataScan response missing name: %v", responseMap)
-					}
-					parts := strings.Split(name, "/")
-					scanID = parts[len(parts)-1]
-					break
 				}
 				time.Sleep(5 * time.Second)
 			}
@@ -3035,51 +3165,22 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 				t.Fatalf("scanID was empty after operation completed")
 			}
 
+			scanArgs := map[string]any{"scanId": scanID, "location": "us-central1"}
+
 			// Step 3: Get Run Status
-			runReqBody := map[string]any{"scanId": scanID, "location": "us-central1"}
-			runReqBytes, _ := json.Marshal(runReqBody)
-			runResp, err := http.Post(runStatusURL, "application/json", bytes.NewBuffer(runReqBytes))
-			if err != nil {
-				t.Fatalf("failed to invoke get_run_status: %v", err)
-			}
-			defer runResp.Body.Close()
-
-			if runResp.StatusCode != http.StatusOK {
-				body, _ := io.ReadAll(runResp.Body)
-				t.Fatalf("get_run_status response status got %d, want 200. Body: %s", runResp.StatusCode, string(body))
-			}
-
-			var runResult map[string]any
-			if err := json.NewDecoder(runResp.Body).Decode(&runResult); err != nil {
-				t.Fatalf("failed to decode response from get_run_status: %v", err)
-			}
-			runResultStr, _ := runResult["result"].(string)
-
-			var jobStatus map[string]any
-			if err := json.Unmarshal([]byte(runResultStr), &jobStatus); err != nil {
-				t.Fatalf("get_run_status returned invalid JSON: %v. Raw: %s", err, runResultStr)
+			runStatusStr, runErr := invokeDataplexTool(t, getRunStatusToolName, scanArgs, nil, http.StatusOK, options...)
+			if runErr == "" {
+				var jobStatus map[string]any
+				if err := json.Unmarshal([]byte(runStatusStr), &jobStatus); err != nil {
+					t.Fatalf("get_run_status returned invalid JSON: %v. Raw: %s", err, runStatusStr)
+				}
 			}
 
 			// Step 4: Get Profile / Insights / Discovery / Quality Results
-			getResultURL := fmt.Sprintf("http://127.0.0.1:5000/api/tool/%s/invoke", tc.getResultToolName)
-			resultReqBody := map[string]any{"scanId": scanID, "location": "us-central1"}
-			resultReqBytes, _ := json.Marshal(resultReqBody)
-			resultResp, err := http.Post(getResultURL, "application/json", bytes.NewBuffer(resultReqBytes))
-			if err != nil {
-				t.Fatalf("failed to invoke %s: %v", tc.getResultToolName, err)
+			innerResultStr, resultErr := invokeDataplexTool(t, tc.getResultToolName, scanArgs, nil, http.StatusOK, options...)
+			if resultErr != "" {
+				t.Fatalf("unexpected tool error: %s", resultErr)
 			}
-			defer resultResp.Body.Close()
-
-			if resultResp.StatusCode != http.StatusOK {
-				body, _ := io.ReadAll(resultResp.Body)
-				t.Fatalf("%s response status got %d, want 200. Body: %s", tc.getResultToolName, resultResp.StatusCode, string(body))
-			}
-
-			var innerResult map[string]any
-			if err := json.NewDecoder(resultResp.Body).Decode(&innerResult); err != nil {
-				t.Fatalf("failed to decode response from %s: %v", tc.getResultToolName, err)
-			}
-			innerResultStr, _ := innerResult["result"].(string)
 
 			var scanData map[string]any
 			if err := json.Unmarshal([]byte(innerResultStr), &scanData); err != nil {
@@ -3094,30 +3195,40 @@ func runDataplexEnrichmentToolInvokeTest(t *testing.T, tableName string, dataset
 	}
 }
 
-func runDataplexUpdateDataProductAspectsToolInvokeTest(t *testing.T, dataProductId string, aspectTypeId string) {
+func runDataplexUpdateDataProductAspectsToolInvokeTest(t *testing.T, dataProductId string, aspectTypeId string, options ...dataplexExecOption) {
 	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
 	}
 
+	overviewAspect := func(content string) map[string]any {
+		return map[string]any{
+			"locationId":    "us",
+			"dataProductId": dataProductId,
+			"aspects": []map[string]any{{
+				"projectId":    "dataplex-types",
+				"locationId":   "global",
+				"aspectTypeId": "overview",
+				"data":         map[string]any{"content": content},
+			}},
+		}
+	}
+
 	testCases := []struct {
 		name                 string
-		api                  string
+		toolName             string
 		requestHeader        map[string]string
-		requestBody          io.Reader
+		args                 map[string]any
 		wantStatusCode       int
 		expectResult         bool
 		expectedAspectTypeId string
 		expectedAspectValue  string
 	}{
 		{
-			name:          "Success - Update Data Product Aspects (Authorized)",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-update-data-product-aspects-tool/invoke",
-			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","aspects":[{"projectId":"dataplex-types","locationId":"global","aspectTypeId":"overview","data":{"content":"Auth updated description"}}]}`,
-				dataProductId,
-			))),
+			name:                 "Success - Update Data Product Aspects (Authorized)",
+			toolName:             "my-auth-dataplex-update-data-product-aspects-tool",
+			requestHeader:        map[string]string{"my-google-auth_token": idToken},
+			args:                 overviewAspect("Auth updated description"),
 			wantStatusCode:       200,
 			expectResult:         true,
 			expectedAspectTypeId: "overview",
@@ -3125,36 +3236,36 @@ func runDataplexUpdateDataProductAspectsToolInvokeTest(t *testing.T, dataProduct
 		},
 		{
 			name:          "Success - Update Data Product Aspects (Un-authorized)",
-			api:           "http://127.0.0.1:5000/api/tool/my-dataplex-update-data-product-aspects-tool/invoke",
+			toolName:      "my-dataplex-update-data-product-aspects-tool",
 			requestHeader: map[string]string{},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","aspects":[{"projectId":"%s","locationId":"us","aspectTypeId":"%s","data":{}}]}`,
-				dataProductId, DataplexProject, aspectTypeId,
-			))),
+			args: map[string]any{
+				"locationId":    "us",
+				"dataProductId": dataProductId,
+				"aspects": []map[string]any{{
+					"projectId":    DataplexProject,
+					"locationId":   "us",
+					"aspectTypeId": aspectTypeId,
+					"data":         map[string]any{},
+				}},
+			},
 			wantStatusCode:       200,
 			expectResult:         true,
 			expectedAspectTypeId: aspectTypeId,
 			expectedAspectValue:  "",
 		},
 		{
-			name:          "Failure - Without Authorization Token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-update-data-product-aspects-tool/invoke",
-			requestHeader: map[string]string{},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","aspects":[{"projectId":"dataplex-types","locationId":"global","aspectTypeId":"overview","data":{"content":"Unauth"}}]}`,
-				dataProductId,
-			))),
+			name:           "Failure - Without Authorization Token",
+			toolName:       "my-auth-dataplex-update-data-product-aspects-tool",
+			requestHeader:  map[string]string{},
+			args:           overviewAspect("Unauth"),
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
 		{
-			name:          "Failure - Invalid Authorization Token",
-			api:           "http://127.0.0.1:5000/api/tool/my-auth-dataplex-update-data-product-aspects-tool/invoke",
-			requestHeader: map[string]string{"my-google-auth_token": "invalid_token"},
-			requestBody: bytes.NewBuffer([]byte(fmt.Sprintf(
-				`{"locationId":"us","dataProductId":"%s","aspects":[{"projectId":"dataplex-types","locationId":"global","aspectTypeId":"overview","data":{"content":"Invalid"}}]}`,
-				dataProductId,
-			))),
+			name:           "Failure - Invalid Authorization Token",
+			toolName:       "my-auth-dataplex-update-data-product-aspects-tool",
+			requestHeader:  map[string]string{"my-google-auth_token": "invalid_token"},
+			args:           overviewAspect("Invalid"),
 			wantStatusCode: 401,
 			expectResult:   false,
 		},
@@ -3162,21 +3273,13 @@ func runDataplexUpdateDataProductAspectsToolInvokeTest(t *testing.T, dataProduct
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, bodyBytes := tests.RunRequest(t, http.MethodPost, tc.api, tc.requestBody, tc.requestHeader)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("response status code got %d, want %d\nResponse body: %s", resp.StatusCode, tc.wantStatusCode, string(bodyBytes))
-			}
+			resultStr, toolErr := invokeDataplexTool(t, tc.toolName, tc.args, tc.requestHeader, tc.wantStatusCode, options...)
 			if !tc.expectResult {
 				return
 			}
 
-			var result map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &result); err != nil {
-				t.Fatalf("error parsing response body: %s", err)
-			}
-			resultStr, ok := result["result"].(string)
-			if !ok {
-				t.Fatalf("expected 'result' field to be a string, got %T", result["result"])
+			if toolErr != "" {
+				t.Fatalf("unexpected tool error: %s", toolErr)
 			}
 			var invokeResp map[string]interface{}
 			if err := json.Unmarshal([]byte(resultStr), &invokeResp); err != nil {

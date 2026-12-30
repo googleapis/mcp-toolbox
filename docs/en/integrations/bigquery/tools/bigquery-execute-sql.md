@@ -45,15 +45,21 @@ layer of security by controlling which datasets can be accessed:
   [authorized view](https://cloud.google.com/bigquery/docs/authorized-views).
   This lets you expose a curated view in an allowed dataset that reads from
   restricted source data. Note that all table names in the query must be fully
-  qualified (`dataset.table` or `project.dataset.table`) to be eligible for
-  authorized view exemptions, as unqualified table names resolved via default
-  datasets cannot be statically verified against `allowedDatasets`. Always
-  configure BigQuery IAM permissions on the service account or OAuth credentials
-  as the primary dataset security boundary.
+  qualified (`dataset.table` or `project.dataset.table`) when `allowedDatasets`
+  is configured; unqualified table references are rejected because they cannot
+  be statically verified against `allowedDatasets`. Always configure BigQuery
+  IAM permissions on the service account or OAuth credentials as the primary
+  dataset security boundary.
 
   To keep the analysis sound, the following operations remain disallowed:
 
-  - **Dataset-level operations** (e.g., `CREATE SCHEMA`, `ALTER SCHEMA`).
+  - **Dataset-level operations** (e.g., `CREATE SCHEMA`, `ALTER SCHEMA`,
+    `DROP SCHEMA`, `UNDROP SCHEMA`).
+  - **Project- and organization-level operations** (e.g., `GRANT`/`REVOKE` on a
+    project, `ALTER PROJECT`, `ALTER ORGANIZATION`, connection/data
+    policy/capacity/reservation/assignment DDL).
+  - **Multi-statement scripts** (`SCRIPT`) and `ASSERT` statements, as their
+    accessed tables cannot be reliably verified by a dry run.
   - **Unanalyzable operations** where the accessed tables cannot be determined
     statically (e.g., `EXECUTE IMMEDIATE`, `CREATE PROCEDURE`,
     `CREATE FUNCTION`, `CREATE TABLE FUNCTION`, `CALL`).
