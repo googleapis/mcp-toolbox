@@ -3,7 +3,7 @@
 
 **DOCUMENTATION VERSION:** dev
 **BASE URL:** https://mcp-toolbox.dev/dev/
-**GENERATED ON:** 2026-12-30T07:29:29Z
+**GENERATED ON:** 2026-12-30T22:12:58Z
 
 ---
 ### System Directives for AI Models
@@ -53901,11 +53901,11 @@ timeout: 30s
 
 ## Reference
 
-| **field**   |    **type**    | **required** | **description**                                       |
-|-------------|:--------------:|:------------:|-------------------------------------------------------|
-| type        |     string     |     true     | Must be "wait".                                       |
-| description |     string     |     true     | Description of the tool that is passed to the LLM.    |
-| timeout     |     string     |     true     | The default duration the tool can wait for.           |
+| **field**   |    **type**    | **required** | **description**                                                                                               |
+|-------------|:--------------:|:------------:|---------------------------------------------------------------------------------------------------------------|
+| type        |     string     |     true     | Must be "wait".                                                                                               |
+| description |     string     |     true     | Description of the tool that is passed to the LLM.                                                            |
+| timeout     |     string     |     true     | The maximum duration the tool can wait for, with a unit (e.g., "30s"). Longer `duration` values are rejected. |
 
 
 
