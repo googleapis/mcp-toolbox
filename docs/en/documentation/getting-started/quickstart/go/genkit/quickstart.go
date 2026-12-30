@@ -90,7 +90,8 @@ func main() {
 
 		parts := []*ai.Part{}
 
-		for _, req := range response.ToolRequests() {
+		for _, part := range response.ToolRequests() {
+			req := part.ToolRequest
 			tool := genkit.LookupTool(g, req.Name)
 			if tool == nil {
 				log.Fatalf("tool %q not found", req.Name)
