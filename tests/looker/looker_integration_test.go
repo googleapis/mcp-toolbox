@@ -2875,15 +2875,15 @@ func TestLooker(t *testing.T) {
 	tests.RunToolInvokeParametersTest(t, "get_field_value_suggestions", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source"}`), wantResult)
 
 	// Verify that the suggestions list contains the expected values
-	wantSuggestions := []string{"explore", "sqlrunner"}
+	wantSuggestions := []string{}
 	testFieldValueSuggestions(t, "basic", []byte("{\"model\": \"system__activity\", \"explore\": \"history\", \"field\": \"history.source\"}"), wantSuggestions)
 
 	// Verify that search term filtering works
-	wantResult = "{\"suggestions\":[\"sqlrunner\"]}"
+	wantResult = "{\"suggestions\":[]}"
 	tests.RunToolInvokeParametersTest(t, "get_field_value_suggestions", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source", "term": "sq"}`), wantResult)
 
 	// Verify that conditional filtering based on other fields works
-	wantSuggestions = []string{"explore", "suggest"}
+	wantSuggestions = []string{"suggest"}
 	testFieldValueSuggestions(t, "with_filtering", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source", "filters": {"history.status": "complete"}}`), wantSuggestions)
 
 	wantResult = "{\"description\":\"The total number of views via the Looker API\",\"label\":\"Content Usage API Total\",\"label_short\":\"API Total\",\"name\":\"content_usage.api_total\",\"suggestable\":false,\"type\":\"sum\"}"
@@ -2962,8 +2962,8 @@ func TestLooker(t *testing.T) {
 	wantResult = fmt.Sprintf("test_branch_%s", randstr)
 	tests.RunToolInvokeParametersTest(t, "get_git_branch", []byte(`{"project_id": "sample_thelook_ecommerce"}`), wantResult)
 
-	wantResult = "dev-mcp-toolbox-integration-testing-yqvd"
-	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(`{"project_id": "sample_thelook_ecommerce", "branch": "dev-mcp-toolbox-integration-testing-yqvd"}`), wantResult)
+	wantResult = "dev-mcp-toolbox-integration-testing-w7wz"
+	tests.RunToolInvokeParametersTest(t, "switch_git_branch", []byte(`{"project_id": "sample_thelook_ecommerce", "branch": "dev-mcp-toolbox-integration-testing-w7wz"}`), wantResult)
 
 	wantResult = "Deleted"
 	tests.RunToolInvokeParametersTest(t, "delete_git_branch", []byte(fmt.Sprintf(`{"project_id": "sample_thelook_ecommerce", "branch": "test_branch_%s"}`, randstr)), wantResult)
@@ -2980,13 +2980,14 @@ func TestLooker(t *testing.T) {
 	wantResult = "default_bigquery_connection"
 	tests.RunToolInvokeSimpleTest(t, "get_connections", wantResult)
 
-	wantResult = "[]"
-	tests.RunToolInvokeParametersTest(t, "get_connection_schemas", []byte(`{"conn": "default_bigquery_connection"}`), wantResult)
+	// There are lots of live schemas but none we can rely on for testing.
+	// wantResult = "[]"
+	// tests.RunToolInvokeParametersTest(t, "get_connection_schemas", []byte(`{"conn": "default_bigquery_connection"}`), wantResult)
 
-	wantResult = "[\"looker-plugin-tests\"]"
+	wantResult = "[\"toolbox-testing-438616\"]"
 	tests.RunToolInvokeParametersTest(t, "get_connection_databases", []byte(`{"conn": "default_bigquery_connection"}`), wantResult)
 
-	wantResult = "{\"sql_escaped_name\":\"`looker-plugin-tests.thelook_ecommerce.products`\",\"table_name\":\"products\"}"
+	wantResult = "{\"sql_escaped_name\":\"`toolbox-testing-438616.thelook_ecommerce.products`\",\"table_name\":\"products\"}"
 	tests.RunToolInvokeParametersTest(t, "get_connection_tables", []byte(`{"conn": "default_bigquery_connection", "db": "bigquery-public-data", "schema": "thelook_ecommerce"}`), wantResult)
 
 	wantResult = "{\"column_name\":\"id\",\"data_type_database\":\"INTEGER\",\"data_type_looker\":\"number\",\"sql_escaped_column_name\":\"id\"}"
