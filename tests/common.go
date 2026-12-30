@@ -1176,7 +1176,7 @@ func CleanupMySQLTables(t *testing.T, ctx context.Context, pool *sql.DB, uniqueI
 	t.Logf("INTEGRATION CLEANUP SUCCESS: Wiped MySQL tables for uniqueID: %s", uniqueID)
 }
 
-var mssqlTestTable = regexp.MustCompile(`^(param_table|auth_table|template_param_table|t)_[0-9a-f]{32}$`)
+var mssqlTestTable = regexp.MustCompile(`^(param_table|auth_table|template_param_table|exec_sql_table|t)_[0-9a-f]{32}$`)
 
 // CleanupMSSQLTables drops generated tables from this run or runs older than two hours.
 func CleanupMSSQLTables(t *testing.T, ctx context.Context, pool *sql.DB, uniqueID string) {
