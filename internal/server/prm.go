@@ -16,8 +16,11 @@ package server
 
 import (
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/googleapis/mcp-toolbox/internal/auth"
 )
 
 // ProtectedResourceMetadata represents the OAuth 2.0 Protected Resource Metadata document as defined in RFC 9728.
@@ -77,6 +80,45 @@ type ProtectedResourceMetadata struct {
 // getPRMURL returns the full URL to advertise in WWW-Authenticate headers.
 func (s *Server) getPRMURL() string {
 	return s.prmURL
+}
+
+// quoteHeaderParam formats val as an RFC 9110 §5.6.4 HTTP quoted-string,
+// neutralizing CR/LF and other control characters and escaping backslashes and
+// double quotes.
+func quoteHeaderParam(val string) string {
+	val = strings.ReplaceAll(val, "\r", "")
+	val = strings.ReplaceAll(val, "\n", " ")
+	val = strings.Map(func(r rune) rune {
+		if (r < 0x20 && r != '\t') || r == 0x7f {
+			return -1
+		}
+		return r
+	}, val)
+	val = strings.ReplaceAll(val, `\`, `\\`)
+	val = strings.ReplaceAll(val, `"`, `\"`)
+	return `"` + val + `"`
+}
+
+// wwwAuthenticateHeader builds a WWW-Authenticate Bearer challenge header for an
+// MCP auth error, quoting parameter values so embedded quotes or control
+// characters cannot break out of the header parameter framing.
+func (s *Server) wwwAuthenticateHeader(mcpErr *auth.MCPAuthError) string {
+	switch mcpErr.Code {
+	case http.StatusForbidden:
+		return fmt.Sprintf(`Bearer error="insufficient_scope", scope=%s, resource_metadata=%s, error_description=%s`,
+			quoteHeaderParam(strings.Join(mcpErr.ScopesRequired, " ")),
+			quoteHeaderParam(s.getPRMURL()),
+			quoteHeaderParam(mcpErr.Message))
+	case http.StatusUnauthorized:
+		if len(mcpErr.ScopesRequired) > 0 {
+			return fmt.Sprintf(`Bearer resource_metadata=%s, scope=%s`,
+				quoteHeaderParam(s.getPRMURL()),
+				quoteHeaderParam(strings.Join(mcpErr.ScopesRequired, " ")))
+		}
+		return fmt.Sprintf(`Bearer resource_metadata=%s`, quoteHeaderParam(s.getPRMURL()))
+	default:
+		return ""
+	}
 }
 
 // parsePRMURL returns the full URL to advertise in WWW-Authenticate headers from a toolbox URL.
