@@ -204,7 +204,7 @@ func RunSemanticSearchToolInvokeTest(t *testing.T, insertWant, mcpInsertWant, se
 			if tc.isMcp {
 				var mcpResp struct {
 					Error  any `json:"error"`
-					Result struct {
+					Result *struct {
 						Content []struct {
 							Text string `json:"text"`
 						} `json:"content"`
@@ -214,15 +214,18 @@ func RunSemanticSearchToolInvokeTest(t *testing.T, insertWant, mcpInsertWant, se
 				if err := json.Unmarshal(respBody, &mcpResp); err != nil {
 					t.Fatalf("error parsing mcp response: %s", err)
 				}
+				if mcpResp.Error != nil {
+					t.Fatalf("unexpected mcp error: %v (body: %s)", mcpResp.Error, string(respBody))
+				}
 				if config.isMCP {
-					if mcpResp.Error != nil {
-						t.Fatalf("unexpected mcp error: %v (body: %s)", mcpResp.Error, string(respBody))
+					if mcpResp.Result == nil || mcpResp.Result.Content == nil {
+						t.Fatalf("mcp response missing result content array: %s", string(respBody))
 					}
 					if mcpResp.Result.IsError {
 						t.Fatalf("mcp tool returned error result: %s", string(respBody))
 					}
 				}
-				if len(mcpResp.Result.Content) > 0 {
+				if mcpResp.Result != nil && len(mcpResp.Result.Content) > 0 {
 					got = mcpResp.Result.Content[0].Text
 				}
 			} else {
@@ -261,11 +264,16 @@ func SetupPostgresVectorTable(t *testing.T, ctx context.Context, pool *pgxpool.P
 		t.Fatalf("failed to create table %s: %v", tableName, err)
 	}
 
-	return tableName, func(t *testing.T) {
-		if _, err := pool.Exec(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName)); err != nil {
+	// Use a bounded uncanceled context: the caller's ctx may have expired by the
+	// time teardown runs, and vector_test_<uuid> does not match uniqueID sweeps.
+	teardown := RegisterTeardown(t, func() {
+		cleanupCtx, cancel := postgresCleanupContext(ctx)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName)); err != nil {
 			t.Errorf("failed to drop table %s: %v", tableName, err)
 		}
-	}
+	})
+	return tableName, func(*testing.T) { teardown() }
 }
 
 func GetPostgresVectorSearchStmts(vectorTableName string) (string, string) {
