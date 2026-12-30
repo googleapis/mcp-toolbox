@@ -92,6 +92,61 @@ func (t *waitForOperationTransportMCP) RoundTrip(req *http.Request) (*http.Respo
 	return t.transport.RoundTrip(req)
 }
 
+func TestWaitToolMCPListTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, getWaitToolsConfigMCP())
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	inputSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"project": map[string]any{
+				"type":        "string",
+				"description": "The project ID",
+			},
+			"location": map[string]any{
+				"type":        "string",
+				"description": "The location ID",
+			},
+			"operation": map[string]any{
+				"type":        "string",
+				"description": "The operation ID",
+			},
+		},
+		"required": []any{"project", "location", "operation"},
+	}
+
+	expectedTools := []tests.MCPToolManifest{
+		{
+			Name:        "wait-for-op1",
+			Description: "wait for op1",
+			InputSchema: inputSchema,
+		},
+		{
+			Name:        "wait-for-op2",
+			Description: "wait for op2",
+			InputSchema: inputSchema,
+		},
+	}
+
+	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
+		tests.RunMCPToolsListMethod(t, expectedTools)
+	})
+}
+
 func TestWaitToolEndpointsMCP(t *testing.T) {
 	h := &handlerMCP{
 		operations: map[string]*operationMCP{
@@ -127,10 +182,8 @@ func TestWaitToolEndpointsMCP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	args := []string{"--enable-api"}
-
 	toolsFile := getWaitToolsConfigMCP()
-	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
