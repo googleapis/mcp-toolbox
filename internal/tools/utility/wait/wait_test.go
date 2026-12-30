@@ -19,6 +19,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
@@ -95,10 +96,17 @@ func TestInitializeWaitTimeout(t *testing.T) {
 				Type:       "wait",
 				Timeout:    tc.timeout,
 			}
-			_, err := cfg.Initialize(context.Background())
+			tool, err := cfg.Initialize(context.Background())
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("Initialize: %v", err)
+				}
+				manifest, err := tool.Manifest(nil)
+				if err != nil {
+					t.Fatalf("Manifest: %v", err)
+				}
+				if len(manifest.Parameters) != 1 || !strings.Contains(manifest.Parameters[0].Description, tc.timeout) {
+					t.Fatalf("expected duration parameter description to mention configured timeout %q, got %+v", tc.timeout, manifest.Parameters)
 				}
 				return
 			}
@@ -120,51 +128,74 @@ func TestWaitInvokeRespectsTimeout(t *testing.T) {
 		t.Fatalf("Initialize: %v", err)
 	}
 
-	t.Run("duration exceeding timeout is rejected", func(t *testing.T) {
-		_, boxErr := tool.Invoke(context.Background(), nil, parameters.ParamValues{
-			{Name: "duration", Value: "200ms"},
-		}, tools.AccessToken(""))
-		if boxErr == nil {
-			t.Fatal("expected an error for a duration exceeding the configured timeout")
-		}
-	})
-
-	t.Run("duration within timeout succeeds", func(t *testing.T) {
-		if _, boxErr := tool.Invoke(context.Background(), nil, parameters.ParamValues{
-			{Name: "duration", Value: "50ms"},
-		}, tools.AccessToken("")); boxErr != nil {
-			t.Fatalf("expected success: %v", boxErr)
-		}
-	})
-
-	t.Run("non-positive duration is rejected", func(t *testing.T) {
-		_, boxErr := tool.Invoke(context.Background(), nil, parameters.ParamValues{
-			{Name: "duration", Value: "0s"},
-		}, tools.AccessToken(""))
-		if boxErr == nil {
-			t.Fatal("expected an error for a non-positive duration")
-		}
-	})
-
-	t.Run("invalid duration format is rejected", func(t *testing.T) {
-		for _, duration := range []string{"10", "abc", ""} {
+	tcs := []struct {
+		desc     string
+		duration string
+		wantErr  string
+	}{
+		{desc: "duration exceeding timeout is rejected", duration: "200ms", wantErr: "exceeds the configured timeout"},
+		{desc: "duration within timeout succeeds", duration: "50ms"},
+		{desc: "zero duration is rejected", duration: "0s", wantErr: "duration must be positive"},
+		{desc: "negative duration is rejected", duration: "-10ms", wantErr: "duration must be positive"},
+		{desc: "missing unit is rejected", duration: "10", wantErr: "invalid duration format"},
+		{desc: "non-duration string is rejected", duration: "abc", wantErr: "invalid duration format"},
+		{desc: "empty duration is rejected", duration: "", wantErr: "invalid duration format"},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
 			_, boxErr := tool.Invoke(context.Background(), nil, parameters.ParamValues{
-				{Name: "duration", Value: duration},
+				{Name: "duration", Value: tc.duration},
 			}, tools.AccessToken(""))
-			if boxErr == nil || !strings.Contains(boxErr.Error(), "invalid duration format") {
-				t.Errorf("duration %q: got error %v, want an invalid duration format error", duration, boxErr)
+			if tc.wantErr == "" {
+				if boxErr != nil {
+					t.Fatalf("expected success: %v", boxErr)
+				}
+				return
 			}
-		}
-	})
+			if boxErr == nil || !strings.Contains(boxErr.Error(), tc.wantErr) {
+				t.Fatalf("got error %v, want it to contain %q", boxErr, tc.wantErr)
+			}
+		})
+	}
 
-	t.Run("cancelled context aborts the sleep", func(t *testing.T) {
+	t.Run("pre-cancelled context returns immediately", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		_, boxErr := tool.Invoke(ctx, nil, parameters.ParamValues{
-			{Name: "duration", Value: "100ms"},
+			{Name: "duration", Value: "1ns"},
 		}, tools.AccessToken(""))
 		if !errors.Is(boxErr, context.Canceled) {
 			t.Fatalf("got error %v, want context.Canceled", boxErr)
+		}
+	})
+
+	t.Run("cancelled context aborts an in-flight sleep", func(t *testing.T) {
+		longCfg := wait.Config{
+			ConfigBase: tools.ConfigBase{Name: "wait", Description: "wait tool"},
+			Type:       "wait",
+			Timeout:    "5s",
+		}
+		longTool, err := longCfg.Initialize(context.Background())
+		if err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stopCancel := time.AfterFunc(50*time.Millisecond, cancel)
+		defer stopCancel.Stop()
+
+		start := time.Now()
+		_, boxErr := longTool.Invoke(ctx, nil, parameters.ParamValues{
+			{Name: "duration", Value: "5s"},
+		}, tools.AccessToken(""))
+		elapsed := time.Since(start)
+
+		if !errors.Is(boxErr, context.Canceled) {
+			t.Fatalf("got error %v, want context.Canceled", boxErr)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("wait took %v, expected early abort on cancellation", elapsed)
 		}
 	})
 }

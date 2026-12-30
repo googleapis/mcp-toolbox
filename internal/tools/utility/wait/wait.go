@@ -69,7 +69,10 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 	if timeout <= 0 {
 		return nil, fmt.Errorf("timeout must be positive for tool %q: %v", cfg.Name, timeout)
 	}
-	durationParameter := parameters.NewStringParameter("duration", "The duration to wait for, specified as a string (e.g., '10s', '2m', '1h').")
+	durationParameter := parameters.NewStringParameter(
+		"duration",
+		fmt.Sprintf("The duration to wait for, specified as a string with a unit (e.g., '500ms', '10s'). Must be positive and at most %v.", timeout),
+	)
 	params := parameters.Parameters{durationParameter}
 
 	t := Tool{
@@ -116,6 +119,9 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 
 	// Sleep, but abort early if the request is cancelled.
+	if err := ctx.Err(); err != nil {
+		return nil, util.NewAgentError("wait cancelled", err)
+	}
 	timer := time.NewTimer(totalDuration)
 	defer timer.Stop()
 	select {
