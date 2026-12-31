@@ -16,11 +16,14 @@ package mssql
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
@@ -70,6 +73,12 @@ func setupMSSQLMCPServer(t *testing.T, ctx context.Context) (string, string, str
 	toolsFile = tests.AddMSSQLPrebuiltToolConfig(t, toolsFile)
 	toolsFile = addNonCloudMSSQLPrebuiltToolConfig(t, toolsFile)
 
+	startMSSQLMCPServer(t, ctx, toolsFile)
+	return tableNameParam, tableNameAuth, tableNameTemplateParam
+}
+
+func startMSSQLMCPServer(t *testing.T, ctx context.Context, toolsFile map[string]any) {
+	t.Helper()
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
@@ -83,8 +92,6 @@ func setupMSSQLMCPServer(t *testing.T, ctx context.Context) (string, string, str
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
-
-	return tableNameParam, tableNameAuth, tableNameTemplateParam
 }
 
 func TestMSSQLMCPListTools(t *testing.T) {
@@ -142,4 +149,67 @@ func TestMSSQLMCPCallTool(t *testing.T) {
 	// Run the SQL Server specific tool test over MCP
 	tests.RunMSSQLListTablesTest(t, tableNameParam, tableNameAuth, tests.WithMCPExec())
 	tests.RunMSSQLGetDatabaseObjectSourceCodeTest(t, tableNameParam, tableNameAuth, tests.WithMCPExec())
+}
+
+func TestMSSQLMCPDataTypes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	t.Cleanup(cancel)
+	startMSSQLMCPServer(t, ctx, map[string]any{
+		"sources": map[string]any{
+			"mssql": getMsSQLVars(t),
+		},
+		"tools": map[string]any{
+			"execute-sql": map[string]any{
+				"type":        "mssql-execute-sql",
+				"source":      "mssql",
+				"description": "Execute a SQL statement",
+			},
+		},
+	})
+
+	cases := []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{
+			name: "Unicode",
+			sql:  "SELECT CAST(N'你好 🌏' AS nvarchar(max)) AS [value]",
+			want: "你好 🌏",
+		},
+		{
+			name: "long text",
+			// Casting the input to nvarchar(max) prevents REPLICATE from truncating at 8,000 bytes.
+			sql:  "SELECT REPLICATE(CAST(N'x' AS nvarchar(max)), 5000) + N'끝' AS [value]",
+			want: strings.Repeat("x", 5000) + "끝",
+		},
+		{
+			name: "JSON text",
+			sql:  "SELECT (SELECT N'你好' AS greeting, 42 AS [count] FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) AS [value]",
+			want: `{"greeting":"你好","count":42}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, resp, err := tests.InvokeMCPTool(t, "execute-sql", map[string]any{"sql": tc.sql}, nil)
+			if err != nil {
+				t.Fatalf("calling execute-sql: %v", err)
+			}
+			if status != http.StatusOK || resp.Error != nil || resp.Result.IsError {
+				t.Fatalf("execute-sql failed (HTTP %d): %+v", status, resp)
+			}
+			if len(resp.Result.Content) != 1 || resp.Result.Content[0].Type != "text" {
+				t.Fatalf("expected one text result, got %+v", resp.Result.Content)
+			}
+			var row struct {
+				Value string `json:"value"`
+			}
+			if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &row); err != nil {
+				t.Fatalf("decoding SQL result row: %v", err)
+			}
+			if diff := cmp.Diff(tc.want, row.Value); diff != "" {
+				t.Errorf("unexpected SQL result (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
