@@ -193,9 +193,10 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		case addressUseKey:
 			opts = append(opts, googleapi.QueryParameter("address-use", val))
 		case nameKey:
-			parts := strings.Split(val, " ")
-			for _, part := range parts {
-				opts = append(opts, googleapi.QueryParameter("name", part))
+			// Send every word in one option. A later QueryParameter option
+			// for the same key replaces the earlier one.
+			if parts := strings.Fields(val); len(parts) != 0 {
+				opts = append(opts, googleapi.QueryParameter("name", parts...))
 			}
 		case givenNameKey:
 			opts = append(opts, googleapi.QueryParameter("given", val))
