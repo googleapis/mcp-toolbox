@@ -2879,8 +2879,7 @@ func TestLooker(t *testing.T) {
 	testFieldValueSuggestions(t, "basic", []byte("{\"model\": \"system__activity\", \"explore\": \"history\", \"field\": \"history.source\"}"), wantSuggestions)
 
 	// Verify that search term filtering works
-	wantResult = "{\"suggestions\":[]}"
-	tests.RunToolInvokeParametersTest(t, "get_field_value_suggestions", []byte(`{"model": "system__activity", "explore": "history", "field": "history.source", "term": "sq"}`), wantResult)
+	testFieldValueSuggestionsTerm(t, "sq")
 
 	// Verify that conditional filtering based on other fields works
 	wantSuggestions = []string{"suggest"}
@@ -3137,6 +3136,42 @@ func testFieldValueSuggestions(t *testing.T, name string, params []byte, want []
 		for _, w := range want {
 			if !gotSuggestions[w] {
 				t.Errorf("missing suggestion %q: got %v", w, got.Suggestions)
+			}
+		}
+	})
+}
+
+// testFieldValueSuggestionsTerm asserts that every suggestion returned for a search
+// term contains it. The list may be empty, because it depends on what the live System
+// Activity data holds.
+func testFieldValueSuggestionsTerm(t *testing.T, term string) {
+	t.Helper()
+	t.Run("invoke get_field_value_suggestions/with_term", func(t *testing.T) {
+		url := "http://127.0.0.1:5000/api/tool/get_field_value_suggestions/invoke"
+		params := fmt.Sprintf(`{"model": "system__activity", "explore": "history", "field": "history.source", "term": %q}`, term)
+		resp, bodyBytes := tests.RunRequest(t, http.MethodPost, url, bytes.NewBufferString(params), nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("unexpected status code: got %d, want %d. Body: %s", resp.StatusCode, http.StatusOK, string(bodyBytes))
+		}
+
+		var respBody struct {
+			Result string `json:"result"`
+		}
+		if err := json.Unmarshal(bodyBytes, &respBody); err != nil {
+			t.Fatalf("error parsing response body: %v", err)
+		}
+		var got struct {
+			Suggestions *[]string `json:"suggestions"`
+		}
+		if err := json.Unmarshal([]byte(respBody.Result), &got); err != nil {
+			t.Fatalf("error parsing result body: %v", err)
+		}
+		if got.Suggestions == nil {
+			t.Fatalf("no suggestions list in result: %s", respBody.Result)
+		}
+		for _, s := range *got.Suggestions {
+			if !strings.Contains(strings.ToLower(s), term) {
+				t.Errorf("suggestion %q does not contain %q", s, term)
 			}
 		}
 	})
