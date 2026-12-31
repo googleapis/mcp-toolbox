@@ -172,6 +172,18 @@ scopesRequired:
 
 If a client attempts to invoke this tool without the required scopes, the server will return an HTTP 403 Forbidden response with a `WWW-Authenticate` header challenge indicating the missing scopes, as per the MCP Auth specification.
 
+By default, such tools are still listed to every client. Set `filterToolsByScopes: true` on the auth service to also hide them from `tools/list` (and `groups/get`) for tokens that lack their scopes. In protocol versions that return cache hints, filtered list results are marked with `cacheScope: private`, since they depend on the caller's token.
+
+```yaml
+kind: authService
+name: my-generic-auth
+type: generic
+audience: ${YOUR_TOKEN_AUDIENCE}
+authorizationServer: https://your-provider.com
+mcpEnabled: true
+filterToolsByScopes: true
+```
+
 {{< notice tip >}} Use environment variable replacement with the format
 ${ENV_NAME} instead of hardcoding your secrets into the configuration file.
 {{< /notice >}}
@@ -189,6 +201,7 @@ ${ENV_NAME} instead of hardcoding your secrets into the configuration file.
 | authorizationServer    |  string  |     true     | The base URL of your OIDC provider. The service will append `/.well-known/openid-configuration` to discover the JWKS URI. HTTP is allowed but logs a warning.                                         |
 | mcpEnabled             |   bool   |    false     | Indicates if MCP endpoint authentication should be applied. Defaults to false.                                                                                                                        |
 | scopesRequired         | []string |    false     | A list of required scopes that must be present in the token's `scope` claim to be considered valid. Disallowed if `mcpEnabled` is false.                                                             |
+| filterToolsByScopes    |   bool   |    false     | Hides tools from list results when the token lacks their [tool-level scopes](#tool-level-scopes). Defaults to false. Disallowed if `mcpEnabled` is false.                                           |
 | introspectionEndpoint  |  string  |    false     | Optional override for the token introspection URL. Useful if the provider does not list it in OIDC discovery (e.g., Google). Disallowed if `mcpEnabled` is false.                                   |
 | introspectionMethod    |  string  |    false     | HTTP method to use for introspection. Defaults to "POST". Set to "GET" for providers like Google. Disallowed if `mcpEnabled` is false.                                                               |
 | introspectionParamName |  string  |    false     | Parameter name for the token in the introspection request. Defaults to "token". Set to "access_token" for Google. Disallowed if `mcpEnabled` is false.                                               |

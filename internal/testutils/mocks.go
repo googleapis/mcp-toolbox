@@ -192,10 +192,6 @@ func (t MockTool) GetAuthTokenHeaderName(sources.Source) (string, error) {
 	return "Authorization", nil
 }
 
-func (t MockTool) GetScopesRequired() []string {
-	return nil
-}
-
 func (t MockTool) HasSecureParams() bool {
 	for _, p := range t.StaticParameters {
 		if p != nil && p.GetSecure() {

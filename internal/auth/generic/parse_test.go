@@ -81,6 +81,28 @@ func TestParseFromYaml(t *testing.T) {
 				},
 			},
 		},
+		{
+			desc: "filterToolsByScopes, mcpEnabled true",
+			in: `
+			kind: authService
+			name: my-generic-auth
+			type: generic
+			authorizationServer: https://example.com
+			audience: my-audience
+			filterToolsByScopes: true
+			mcpEnabled: true
+			`,
+			want: map[string]auth.AuthServiceConfig{
+				"my-generic-auth": generic.Config{
+					Name:                "my-generic-auth",
+					Type:                "generic",
+					AuthorizationServer: "https://example.com",
+					Audience:            "my-audience",
+					FilterToolsByScopes: true,
+					McpEnabled:          true,
+				},
+			},
+		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {

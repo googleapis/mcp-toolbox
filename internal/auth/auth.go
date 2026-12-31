@@ -48,6 +48,7 @@ type MCPAuthService interface {
 	AuthService
 	IsMCPEnabled() bool
 	GetScopesRequired() []string
+	FiltersToolsByScopes() bool
 	GetAuthorizationServer() string
 	ValidateMCPAuth(context.Context, http.Header) (map[string]any, error)
 }

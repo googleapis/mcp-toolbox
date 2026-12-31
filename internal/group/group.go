@@ -26,6 +26,7 @@ import (
 const (
 	DefaultTTLMs      = 300000   // default TTL for groups in milliseconds (5 minutes)
 	DefaultCacheScope = "public" // default cache scope for groups
+	CacheScopePrivate = "private"
 )
 
 // GroupConfig is the parsed configuration for a group: a single named collection
