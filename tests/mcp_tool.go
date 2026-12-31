@@ -660,7 +660,7 @@ func GetPostgresPrebuiltMCPExpectedTools() []MCPToolManifest {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"output_format": map[string]any{"default": "detailed", "description": "Optional: Use 'simple' for names only or 'detailed' for full info.", "type": "string"},
+					"output_format": map[string]any{"default": "detailed", "description": "Optional: Use 'simple' for names only, 'compact' for compact DDL (columns, NOT NULL, PK/FK), or 'detailed' for full info.", "type": "string"},
 					"table_names":   map[string]any{"default": "", "description": "Optional: A comma-separated list of table names. If empty, details for all tables will be listed.", "type": "string"},
 				},
 				"required": []any{},
