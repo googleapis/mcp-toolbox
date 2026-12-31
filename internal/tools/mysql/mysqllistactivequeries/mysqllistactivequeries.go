@@ -57,7 +57,9 @@ const listActiveQueriesStatementMySQL = `
         AND User NOT IN ('system user', 'event_scheduler')
         AND (t.trx_id is NOT NULL OR command != 'Sleep')
     ORDER BY
-        t.trx_started
+        t.trx_started IS NULL,
+        t.trx_started,
+        p.time DESC
     LIMIT ?;
 `
 
@@ -89,7 +91,9 @@ const listActiveQueriesStatementCloudSQLMySQL = `
         AND User NOT IN ('system user', 'event_scheduler')
         AND (t.trx_id is NOT NULL OR command != 'sleep')
     ORDER BY
-        t.trx_started
+        t.trx_started IS NULL,
+        t.trx_started,
+        p.time DESC
     LIMIT ?;
 `
 

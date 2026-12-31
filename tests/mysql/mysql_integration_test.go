@@ -15,12 +15,16 @@
 package mysql
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -217,10 +221,99 @@ func TestMySQLToolEndpoints(t *testing.T) {
 	const expectedOwner = ""
 	tests.RunMySQLListTablesTest(t, MySQLDatabase, tableNameParam, tableNameAuth, expectedOwner)
 	tests.RunMySQLListActiveQueriesTest(t, ctx, pool)
+	runMySQLListActiveQueriesOrderTest(t, ctx, pool)
 	tests.RunMySQLListTablesMissingUniqueIndexes(t, ctx, pool, MySQLDatabase)
 	tests.RunMySQLListTableFragmentationTest(t, MySQLDatabase, tableNameParam, tableNameAuth)
 	tests.RunMySQLGetQueryPlanTest(t, ctx, pool, MySQLDatabase, tableNameParam)
 	tests.RunMySQLListAllLocks(t, ctx, pool, MySQLDatabase)
 	tests.RunMySQLShowQueryStats(t, ctx, pool, MySQLDatabase)
 	tests.RunMySQLListTableStatsTest(t, ctx, pool, MySQLDatabase, tableNameParam, tableNameAuth)
+}
+
+// runMySQLListActiveQueriesOrderTest checks that list_active_queries returns
+// queries that run inside a transaction before queries that do not. Rows
+// without a transaction have a NULL trx_started, and with the limit applied
+// they must not push the oldest open transactions out of the result.
+func runMySQLListActiveQueriesOrderTest(t *testing.T, ctx context.Context, pool *sql.DB) {
+	suffix := strings.ReplaceAll(uuid.New().String(), "-", "")[:8]
+	trxTag := "test_mysql_order_trx_" + suffix
+	noTrxTag := "test_mysql_order_notrx_" + suffix
+	const sleepSecs = 6
+
+	trxConn, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatalf("unable to get connection: %s", err)
+	}
+	defer trxConn.Close()
+	noTrxConn, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatalf("unable to get connection: %s", err)
+	}
+	defer noTrxConn.Close()
+
+	// START TRANSACTION WITH CONSISTENT SNAPSHOT starts the InnoDB transaction
+	// right away, so it is listed in information_schema.innodb_trx.
+	if _, err := trxConn.ExecContext(ctx, "START TRANSACTION WITH CONSISTENT SNAPSHOT"); err != nil {
+		t.Fatalf("unable to start transaction: %s", err)
+	}
+	defer func() {
+		if _, err := trxConn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); err != nil {
+			t.Errorf("unable to roll back transaction: %s", err)
+		}
+	}()
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	runSleep := func(conn *sql.Conn, tag string) {
+		defer wg.Done()
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("SELECT sleep(%d), '%s'", sleepSecs, tag)); err != nil {
+			t.Errorf("executing 'SELECT sleep' failed: %s", err)
+		}
+	}
+	wg.Add(2)
+	go runSleep(trxConn, trxTag)
+	go runSleep(noTrxConn, noTrxTag)
+	time.Sleep(2 * time.Second)
+
+	const api = "http://127.0.0.1:5000/api/tool/list_active_queries/invoke"
+	resp, respBody := tests.RunRequest(t, http.MethodPost, api, bytes.NewBufferString(`{}`), nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, http.StatusOK, string(respBody))
+	}
+	var bodyWrapper struct {
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(respBody, &bodyWrapper); err != nil {
+		t.Fatalf("error decoding response wrapper: %v", err)
+	}
+	var resultString string
+	if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
+		resultString = string(bodyWrapper.Result)
+	}
+	var rows []struct {
+		Query      string `json:"query"`
+		TrxStarted any    `json:"trx_started"`
+	}
+	if err := json.Unmarshal([]byte(resultString), &rows); err != nil {
+		t.Fatalf("failed to unmarshal result: %v, result: %s", err, resultString)
+	}
+
+	trxIdx, noTrxIdx := -1, -1
+	for i, row := range rows {
+		switch {
+		case strings.Contains(row.Query, trxTag):
+			trxIdx = i
+			if row.TrxStarted == nil {
+				t.Errorf("trx_started is null for the query in a transaction: %s", resultString)
+			}
+		case strings.Contains(row.Query, noTrxTag):
+			noTrxIdx = i
+		}
+	}
+	if trxIdx == -1 || noTrxIdx == -1 {
+		t.Fatalf("both test queries should be listed, got indexes %d and %d: %s", trxIdx, noTrxIdx, resultString)
+	}
+	if trxIdx > noTrxIdx {
+		t.Errorf("the query in a transaction (row %d) should be listed before the query without one (row %d): %s", trxIdx, noTrxIdx, resultString)
+	}
 }
