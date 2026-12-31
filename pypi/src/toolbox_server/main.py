@@ -1,23 +1,31 @@
+import contextlib
 import os
 import platform
+import stat
 import subprocess
 import sys
 from importlib import resources
 import toolbox_server
 
+
+@contextlib.contextmanager
 def get_binary_path():
-    """Locates the embedded Go binary within the wheel."""
+    """Yields the path to the embedded Go binary while keeping its resource active."""
     system = platform.system()
     bin_name = "toolbox.exe" if system == "Windows" else "toolbox"
 
-    try:
-        binary_resource = resources.files(toolbox_server) / "bin" / bin_name
-        with resources.as_file(binary_resource) as executable_path:
-            if not executable_path.exists():
-                 raise FileNotFoundError(f"Binary not found at {executable_path}")
-            return str(executable_path)
-    except Exception as e:
-        raise FileNotFoundError(f"Could not locate binary {bin_name} for {system}: {e}")
+    with contextlib.ExitStack() as stack:
+        try:
+            binary_resource = resources.files(toolbox_server) / "bin" / bin_name
+            executable_path = stack.enter_context(resources.as_file(binary_resource))
+            if not executable_path.is_file():
+                raise FileNotFoundError(f"Binary not found at {executable_path}")
+        except Exception as e:
+            raise FileNotFoundError(
+                f"Could not locate binary {bin_name} for {system}: {e}"
+            ) from e
+        yield str(executable_path)
+
 
 def run():
     """Executes the embedded Go binary."""
@@ -26,25 +34,26 @@ def run():
         sys.exit(1)
 
     try:
-        binary_path = get_binary_path()
+        with get_binary_path() as binary_path:
+            try:
+                if not os.access(binary_path, os.X_OK):
+                    os.chmod(binary_path, stat.S_IMODE(os.stat(binary_path).st_mode) | stat.S_IXUSR)
+
+                # Run the binary and pass through all command-line arguments.
+                # We use subprocess.run since it is simpler and handles process wait automatically.
+                result = subprocess.run([binary_path] + sys.argv[1:])
+            except KeyboardInterrupt:
+                print("Toolbox execution interrupted.", file=sys.stderr)
+                sys.exit(1)
+            except Exception as e:
+                print(f"Error running toolbox binary: {e}", file=sys.stderr)
+                sys.exit(1)
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if not os.access(binary_path, os.X_OK):
-         os.chmod(binary_path, 0o755)
+    sys.exit(result.returncode)
 
-    try:
-        # Run the binary and pass through all command-line arguments.
-        # We use subprocess.run since it is simpler and handles process wait automatically.
-        result = subprocess.run([binary_path] + sys.argv[1:])
-        sys.exit(result.returncode)
-    except KeyboardInterrupt:
-        print("Toolbox execution interrupted.", file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print(f"Error running toolbox binary: {e}", file=sys.stderr)
-        sys.exit(1)
 
 if __name__ == "__main__":
     run()

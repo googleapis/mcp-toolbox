@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-const { spawn } = require('child_process');
+const { execFileSync, spawn } = require('child_process');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
@@ -35,9 +35,8 @@ if (os.platform() !== 'win32') {
   try {
     fs.chmodSync(binPath, 0o755);
     if (os.platform() === 'darwin') {
-      const { execSync } = require('child_process');
       try {
-        execSync(`xattr -d com.apple.quarantine "${binPath}"`, { stdio: 'ignore' });
+        execFileSync('/usr/bin/xattr', ['-d', 'com.apple.quarantine', binPath], { stdio: 'ignore' });
       } catch (e) {
       }
     }

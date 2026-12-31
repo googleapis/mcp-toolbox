@@ -1,7 +1,6 @@
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
-const { execSync } = require('child_process');
 
 // 1. Configuration
 const PLATFORM_MAP = {
@@ -70,7 +69,7 @@ https.get(url, function(response) {
       // 6. Make executable (Unix only)
       if (targetPlatform !== 'win32') {
         try {
-          execSync(`chmod +x "${destPath}"`);
+          fs.chmodSync(destPath, 0o755);
         } catch (err) {
           console.warn("Could not set executable permissions (chmod failed).");
         }
