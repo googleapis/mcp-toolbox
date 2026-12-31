@@ -16,6 +16,7 @@ package sources
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -58,6 +59,47 @@ func TestNormalizeValueBits(t *testing.T) {
 	result := NormalizeValue([]any{pgtype.Bits{Bytes: []byte{0x80}, Len: 1, Valid: true}, nil}, 1561)
 	if arr, ok := result.([]any); !ok || len(arr) != 2 || arr[0] != "1" || arr[1] != nil {
 		t.Errorf("Expected []any with normalized bit values, got %#v", result)
+	}
+}
+
+func TestPreserveJSONNumbers(t *testing.T) {
+	m := pgtype.NewMap()
+	PreserveJSONNumbers(m)
+	tcs := []struct {
+		name   string
+		oid    uint32
+		format int16
+		in     string
+		want   string
+	}{
+		{name: "jsonb integer above 2^53", oid: pgtype.JSONBOID, format: pgtype.TextFormatCode, in: `{"id": 9007199254740993}`, want: `{"id":9007199254740993}`},
+		{name: "json integer above 2^53", oid: pgtype.JSONOID, format: pgtype.TextFormatCode, in: `{"id": 9007199254740993}`, want: `{"id":9007199254740993}`},
+		{name: "jsonb in binary format", oid: pgtype.JSONBOID, format: pgtype.BinaryFormatCode, in: "\x01" + `{"id": 9007199254740993}`, want: `{"id":9007199254740993}`},
+		{name: "max unsigned 64-bit integer", oid: pgtype.JSONBOID, format: pgtype.TextFormatCode, in: `[18446744073709551615]`, want: `[18446744073709551615]`},
+		{name: "high precision decimal", oid: pgtype.JSONBOID, format: pgtype.TextFormatCode, in: `{"amount": 12345678901234567.89}`, want: `{"amount":12345678901234567.89}`},
+		{name: "top-level number", oid: pgtype.JSONBOID, format: pgtype.TextFormatCode, in: `1234567890123456789`, want: `1234567890123456789`},
+		{name: "other values unchanged", oid: pgtype.JSONBOID, format: pgtype.TextFormatCode, in: `{"a": 1, "b": [true, null, "x"], "c": 1.5}`, want: `{"a":1,"b":[true,null,"x"],"c":1.5}`},
+		{name: "jsonb array", oid: pgtype.JSONBArrayOID, format: pgtype.TextFormatCode, in: `{"{\"id\": 9007199254740993}",NULL}`, want: `[{"id":9007199254740993},null]`},
+		{name: "json array", oid: pgtype.JSONArrayOID, format: pgtype.TextFormatCode, in: `{"{\"id\": 9007199254740993}",NULL}`, want: `[{"id":9007199254740993},null]`},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			dt, ok := m.TypeForOID(tc.oid)
+			if !ok {
+				t.Fatalf("unknown OID %d", tc.oid)
+			}
+			val, err := dt.Codec.DecodeValue(m, tc.oid, tc.format, []byte(tc.in))
+			if err != nil {
+				t.Fatalf("unable to decode %s: %v", tc.in, err)
+			}
+			got, err := json.Marshal(val)
+			if err != nil {
+				t.Fatalf("unable to marshal %v: %v", val, err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+		})
 	}
 }
 

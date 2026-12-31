@@ -34,6 +34,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/util"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -150,6 +151,29 @@ func pgBitsText(val any) (string, bool) {
 		}
 	}
 	return sb.String(), true
+}
+
+// PreserveJSONNumbers makes a pgx type map decode numbers inside json and jsonb
+// values as json.Number. The default codecs decode them as float64, which
+// rounds integers above 2^53, so {"id": 9007199254740993} would be returned as
+// {"id": 9007199254740992}.
+func PreserveJSONNumbers(m *pgtype.Map) {
+	unmarshal := func(data []byte, v any) error {
+		return util.DecodeJSON(bytes.NewReader(data), v)
+	}
+	jsonType := &pgtype.Type{Name: "json", OID: pgtype.JSONOID, Codec: &pgtype.JSONCodec{Marshal: json.Marshal, Unmarshal: unmarshal}}
+	jsonbType := &pgtype.Type{Name: "jsonb", OID: pgtype.JSONBOID, Codec: &pgtype.JSONBCodec{Marshal: json.Marshal, Unmarshal: unmarshal}}
+	m.RegisterType(jsonType)
+	m.RegisterType(jsonbType)
+	m.RegisterType(&pgtype.Type{Name: "_json", OID: pgtype.JSONArrayOID, Codec: &pgtype.ArrayCodec{ElementType: jsonType}})
+	m.RegisterType(&pgtype.Type{Name: "_jsonb", OID: pgtype.JSONBArrayOID, Codec: &pgtype.ArrayCodec{ElementType: jsonbType}})
+}
+
+// AfterConnectPostgres prepares a new PostgreSQL connection for use by the
+// sources. It is meant to be set as the AfterConnect hook of a pgxpool config.
+func AfterConnectPostgres(_ context.Context, conn *pgx.Conn) error {
+	PreserveJSONNumbers(conn.TypeMap())
+	return nil
 }
 
 // GetCloudSQLDialOpts retrieve dial options with the right ip type and user agent for cloud sql
