@@ -427,8 +427,8 @@ type btTableSeed struct {
 func seedOneBigtableTable(ctx context.Context, adminClient *bigtable.AdminClient, dataClient *bigtable.Client, tableName, columnFamilyName string, muts []*bigtable.Mutation, rowKeys []string) error {
 	conf := &bigtable.TableConf{
 		TableID: tableName,
-		Families: map[string]bigtable.GCPolicy{
-			columnFamilyName: bigtable.NoGcPolicy(),
+		ColumnFamilies: map[string]bigtable.Family{
+			columnFamilyName: {},
 		},
 	}
 	if err := adminClient.CreateTableFromConf(ctx, conf); err != nil && status.Code(err) != codes.AlreadyExists {
