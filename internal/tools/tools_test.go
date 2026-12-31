@@ -154,14 +154,126 @@ func TestIsAuthorized(t *testing.T) {
 	}
 }
 
+type clientAuthMockSource struct {
+	testutils.MockSource
+	useClientAuth bool
+}
+
+func (s clientAuthMockSource) UseClientAuthorization() bool {
+	return s.useClientAuth
+}
+
+type oauthProxyMockSource struct {
+	testutils.MockSource
+	clientOAuth bool
+}
+
+var _ sources.OAuthProxySource = oauthProxyMockSource{}
+
+func (s oauthProxyMockSource) ClientOAuthEnabled() bool { return s.clientOAuth }
+func (s oauthProxyMockSource) OAuthAuthorizationEndpoint() string {
+	return "https://auth.example/authorize"
+}
+func (s oauthProxyMockSource) OAuthTokenEndpoint() string { return "https://auth.example/token" }
+
+type dualAuthMockSource struct {
+	oauthProxyMockSource
+	useClientAuth bool
+}
+
+func (s dualAuthMockSource) UseClientAuthorization() bool {
+	return s.useClientAuth
+}
+
 func TestBaseToolRequiresClientAuthorization(t *testing.T) {
-	b := tools.NewBaseTool(testutils.MockToolConfig{}, nil, tools.Manifest{}, nil)
-	got, err := b.RequiresClientAuthorization(nil)
-	if err != nil {
-		t.Fatalf("RequiresClientAuthorization() error = %v", err)
+	sourceless := tools.NewBaseTool(testutils.MockToolConfig{ConfigBase: tools.ConfigBase{Name: "sourceless"}}, nil, tools.Manifest{}, nil)
+	sourced := tools.NewBaseTool(testutils.MockToolConfig{ConfigBase: tools.ConfigBase{Name: "sourced"}, Source: "my-src"}, nil, tools.Manifest{}, nil)
+
+	tcs := []struct {
+		desc    string
+		tool    tools.BaseTool[testutils.MockToolConfig]
+		src     sources.Source
+		want    bool
+		wantErr bool
+	}{
+		{
+			desc: "sourceless tool with nil source",
+			tool: sourceless,
+			src:  nil,
+			want: false,
+		},
+		{
+			desc: "sourceless tool with client OAuth source still checks source",
+			tool: sourceless,
+			src:  clientAuthMockSource{useClientAuth: true},
+			want: true,
+		},
+		{
+			desc:    "sourced tool with nil source fails closed",
+			tool:    sourced,
+			src:     nil,
+			wantErr: true,
+		},
+		{
+			desc: "sourced tool with non-oauth source",
+			tool: sourced,
+			src:  testutils.MockSource{},
+			want: false,
+		},
+		{
+			desc: "UseClientAuthorization false",
+			tool: sourced,
+			src:  clientAuthMockSource{useClientAuth: false},
+			want: false,
+		},
+		{
+			desc: "UseClientAuthorization true",
+			tool: sourced,
+			src:  clientAuthMockSource{useClientAuth: true},
+			want: true,
+		},
+		{
+			desc: "OAuthProxySource ClientOAuthEnabled false",
+			tool: sourced,
+			src:  oauthProxyMockSource{clientOAuth: false},
+			want: false,
+		},
+		{
+			desc: "OAuthProxySource ClientOAuthEnabled true",
+			tool: sourced,
+			src:  oauthProxyMockSource{clientOAuth: true},
+			want: true,
+		},
+		{
+			desc: "dual source fails closed if either reports client OAuth enabled",
+			tool: sourced,
+			src: dualAuthMockSource{
+				oauthProxyMockSource: oauthProxyMockSource{clientOAuth: true},
+				useClientAuth:        false,
+			},
+			want: true,
+		},
 	}
-	if got {
-		t.Errorf("RequiresClientAuthorization() = true, want false")
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			got, err := tc.tool.RequiresClientAuthorization(tc.src)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("RequiresClientAuthorization() = (%v, nil), want error", got)
+				}
+				if got {
+					t.Errorf("RequiresClientAuthorization() = true on error, want false")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RequiresClientAuthorization() error = %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("RequiresClientAuthorization() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

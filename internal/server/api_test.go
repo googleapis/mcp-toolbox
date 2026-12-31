@@ -16,17 +16,22 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/googleapis/mcp-toolbox/internal/group"
+	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
@@ -482,5 +487,128 @@ func TestApiRejectsSecureParams(t *testing.T) {
 	}
 	if !strings.Contains(res.Result, `parameter \"query\" is required`) {
 		t.Fatalf("expected missing parameter error in result, got %q", res.Result)
+	}
+}
+
+type clientAuthTestSource struct {
+	testutils.MockSource
+	useClientAuth bool
+}
+
+func (s clientAuthTestSource) UseClientAuthorization() bool {
+	return s.useClientAuth
+}
+
+// baseOnlyTool embeds BaseTool without overriding RequiresClientAuthorization.
+type baseOnlyTool struct {
+	tools.BaseTool[testutils.MockToolConfig]
+	invoked *atomic.Int32
+}
+
+var _ tools.Tool = baseOnlyTool{}
+
+func (t baseOnlyTool) ToConfig() tools.ToolConfig          { return t.Cfg }
+func (t baseOnlyTool) ValidateSource(sources.Source) error { return nil }
+func (t baseOnlyTool) Invoke(context.Context, sources.Source, parameters.ParamValues, tools.AccessToken) (any, util.ToolboxError) {
+	t.invoked.Add(1)
+	return "ok", nil
+}
+
+func TestBaseToolClientAuthorizationEnforced(t *testing.T) {
+	oauthCalls := &atomic.Int32{}
+	plainCalls := &atomic.Int32{}
+
+	newTool := func(name, source string, counter *atomic.Int32) baseOnlyTool {
+		cfg := testutils.MockToolConfig{
+			ConfigBase: tools.ConfigBase{Name: name, Description: name},
+			Source:     source,
+			Type:       "mock-tool",
+		}
+		return baseOnlyTool{
+			BaseTool: tools.NewBaseTool(cfg, tools.NewReadOnlyAnnotations(), tools.Manifest{Description: name}, nil),
+			invoked:  counter,
+		}
+	}
+
+	sourcesMap := map[string]sources.Source{
+		"oauth-src": clientAuthTestSource{useClientAuth: true},
+		"plain-src": clientAuthTestSource{useClientAuth: false},
+	}
+	toolsMap := map[string]tools.Tool{
+		"oauth_tool": newTool("oauth_tool", "oauth-src", oauthCalls),
+		"plain_tool": newTool("plain_tool", "plain-src", plainCalls),
+	}
+	groups := map[string]group.Group{
+		"": group.NewGroup(group.GroupConfig{
+			Name:      "",
+			ToolNames: []string{"oauth_tool", "plain_tool"},
+		}),
+	}
+	withSources := func(s *Server) {
+		s.PrimitiveMgr = primitives.NewPrimitiveManager(sourcesMap, nil, nil, toolsMap, nil, nil, nil, groups)
+	}
+
+	apiR, apiShutdown := setUpServer(t, "api", toolsMap, nil, nil, nil, groups, withSources)
+	defer apiShutdown()
+	apiTS := runServer(apiR, false)
+	defer apiTS.Close()
+
+	mcpR, mcpShutdown := setUpServer(t, "mcp", toolsMap, nil, nil, nil, groups, withSources)
+	defer mcpShutdown()
+	mcpTS := runServer(mcpR, false)
+	defer mcpTS.Close()
+
+	// Without Authorization header: API returns 401 and MCP returns missing access token error.
+	resp, body, err := runRequest(apiTS, http.MethodPost, "/tool/oauth_tool/invoke", bytes.NewBufferString(`{}`), nil)
+	if err != nil {
+		t.Fatalf("POST /tool/oauth_tool/invoke failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("POST /tool/oauth_tool/invoke without auth status = %d, want 401; body=%s", resp.StatusCode, body)
+	}
+
+	mcpReq := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oauth_tool","arguments":{}}}`
+	resp, body, err = runRequest(mcpTS, http.MethodPost, "/", bytes.NewBufferString(mcpReq), nil)
+	if err != nil {
+		t.Fatalf("POST /mcp oauth_tool failed: %v", err)
+	}
+	if !strings.Contains(string(body), "missing access token") {
+		t.Fatalf("POST /mcp oauth_tool without auth status=%d body=%s, want missing access token error", resp.StatusCode, body)
+	}
+	if oauthCalls.Load() != 0 {
+		t.Fatalf("oauth_tool Invoke called %d times without Authorization header, want 0", oauthCalls.Load())
+	}
+
+	// With Authorization header: API and MCP allow the call.
+	authHeaders := map[string]string{"Authorization": "Bearer test-token"}
+	resp, body, err = runRequest(apiTS, http.MethodPost, "/tool/oauth_tool/invoke", bytes.NewBufferString(`{}`), authHeaders)
+	if err != nil {
+		t.Fatalf("POST /tool/oauth_tool/invoke with auth failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /tool/oauth_tool/invoke with auth status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+
+	resp, body, err = runRequest(mcpTS, http.MethodPost, "/", bytes.NewBufferString(mcpReq), authHeaders)
+	if err != nil {
+		t.Fatalf("POST /mcp oauth_tool with auth failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(body), "missing access token") {
+		t.Fatalf("POST /mcp oauth_tool with auth status=%d body=%s, want 200 success", resp.StatusCode, body)
+	}
+	if oauthCalls.Load() != 2 {
+		t.Fatalf("oauth_tool Invoke called %d times with Authorization header, want 2", oauthCalls.Load())
+	}
+
+	// Tool bound to a source with UseClientAuthorization() == false works without Authorization header.
+	resp, body, err = runRequest(apiTS, http.MethodPost, "/tool/plain_tool/invoke", bytes.NewBufferString(`{}`), nil)
+	if err != nil {
+		t.Fatalf("POST /tool/plain_tool/invoke failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /tool/plain_tool/invoke status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	if plainCalls.Load() != 1 {
+		t.Fatalf("plain_tool Invoke called %d times, want 1", plainCalls.Load())
 	}
 }
