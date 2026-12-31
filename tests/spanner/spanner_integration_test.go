@@ -326,11 +326,11 @@ func TestSpannerToolEndpoints(t *testing.T) {
 	runSpannerSchemaToolInvokeTest(t, accessSchemaWant)
 	runSpannerExecuteSqlToolInvokeTest(t, select1Want, invokeParamWant, tableNameParam)
 	runSpannerListTablesTest(t, tableNameParam, tableNameAuth, tableNameTemplateParam)
-	runSpannerListTableDetailsTest(t, edgeTableName,
+	runSpannerListTableDetailsTest(t, edgeTableName, []string{
 		`"constraint_columns":["id","target_id"]`,
 		`"foreign_key_referenced_columns":["id"]`,
 		`"foreign_key_referenced_columns":[]`,
-	)
+	})
 	runSpannerListGraphsTest(t, graphName)
 	tests.RunSearchCatalogToolTest(t, tests.SearchCatalogTestParams{
 		ContainerParamName: "databaseIds",
@@ -517,13 +517,13 @@ func TestSpannerPostgresqlToolEndpoints(t *testing.T) {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	runSpannerListTableDetailsTest(t, keysTableName,
+	runSpannerListTableDetailsTest(t, keysTableName, []string{
 		`"constraint_columns":["id","target_id"]`,
 		`"foreign_key_referenced_columns":["id","target_id"]`,
 		`"foreign_key_referenced_columns":[]`,
 		`"column_default":"'\"active\"'::text"`,
 		`"constraint_definition":"(status = '\"active\"'::text)"`,
-	)
+	})
 
 	// Run semantic search test
 	tests.RunSemanticSearchToolInvokeTest(t, "[]", "", "The quick brown fox")
