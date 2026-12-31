@@ -20,6 +20,7 @@ import (
 
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
+	"github.com/googleapis/mcp-toolbox/internal/util/orderedmap"
 	"github.com/yugabyte/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -118,12 +119,12 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 		if err != nil {
 			return nil, fmt.Errorf("unable to parse row: %w", err)
 		}
-		vMap := make(map[string]any)
+		row := orderedmap.Row{}
 		for i, f := range fields {
 			val := sources.NormalizeValue(v[i], f.DataTypeOID)
-			vMap[f.Name] = val
+			row.Add(f.Name, val)
 		}
-		out = append(out, vMap)
+		out = append(out, row)
 	}
 
 	// this will catch actual query execution errors
