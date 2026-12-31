@@ -239,7 +239,7 @@ func ConvertConfig(ctx context.Context, raw []byte) ([]byte, error) {
 
 	// convert configuration file to flat format
 	var input yaml.MapSlice
-	decoder := yaml.NewDecoder(bytes.NewReader(raw), yaml.UseOrderedMap())
+	decoder := yaml.NewDecoder(bytes.NewReader(blankEmptyDocSeparators(raw)), yaml.UseOrderedMap())
 	encoder := yaml.NewEncoder(&buf, yaml.UseLiteralStyleIfMultiline(true))
 
 	nestedFormatKey := []string{"sources", "authServices", "embeddingModels", "tools", "toolsets", "prompts", "resources", "resourceTemplates", "groups"}
@@ -305,6 +305,39 @@ func ConvertConfig(ctx context.Context, raw []byte) ([]byte, error) {
 		}
 	}
 	return buf.Bytes(), nil
+}
+
+// blankEmptyDocSeparators blanks the `---` that ends an empty document, such as
+// a tool commented out between two separators. goccy/go-yaml stops at an empty
+// document and drops every document after it without an error
+// (https://github.com/goccy/go-yaml/issues/870). The `---` is replaced with
+// three spaces, which keeps the line breaks and byte offsets of the file.
+func blankEmptyDocSeparators(raw []byte) []byte {
+	// A file with a bare CR is left as it is, because ConvertConfig copies the
+	// top-level comments up to an LF and could then write a document twice.
+	if bytes.Count(raw, []byte("\r")) != bytes.Count(raw, []byte("\r\n")) {
+		return raw
+	}
+	var out bytes.Buffer
+	emptyDoc := false
+	for line := range bytes.Lines(raw) {
+		content := bytes.Trim(line, " \t\r\n")
+		if after, ok := bytes.CutPrefix(line, []byte("---")); ok && (len(after) == 0 || bytes.ContainsAny(after[:1], " \t\r\n")) {
+			if emptyDoc {
+				line = slices.Concat([]byte("   "), after)
+			}
+			content = bytes.Trim(after, " \t\r\n")
+			emptyDoc = true
+		} else if after, ok := bytes.CutPrefix(line, []byte("...")); ok && (len(after) == 0 || bytes.ContainsAny(after[:1], " \t\r\n")) {
+			// The `...` that ends a document is not content.
+			content = bytes.Trim(after, " \t\r\n")
+		}
+		if len(content) > 0 && content[0] != '#' {
+			emptyDoc = false
+		}
+		out.Write(line)
+	}
+	return out.Bytes()
 }
 
 // hasKindField is a helper function to check if an input is in flat format

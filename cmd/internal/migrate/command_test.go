@@ -193,6 +193,48 @@ tools:
 			t.Fatalf("file content mismatch!\nExpected: %q\nGot: %q", toolsetFileContentNew, actualContent)
 		}
 	})
+	t.Run("migrate tools file with mixed line endings", func(t *testing.T) {
+		// The first line ends with CR and the others with LF.
+		mixedFileContent := "--- # first\r" + `{kind: tool, name: first_tool, type: wait, description: Wait., timeout: 30s}
+---
+kind: tool
+name: last_tool
+type: wait
+description: Wait.
+timeout: 30s
+`
+		mixedFileContentNew := `kind: tool
+name: first_tool
+type: wait
+description: Wait.
+timeout: 30s
+---
+kind: tool
+name: last_tool
+type: wait
+description: Wait.
+timeout: 30s
+`
+
+		toolsFilePath := filepath.Join(t.TempDir(), "mixed.yaml")
+		if err := os.WriteFile(toolsFilePath, []byte(mixedFileContent), 0644); err != nil {
+			t.Fatalf("failed to write tools file: %v", err)
+		}
+
+		args := []string{"migrate", "--tools-file", toolsFilePath}
+		got, err := invokeCommand(args)
+		if err != nil {
+			t.Fatalf("command failed: %v\nOutput: %s", err, got)
+		}
+
+		actualContent, err := os.ReadFile(toolsFilePath)
+		if err != nil {
+			t.Fatalf("failed to read migrated file: %v", err)
+		}
+		if !bytes.Equal(actualContent, []byte(mixedFileContentNew)) {
+			t.Fatalf("file content mismatch!\nExpected: %q\nGot: %q", mixedFileContentNew, actualContent)
+		}
+	})
 	t.Run("migrate tools files", func(t *testing.T) {
 		tmpDir := t.TempDir()
 
