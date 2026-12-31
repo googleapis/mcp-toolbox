@@ -15,10 +15,13 @@
 package clickhouse
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
@@ -146,5 +149,66 @@ func TestValidIdentifierRegexp(t *testing.T) {
 		if got := validIdentifier.MatchString(tc.in); got != tc.valid {
 			t.Errorf("validIdentifier.MatchString(%q) = %v, want %v", tc.in, got, tc.valid)
 		}
+	}
+}
+
+// fakeClickHouseSource returns the given rows from RunSQL, as the ClickHouse
+// source does ([]any{} when the query returns no rows).
+type fakeClickHouseSource struct {
+	rows []any
+}
+
+func (fakeClickHouseSource) SourceType() string             { return "clickhouse" }
+func (fakeClickHouseSource) ToConfig() sources.SourceConfig { return nil }
+func (fakeClickHouseSource) IsReadOnly() bool               { return false }
+func (f fakeClickHouseSource) RunSQL(context.Context, string, parameters.ParamValues) (any, error) {
+	return f.rows, nil
+}
+
+func TestListTablesInvokeResultJSON(t *testing.T) {
+	cfg := Config{
+		ConfigBase: tools.ConfigBase{
+			Name:        "list_tables_tool",
+			Description: "List tables in ClickHouse",
+		},
+		Type:   listTablesType,
+		Source: "my-clickhouse-instance",
+	}
+	tool, err := cfg.Initialize(context.Background())
+	if err != nil {
+		t.Fatalf("Initialize() error = %v", err)
+	}
+	params := parameters.ParamValues{{Name: "database", Value: "test_db"}}
+
+	tcs := []struct {
+		name string
+		rows []any
+		want string
+	}{
+		{
+			name: "database without tables",
+			rows: []any{},
+			want: `[]`,
+		},
+		{
+			name: "database with a table",
+			rows: []any{map[string]any{"name": "t1"}},
+			want: `[{"database":"test_db","name":"t1"}]`,
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			res, tbErr := tool.Invoke(context.Background(), fakeClickHouseSource{rows: tc.rows}, params, "")
+			if tbErr != nil {
+				t.Fatalf("Invoke() error = %v", tbErr)
+			}
+			b, err := json.Marshal(res)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			if string(b) != tc.want {
+				t.Errorf("json.Marshal(Invoke()) = %s, want %s", b, tc.want)
+			}
+		})
 	}
 }
