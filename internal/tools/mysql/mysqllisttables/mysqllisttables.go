@@ -89,24 +89,33 @@ const listTablesStatement = `
                                             'constraint_definition', '',
                                             'constraint_columns', (
                                                 SELECT
-                                                    IFNULL(JSON_ARRAYAGG(KCU.COLUMN_NAME), JSON_ARRAY())
+                                                    IF(
+                                                        JSON_VALID(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(KCU.COLUMN_NAME) ORDER BY KCU.ORDINAL_POSITION SEPARATOR ','), ']'))
+                                                        AND JSON_LENGTH(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(KCU.COLUMN_NAME) ORDER BY KCU.ORDINAL_POSITION SEPARATOR ','), ']')) = COUNT(*),
+                                                        JSON_EXTRACT(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(KCU.COLUMN_NAME) ORDER BY KCU.ORDINAL_POSITION SEPARATOR ','), ']'), '$'),
+                                                        IFNULL(JSON_ARRAYAGG(KCU.COLUMN_NAME), JSON_ARRAY())
+                                                    )
                                                 FROM
                                                     INFORMATION_SCHEMA.KEY_COLUMN_USAGE KCU
                                                 WHERE
                                                     KCU.CONSTRAINT_SCHEMA = TC.CONSTRAINT_SCHEMA
                                                     AND KCU.CONSTRAINT_NAME = TC.CONSTRAINT_NAME
                                                     AND KCU.TABLE_NAME = TC.TABLE_NAME
-                                                ORDER BY KCU.ORDINAL_POSITION
                                             ),
                                             'foreign_key_referenced_table', IF(TC.CONSTRAINT_TYPE = 'FOREIGN KEY', RC.REFERENCED_TABLE_NAME, NULL),
                                             'foreign_key_referenced_columns', IF(TC.CONSTRAINT_TYPE = 'FOREIGN KEY',
-                                                (SELECT IFNULL(JSON_ARRAYAGG(FKCU.REFERENCED_COLUMN_NAME), JSON_ARRAY())
+                                                (SELECT
+                                                    IF(
+                                                        JSON_VALID(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(FKCU.REFERENCED_COLUMN_NAME) ORDER BY FKCU.ORDINAL_POSITION SEPARATOR ','), ']'))
+                                                        AND JSON_LENGTH(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(FKCU.REFERENCED_COLUMN_NAME) ORDER BY FKCU.ORDINAL_POSITION SEPARATOR ','), ']')) = COUNT(*),
+                                                        JSON_EXTRACT(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(FKCU.REFERENCED_COLUMN_NAME) ORDER BY FKCU.ORDINAL_POSITION SEPARATOR ','), ']'), '$'),
+                                                        IFNULL(JSON_ARRAYAGG(FKCU.REFERENCED_COLUMN_NAME), JSON_ARRAY())
+                                                    )
                                                 FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE FKCU
                                                 WHERE FKCU.CONSTRAINT_SCHEMA = TC.CONSTRAINT_SCHEMA
                                                     AND FKCU.CONSTRAINT_NAME = TC.CONSTRAINT_NAME
                                                     AND FKCU.TABLE_NAME = TC.TABLE_NAME
-                                                    AND FKCU.REFERENCED_TABLE_NAME IS NOT NULL
-                                                ORDER BY FKCU.ORDINAL_POSITION),
+                                                    AND FKCU.REFERENCED_TABLE_NAME IS NOT NULL),
                                                 NULL
                                             )
                                         )
@@ -131,7 +140,11 @@ const listTablesStatement = `
                                             'index_name', IndexData.INDEX_NAME,
                                             'is_unique', IF(IndexData.NON_UNIQUE = 0, TRUE, FALSE),
                                             'is_primary', IF(IndexData.INDEX_NAME = 'PRIMARY', TRUE, FALSE),
-                                            'index_columns', IFNULL(IndexData.INDEX_COLUMNS_ARRAY, JSON_ARRAY())
+                                            'index_columns', IF(
+                                                JSON_VALID(IndexData.INDEX_COLUMNS_JSON) AND JSON_LENGTH(IndexData.INDEX_COLUMNS_JSON) = IndexData.COL_COUNT,
+                                                JSON_EXTRACT(IndexData.INDEX_COLUMNS_JSON, '$'),
+                                                IFNULL(IndexData.INDEX_COLUMNS_ARRAY, JSON_ARRAY())
+                                            )
                                         )
                                     ),
                                     JSON_ARRAY()
@@ -142,6 +155,8 @@ const listTablesStatement = `
                                     S.TABLE_NAME,
                                     S.INDEX_NAME,
                                     MIN(S.NON_UNIQUE) AS NON_UNIQUE,
+                                    COUNT(*) AS COL_COUNT,
+                                    CONCAT('[', GROUP_CONCAT(IFNULL(JSON_QUOTE(S.COLUMN_NAME), 'null') ORDER BY S.SEQ_IN_INDEX SEPARATOR ','), ']') AS INDEX_COLUMNS_JSON,
                                     JSON_ARRAYAGG(S.COLUMN_NAME) AS INDEX_COLUMNS_ARRAY
                                 FROM
                                     INFORMATION_SCHEMA.STATISTICS S
