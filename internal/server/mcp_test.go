@@ -1897,6 +1897,65 @@ func TestMcpGroupsMethods(t *testing.T) {
 	}
 }
 
+func TestMcpEndpointProtocolVersionMismatch(t *testing.T) {
+	mockTools := []testutils.MockTool{testutils.MockTool1, testutils.MockTool2, testutils.MockTool3, testutils.MockTool4, testutils.MockTool5}
+	mockPrompts := []testutils.MockPrompt{testutils.MockPrompt1, testutils.MockPrompt2}
+	toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups := testutils.SetUpPrimitives(t, mockTools, mockPrompts, nil, nil)
+	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups)
+	defer shutdown()
+	ts := runServer(r, false)
+	defer ts.Close()
+
+	testCases := []struct {
+		name          string
+		headerVersion string
+		metaVersion   string
+		wantCode      string // JSON-RPC error code, empty if served
+	}{
+		{name: "same version", headerVersion: protocolVersion20260728, metaVersion: protocolVersion20260728},
+		{name: "2025-11-25 header", headerVersion: protocolVersion20251125, metaVersion: protocolVersion20260728, wantCode: "-32020"},
+		{name: "2025-06-18 header", headerVersion: protocolVersion20250618, metaVersion: protocolVersion20260728, wantCode: "-32020"},
+		{name: "no header", metaVersion: protocolVersion20260728, wantCode: "-32020"},
+		{name: "unsupported header", headerVersion: "2099-01-01", metaVersion: protocolVersion20260728, wantCode: "-32022"},
+		{name: "earlier version in _meta", metaVersion: protocolVersion20241105},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(jsonrpc.JSONRPCRequest{
+				Jsonrpc: jsonrpcVersion,
+				Id:      "version-mismatch",
+				Request: jsonrpc.Request{Method: "tools/call"},
+				Params: map[string]any{
+					"name": "no_params",
+					"_meta": map[string]any{
+						"io.modelcontextprotocol/protocolVersion":    tc.metaVersion,
+						"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "client-name", "version": "client-temp-version"},
+						"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("unexpected error during marshaling of body: %s", err)
+			}
+			header := map[string]string{"Mcp-Method": "tools/call", "Mcp-Name": "no_params"}
+			if tc.headerVersion != "" {
+				header["Mcp-Protocol-Version"] = tc.headerVersion
+			}
+			resp, respBody, err := runRequest(ts, http.MethodPost, "/", bytes.NewBuffer(body), header)
+			if err != nil {
+				t.Fatalf("unexpected error during request: %s", err)
+			}
+			wantStatusCode := http.StatusOK
+			if tc.wantCode != "" {
+				wantStatusCode = http.StatusBadRequest
+			}
+			if resp.StatusCode != wantStatusCode || !strings.Contains(string(respBody), tc.wantCode) {
+				t.Fatalf("got %d %s, want %d with code %q", resp.StatusCode, respBody, wantStatusCode, tc.wantCode)
+			}
+		})
+	}
+}
+
 // TestMcpEndpointWithoutEnablingDraftSpecs checks a method on draft specs
 // without enabling draft specs in server. The server should response with
 // unsupported protocol version errror.
