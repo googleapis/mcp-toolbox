@@ -31,8 +31,9 @@ import (
 // serving the Trino tools over the MCP endpoint. Every teardown step is
 // registered with t.Cleanup, so nothing leaks if setup fails partway through.
 // Cleanups run LIFO, so the server stops before the tables it queries are
-// dropped, and the pool is closed last.
-func setupTrinoMCPServer(t *testing.T, ctx context.Context) string {
+// dropped, and the pool closes before container shutdown.
+func setupTrinoMCPServer(t *testing.T, ctx context.Context) (string, string) {
+	useTrino(ctx, t)
 	sourceConfig := getTrinoVars(t)
 
 	pool, err := initTrinoConnectionPool(TrinoHost, TrinoPort, TrinoUser, TrinoPass, TrinoCatalog, TrinoSchema)
@@ -44,17 +45,16 @@ func setupTrinoMCPServer(t *testing.T, ctx context.Context) string {
 	// create table name with UUID
 	tableNameParam := "param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	tableNameAuth := "auth_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	tableNameTemplateParam := "template_param_table_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 
 	// set up data for param tool
 	createParamTableStmt, insertParamTableStmt, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, paramTestParams := getTrinoParamToolInfo(tableNameParam)
-	teardownTable1 := setupTrinoTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
-	t.Cleanup(func() { teardownTable1(t) })
+	setupTrinoTable(t, ctx, pool, createParamTableStmt, insertParamTableStmt, tableNameParam, paramTestParams)
 
 	// set up data for auth tool
 	createAuthTableStmt, insertAuthTableStmt, authToolStmt, authTestParams := getTrinoAuthToolInfo(tableNameAuth)
-	teardownTable2 := setupTrinoTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
-	t.Cleanup(func() { teardownTable2(t) })
+	setupTrinoTable(t, ctx, pool, createAuthTableStmt, insertAuthTableStmt, tableNameAuth, authTestParams)
+
+	tableNameExecute, tableNameTemplateParam := trinoInvocationTables(t, ctx, pool)
 
 	// Write config into a file and pass it to command
 	toolsFile := tests.GetToolsConfig(sourceConfig, TrinoToolType, paramToolStmt, idParamToolStmt, nameParamToolStmt, arrayToolStmt, authToolStmt)
@@ -82,11 +82,11 @@ func setupTrinoMCPServer(t *testing.T, ctx context.Context) string {
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	return tableNameTemplateParam
+	return tableNameExecute, tableNameTemplateParam
 }
 
 func TestTrinoMCPListTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
 
 	setupTrinoMCPServer(t, ctx)
@@ -115,16 +115,16 @@ func TestTrinoMCPListTools(t *testing.T) {
 }
 
 func TestTrinoMCPCallTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
 
-	tableNameTemplateParam := setupTrinoMCPServer(t, ctx)
+	tableNameExecute, tableNameTemplateParam := setupTrinoMCPServer(t, ctx)
 
 	// Get configs for tests
-	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := getTrinoWants()
+	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := getTrinoWants(tableNameExecute)
 
 	tests.RunToolInvokeTest(t, select1Want, tests.DisableArrayTest(), tests.WithMCP())
 	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
-	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithMCPSql())
+	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithExecuteTableName(tableNameExecute), tests.WithMCPSql())
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithInsert1Want(`[{"rows":1}]`), tests.WithMCPTemplate())
 }
