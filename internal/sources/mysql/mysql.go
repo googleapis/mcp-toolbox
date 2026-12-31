@@ -209,15 +209,7 @@ func initMySQLConnectionPool(ctx context.Context, tracer trace.Tracer, name, hos
 		config.ReadTimeout = timeout
 	}
 
-	// Custom user parameters
-	params := map[string]string{"parseTime": "true"}
-	for k, v := range queryParams {
-		if v == "" {
-			continue // skip empty values
-		}
-		params[k] = v
-	}
-	config.Params = params
+	config.Params = connectionParams(queryParams)
 
 	userAgent, err := util.UserAgentFromContext(ctx)
 	if err != nil {
@@ -232,4 +224,24 @@ func initMySQLConnectionPool(ctx context.Context, tracer trace.Tracer, name, hos
 		return nil, fmt.Errorf("sql.Open: %w", err)
 	}
 	return pool, nil
+}
+
+// connectionParams returns the driver params for a connection, with the
+// user's queryParams applied on top of the defaults.
+func connectionParams(queryParams map[string]string) map[string]string {
+	params := map[string]string{
+		"parseTime": "true",
+		// MySQL sends TIMESTAMP values in the session time zone, while the
+		// driver reads them in its default loc (UTC). Use a UTC session so
+		// TIMESTAMP values keep their instant.
+		"time_zone": "'+00:00'",
+	}
+	// Custom user parameters
+	for k, v := range queryParams {
+		if v == "" {
+			continue // skip empty values
+		}
+		params[k] = v
+	}
+	return params
 }
