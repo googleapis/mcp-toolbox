@@ -16,7 +16,6 @@ package spanner
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,9 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"cloud.google.com/go/spanner"
-	database "cloud.google.com/go/spanner/admin/database/apiv1"
-	"cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/googleapis/mcp-toolbox/tests"
@@ -66,93 +62,6 @@ func getSpannerAuthToolInfo(tableName string) (string, string, string, map[strin
 		"email2": "janedoe@gmail.com",
 	}
 	return createStatement, insertStatement, toolStatement, params
-}
-
-// setupSpannerTable creates and inserts data into a table of tool
-// compatible with spanner-sql tool
-func setupSpannerTable(t *testing.T, ctx context.Context, adminClient *database.DatabaseAdminClient, dataClient *spanner.Client, createStatement, insertStatement, tableName, dbString string, params map[string]any) func(*testing.T) {
-
-	// Create table
-	op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
-		Database:   dbString,
-		Statements: []string{createStatement},
-	})
-	if err != nil {
-		t.Fatalf("unable to start create table operation %s: %s", tableName, err)
-	}
-	err = op.Wait(ctx)
-	if err != nil {
-		t.Fatalf("unable to create test table %s: %s", tableName, err)
-	}
-
-	// Insert test data
-	if insertStatement != "" {
-		_, err = dataClient.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-			stmt := spanner.Statement{
-				SQL:    insertStatement,
-				Params: params,
-			}
-			_, err := txn.Update(ctx, stmt)
-			return err
-		})
-		if err != nil {
-			t.Fatalf("unable to insert test data: %s", err)
-		}
-	}
-
-	return func(t *testing.T) {
-		// tear down test
-		teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-		defer cancel()
-		op, err = adminClient.UpdateDatabaseDdl(teardownCtx, &databasepb.UpdateDatabaseDdlRequest{
-			Database:   dbString,
-			Statements: []string{fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName)},
-		})
-		if err != nil {
-			t.Errorf("unable to start drop %s operation: %s", tableName, err)
-			return
-		}
-
-		opErr := op.Wait(teardownCtx)
-		if opErr != nil {
-			t.Errorf("Teardown failed: %s", opErr)
-		}
-	}
-}
-
-// setupSpannerGraph creates a graph and inserts data into it.
-func setupSpannerGraph(t *testing.T, ctx context.Context, adminClient *database.DatabaseAdminClient, createStatement, graphName, dbString string) func(*testing.T) {
-	// Create graph
-	op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
-		Database:   dbString,
-		Statements: []string{createStatement},
-	})
-	if err != nil {
-		t.Fatalf("unable to start create graph operation %s: %s", graphName, err)
-	}
-	err = op.Wait(ctx)
-	if err != nil {
-		t.Fatalf("unable to create test graph %s: %s", graphName, err)
-	}
-
-	return func(t *testing.T) {
-		// tear down test
-		teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-		defer cancel()
-		op, err = adminClient.UpdateDatabaseDdl(teardownCtx, &databasepb.UpdateDatabaseDdlRequest{
-			Database:   dbString,
-			Statements: []string{fmt.Sprintf("DROP PROPERTY GRAPH IF EXISTS %s", graphName)},
-		})
-		if err != nil {
-			t.Errorf("unable to start drop %s operation: %s", graphName, err)
-			return
-		}
-
-		opErr := op.Wait(teardownCtx)
-		if opErr != nil {
-			t.Errorf("Teardown failed: %s", opErr)
-		}
-	}
 }
 
 // addSpannerExecuteSqlConfig gets the tools config for `spanner-execute-sql`
@@ -582,6 +491,31 @@ func runSpannerListTablesTest(t *testing.T, tableNameParam, tableNameAuth, table
 	}
 }
 
+// runSpannerListTableDetailsTest checks that the detailed output for one table
+// contains every string in want.
+func runSpannerListTableDetailsTest(t *testing.T, tableName string, want ...string) {
+	t.Run("list table details", func(t *testing.T) {
+		url := "http://127.0.0.1:5000/api/tool/list-tables-tool/invoke"
+		requestBody := strings.NewReader(fmt.Sprintf(`{"table_names": %q}`, tableName))
+		resp, respBody := tests.RunRequest(t, http.MethodPost, url, requestBody, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, respBody)
+		}
+
+		var body struct {
+			Result string `json:"result"`
+		}
+		if err := json.Unmarshal(respBody, &body); err != nil {
+			t.Fatalf("error parsing response body: %s", err)
+		}
+		for _, w := range want {
+			if !strings.Contains(body.Result, w) {
+				t.Errorf("missing %s in result: %s", w, body.Result)
+			}
+		}
+	})
+}
+
 // Helper function to verify graph list results
 func verifyGraphListResult(t *testing.T, body map[string]interface{}, expectedGraphs []string, expectedSimpleFormat bool) {
 	// Parse the result
@@ -685,45 +619,6 @@ func runSpannerListGraphsTest(t *testing.T, graphName string) {
 
 			verifyGraphListResult(t, body, tc.expectedGraphs, tc.useSimpleFormat)
 		})
-	}
-}
-
-// setupSpannerVectorTable creates a vector table in Spanner for semantic search testing
-func setupSpannerVectorTable(t *testing.T, ctx context.Context, adminClient *database.DatabaseAdminClient, dbString string) (string, func(*testing.T)) {
-	tableName := newSpannerTestResourceName("vector_table")
-	createStatement := fmt.Sprintf(`CREATE TABLE %s (
-		id INT64,
-		content STRING(MAX),
-		embedding ARRAY<FLOAT32>
-	) PRIMARY KEY (id)`, tableName)
-
-	op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
-		Database:   dbString,
-		Statements: []string{createStatement},
-	})
-	if err != nil {
-		t.Fatalf("unable to start create vector table operation %s: %s", tableName, err)
-	}
-	err = op.Wait(ctx)
-	if err != nil {
-		t.Fatalf("unable to create test vector table %s: %s", tableName, err)
-	}
-
-	return tableName, func(t *testing.T) {
-		teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-		defer cancel()
-		op, err = adminClient.UpdateDatabaseDdl(teardownCtx, &databasepb.UpdateDatabaseDdlRequest{
-			Database:   dbString,
-			Statements: []string{fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName)},
-		})
-		if err != nil {
-			t.Errorf("unable to start drop %s operation: %s", tableName, err)
-			return
-		}
-		opErr := op.Wait(teardownCtx)
-		if opErr != nil {
-			t.Errorf("Teardown failed: %s", opErr)
-		}
 	}
 }
 
