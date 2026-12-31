@@ -17,6 +17,9 @@ package telemetry
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -178,5 +181,220 @@ func TestNewResource(t *testing.T) {
 	}
 	if got, ok := attrs.Value(attribute.Key("service.version")); !ok || got.AsString() != "1.2.3" {
 		t.Errorf("expected service.version=1.2.3, got %v (present=%v)", got, ok)
+	}
+}
+
+func TestResolveOTLPEndpointURL(t *testing.T) {
+	tcs := []struct {
+		desc       string
+		endpoint   string
+		signalPath string
+		wantURL    string
+		wantIsURL  bool
+		wantErr    string
+	}{
+		{
+			desc:       "bare host and port preserves WithEndpoint",
+			endpoint:   "127.0.0.1:4318",
+			signalPath: otlpTracesPath,
+			wantURL:    "",
+			wantIsURL:  false,
+		},
+		{
+			desc:       "bare hostname without port preserves WithEndpoint",
+			endpoint:   "otel.example.com",
+			signalPath: otlpMetricsPath,
+			wantURL:    "",
+			wantIsURL:  false,
+		},
+		{
+			desc:       "http URL appends traces signal path",
+			endpoint:   "http://127.0.0.1:4318",
+			signalPath: otlpTracesPath,
+			wantURL:    "http://127.0.0.1:4318/v1/traces",
+			wantIsURL:  true,
+		},
+		{
+			desc:       "http URL appends metrics signal path",
+			endpoint:   "http://127.0.0.1:4318",
+			signalPath: otlpMetricsPath,
+			wantURL:    "http://127.0.0.1:4318/v1/metrics",
+			wantIsURL:  true,
+		},
+		{
+			desc:       "http URL with trailing slash avoids double slash",
+			endpoint:   "http://127.0.0.1:4318/",
+			signalPath: otlpTracesPath,
+			wantURL:    "http://127.0.0.1:4318/v1/traces",
+			wantIsURL:  true,
+		},
+		{
+			desc:       "https URL with base path prefix",
+			endpoint:   "https://collector.example.com/otel/",
+			signalPath: otlpMetricsPath,
+			wantURL:    "https://collector.example.com/otel/v1/metrics",
+			wantIsURL:  true,
+		},
+		{
+			desc:       "URL already ending in signal path is not duplicated",
+			endpoint:   "http://127.0.0.1:4318/v1/traces",
+			signalPath: otlpTracesPath,
+			wantURL:    "http://127.0.0.1:4318/v1/traces",
+			wantIsURL:  true,
+		},
+		{
+			desc:       "uppercase scheme is normalized",
+			endpoint:   "HTTP://127.0.0.1:4318",
+			signalPath: otlpTracesPath,
+			wantURL:    "http://127.0.0.1:4318/v1/traces",
+			wantIsURL:  true,
+		},
+		{
+			desc:       "unsupported scheme returns error",
+			endpoint:   "grpc://127.0.0.1:4317",
+			signalPath: otlpTracesPath,
+			wantErr:    "unsupported OTLP endpoint scheme",
+		},
+		{
+			desc:       "missing host returns error",
+			endpoint:   "http://",
+			signalPath: otlpTracesPath,
+			wantErr:    "missing host",
+		},
+		{
+			desc:       "malformed URL returns error",
+			endpoint:   "http://[::1",
+			signalPath: otlpTracesPath,
+			wantErr:    "invalid OTLP endpoint URL",
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			gotURL, gotIsURL, err := resolveOTLPEndpointURL(tc.endpoint, tc.signalPath)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %q", tc.wantErr, err.Error())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if gotIsURL != tc.wantIsURL {
+				t.Errorf("isURL: got %v, want %v", gotIsURL, tc.wantIsURL)
+			}
+			if gotURL != tc.wantURL {
+				t.Errorf("endpointURL: got %q, want %q", gotURL, tc.wantURL)
+			}
+		})
+	}
+}
+
+func TestSetupOTel_OTLPEndpointFormats(t *testing.T) {
+	tcs := []struct {
+		desc            string
+		endpointFn      func(ts *httptest.Server) string
+		insecureEnv     bool
+		wantTracesPath  string
+		wantMetricsPath string
+	}{
+		{
+			desc:            "http URL sends traces and metrics to default signal paths",
+			endpointFn:      func(ts *httptest.Server) string { return ts.URL },
+			wantTracesPath:  "/v1/traces",
+			wantMetricsPath: "/v1/metrics",
+		},
+		{
+			desc:            "http URL with base path prefix",
+			endpointFn:      func(ts *httptest.Server) string { return ts.URL + "/collector" },
+			wantTracesPath:  "/collector/v1/traces",
+			wantMetricsPath: "/collector/v1/metrics",
+		},
+		{
+			desc:            "bare host:port preserves WithEndpoint behavior",
+			endpointFn:      func(ts *httptest.Server) string { return ts.Listener.Addr().String() },
+			insecureEnv:     true,
+			wantTracesPath:  "/v1/traces",
+			wantMetricsPath: "/v1/metrics",
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			var mu sync.Mutex
+			receivedPaths := make(map[string]int)
+
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				receivedPaths[r.URL.Path]++
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer ts.Close()
+
+			if tc.insecureEnv {
+				t.Setenv("OTEL_EXPORTER_OTLP_INSECURE", "true")
+			}
+
+			prevTP := otel.GetTracerProvider()
+			prevMP := otel.GetMeterProvider()
+			prevProp := otel.GetTextMapPropagator()
+			defer func() {
+				otel.SetTracerProvider(prevTP)
+				otel.SetMeterProvider(prevMP)
+				otel.SetTextMapPropagator(prevProp)
+			}()
+
+			ctx := context.Background()
+			shutdown, err := SetupOTel(ctx, "1.0.0", tc.endpointFn(ts), false, "", "toolbox-test")
+			if err != nil {
+				t.Fatalf("SetupOTel returned unexpected error: %v", err)
+			}
+
+			_, span := otel.Tracer("test").Start(ctx, "test-span")
+			span.End()
+
+			counter, err := otel.Meter("test").Int64Counter("test_counter")
+			if err != nil {
+				t.Fatalf("failed to create counter: %v", err)
+			}
+			counter.Add(ctx, 1)
+
+			if err := shutdown(ctx); err != nil {
+				t.Fatalf("shutdown returned unexpected error: %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if receivedPaths[tc.wantTracesPath] == 0 {
+				t.Errorf("expected request to %q, got paths: %v", tc.wantTracesPath, receivedPaths)
+			}
+			if receivedPaths[tc.wantMetricsPath] == 0 {
+				t.Errorf("expected request to %q, got paths: %v", tc.wantMetricsPath, receivedPaths)
+			}
+		})
+	}
+}
+
+func TestSetupOTel_InvalidOTLPEndpointScheme(t *testing.T) {
+	prevTP := otel.GetTracerProvider()
+	prevMP := otel.GetMeterProvider()
+	prevProp := otel.GetTextMapPropagator()
+	defer func() {
+		otel.SetTracerProvider(prevTP)
+		otel.SetMeterProvider(prevMP)
+		otel.SetTextMapPropagator(prevProp)
+	}()
+
+	_, err := SetupOTel(context.Background(), "1.0.0", "grpc://127.0.0.1:4317", false, "", "toolbox-test")
+	if err == nil {
+		t.Fatal("expected error for unsupported scheme, got nil")
+	}
+	if !strings.Contains(err.Error(), "unsupported OTLP endpoint scheme") {
+		t.Errorf("unexpected error: %v", err)
 	}
 }
