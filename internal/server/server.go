@@ -598,6 +598,19 @@ func hostCheck(allowedHosts map[string]struct{}) func(http.Handler) http.Handler
 	}
 }
 
+// Timeouts of the HTTP server. They do not limit how long a tool call or an SSE
+// stream may take: Go stops the read timeout once the request has arrived.
+const (
+	// readTimeout is how long a client may take to send a request.
+	readTimeout = 5 * time.Minute
+
+	// idleTimeout is how long the server keeps an idle keep-alive connection open.
+	// Google Cloud load balancers keep theirs open for at least 600s and can return
+	// a 502 if the server closes one first. The recommended value is 620s, see
+	// https://docs.cloud.google.com/load-balancing/docs/https/troubleshooting-ext-https-lbs
+	idleTimeout = 620 * time.Second
+)
+
 // NewServer returns a Server object based on provided Config.
 func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	instrumentation, err := util.InstrumentationFromContext(ctx)
@@ -639,7 +652,12 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	}
 
 	addr := net.JoinHostPort(cfg.Address, strconv.Itoa(cfg.Port))
-	srv := &http.Server{Addr: addr, Handler: r}
+	srv := &http.Server{
+		Addr:        addr,
+		Handler:     r,
+		ReadTimeout: readTimeout,
+		IdleTimeout: idleTimeout,
+	}
 
 	sseManager := newSseManager(ctx)
 
