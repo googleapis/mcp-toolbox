@@ -121,6 +121,58 @@ func TestNormalizeValue(t *testing.T) {
 	}
 }
 
+func TestNormalizeValueTSVector(t *testing.T) {
+	tcs := []struct {
+		name string
+		val  any
+		oid  uint32
+		want any
+	}{
+		{
+			name: "lexemes with positions and weights",
+			val: pgtype.TSVector{Lexemes: []pgtype.TSVectorLexeme{
+				{Word: "a", Positions: []pgtype.TSVectorPosition{{Position: 1, Weight: pgtype.TSVectorWeightA}, {Position: 3, Weight: pgtype.TSVectorWeightD}}},
+				{Word: "b", Positions: []pgtype.TSVectorPosition{{Position: 2, Weight: pgtype.TSVectorWeightB}}},
+			}, Valid: true},
+			oid:  3614,
+			want: "'a':1A,3 'b':2B",
+		},
+		{
+			name: "lexemes without positions",
+			val:  pgtype.TSVector{Lexemes: []pgtype.TSVectorLexeme{{Word: "cat"}, {Word: "fat"}}, Valid: true},
+			oid:  3614,
+			want: "'cat' 'fat'",
+		},
+		{
+			name: "empty tsvector",
+			val:  pgtype.TSVector{Valid: true},
+			oid:  3614,
+			want: "",
+		},
+		{
+			name: "null tsvector",
+			val:  nil,
+			oid:  3614,
+			want: nil,
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeValue(tc.val, tc.oid); got != tc.want {
+				t.Errorf("NormalizeValue(%v, %d) = %#v, want %#v", tc.val, tc.oid, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("tsvector array with null element", func(t *testing.T) {
+		val := []any{pgtype.TSVector{Lexemes: []pgtype.TSVectorLexeme{{Word: "a"}, {Word: "b"}}, Valid: true}, nil}
+		got, ok := NormalizeValue(val, 3643).([]any)
+		if !ok || len(got) != 2 || got[0] != "'a' 'b'" || got[1] != nil {
+			t.Errorf("NormalizeValue(%v, 3643) = %#v, want []any{\"'a' 'b'\", nil}", val, got)
+		}
+	})
+}
+
 func TestNormalizeValueGeometricAndTID(t *testing.T) {
 	tcs := []struct {
 		name string
