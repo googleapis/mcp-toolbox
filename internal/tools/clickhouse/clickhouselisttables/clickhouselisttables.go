@@ -148,7 +148,9 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.NewClientServerError("unable to convert result to list", http.StatusInternalServerError, nil)
 	}
 
-	var tables []map[string]any
+	// Start from an empty slice so that a database without tables is returned
+	// as [] rather than null.
+	tables := make([]map[string]any, 0, len(res))
 	for _, item := range res {
 		tableMap, ok := item.(map[string]any)
 		if !ok {
