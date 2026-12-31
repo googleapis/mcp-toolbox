@@ -43,7 +43,6 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/embeddingmodels"
 	_ "github.com/googleapis/mcp-toolbox/internal/embeddingmodels/gemini"
 	"github.com/googleapis/mcp-toolbox/internal/group"
-	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/prompts"
 	_ "github.com/googleapis/mcp-toolbox/internal/prompts/custom"
 	"github.com/googleapis/mcp-toolbox/internal/resources"
@@ -62,7 +61,6 @@ import (
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/http"
 	"github.com/googleapis/mcp-toolbox/internal/tools/mysql/mysqlexecutesql"
 	"github.com/googleapis/mcp-toolbox/internal/tools/postgres/postgresexecutesql"
-	"github.com/googleapis/mcp-toolbox/internal/util"
 )
 
 // Helper function to create temporary self-signed certs for the test
@@ -119,25 +117,19 @@ func TestServe(t *testing.T) {
 	certFile, keyFile, cleanupCerts := generateTestCerts(t)
 	defer cleanupCerts()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox")
+	otelShutdown, err := telemetry.SetupOTel(context.Background(), "0.0.0", "", false, "", "toolbox")
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
 	defer func() {
-		err := otelShutdown(ctx)
+		err := otelShutdown(context.Background())
 		if err != nil {
 			t.Fatalf("unexpected error: %s", err)
 		}
 	}()
 
-	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithLogger(ctx, testLogger)
+	ctx, cancel := context.WithCancel(testutils.ContextWithLoggerAndInstrumentation(t))
+	defer cancel()
 
 	tests := []struct {
 		name string
@@ -168,13 +160,6 @@ func TestServe(t *testing.T) {
 				Port:         tt.port,
 				AllowedHosts: []string{"*"},
 			}
-
-			instrumentation, err := telemetry.CreateTelemetryInstrumentation(cfg.Version)
-			if err != nil {
-				t.Fatalf("unexpected error: %s", err)
-			}
-
-			ctx = util.WithInstrumentation(ctx, instrumentation)
 
 			s, err := server.NewServer(ctx, cfg)
 			if err != nil {
@@ -228,9 +213,6 @@ func TestServe(t *testing.T) {
 }
 
 func TestHealthz(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	addr, port := "127.0.0.1", 0
 	cfg := server.ServerConfig{
 		Version:      "0.0.0",
@@ -239,28 +221,19 @@ func TestHealthz(t *testing.T) {
 		AllowedHosts: []string{"*"},
 	}
 
-	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox")
+	otelShutdown, err := telemetry.SetupOTel(context.Background(), "0.0.0", "", false, "", "toolbox")
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
 	defer func() {
-		err := otelShutdown(ctx)
+		err := otelShutdown(context.Background())
 		if err != nil {
 			t.Fatalf("unexpected error: %s", err)
 		}
 	}()
 
-	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithLogger(ctx, testLogger)
-
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation(cfg.Version)
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	ctx, cancel := context.WithCancel(testutils.ContextWithLoggerAndInstrumentation(t))
+	defer cancel()
 
 	s, err := server.NewServer(ctx, cfg)
 	if err != nil {
@@ -314,9 +287,6 @@ func TestHealthz(t *testing.T) {
 // Docker, Cloud Run) commonly hit the endpoint via the pod IP or localhost,
 // so the strict host validation must not block them.
 func TestHealthzBypassesHostCheck(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	addr, port := "127.0.0.1", 0
 	cfg := server.ServerConfig{
 		Version:      "0.0.0",
@@ -325,28 +295,19 @@ func TestHealthzBypassesHostCheck(t *testing.T) {
 		AllowedHosts: []string{"toolbox.example.com"},
 	}
 
-	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox")
+	otelShutdown, err := telemetry.SetupOTel(context.Background(), "0.0.0", "", false, "", "toolbox")
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
 	defer func() {
-		err := otelShutdown(ctx)
+		err := otelShutdown(context.Background())
 		if err != nil {
 			t.Fatalf("unexpected error: %s", err)
 		}
 	}()
 
-	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithLogger(ctx, testLogger)
-
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation(cfg.Version)
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	ctx, cancel := context.WithCancel(testutils.ContextWithLoggerAndInstrumentation(t))
+	defer cancel()
 
 	s, err := server.NewServer(ctx, cfg)
 	if err != nil {
@@ -391,10 +352,7 @@ func TestHealthzBypassesHostCheck(t *testing.T) {
 }
 
 func TestUpdateServer(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("error setting up logger: %s", err)
-	}
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 
 	addr, port := "127.0.0.1", 5000
 	cfg := server.ServerConfig{
@@ -402,13 +360,6 @@ func TestUpdateServer(t *testing.T) {
 		Address: addr,
 		Port:    port,
 	}
-
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation(cfg.Version)
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-
-	ctx = util.WithInstrumentation(ctx, instrumentation)
 
 	s, err := server.NewServer(ctx, cfg)
 	if err != nil {
@@ -478,10 +429,7 @@ func TestUpdateServer(t *testing.T) {
 }
 
 func TestEndpointSecurityAllowedOrigin(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("error setting up logger: %s", err)
-	}
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 
 	testCases := []struct {
 		desc           string
@@ -517,13 +465,6 @@ func TestEndpointSecurityAllowedOrigin(t *testing.T) {
 				AllowedOrigins: tc.allowedOrigins,
 				AllowedHosts:   []string{"*"},
 			}
-
-			instrumentation, err := telemetry.CreateTelemetryInstrumentation(cfg.Version)
-			if err != nil {
-				t.Fatalf("unexpected error: %s", err)
-			}
-
-			ctx = util.WithInstrumentation(ctx, instrumentation)
 
 			s, err := server.NewServer(ctx, cfg)
 			if err != nil {
@@ -625,10 +566,7 @@ func TestEndpointSecurityAllowedOrigin(t *testing.T) {
 }
 
 func TestEndpointSecurityAllowedHost(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("error setting up logger: %s", err)
-	}
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 
 	testCases := []struct {
 		desc         string
@@ -665,13 +603,6 @@ func TestEndpointSecurityAllowedHost(t *testing.T) {
 				EnableAPI:    true,
 				AllowedHosts: tc.allowedHosts,
 			}
-
-			instrumentation, err := telemetry.CreateTelemetryInstrumentation(cfg.Version)
-			if err != nil {
-				t.Fatalf("unexpected error: %s", err)
-			}
-
-			ctx = util.WithInstrumentation(ctx, instrumentation)
 
 			s, err := server.NewServer(ctx, cfg)
 			if err != nil {
@@ -838,31 +769,19 @@ func TestNameValidation(t *testing.T) {
 }
 
 func TestPRMEndpoint(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	// Setup telemetry and logging
-	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox")
+	otelShutdown, err := telemetry.SetupOTel(context.Background(), "0.0.0", "", false, "", "toolbox")
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
 	defer func() {
-		if err := otelShutdown(ctx); err != nil {
+		if err := otelShutdown(context.Background()); err != nil {
 			t.Fatalf("unexpected error shutting down otel: %s", err)
 		}
 	}()
 
-	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithLogger(ctx, testLogger)
-
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	ctx, cancel := context.WithCancel(testutils.ContextWithLoggerAndInstrumentation(t))
+	defer cancel()
 
 	// Create a mock OIDC server to bypass JWKS discovery during init
 	mockOIDC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1004,7 +923,7 @@ func TestPRMEndpoint(t *testing.T) {
 }
 
 func TestPRMOverride(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(testutils.ContextWithLoggerAndInstrumentation(t))
 	defer cancel()
 
 	// Setup a temporary PRM file
@@ -1022,19 +941,6 @@ func TestPRMOverride(t *testing.T) {
 	if err := os.WriteFile(tmpFile.Name(), []byte(prmContent), 0644); err != nil {
 		t.Fatal(err)
 	}
-
-	// Setup Logging and Instrumentation (Using Discard to act as Noop)
-	testLogger, err := log.NewStdLogger(io.Discard, io.Discard, "info")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithLogger(ctx, testLogger)
-
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
 
 	// Configure the server with the Override Flag
 	addr, port := "127.0.0.1", 5004
@@ -1097,21 +1003,8 @@ func TestPRMOverride(t *testing.T) {
 
 // TestLegacyAPIGone verifies that requests to legacy /api/* endpoints return 410 Gone.
 func TestLegacyAPIGone(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(testutils.ContextWithLoggerAndInstrumentation(t))
 	defer cancel()
-
-	// Setup Logging and Instrumentation (Using Discard to act as Noop)
-	testLogger, err := log.NewStdLogger(io.Discard, io.Discard, "info")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithLogger(ctx, testLogger)
-
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
 
 	// Configure the server (EnableAPI defaults to false)
 	addr, port := "127.0.0.1", 5005
@@ -1167,31 +1060,19 @@ func TestLegacyAPIGone(t *testing.T) {
 }
 
 func TestMCPAuthMiddleware(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	// Setup telemetry and logging
-	otelShutdown, err := telemetry.SetupOTel(ctx, "0.0.0", "", false, "", "toolbox")
+	otelShutdown, err := telemetry.SetupOTel(context.Background(), "0.0.0", "", false, "", "toolbox")
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
 	defer func() {
-		if err := otelShutdown(ctx); err != nil {
+		if err := otelShutdown(context.Background()); err != nil {
 			t.Fatalf("unexpected error shutting down otel: %s", err)
 		}
 	}()
 
-	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithLogger(ctx, testLogger)
-
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	ctx, cancel := context.WithCancel(testutils.ContextWithLoggerAndInstrumentation(t))
+	defer cancel()
 
 	// Setup mock introspection server
 	var mockResponse map[string]any
@@ -1502,15 +1383,7 @@ messages:
 }
 
 func TestInitializeConfigs(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("error setting up logger: %s", err)
-	}
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 	t.Run("valid initialization", func(t *testing.T) {
 		sourceConfig1 := testutils.MockSourceConfig{Name: "my-source", Type: "mock-source"}
 		source1, _ := sourceConfig1.Initialize(ctx, nil)
@@ -1811,15 +1684,7 @@ func TestInitializeConfigs(t *testing.T) {
 }
 
 func TestInitializeOfflineConfigs(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("error setting up logger: %s", err)
-	}
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 
 	cfg := server.ServerConfig{
 		Version: "0.0.0",
@@ -1871,15 +1736,7 @@ func (s mockClashAuthService) ValidateMCPAuth(ctx context.Context, h http.Header
 }
 
 func TestMCPAuthEnableAPIClash(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("error setting up logger: %s", err)
-	}
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 
 	cfg := server.ServerConfig{
 		Version:   "0.0.0",
@@ -1889,7 +1746,7 @@ func TestMCPAuthEnableAPIClash(t *testing.T) {
 		},
 	}
 
-	_, err = server.NewServer(ctx, cfg)
+	_, err := server.NewServer(ctx, cfg)
 	if err == nil {
 		t.Fatal("expected error when starting server with MCP Auth and EnableAPI both enabled, got nil")
 	}
@@ -1899,15 +1756,7 @@ func TestMCPAuthEnableAPIClash(t *testing.T) {
 }
 
 func TestDefaultToolsetIsAlphabeticallySorted(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("error setting up logger: %s", err)
-	}
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 
 	cfg := server.ServerConfig{
 		Version: "0.0.0",
@@ -1941,18 +1790,7 @@ func TestNewServer_Extensions(t *testing.T) {
 	})
 	v20260728.SupportedExtensions = map[string]any{"com.google.cloud/toolbox.v1": map[string]any{}, "io.modelcontextprotocol/tasks": map[string]any{}}
 
-	ctx := context.Background()
-	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithLogger(ctx, testLogger)
-
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 
 	tests := []struct {
 		name       string
@@ -2117,15 +1955,7 @@ func TestShouldSuppressTool(t *testing.T) {
 }
 
 func TestInitializeGroups(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("error setting up logger: %s", err)
-	}
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 
 	t.Run("suppressed tool is pruned from group", func(t *testing.T) {
 		cfg := server.ServerConfig{
@@ -2256,20 +2086,8 @@ func TestInitializeGroups(t *testing.T) {
 }
 
 func TestOpenAIAppsChallenge(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(testutils.ContextWithLoggerAndInstrumentation(t))
 	defer cancel()
-
-	testLogger, err := log.NewLogger("standard", "DEBUG", os.Stdout, os.Stderr)
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithLogger(ctx, testLogger)
-
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation("0.0.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	ctx = util.WithInstrumentation(ctx, instrumentation)
 
 	tests := []struct {
 		name                string
