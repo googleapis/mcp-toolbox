@@ -34,6 +34,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 	"golang.org/x/oauth2/google"
+	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -43,12 +44,33 @@ import (
 const (
 	datalineageLocation = "us-central1"
 
-	// datalineageCleanupTimeout bounds the deletion of the lineage resources.
-	// Cleanups detach from the test context's cancellation (it is already cancelled
-	// when they run), so they need their own deadline to fail fast if the API stops
-	// responding.
-	datalineageCleanupTimeout = 2 * time.Minute
+	// datalineageCleanupTimeout bounds the deletion of ephemeral lineage
+	// resources. Cleanups detach from the test context's cancellation (it is
+	// already cancelled when they run), so they need their own deadline to fail
+	// fast if the API stops responding.
+	datalineageCleanupTimeout  = 2 * time.Minute
+	datalineageWarmPollTimeout = 5 * time.Minute
+	datalineageWarmTestTimeout = 10 * time.Minute
+	datalineageColdPollTimeout = 10 * time.Minute
+	datalineageColdTestTimeout = 13 * time.Minute
+
+	sharedProcessID          = "mcp-process-shared-v1"
+	sharedProcessDisplayName = "MCP Test Process shared-v1"
+	sharedSourceFQN          = "custom:mcp_shared_v1_source"
+	sharedTargetFQN          = "custom:mcp_shared_v1_target"
+	sharedRunRefreshAge      = 7 * 24 * time.Hour
 )
+
+func useEphemeralFixture() bool {
+	return os.Getenv("DATALINEAGE_EPHEMERAL_FIXTURE") == "true"
+}
+
+func datalineageTimeouts() (pollTimeout, testTimeout time.Duration) {
+	if useEphemeralFixture() {
+		return datalineageColdPollTimeout, datalineageColdTestTimeout
+	}
+	return datalineageWarmPollTimeout, datalineageWarmTestTimeout
+}
 
 var (
 	DatalineageSourceType     = "datalineage"
@@ -79,10 +101,53 @@ func initLineageConnection(ctx context.Context) (*lineage.Client, error) {
 	return client, nil
 }
 
-// setupDatalineageResources creates a lineage process, run and event linking a
-// source entity to a target entity. The process (and everything under it) is
-// deleted on cleanup; the cleanup is registered before the process is created
-// so a partially failed setup is still cleaned up.
+func createDatalineageRunAndEvent(ctx context.Context, client *lineage.Client, processName, runID, eventID, sourceFQN, targetFQN string, ignoreAlreadyExists bool) error {
+	now := time.Now().UTC()
+	startTime := timestamppb.New(now.Add(-1 * time.Minute))
+	endTime := timestamppb.New(now)
+
+	runName := fmt.Sprintf("%s/runs/%s", processName, runID)
+	run, err := client.CreateRun(ctx, &lineagepb.CreateRunRequest{
+		Parent: processName,
+		Run: &lineagepb.Run{
+			Name:      runName,
+			StartTime: startTime,
+			EndTime:   endTime,
+			State:     lineagepb.Run_COMPLETED,
+		},
+	})
+	if err != nil {
+		if !ignoreAlreadyExists || status.Code(err) != codes.AlreadyExists {
+			return fmt.Errorf("create run %s: %w", runID, err)
+		}
+	} else {
+		runName = run.GetName()
+	}
+
+	_, err = client.CreateLineageEvent(ctx, &lineagepb.CreateLineageEventRequest{
+		Parent: runName,
+		LineageEvent: &lineagepb.LineageEvent{
+			Name:      fmt.Sprintf("%s/lineageEvents/%s", runName, eventID),
+			StartTime: startTime,
+			EndTime:   endTime,
+			Links: []*lineagepb.EventLink{
+				{
+					Source: &lineagepb.EntityReference{FullyQualifiedName: sourceFQN},
+					Target: &lineagepb.EntityReference{FullyQualifiedName: targetFQN},
+				},
+			},
+		},
+	})
+	if err != nil && (!ignoreAlreadyExists || status.Code(err) != codes.AlreadyExists) {
+		return fmt.Errorf("create lineage event %s: %w", eventID, err)
+	}
+	return nil
+}
+
+// setupDatalineageResources creates an ephemeral lineage process, run and event
+// linking a source entity to a target entity. The process (and everything under
+// it) is deleted on cleanup; the cleanup is registered before the process is
+// created so a partially failed setup is still cleaned up.
 func setupDatalineageResources(t *testing.T, ctx context.Context, client *lineage.Client, project string, uuidStr string) (string, string, string) {
 	t.Helper()
 	parent := fmt.Sprintf("projects/%s/locations/%s", project, datalineageLocation)
@@ -113,7 +178,6 @@ func setupDatalineageResources(t *testing.T, ctx context.Context, client *lineag
 		}
 	})
 
-	// 1. Create Process
 	createProcessReq := &lineagepb.CreateProcessRequest{
 		Parent: parent,
 		Process: &lineagepb.Process{
@@ -126,46 +190,106 @@ func setupDatalineageResources(t *testing.T, ctx context.Context, client *lineag
 		t.Fatalf("Failed to create process %s: %v", processID, err)
 	}
 
-	// 2. Create Run (within the 30-day retention window)
-	now := time.Now().UTC()
-	startTime := timestamppb.New(now.Add(-1 * time.Minute))
-	endTime := timestamppb.New(now)
-
-	createRunReq := &lineagepb.CreateRunRequest{
-		Parent: process.GetName(),
-		Run: &lineagepb.Run{
-			Name:      fmt.Sprintf("%s/runs/%s", process.GetName(), runID),
-			StartTime: startTime,
-			EndTime:   endTime,
-			State:     lineagepb.Run_COMPLETED,
-		},
-	}
-	run, err := client.CreateRun(ctx, createRunReq)
-	if err != nil {
-		t.Fatalf("Failed to create run %s: %v", runID, err)
-	}
-
-	// 3. Create Lineage Event
-	createEventReq := &lineagepb.CreateLineageEventRequest{
-		Parent: run.GetName(),
-		LineageEvent: &lineagepb.LineageEvent{
-			Name:      fmt.Sprintf("%s/lineageEvents/%s", run.GetName(), eventID),
-			StartTime: startTime,
-			EndTime:   endTime,
-			Links: []*lineagepb.EventLink{
-				{
-					Source: &lineagepb.EntityReference{FullyQualifiedName: sourceFQN},
-					Target: &lineagepb.EntityReference{FullyQualifiedName: targetFQN},
-				},
-			},
-		},
-	}
-	_, err = client.CreateLineageEvent(ctx, createEventReq)
-	if err != nil {
-		t.Fatalf("Failed to create lineage event %s: %v", eventID, err)
+	if err := createDatalineageRunAndEvent(ctx, client, process.GetName(), runID, eventID, sourceFQN, targetFQN, false); err != nil {
+		t.Fatalf("Failed to seed ephemeral lineage run/event: %v", err)
 	}
 
 	return sourceFQN, targetFQN, process.GetName()
+}
+
+func eventHasLink(ev *lineagepb.LineageEvent, sourceFQN, targetFQN string) bool {
+	for _, link := range ev.GetLinks() {
+		if link.GetSource().GetFullyQualifiedName() == sourceFQN &&
+			link.GetTarget().GetFullyQualifiedName() == targetFQN {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureSharedDatalineageFixture idempotently locates or creates the shared
+// warm process (mcp-process-shared-v1) and refreshes its run/event whenever no
+// completed run younger than 7 days has the expected lineage link. Refresh runs
+// use deterministic ISO-week IDs and rely on Data Lineage's 30-day retention
+// window to auto-expire older runs.
+func ensureSharedDatalineageFixture(t *testing.T, ctx context.Context, client *lineage.Client, project string) (string, string, string) {
+	t.Helper()
+	parent := fmt.Sprintf("projects/%s/locations/%s", project, datalineageLocation)
+	requestedName := fmt.Sprintf("%s/processes/%s", parent, sharedProcessID)
+
+	process, err := client.GetProcess(ctx, &lineagepb.GetProcessRequest{Name: requestedName})
+	if err != nil {
+		if status.Code(err) != codes.NotFound {
+			t.Fatalf("Failed to get shared process %s: %v", sharedProcessID, err)
+		}
+		process, err = client.CreateProcess(ctx, &lineagepb.CreateProcessRequest{
+			Parent: parent,
+			Process: &lineagepb.Process{
+				Name:        requestedName,
+				DisplayName: sharedProcessDisplayName,
+			},
+		})
+		if err != nil {
+			if status.Code(err) != codes.AlreadyExists {
+				t.Fatalf("Failed to create shared process %s: %v", sharedProcessID, err)
+			}
+			// Re-fetch to obtain the canonical server process name (project number).
+			process, err = client.GetProcess(ctx, &lineagepb.GetProcessRequest{Name: requestedName})
+			if err != nil {
+				t.Fatalf("Failed to get shared process %s after AlreadyExists: %v", sharedProcessID, err)
+			}
+		}
+	}
+
+	now := time.Now().UTC()
+	runIt := client.ListRuns(ctx, &lineagepb.ListRunsRequest{Parent: process.GetName()})
+	for {
+		r, err := runIt.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Failed to list runs for shared process %s: %v", process.GetName(), err)
+		}
+		ts := r.GetEndTime()
+		if ts == nil {
+			ts = r.GetStartTime()
+		}
+		if r.GetState() != lineagepb.Run_COMPLETED || ts == nil || now.Sub(ts.AsTime()) >= sharedRunRefreshAge {
+			continue
+		}
+		evIt := client.ListLineageEvents(ctx, &lineagepb.ListLineageEventsRequest{
+			Parent:   r.GetName(),
+			PageSize: 10,
+		})
+		for {
+			ev, err := evIt.Next()
+			if err == iterator.Done {
+				break
+			}
+			if err != nil {
+				if status.Code(err) == codes.NotFound {
+					break
+				}
+				t.Fatalf("Failed to list lineage events for run %s: %v", r.GetName(), err)
+			}
+			if eventHasLink(ev, sharedSourceFQN, sharedTargetFQN) {
+				t.Logf("Reusing warm shared Data Lineage fixture %s", process.GetName())
+				return sharedSourceFQN, sharedTargetFQN, process.GetName()
+			}
+		}
+	}
+
+	year, week := now.ISOWeek()
+	bucket := fmt.Sprintf("%dw%02d", year, week)
+	runID := fmt.Sprintf("mcp-run-%s", bucket)
+	eventID := fmt.Sprintf("mcp-event-%s", bucket)
+	t.Logf("Refreshing warm shared Data Lineage fixture %s with run %s", process.GetName(), runID)
+	if err := createDatalineageRunAndEvent(ctx, client, process.GetName(), runID, eventID, sharedSourceFQN, sharedTargetFQN, true); err != nil {
+		t.Fatalf("Failed to refresh shared lineage fixture: %v", err)
+	}
+
+	return sharedSourceFQN, sharedTargetFQN, process.GetName()
 }
 
 func getDatalineageToolsConfig(sourceConfig map[string]any) map[string]any {
@@ -201,8 +325,13 @@ func setupDatalineageTest(t *testing.T, ctx context.Context) (map[string]any, st
 		}
 	})
 
-	uuidStr := strings.ReplaceAll(uuid.New().String(), "-", "")
-	sourceFQN, targetFQN, processName := setupDatalineageResources(t, ctx, lineageClient, project, uuidStr)
+	var sourceFQN, targetFQN, processName string
+	if useEphemeralFixture() {
+		uuidStr := strings.ReplaceAll(uuid.New().String(), "-", "")
+		sourceFQN, targetFQN, processName = setupDatalineageResources(t, ctx, lineageClient, project, uuidStr)
+	} else {
+		sourceFQN, targetFQN, processName = ensureSharedDatalineageFixture(t, ctx, lineageClient, project)
+	}
 
 	return getDatalineageToolsConfig(sourceConfig), sourceFQN, targetFQN, processName
 }
@@ -312,7 +441,8 @@ func (tr datalineageTransport) invoke(t *testing.T, ctx context.Context, toolNam
 }
 
 func TestDatalineageToolEndpoints(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	pollTimeout, testTimeout := datalineageTimeouts()
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
 
 	toolsFile, sourceFQN, targetFQN, processName := setupDatalineageTest(t, ctx)
@@ -321,12 +451,12 @@ func TestDatalineageToolEndpoints(t *testing.T) {
 	tr.startServer(t, ctx, toolsFile)
 
 	runDatalineageToolGetTest(t)
-	runDatalineageSearchTests(t, ctx, tr, sourceFQN, targetFQN, processName)
+	runDatalineageSearchTests(t, ctx, tr, sourceFQN, targetFQN, processName, pollTimeout)
 }
 
-// runDatalineageSearchTests polls until the new lineage link is indexed, then
+// runDatalineageSearchTests polls until the lineage link is indexed, then
 // checks upstream search, process details and parameter validation.
-func runDatalineageSearchTests(t *testing.T, ctx context.Context, tr datalineageTransport, sourceFQN, targetFQN, processName string) {
+func runDatalineageSearchTests(t *testing.T, ctx context.Context, tr datalineageTransport, sourceFQN, targetFQN, processName string, pollTimeout time.Duration) {
 	reqBody := map[string]any{
 		"locations": []string{datalineageLocation},
 		"root_entities": []any{
@@ -336,9 +466,7 @@ func runDatalineageSearchTests(t *testing.T, ctx context.Context, tr datalineage
 		},
 		"direction": "UPSTREAM",
 	}
-	t.Log("Polling search lineage index for the new link with exponential backoff...")
-	// Poll up to 5 minutes for eventual consistency
-	pollTimeout := 5 * time.Minute
+	t.Logf("Polling search lineage index for link (timeout: %s)...", pollTimeout)
 	links, err := pollSearchLineage(t, ctx, tr, "my-datalineage-search-tool", reqBody, sourceFQN, targetFQN, pollTimeout)
 	if err != nil {
 		t.Fatalf("failed to find the link in search index within %s timeout: %v", pollTimeout, err)

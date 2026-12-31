@@ -99,11 +99,21 @@ func (c *Config) ResourceConfigType() string {
 	return resourceType
 }
 
+// BaseDir returns the base directory captured when this resource config was parsed.
+func (c *Config) BaseDir() string {
+	return c.baseDir
+}
+
 var allowedExts = map[string]bool{
 	".txt": true, ".md": true, ".csv": true, ".json": true,
 	".yaml": true, ".yml": true, ".xml": true, ".sql": true,
 	".html": true, ".htm": true, ".js": true, ".css": true, ".svg": true,
 	".py": true,
+}
+
+// ValidateExtension checks if a file extension is allowed for file resources.
+func ValidateExtension(path string) error {
+	return validateExtension(path)
 }
 
 // validateExtension checks if a file extension is allowed.
