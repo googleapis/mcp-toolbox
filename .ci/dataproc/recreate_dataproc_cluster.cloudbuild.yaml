@@ -27,7 +27,7 @@ steps:
       - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
     script: |
       #!/usr/bin/env bash
-      bash .ci/dataproc/recreate_dataproc_cluster.sh "$${PROJECT_ID}" "$${REGION}" "$${IMAGE_VERSION}" "$${CLUSTER_NAME}" "$${SERVICE_ACCOUNT_EMAIL}"
+      bash .ci/dataproc/recreate_dataproc_cluster.sh "${PROJECT_ID}" "${REGION}" "${IMAGE_VERSION}" "${CLUSTER_NAME}" "${SERVICE_ACCOUNT_EMAIL}"
 
 options:
   automapSubstitutions: true
