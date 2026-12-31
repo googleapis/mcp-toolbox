@@ -251,6 +251,8 @@ func TestOracleSimpleToolEndpoints(t *testing.T) {
 		tests.WithExecuteCreateWant(ddlSuccessWant),
 		tests.WithExecuteDropWant(ddlSuccessWant),
 	)
+	// Columns must come back in SELECT order, not sorted by name.
+	tests.RunToolInvokeParametersTest(t, "my-exec-sql-tool", []byte(`{"sql": "SELECT 2 AS \"b\", 1 AS \"a\" FROM DUAL"}`), `[{"b":2,"a":1}]`)
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam,
 		tests.WithDdlWant(ddlSuccessWant),
 		tests.WithInsert1Want(insertSuccessWant),
