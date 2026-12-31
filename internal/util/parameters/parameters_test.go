@@ -16,6 +16,7 @@ package parameters_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	"github.com/goccy/go-yaml"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/go-cmp/cmp"
+	"github.com/googleapis/mcp-toolbox/internal/embeddingmodels"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
@@ -3696,4 +3698,115 @@ func TestAuthAndTransitiveParamRedaction(t *testing.T) {
 			}
 		}
 	})
+}
+
+// mockEmbeddingModel records the strings it is asked to embed and returns one
+// single-value vector per string.
+type mockEmbeddingModel struct {
+	embeddingmodels.EmbeddingModel
+	got []string
+}
+
+func (m *mockEmbeddingModel) EmbedParameters(_ context.Context, in []string) ([][]float32, error) {
+	m.got = append(m.got, in...)
+	out := make([][]float32, len(in))
+	for i, s := range in {
+		out[i] = []float32{float32(len(s))}
+	}
+	return out, nil
+}
+
+type mockPrimitiveManager struct {
+	model embeddingmodels.EmbeddingModel
+}
+
+func (m mockPrimitiveManager) GetEmbeddingModel(string) (embeddingmodels.EmbeddingModel, bool) {
+	return m.model, true
+}
+
+func TestEmbedParams(t *testing.T) {
+	notRequired := false
+	ps := parameters.Parameters{
+		parameters.NewStringParameter("content", "d", parameters.WithStringRequired(false)),
+		&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "content_vector", Type: parameters.TypeString, Desc: "d", ValueFromParam: "content", EmbeddedBy: "my-model", Required: &notRequired}},
+		&parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "query", Type: parameters.TypeString, Desc: "d", EmbeddedBy: "my-model"}},
+	}
+	tcs := []struct {
+		name         string
+		in           map[string]any
+		want         parameters.ParamValues
+		wantEmbedded []string
+	}{
+		{
+			name: "embeds every string value",
+			in:   map[string]any{"content": "hello", "query": "hi"},
+			want: parameters.ParamValues{
+				{Name: "content", Value: "hello"},
+				{Name: "content_vector", Value: []float32{5}},
+				{Name: "query", Value: []float32{2}},
+			},
+			wantEmbedded: []string{"hello", "hi"},
+		},
+		{
+			name: "skips an optional parameter with no value",
+			in:   map[string]any{"query": "hi"},
+			want: parameters.ParamValues{
+				{Name: "content", Value: nil},
+				{Name: "content_vector", Value: nil},
+				{Name: "query", Value: []float32{2}},
+			},
+			wantEmbedded: []string{"hi"},
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			values, err := parameters.ParseParams(ps, tc.in, nil)
+			if err != nil {
+				t.Fatalf("ParseParams() unexpected error: %v", err)
+			}
+			model := &mockEmbeddingModel{}
+			got, err := parameters.EmbedParams(context.Background(), ps, values, mockPrimitiveManager{model: model}, nil)
+			if err != nil {
+				t.Fatalf("EmbedParams() unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("EmbedParams() mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantEmbedded, model.got); diff != "" {
+				t.Errorf("embedded strings mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestFailEmbedParams(t *testing.T) {
+	tcs := []struct {
+		name   string
+		param  parameters.Parameter
+		value  any
+		errMsg string
+	}{
+		{
+			name:   "non-string value",
+			param:  &parameters.IntParameter{CommonParameter: parameters.CommonParameter{Name: "count", Type: parameters.TypeInt, Desc: "d", EmbeddedBy: "my-model"}},
+			value:  3,
+			errMsg: "non-string value (type: int)",
+		},
+		{
+			name:   "required parameter with no value",
+			param:  &parameters.StringParameter{CommonParameter: parameters.CommonParameter{Name: "query", Type: parameters.TypeString, Desc: "d", EmbeddedBy: "my-model"}},
+			value:  nil,
+			errMsg: "non-string value (type: <nil>)",
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			ps := parameters.Parameters{tc.param}
+			values := parameters.ParamValues{{Name: tc.param.GetName(), Value: tc.value}}
+			_, err := parameters.EmbedParams(context.Background(), ps, values, mockPrimitiveManager{model: &mockEmbeddingModel{}}, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.errMsg) {
+				t.Fatalf("EmbedParams() error = %v, want it to contain %q", err, tc.errMsg)
+			}
+		})
+	}
 }
