@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.21.1](https://github.com/googleapis/mcp-toolbox/compare/v1.21.0...v1.21.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cmd/skills:** Bundle default tools.yaml and copy only config files from --config-folder ([#4730](https://github.com/googleapis/mcp-toolbox/issues/4730)) ([765511f](https://github.com/googleapis/mcp-toolbox/commit/765511fc002f3acb6a2644e01d7ad90788f35be7))
+* **prebuilt/looker-dev:** Use devMode in dev_mode tool description ([#4879](https://github.com/googleapis/mcp-toolbox/issues/4879)) ([a379fca](https://github.com/googleapis/mcp-toolbox/commit/a379fcaa875ac154e3c7ee62d8e5c561cce92888))
+* **server:** Block tools with secure parameters on legacy HTTP API ([#4689](https://github.com/googleapis/mcp-toolbox/issues/4689)) ([40197b1](https://github.com/googleapis/mcp-toolbox/commit/40197b1953ce51d6838107466880b9a79d92fee2))
+* **server:** Redact authServices, transitive valueFromParam, and SSE query logs ([#4685](https://github.com/googleapis/mcp-toolbox/issues/4685)) ([190e8e5](https://github.com/googleapis/mcp-toolbox/commit/190e8e5ce8d14339cc0ac33bfc1de5fbb73f2f58))
+* **server:** Safely quote WWW-Authenticate Bearer challenge parameters ([#4962](https://github.com/googleapis/mcp-toolbox/issues/4962)) ([aee899e](https://github.com/googleapis/mcp-toolbox/commit/aee899e1bc651eefa1f052e0a1eb51e34ade0e20))
+* **source/postgres:** Return bit and varbit values as bit strings ([#4739](https://github.com/googleapis/mcp-toolbox/issues/4739)) ([6d37f26](https://github.com/googleapis/mcp-toolbox/commit/6d37f26cdc35d83248410f0449a44637a86b13e2))
+* **source/snowflake:** Escape DSN values and document default ACCOUNTADMIN role ([#4872](https://github.com/googleapis/mcp-toolbox/issues/4872)) ([cd2a8e5](https://github.com/googleapis/mcp-toolbox/commit/cd2a8e5af60e78e0a5738a4b2f89ff88b4d06d86))
+* **source/snowflake:** Resolve table leaks and concurrent conflicts in integration tests ([#4721](https://github.com/googleapis/mcp-toolbox/issues/4721)) ([4a74beb](https://github.com/googleapis/mcp-toolbox/commit/4a74beb641cee6c5f6f0343fb1b763b035b4966e))
+* **tool/bigquery:** Block SCRIPT/project DDL and harden allowedDatasets parser ([#4862](https://github.com/googleapis/mcp-toolbox/issues/4862)) ([fe6c6a0](https://github.com/googleapis/mcp-toolbox/commit/fe6c6a0038edd3084cc454227c789d72a7df7616))
+* **tool/looker-import-dashboard-from-lookml,tool/looker-get-dashboard,tool/looker-get-dashboards:** Return slug and document LookML import schema ([#4896](https://github.com/googleapis/mcp-toolbox/issues/4896)) ([0f1564e](https://github.com/googleapis/mcp-toolbox/commit/0f1564eead3a80e60c7048cc6a50d5a5c27ed69c))
+* **tool/postgres-list-schemas:** List each privilege once in grants ([#4892](https://github.com/googleapis/mcp-toolbox/issues/4892)) ([e8d69b6](https://github.com/googleapis/mcp-toolbox/commit/e8d69b64d7df787df7bc7e371edc7edcd9a22549))
+* **tool/wait:** Enforce timeout as maximum wait and honor cancellation ([#4600](https://github.com/googleapis/mcp-toolbox/issues/4600)) ([898796b](https://github.com/googleapis/mcp-toolbox/commit/898796bbf35556993c50380c7126bd445ffa958d))
+* **tools/mysql:** Derive connected schema from source config only ([#4728](https://github.com/googleapis/mcp-toolbox/issues/4728)) ([1c9383d](https://github.com/googleapis/mcp-toolbox/commit/1c9383d8e535573c882e88932929b66e667e0c87))
+* **tools/spanner-list-tables:** Return valid JSON for keys and constraints ([#4955](https://github.com/googleapis/mcp-toolbox/issues/4955)) ([c57abef](https://github.com/googleapis/mcp-toolbox/commit/c57abef61e6f9f946f5250bd6fb93a86ea07c36c))
+
 ## [1.21.0](https://github.com/googleapis/mcp-toolbox/compare/v1.20.0...v1.21.0) (2026-12-18)
 
 
