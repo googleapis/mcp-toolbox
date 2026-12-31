@@ -167,8 +167,7 @@ func TestCloudSQLMSSQLToolEndpoints(t *testing.T) {
 	}
 
 	// Get configs for tests
-	select1Want, mcpMyFailToolWant, _, mcpSelect1Want := tests.GetMSSQLWants()
-	createTableStatement := fmt.Sprintf(`"CREATE TABLE %s (id INT IDENTITY(1,1) PRIMARY KEY, name NVARCHAR(MAX))"`, tableNameExecSQL)
+	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := tests.GetMSSQLWants(tableNameExecSQL)
 
 	// Run tests
 	tests.RunToolGetTest(t)

@@ -32,7 +32,7 @@ import (
 // registered with t.Cleanup, so nothing leaks if setup fails partway through.
 // Cleanups run LIFO, so the server stops before the tables it queries are
 // dropped, and the pool is closed last.
-func setupMSSQLMCPServer(t *testing.T, ctx context.Context) (string, string, string) {
+func setupMSSQLMCPServer(t *testing.T, ctx context.Context) (string, string, string, string) {
 	sourceConfig := getMsSQLVars(t)
 
 	pool, err := initMSSQLConnection(MSSQLHost, MSSQLPort, MSSQLUser, MSSQLPass, MSSQLDatabase)
@@ -84,7 +84,7 @@ func setupMSSQLMCPServer(t *testing.T, ctx context.Context) (string, string, str
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
 
-	return tableNameParam, tableNameAuth, tableNameTemplateParam
+	return tableNameParam, tableNameAuth, tableNameTemplateParam, uniqueID
 }
 
 func TestMSSQLMCPListTools(t *testing.T) {
@@ -130,13 +130,14 @@ func TestMSSQLMCPCallTool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 
-	tableNameParam, tableNameAuth, tableNameTemplateParam := setupMSSQLMCPServer(t, ctx)
+	tableNameParam, tableNameAuth, tableNameTemplateParam, uniqueID := setupMSSQLMCPServer(t, ctx)
 
-	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := tests.GetMSSQLWants()
+	execTable := "t_" + uniqueID
+	select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want := tests.GetMSSQLWants(execTable)
 
 	tests.RunToolInvokeTest(t, select1Want, tests.DisableArrayTest(), tests.WithMCP())
 	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
-	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithMCPSql())
+	tests.RunExecuteSqlToolInvokeTest(t, createTableStatement, select1Want, tests.WithExecuteTableName(execTable), tests.WithMCPSql())
 	tests.RunToolInvokeWithTemplateParameters(t, tableNameTemplateParam, tests.WithMCPTemplate())
 
 	// Run the SQL Server specific tool test over MCP

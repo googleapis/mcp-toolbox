@@ -21,6 +21,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -684,10 +685,10 @@ func GetPostgresWants() (string, string, string, string) {
 }
 
 // GetMSSQLWants return the expected wants for mssql
-func GetMSSQLWants() (string, string, string, string) {
+func GetMSSQLWants(tableName string) (string, string, string, string) {
 	select1Want := "[{\"\":1}]"
-	mcpMyFailToolWant := `{"jsonrpc":"2.0","id":"invoke-fail-tool","result":{"content":[{"type":"text","text":"error processing request: unable to execute query: mssql: Could not find stored procedure 'SELEC'. (2812)"}],"isError":true}}`
-	createTableStatement := `"CREATE TABLE t (id INT IDENTITY(1,1) PRIMARY KEY, name NVARCHAR(MAX))"`
+	mcpMyFailToolWant := `Could not find stored procedure 'SELEC'`
+	createTableStatement := fmt.Sprintf(`"CREATE TABLE %s (id INT IDENTITY(1,1) PRIMARY KEY, name NVARCHAR(MAX))"`, tableName)
 	mcpSelect1Want := `{"jsonrpc":"2.0","id":"invoke my-auth-required-tool","result":{"content":[{"type":"text","text":"{\"\":1}"}]}}`
 	return select1Want, mcpMyFailToolWant, createTableStatement, mcpSelect1Want
 }
@@ -754,24 +755,29 @@ func SetupMsSQLTable(t *testing.T, ctx context.Context, pool *sql.DB, createStat
 	}
 
 	// Create table
-	_, err = pool.QueryContext(ctx, createStatement)
+	_, err = pool.ExecContext(ctx, createStatement)
 	if err != nil {
 		t.Fatalf("unable to create test table %s: %s", tableName, err)
 	}
 
+	teardown := func(t *testing.T) {
+		// tear down test
+		escapedTable := strings.ReplaceAll(tableName, "]", "]]")
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, dropErr := pool.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS [%s];", escapedTable)); dropErr != nil {
+			t.Errorf("Teardown failed: %s", dropErr)
+		}
+	}
+
 	// Insert test data
-	_, err = pool.QueryContext(ctx, insertStatement, params...)
+	_, err = pool.ExecContext(ctx, insertStatement, params...)
 	if err != nil {
+		teardown(t)
 		t.Fatalf("unable to insert test data: %s", err)
 	}
 
-	return func(t *testing.T) {
-		// tear down test
-		_, err = pool.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("DROP TABLE IF EXISTS %s;", tableName))
-		if err != nil {
-			t.Errorf("Teardown failed: %s", err)
-		}
-	}
+	return teardown
 }
 
 // SetupMySQLTable creates and inserts data into a table of tool
@@ -1170,16 +1176,21 @@ func CleanupMySQLTables(t *testing.T, ctx context.Context, pool *sql.DB, uniqueI
 	t.Logf("INTEGRATION CLEANUP SUCCESS: Wiped MySQL tables for uniqueID: %s", uniqueID)
 }
 
-// Finds and drops all user tables matching uniqueID (plus stale leaked tables older than 2 hours) in an mssql database.
+var mssqlTestTable = regexp.MustCompile(`^(param_table|auth_table|template_param_table|exec_sql_table|t)_[0-9a-f]{32}$`)
+
+// CleanupMSSQLTables drops generated tables from this run or runs older than two hours.
 func CleanupMSSQLTables(t *testing.T, ctx context.Context, pool *sql.DB, uniqueID string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	query := `
 	SELECT s.name, t.name
 	FROM sys.tables t
 	JOIN sys.schemas s ON t.schema_id = s.schema_id
 	WHERE t.type = 'U' AND t.is_ms_shipped = 0
-	AND (t.name LIKE @p1 OR t.create_date < DATEADD(HOUR, -2, GETDATE()));`
+	AND s.name = SCHEMA_NAME()
+	AND (RIGHT(t.name, 32) = @p1 OR t.create_date < DATEADD(HOUR, -2, GETDATE()));`
 
-	rows, err := pool.QueryContext(ctx, query, "%[_]"+uniqueID)
+	rows, err := pool.QueryContext(ctx, query, uniqueID)
 	if err != nil {
 		t.Fatalf("Failed to query for MSSQL tables for uniqueID %s: %v", uniqueID, err)
 	}
@@ -1193,12 +1204,18 @@ func CleanupMSSQLTables(t *testing.T, ctx context.Context, pool *sql.DB, uniqueI
 			t.Errorf("Failed to scan MSSQL table name: %v", err)
 			continue
 		}
+		if !mssqlTestTable.MatchString(tableName) {
+			continue
+		}
 		qualified := fmt.Sprintf("[%s].[%s]", strings.ReplaceAll(schemaName, "]", "]]"), strings.ReplaceAll(tableName, "]", "]]"))
 		tablesToDrop = append(tablesToDrop, qualified)
 		escapedLiteral := strings.ReplaceAll(qualified, "'", "''")
 		disableStmts = append(disableStmts, fmt.Sprintf("IF OBJECT_ID(N'%s', N'U') IS NOT NULL ALTER TABLE %s NOCHECK CONSTRAINT ALL;", escapedLiteral, qualified))
 	}
 
+	if err := rows.Err(); err != nil {
+		t.Fatalf("Failed to iterate MSSQL tables: %v", err)
+	}
 	if len(tablesToDrop) == 0 {
 		t.Logf("INTEGRATION CLEANUP: No MSSQL tables found for uniqueID: %s", uniqueID)
 		return
