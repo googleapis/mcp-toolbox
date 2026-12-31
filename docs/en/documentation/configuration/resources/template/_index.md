@@ -81,6 +81,7 @@ The client can then retrieve markdown documentation using `resources/read`:
 ## Guardrails & Security Model
 
 - **Strict `{path}` Variable Requirement**: The `uriTemplate` must follow the [RFC 6570](https://datatracker.ietf.org/doc/html/rfc6570) specification and **must contain only the `{path}` variable**. Any other template variables (e.g., `{id}`, `{filename}`) will fail validation at startup.
+- **Local File URIs Only**: The `uriTemplate` host must be empty or `localhost`, so put the directory in the path (e.g., `file:///docs/{path}`, or `ui:///docs/{path}` for UI templates). A template such as `file://docs/{path}` or `ui://app/{path}` parses `docs` or `app` as a host and will fail validation at startup. On Windows, a drive letter host such as `file://C:/docs/{path}` is also accepted.
 {{< notice caution >}}
 **Global System Access by Default**: If `allowedPaths` is omitted, the template will have **no sandbox**. It will be able to read **any file on the entire system** that possesses an allowed extension (e.g. `.txt`, `.json`). It is highly recommended to always specify `allowedPaths` to sandbox the template to a specific directory tree.
 {{< /notice >}}
