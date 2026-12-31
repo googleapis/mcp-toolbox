@@ -1153,10 +1153,6 @@ steps:
     args:
       - -c
       - |
-        # TODO: remove this skip once the move to the new Looker test server (#4967) is done.
-        echo "Looker tests are temporarily disabled. Skipping shard."
-        exit 0
-
         PATTERN="(^|/)looker/|$$(cat .ci/core_pattern.txt)"
 
         if grep -qE "$$PATTERN" /workspace/changed_files.txt; then
