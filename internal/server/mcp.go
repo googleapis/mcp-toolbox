@@ -130,6 +130,9 @@ type stdioSession struct {
 	writer   io.Writer
 }
 
+// errMessageTooLarge reports a stdio message over the size limit.
+var errMessageTooLarge = errors.New("message too large")
+
 // traceContextCarrier implements propagation.TextMapCarrier for extracting trace context from _meta
 type traceContextCarrier map[string]string
 
@@ -249,6 +252,14 @@ func (s *stdioSession) readInputStream(ctx context.Context) error {
 
 		var line string
 		line, err = s.readLine(ctx)
+		if errors.Is(err, errMessageTooLarge) {
+			// Reject only this message. The server can continue to run.
+			s.server.logger.ErrorContext(ctx, err.Error())
+			if err = s.write(ctx, jsonrpc.NewError(nil, jsonrpc.PARSE_ERROR, err.Error(), nil)); err != nil {
+				return err
+			}
+			continue
+		}
 		if err != nil {
 			if err == io.EOF {
 				return nil
@@ -300,6 +311,28 @@ func (s *stdioSession) readInputStream(ctx context.Context) error {
 	}
 }
 
+// readLimitedLine reads up to and including the next newline, like
+// [bufio.Reader.ReadString]. It skips a line of more than limit bytes, newline
+// included, without keeping all of it in memory and returns errMessageTooLarge.
+func readLimitedLine(r *bufio.Reader, limit int64) (string, error) {
+	var line []byte
+	var size int64
+	for {
+		chunk, err := r.ReadSlice('\n')
+		size += int64(len(chunk))
+		if size <= limit {
+			line = append(line, chunk...)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err == nil && size > limit {
+			return "", fmt.Errorf("%w: limit is %d bytes", errMessageTooLarge, limit)
+		}
+		return string(line), err
+	}
+}
+
 // readLine process each line within the input stream.
 func (s *stdioSession) readLine(ctx context.Context) (string, error) {
 	readChan := make(chan string, 1)
@@ -314,7 +347,7 @@ func (s *stdioSession) readLine(ctx context.Context) (string, error) {
 		case <-done:
 			return
 		default:
-			line, err := s.reader.ReadString('\n')
+			line, err := readLimitedLine(s.reader, s.server.httpMaxRequestBytes)
 			if err != nil {
 				select {
 				case errChan <- err:

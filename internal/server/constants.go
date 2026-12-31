@@ -14,5 +14,5 @@
 
 package server
 
-// DefaultHTTPMaxRequestBytes is the default max size (in bytes) for MCP HTTP request bodies.
+// DefaultHTTPMaxRequestBytes is the default max size (in bytes) for MCP HTTP request bodies and stdio messages.
 const DefaultHTTPMaxRequestBytes int64 = 10 << 20
