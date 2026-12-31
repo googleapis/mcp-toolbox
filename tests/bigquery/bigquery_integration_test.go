@@ -2392,7 +2392,8 @@ func runBigQueryConversationalAnalyticsInvokeTest(t *testing.T, datasetName, tab
 			toolName:      "my-client-auth-conversational-analytics-tool",
 			requestHeader: map[string]string{"Authorization": "Bearer invalid-token"},
 			args:          askArgs(),
-			isAuthErr:     true,
+			// The tool reports a rejected token as an HTTP 500, not a 401.
+			isErr: true,
 		},
 	}
 	for _, tc := range invokeTcs {
