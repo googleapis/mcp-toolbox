@@ -358,6 +358,39 @@ func TestGenerateListToolsResult(t *testing.T) {
 	})
 }
 
+// TestGenerateListToolsResultAuthMetadata pins the _meta auth keys and JSON
+// value shapes that the Toolbox SDKs read from tools/list for this protocol
+// version. Renaming them silently breaks SDK auth binding.
+func TestGenerateListToolsResultAuthMetadata(t *testing.T) {
+	authParam := parameters.NewStringParameter("user_id", "user id", parameters.WithStringAuth([]parameters.ParamAuthService{{Name: "my-google-auth", Field: "sub"}}))
+	tool := testutils.NewMockTool("auth_tool", "", "", parameters.Parameters{authParam}, true, false)
+	pMgr := primitives.NewPrimitiveManager(nil, nil, nil, map[string]tools.Tool{"auth_tool": tool}, nil, nil, nil, nil)
+	g := group.NewGroup(group.GroupConfig{ToolNames: []string{"auth_tool"}})
+
+	res, err := GenerateListToolsResult(pMgr, g, nil, false)
+	if err != nil {
+		t.Fatalf("unable to generate list tools result: %s", err)
+	}
+	b, err := json.Marshal(res.Tools)
+	if err != nil {
+		t.Fatalf("unable to marshal tools: %s", err)
+	}
+	var got []map[string]any
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("unable to unmarshal tools: %s", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 tool, got %d", len(got))
+	}
+	want := map[string]any{
+		"toolbox/authInvoke": []any{"mock-auth-service"},
+		"toolbox/authParam":  map[string]any{"user_id": []any{"my-google-auth"}},
+	}
+	if diff := cmp.Diff(want, got[0]["_meta"]); diff != "" {
+		t.Fatalf("unexpected _meta (-want +got):\n%s", diff)
+	}
+}
+
 func TestGeneratePromptManifest(t *testing.T) {
 	t.Parallel()
 	testCases := []struct {

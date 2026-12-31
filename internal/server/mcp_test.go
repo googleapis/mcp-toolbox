@@ -1897,6 +1897,119 @@ func TestMcpGroupsMethods(t *testing.T) {
 	}
 }
 
+// TestMcpToolsListAuthMetadata checks the _meta auth keys that tools/list
+// returns for each protocol version. The Toolbox SDKs pick these keys by the
+// negotiated version, so renaming them silently breaks SDK auth binding.
+func TestMcpToolsListAuthMetadata(t *testing.T) {
+	authTool := testutils.NewMockTool("auth_tool", "", "", []parameters.Parameter{
+		parameters.NewStringParameter("user_id", "user id", parameters.WithStringAuth([]parameters.ParamAuthService{{Name: "my-google-auth", Field: "sub"}})),
+	}, true, false)
+	mockTools := []testutils.MockTool{testutils.MockTool1, authTool}
+	toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups := testutils.SetUpPrimitives(t, mockTools, nil, nil, nil)
+	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups)
+	defer shutdown()
+	ts := runServer(r, false)
+	defer ts.Close()
+
+	toolboxMeta := map[string]any{
+		"toolbox/authInvoke": []any{"mock-auth-service"},
+		"toolbox/authParam":  map[string]any{"user_id": []any{"my-google-auth"}},
+	}
+	testCases := []struct {
+		protocol string
+		idHeader bool
+		header   map[string]string
+		meta     map[string]any
+		wantMeta map[string]any
+	}{
+		{protocol: protocolVersion20241105, wantMeta: toolboxMeta},
+		{protocol: protocolVersion20250326, idHeader: true, wantMeta: toolboxMeta},
+		{protocol: protocolVersion20250618, header: map[string]string{"Mcp-Protocol-Version": protocolVersion20250618}, wantMeta: toolboxMeta},
+		{protocol: protocolVersion20251125, header: map[string]string{"Mcp-Protocol-Version": protocolVersion20251125}, wantMeta: toolboxMeta},
+		{
+			protocol: protocolVersion20260728,
+			header:   map[string]string{"Mcp-Protocol-Version": protocolVersion20260728, "Mcp-Method": "tools/list"},
+			meta: map[string]any{
+				"io.modelcontextprotocol/protocolVersion":    protocolVersion20260728,
+				"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "client-name", "version": "client-temp-version"},
+				"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+			},
+			wantMeta: map[string]any{
+				"com.google.cloud/authInvoke": []any{"mock-auth-service"},
+				"com.google.cloud/authParam":  map[string]any{"user_id": []any{"my-google-auth"}},
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.protocol, func(t *testing.T) {
+			header := map[string]string{}
+			body := jsonrpc.JSONRPCRequest{
+				Jsonrpc: jsonrpcVersion,
+				Id:      "tools-list",
+				Request: jsonrpc.Request{Method: "tools/list"},
+			}
+			if tc.meta != nil {
+				// 2026-07-28 has no initialize; every request carries its _meta.
+				body.Params = map[string]any{"_meta": tc.meta}
+			} else {
+				initWant := map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "mcp-initialize",
+					"result": map[string]any{
+						"protocolVersion": tc.protocol,
+						"capabilities": map[string]any{
+							"tools":     map[string]any{"listChanged": false},
+							"prompts":   map[string]any{"listChanged": false},
+							"resources": map[string]any{},
+						},
+						"serverInfo": map[string]any{"name": serverName, "version": testutils.MockVersionString},
+					},
+				}
+				if sessionId := runInitializeLifecycle(t, ts, tc.protocol, initWant, tc.idHeader); sessionId != "" {
+					header["Mcp-Session-Id"] = sessionId
+				}
+			}
+			for k, v := range tc.header {
+				header[k] = v
+			}
+			reqMarshal, err := json.Marshal(body)
+			if err != nil {
+				t.Fatalf("unexpected error during marshaling of body: %s", err)
+			}
+			resp, respBody, err := runRequest(ts, http.MethodPost, "/", bytes.NewBuffer(reqMarshal), header)
+			if err != nil {
+				t.Fatalf("unexpected error during request: %s", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("unexpected status code %d: %s", resp.StatusCode, respBody)
+			}
+			var got struct {
+				Result struct {
+					Tools []any `json:"tools"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(respBody, &got); err != nil {
+				t.Fatalf("unexpected error unmarshalling body: %s", err)
+			}
+			want := []any{
+				map[string]any{"name": "no_params", "inputSchema": basicInputSchema},
+				map[string]any{
+					"name": "auth_tool",
+					"inputSchema": map[string]any{
+						"type":       "object",
+						"properties": map[string]any{"user_id": map[string]any{"type": "string", "description": "user id"}},
+						"required":   []any{"user_id"},
+					},
+					"_meta": tc.wantMeta,
+				},
+			}
+			if !reflect.DeepEqual(got.Result.Tools, want) {
+				t.Fatalf("unexpected tools: got %#v, want %#v", got.Result.Tools, want)
+			}
+		})
+	}
+}
+
 // TestMcpEndpointWithoutEnablingDraftSpecs checks a method on draft specs
 // without enabling draft specs in server. The server should response with
 // unsupported protocol version errror.
