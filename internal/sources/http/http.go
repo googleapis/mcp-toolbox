@@ -35,6 +35,7 @@ import (
 
 const SourceType string = "http"
 const maxErrorBodyLogBytes = 1024
+const defaultMaxResponseBytes = 10 << 20 // 10 MiB
 
 // cgnatRange is the RFC 6598 shared address space (100.64.0.0/10). It is not
 // globally routable, so net.IP.IsPrivate reports false for it, but cloud
@@ -86,6 +87,7 @@ type Config struct {
 	AllowedIPRanges        []string          `yaml:"allowedIpRanges"`
 	CustomBlockedIPRanges  []string          `yaml:"customBlockedIpRanges"`
 	AllowPrivateNetworks   bool              `yaml:"allowPrivateNetworks"`
+	MaxResponseBytes       int64             `yaml:"maxResponseBytes" validate:"gte=0"`
 }
 
 func (r Config) SourceConfigType() string {
@@ -166,6 +168,10 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 	}
 	r.DefaultHeaders["User-Agent"] = ua
 
+	if r.MaxResponseBytes == 0 {
+		r.MaxResponseBytes = defaultMaxResponseBytes
+	}
+
 	s := &Source{
 		Config: r,
 		client: client,
@@ -217,8 +223,13 @@ func (s *Source) RunRequest(ctx context.Context, req *http.Request) (any, error)
 	}
 	defer resp.Body.Close()
 
-	var body []byte
-	body, err = io.ReadAll(resp.Body)
+	// The limit applies to the decompressed body, so it also covers a small
+	// response that decompresses to a large one.
+	body, err := io.ReadAll(http.MaxBytesReader(nil, resp.Body, s.MaxResponseBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return nil, fmt.Errorf("response body exceeds the source's maxResponseBytes (%d), status code: %d", tooLarge.Limit, resp.StatusCode)
+	}
 	if err != nil {
 		return nil, sanitizeRequestError(err)
 	}
