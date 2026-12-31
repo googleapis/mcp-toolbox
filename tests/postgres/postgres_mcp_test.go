@@ -168,3 +168,49 @@ func TestPostgresMCPCallTool(t *testing.T) {
 	tests.RunPostgresListRolesTest(t, ctx, pool, tests.WithMCPExec())
 	tests.RunPostgresListStoredProcedureTest(t, ctx, pool, tests.WithMCPExec())
 }
+
+// TestPostgresMCPQueryParams verifies that a setting configured only through
+// the source's queryParams is applied to the session that tools run in.
+func TestPostgresMCPQueryParams(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	PostgresHost, PostgresPort, containerCleanup := setupPostgresTestContainer(ctx, t)
+	t.Cleanup(containerCleanup)
+
+	sourceConfig := getPostgresVars(t, PostgresHost, PostgresPort)
+	// The server default is "off", so "on" can only come from queryParams.
+	sourceConfig["queryParams"] = map[string]string{
+		"default_transaction_read_only": "on",
+	}
+
+	toolsFile := map[string]any{
+		"sources": map[string]any{
+			"my-instance": sourceConfig,
+		},
+		"tools": map[string]any{
+			"show-read-only": map[string]any{
+				"type":        PostgresToolType,
+				"source":      "my-instance",
+				"description": "Shows the session's default_transaction_read_only setting.",
+				"statement":   "SHOW default_transaction_read_only;",
+			},
+		},
+	}
+
+	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %s", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %s", err)
+	}
+
+	tests.RunMCPCustomToolCallMethod(t, "show-read-only", map[string]any{}, `{"default_transaction_read_only":"on"}`)
+}

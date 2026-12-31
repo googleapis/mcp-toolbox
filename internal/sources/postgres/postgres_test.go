@@ -24,6 +24,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/sources/postgres"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestParseFromYamlPostgres(t *testing.T) {
@@ -300,6 +301,26 @@ func TestBuildPostgresURL(t *testing.T) {
 				t.Fatalf("pgx.ParseConfig(%q) returned error: %v", got, err)
 			}
 		})
+	}
+}
+
+// TestQueryParamsReachRuntimeParams verifies that pgx routes queryParams into
+// RuntimeParams, which are sent to the server in the startup message.
+func TestQueryParamsReachRuntimeParams(t *testing.T) {
+	want := map[string]string{
+		"application_name":              "my-app",
+		"default_transaction_read_only": "on",
+	}
+
+	config, err := pgxpool.ParseConfig(postgres.BuildPostgresURL("db.example.com", "5432", "u", "p", "mydb", want))
+	if err != nil {
+		t.Fatalf("unable to parse connection uri: %s", err)
+	}
+
+	for k, v := range want {
+		if got := config.ConnConfig.RuntimeParams[k]; got != v {
+			t.Errorf("RuntimeParams[%q] = %q, want %q", k, got, v)
+		}
 	}
 }
 
