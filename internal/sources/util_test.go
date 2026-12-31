@@ -16,6 +16,8 @@ package sources
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -118,6 +120,85 @@ func TestNormalizeValue(t *testing.T) {
 	result = NormalizeValue(uuidAnyArray, 2951)
 	if arr, ok := result.([]any); !ok || len(arr) != 2 || arr[0] != expectedUUIDStr || arr[1] != "not-a-uuid" {
 		t.Errorf("Expected []any with normalized UUID, got %v", result)
+	}
+}
+
+func TestNestArray(t *testing.T) {
+	m := pgtype.NewMap()
+	tcs := []struct {
+		name string
+		oid  uint32
+		in   string
+		want string
+	}{
+		{name: "2D int", oid: pgtype.Int4ArrayOID, in: "{{1,2},{3,4}}", want: "[[1,2],[3,4]]"},
+		{name: "2D with one element", oid: pgtype.Int4ArrayOID, in: "{{0}}", want: "[[0]]"},
+		{name: "2D not square", oid: pgtype.Int4ArrayOID, in: "{{1,2,3},{4,5,6}}", want: "[[1,2,3],[4,5,6]]"},
+		{name: "3D int", oid: pgtype.Int4ArrayOID, in: "{{{1,2},{3,4}},{{5,6},{7,8}}}", want: "[[[1,2],[3,4]],[[5,6],[7,8]]]"},
+		{name: "2D text with NULL", oid: pgtype.TextArrayOID, in: `{{a,NULL},{"b,c",d}}`, want: `[["a",null],["b,c","d"]]`},
+		{name: "2D uuid", oid: pgtype.UUIDArrayOID, in: "{{00000000-0000-0000-0000-000000000001},{00000000-0000-0000-0000-000000000002}}", want: `[["00000000-0000-0000-0000-000000000001"],["00000000-0000-0000-0000-000000000002"]]`},
+		{name: "custom lower bounds", oid: pgtype.Int4ArrayOID, in: "[0:1][5:6]={{1,2},{3,4}}", want: "[[1,2],[3,4]]"},
+		{name: "1D int", oid: pgtype.Int4ArrayOID, in: "{1,2,3}", want: "[1,2,3]"},
+		{name: "empty", oid: pgtype.Int4ArrayOID, in: "{}", want: "[]"},
+		{name: "jsonb array is not an array type", oid: pgtype.JSONBOID, in: "[[1,2],[3,4]]", want: "[[1,2],[3,4]]"},
+		{name: "scalar", oid: pgtype.Int4OID, in: "7", want: "7"},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			dt, ok := m.TypeForOID(tc.oid)
+			if !ok {
+				t.Fatalf("unknown OID %d", tc.oid)
+			}
+			val, err := dt.Codec.DecodeValue(m, tc.oid, pgtype.TextFormatCode, []byte(tc.in))
+			if err != nil {
+				t.Fatalf("unable to decode %s: %v", tc.in, err)
+			}
+			got, err := NestArray(m, tc.oid, pgtype.TextFormatCode, []byte(tc.in), NormalizeValue(val, tc.oid))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			b, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("unable to marshal %v: %v", got, err)
+			}
+			if string(b) != tc.want {
+				t.Fatalf("got %s, want %s", b, tc.want)
+			}
+		})
+	}
+}
+
+func TestNestArrayNull(t *testing.T) {
+	got, err := NestArray(pgtype.NewMap(), pgtype.Int4ArrayOID, pgtype.TextFormatCode, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != nil {
+		t.Fatalf("got %v, want nil", got)
+	}
+}
+
+func TestNestArrayInvalidDimension(t *testing.T) {
+	// A binary int4 array with dimensions [-2][-2] and four elements.
+	var raw []byte
+	for _, v := range []int32{2, 0, int32(pgtype.Int4OID), -2, 1, -2, 1} {
+		raw = binary.BigEndian.AppendUint32(raw, uint32(v))
+	}
+	flat := []any{int32(0), int32(1), int32(2), int32(3)}
+	for _, v := range flat {
+		raw = binary.BigEndian.AppendUint32(raw, 4)
+		raw = binary.BigEndian.AppendUint32(raw, uint32(v.(int32)))
+	}
+	got, err := NestArray(pgtype.NewMap(), pgtype.Int4ArrayOID, pgtype.BinaryFormatCode, raw, flat)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	b, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("unable to marshal %v: %v", got, err)
+	}
+	if string(b) != "[0,1,2,3]" {
+		t.Fatalf("got %s, want [0,1,2,3]", b)
 	}
 }
 

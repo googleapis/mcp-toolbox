@@ -128,9 +128,14 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 		if err != nil {
 			return nil, fmt.Errorf("unable to parse row: %w", err)
 		}
+		raw := results.RawValues()
 		row := orderedmap.Row{}
 		for i, f := range fields {
 			val := sources.NormalizeValue(values[i], f.DataTypeOID)
+			val, err = sources.NestArray(results.Conn().TypeMap(), f.DataTypeOID, f.Format, raw[i], val)
+			if err != nil {
+				return nil, fmt.Errorf("unable to parse row: %w", err)
+			}
 			row.Add(f.Name, val)
 		}
 		out = append(out, row)
