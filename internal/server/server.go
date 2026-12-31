@@ -93,12 +93,18 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 	map[string]group.Group,
 	error,
 ) {
-	if cfg.EnableAPI {
-		for _, sc := range cfg.AuthServiceConfigs {
-			if sc.IsMCPEnabled() {
-				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("MCP Auth cannot be enabled together with the legacy HTTP API (EnableAPI)")
-			}
+	var mcpEnabledAuthServers []string
+	for name, sc := range cfg.AuthServiceConfigs {
+		if sc.IsMCPEnabled() {
+			mcpEnabledAuthServers = append(mcpEnabledAuthServers, name)
 		}
+	}
+	slices.Sort(mcpEnabledAuthServers)
+	if len(mcpEnabledAuthServers) > 1 {
+		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("multiple authServices with mcpEnabled=true detected: %s. Only one MCP authorization server is currently supported", strings.Join(mcpEnabledAuthServers, ", "))
+	}
+	if cfg.EnableAPI && len(mcpEnabledAuthServers) > 0 {
+		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("MCP Auth cannot be enabled together with the legacy HTTP API (EnableAPI)")
 	}
 
 	ctx = util.WithUserAgent(ctx, formatUserAgentVersion(cfg.Version, cfg.UserAgentMetadata))
@@ -455,6 +461,16 @@ func initializeTools(ctx context.Context, cfg ServerConfig, sourcesMap map[strin
 					return nil, err
 				}
 			}
+
+			if src != nil && len(t.GetAuthRequired()) > 0 {
+				clientAuth, err := sourceUsesClientOAuth(t, src, cfg.SkipSourceValidation)
+				if err != nil {
+					return nil, err
+				}
+				if clientAuth {
+					return nil, fmt.Errorf("tool %q cannot specify `authRequired` with source %q that has `useClientOAuth` enabled: `authRequired` and `useClientOAuth` are mutually exclusive", name, t.GetSourceName())
+				}
+			}
 			return t, nil
 		}()
 		if err != nil {
@@ -473,6 +489,20 @@ func initializeTools(ctx context.Context, cfg ServerConfig, sourcesMap map[strin
 	}
 	l.InfoContext(ctx, fmt.Sprintf("Initialized %d tools: %s", len(toolsMap), strings.Join(toolNames, ", ")))
 	return toolsMap, nil
+}
+
+type clientAuthorizationSource interface {
+	UseClientAuthorization() bool
+}
+
+func sourceUsesClientOAuth(t tools.Tool, src sources.Source, skipSourceValidation bool) (bool, error) {
+	if clientAuthSrc, ok := src.(clientAuthorizationSource); ok && clientAuthSrc.UseClientAuthorization() {
+		return true, nil
+	}
+	if skipSourceValidation {
+		return false, nil
+	}
+	return t.RequiresClientAuthorization(src)
 }
 
 // initializeGroups seeds a default nameless group containing all tools and all
@@ -824,16 +854,35 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	return s, nil
 }
 
+// mcpAuthService returns the MCP-enabled auth service, or nil if MCP auth is
+// not enabled. It returns an error if more than one auth service is
+// MCP-enabled, so callers fail closed instead of picking one from the
+// unordered auth services map.
+func (s *Server) mcpAuthService() (auth.MCPAuthService, error) {
+	var mcpSvc auth.MCPAuthService
+	var names []string
+	for name, authSvc := range s.PrimitiveMgr.AuthServices() {
+		if mSvc, ok := authSvc.(auth.MCPAuthService); ok && mSvc.IsMCPEnabled() {
+			mcpSvc = mSvc
+			names = append(names, name)
+		}
+	}
+	if len(names) > 1 {
+		slices.Sort(names)
+		return nil, fmt.Errorf("multiple MCP-enabled auth services configured: %s", strings.Join(names, ", "))
+	}
+	return mcpSvc, nil
+}
+
 func mcpAuthMiddleware(s *Server) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Find McpEnabled auth service
-			var mcpSvc auth.MCPAuthService
-			for _, authSvc := range s.PrimitiveMgr.AuthServices() {
-				if mSvc, ok := authSvc.(auth.MCPAuthService); ok && mSvc.IsMCPEnabled() {
-					mcpSvc = mSvc
-					break
-				}
+			mcpSvc, err := s.mcpAuthService()
+			if err != nil {
+				s.logger.ErrorContext(r.Context(), "rejecting request due to invalid MCP auth configuration", "error", err)
+				render.Status(r, http.StatusInternalServerError)
+				render.JSON(w, r, jsonrpc.NewError(nil, jsonrpc.INTERNAL_ERROR, "Internal Server Error", nil))
+				return
 			}
 
 			// MCP Auth not enabled
@@ -842,7 +891,7 @@ func mcpAuthMiddleware(s *Server) func(http.Handler) http.Handler {
 				return
 			}
 
-			claims, err := mcpSvc.ValidateMCPAuth(r.Context(), r.Header)
+			claims, tokenType, err := mcpSvc.ValidateMCPAuth(r.Context(), r.Header)
 			if err != nil {
 				var mcpErr *auth.MCPAuthError
 				if errors.As(err, &mcpErr) {
@@ -865,8 +914,17 @@ func mcpAuthMiddleware(s *Server) func(http.Handler) http.Handler {
 				render.JSON(w, r, jsonrpc.NewError(nil, jsonrpc.INTERNAL_ERROR, "Internal Server Error", nil))
 				return
 			}
+			if tokenType == auth.MCPAuthTokenTypeUnknown {
+				// Fail closed: client-OAuth tools rely on the token type to avoid
+				// forwarding OIDC ID tokens to sources that expect access tokens.
+				s.logger.ErrorContext(r.Context(), "MCP auth service did not report the validated token type", "authService", mcpSvc.GetName())
+				render.Status(r, http.StatusInternalServerError)
+				render.JSON(w, r, jsonrpc.NewError(nil, jsonrpc.INTERNAL_ERROR, "Internal Server Error", nil))
+				return
+			}
 
 			ctx := util.WithAuthTokenClaims(r.Context(), claims)
+			ctx = auth.WithMCPAuthTokenType(ctx, tokenType)
 			r = r.WithContext(ctx)
 
 			next.ServeHTTP(w, r)

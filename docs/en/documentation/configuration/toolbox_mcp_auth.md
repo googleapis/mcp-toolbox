@@ -116,6 +116,8 @@ Important: The token provided in the Authorization header must be a JWT token (i
 
 Toolbox will intercept incoming connections, fetch the latest JWKS from your authorizationServer, and validate that the aud (audience), signature, and scopes on the JWT match the requirements defined by your mcpEnabled auth service.
 
+When a tool's source uses client OAuth (`useClientOAuth: true`), Toolbox forwards the token in the `Authorization` header to the source, which expects an OAuth access token. If that token is an OpenID Connect ID token (for example, a Google ID token), Toolbox rejects the tool call with HTTP 401. To call these tools, send an OAuth access token, or, for sources that support it, set `useClientOAuth` to a custom header name and send the access token in that header.
+
 If your Cloud Run service also requires IAM authentication, you must pass the Cloud Run identity token using [Cloud Run's alternate auth header][cloud-run-alternate-auth-header] to avoid conflicting with Toolbox's internal authentication.
 
 [cloud-run-alternate-auth-header]: https://docs.cloud.google.com/run/docs/authenticating/service-to-service#acquire-token

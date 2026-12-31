@@ -26,6 +26,7 @@ import (
 
 	"github.com/googleapis/mcp-toolbox/internal/auth"
 	"google.golang.org/api/idtoken"
+	"google.golang.org/api/option"
 )
 
 const AuthServiceType string = "google"
@@ -82,9 +83,17 @@ func (cfg Config) Initialize() (auth.AuthService, error) {
 			return http.ErrUseLastResponse
 		},
 	}
+	// Fetch Google's ID token signing keys with the hardened client so the
+	// requests use its timeout and redirect policy, and cache them across
+	// requests.
+	validator, err := idtoken.NewValidator(context.Background(), option.WithHTTPClient(httpClient))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Google ID token validator: %w", err)
+	}
 	a := &AuthService{
-		Config: cfg,
-		client: httpClient,
+		Config:           cfg,
+		client:           httpClient,
+		idTokenValidator: validator,
 	}
 	return a, nil
 }
@@ -94,7 +103,8 @@ var _ auth.MCPAuthService = AuthService{}
 // struct used to store auth service info
 type AuthService struct {
 	Config
-	client *http.Client
+	client           *http.Client
+	idTokenValidator *idtoken.Validator
 }
 
 // Returns the auth service type
@@ -123,10 +133,33 @@ func (a AuthService) GetAuthorizationServer() string {
 	return "https://accounts.google.com"
 }
 
+// httpClient returns the HTTP client created by Initialize, or
+// http.DefaultClient if the service was constructed without it.
+func (a AuthService) httpClient() *http.Client {
+	if a.client != nil {
+		return a.client
+	}
+	return http.DefaultClient
+}
+
+// validateIDToken verifies the signature, expiry, and audience of a Google ID
+// token, fetching Google's signing keys with the service's HTTP client.
+func (a AuthService) validateIDToken(ctx context.Context, token, audience string) (*idtoken.Payload, error) {
+	validator := a.idTokenValidator
+	if validator == nil {
+		var err error
+		validator, err = idtoken.NewValidator(ctx, option.WithHTTPClient(a.httpClient()))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create Google ID token validator: %w", err)
+		}
+	}
+	return validator.Validate(ctx, token, audience)
+}
+
 // Verifies Google ID token and return claims
 func (a AuthService) GetClaimsFromHeader(ctx context.Context, h http.Header) (map[string]any, error) {
 	if token := h.Get(a.Name + "_token"); token != "" {
-		payload, err := idtoken.Validate(ctx, token, a.ClientID)
+		payload, err := a.validateIDToken(ctx, token, a.ClientID)
 		if err != nil {
 			return nil, fmt.Errorf("google ID token verification failure: %w", err)
 		}
@@ -135,16 +168,18 @@ func (a AuthService) GetClaimsFromHeader(ctx context.Context, h http.Header) (ma
 	return nil, nil
 }
 
-// ValidateMCPAuth handles MCP auth token validation for Google
-func (a AuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[string]any, error) {
+// ValidateMCPAuth validates the bearer token in a Google MCP Authorization
+// header. JWTs are verified as Google OIDC ID tokens, and opaque tokens are
+// verified as OAuth access tokens through the tokeninfo endpoint.
+func (a AuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[string]any, auth.MCPAuthTokenType, error) {
 	tokenString := h.Get("Authorization")
 	if tokenString == "" {
-		return nil, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: "missing access token", ScopesRequired: a.ScopesRequired}
+		return nil, auth.MCPAuthTokenTypeUnknown, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: "missing access token", ScopesRequired: a.ScopesRequired}
 	}
 
 	headerParts := strings.Split(tokenString, " ")
 	if len(headerParts) != 2 || strings.ToLower(headerParts[0]) != "bearer" {
-		return nil, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: "authorization header must be in the format 'Bearer <token>'", ScopesRequired: a.ScopesRequired}
+		return nil, auth.MCPAuthTokenTypeUnknown, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: "authorization header must be in the format 'Bearer <token>'", ScopesRequired: a.ScopesRequired}
 	}
 
 	tokenStr := headerParts[1]
@@ -155,11 +190,11 @@ func (a AuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[st
 			aud = a.ClientID
 		}
 		if aud == "" {
-			return nil, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: "audience or client ID is required for ID token validation", ScopesRequired: a.ScopesRequired}
+			return nil, auth.MCPAuthTokenTypeUnknown, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: "audience or client ID is required for ID token validation", ScopesRequired: a.ScopesRequired}
 		}
-		payload, err := idtoken.Validate(ctx, tokenStr, aud)
+		payload, err := a.validateIDToken(ctx, tokenStr, aud)
 		if err != nil {
-			return nil, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: fmt.Sprintf("Google ID token verification failure: %v", err), ScopesRequired: a.ScopesRequired}
+			return nil, auth.MCPAuthTokenTypeUnknown, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: fmt.Sprintf("Google ID token verification failure: %v", err), ScopesRequired: a.ScopesRequired}
 		}
 
 		scopeClaim, _ := payload.Claims["scope"].(string)
@@ -172,11 +207,11 @@ func (a AuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[st
 
 			for _, requiredScope := range a.ScopesRequired {
 				if !scopeMap[requiredScope] {
-					return nil, &auth.MCPAuthError{Code: http.StatusForbidden, Message: "insufficient scopes", ScopesRequired: a.ScopesRequired}
+					return nil, auth.MCPAuthTokenTypeUnknown, &auth.MCPAuthError{Code: http.StatusForbidden, Message: "insufficient scopes", ScopesRequired: a.ScopesRequired}
 				}
 			}
 		}
-		return payload.Claims, nil
+		return payload.Claims, auth.MCPAuthTokenTypeIDToken, nil
 	}
 
 	// Validate opaque Google access token via tokeninfo
@@ -184,28 +219,23 @@ func (a AuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[st
 	data.Set("access_token", tokenStr)
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://oauth2.googleapis.com/tokeninfo", strings.NewReader(data.Encode()))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create Google tokeninfo request: %w", err)
+		return nil, auth.MCPAuthTokenTypeUnknown, fmt.Errorf("failed to create Google tokeninfo request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	client := a.client
-	if client == nil {
-		client = http.DefaultClient
-	}
-
-	resp, err := client.Do(req)
+	resp, err := a.httpClient().Do(req)
 	if err != nil {
-		return nil, &auth.MCPAuthError{Code: http.StatusInternalServerError, Message: fmt.Sprintf("failed to call Google tokeninfo: %v", err), ScopesRequired: a.ScopesRequired}
+		return nil, auth.MCPAuthTokenTypeUnknown, &auth.MCPAuthError{Code: http.StatusInternalServerError, Message: fmt.Sprintf("failed to call Google tokeninfo: %v", err), ScopesRequired: a.ScopesRequired}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: fmt.Sprintf("Google token validation failed with status: %d", resp.StatusCode), ScopesRequired: a.ScopesRequired}
+		return nil, auth.MCPAuthTokenTypeUnknown, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: fmt.Sprintf("Google token validation failed with status: %d", resp.StatusCode), ScopesRequired: a.ScopesRequired}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read Google tokeninfo response: %w", err)
+		return nil, auth.MCPAuthTokenTypeUnknown, fmt.Errorf("failed to read Google tokeninfo response: %w", err)
 	}
 
 	var tokenInfo struct {
@@ -214,7 +244,7 @@ func (a AuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[st
 		Scope string `json:"scope"`
 	}
 	if err := json.Unmarshal(body, &tokenInfo); err != nil {
-		return nil, fmt.Errorf("failed to decode Google tokeninfo response: %w", err)
+		return nil, auth.MCPAuthTokenTypeUnknown, fmt.Errorf("failed to decode Google tokeninfo response: %w", err)
 	}
 
 	aud := tokenInfo.Aud
@@ -228,7 +258,7 @@ func (a AuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[st
 	}
 
 	if audLimit != "" && aud != audLimit {
-		return nil, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: "audience validation failed", ScopesRequired: a.ScopesRequired}
+		return nil, auth.MCPAuthTokenTypeUnknown, &auth.MCPAuthError{Code: http.StatusUnauthorized, Message: "audience validation failed", ScopesRequired: a.ScopesRequired}
 	}
 
 	if len(a.ScopesRequired) > 0 {
@@ -240,7 +270,7 @@ func (a AuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[st
 
 		for _, requiredScope := range a.ScopesRequired {
 			if !scopeMap[requiredScope] {
-				return nil, &auth.MCPAuthError{Code: http.StatusForbidden, Message: "insufficient scopes", ScopesRequired: a.ScopesRequired}
+				return nil, auth.MCPAuthTokenTypeUnknown, &auth.MCPAuthError{Code: http.StatusForbidden, Message: "insufficient scopes", ScopesRequired: a.ScopesRequired}
 			}
 		}
 	}
@@ -249,7 +279,7 @@ func (a AuthService) ValidateMCPAuth(ctx context.Context, h http.Header) (map[st
 		"aud":   aud,
 		"scope": tokenInfo.Scope,
 	}
-	return claims, nil
+	return claims, auth.MCPAuthTokenTypeAccessToken, nil
 }
 
 func isJWTFormat(token string) bool {

@@ -75,8 +75,8 @@ func (aS mockAuthService) GetAuthorizationServer() string {
 	return ""
 }
 
-func (aS mockAuthService) ValidateMCPAuth(context.Context, http.Header) (map[string]any, error) {
-	return nil, nil
+func (aS mockAuthService) ValidateMCPAuth(context.Context, http.Header) (map[string]any, auth.MCPAuthTokenType, error) {
+	return nil, auth.MCPAuthTokenTypeAccessToken, nil
 }
 
 func TestValidateScopes(t *testing.T) {
@@ -175,6 +175,71 @@ func TestValidateScopes(t *testing.T) {
 				if err != nil {
 					t.Fatalf("expected no error, got: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestValidateClientAuthHeader(t *testing.T) {
+	tests := []struct {
+		name       string
+		headerName string
+		tokenType  auth.MCPAuthTokenType
+		wantErr    bool
+	}{
+		{
+			name:       "rejects OIDC ID token on Authorization header",
+			headerName: "Authorization",
+			tokenType:  auth.MCPAuthTokenTypeIDToken,
+			wantErr:    true,
+		},
+		{
+			name:       "rejects OIDC ID token on lowercase authorization header",
+			headerName: "authorization",
+			tokenType:  auth.MCPAuthTokenTypeIDToken,
+			wantErr:    true,
+		},
+		{
+			name:       "allows OIDC ID token when client OAuth uses custom header",
+			headerName: "X-Custom-Auth",
+			tokenType:  auth.MCPAuthTokenTypeIDToken,
+			wantErr:    false,
+		},
+		{
+			name:       "allows OAuth access token on Authorization header",
+			headerName: "Authorization",
+			tokenType:  auth.MCPAuthTokenTypeAccessToken,
+			wantErr:    false,
+		},
+		{
+			name:       "allows Authorization header when MCP auth is not enabled",
+			headerName: "Authorization",
+			tokenType:  auth.MCPAuthTokenTypeUnknown,
+			wantErr:    false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.tokenType != auth.MCPAuthTokenTypeUnknown {
+				ctx = auth.WithMCPAuthTokenType(ctx, tc.tokenType)
+			}
+
+			err := ValidateClientAuthHeader(ctx, tc.headerName)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				var csErr *util.ClientServerError
+				if !errors.As(err, &csErr) {
+					t.Fatalf("expected *util.ClientServerError, got %T", err)
+				}
+				if csErr.Code != http.StatusUnauthorized {
+					t.Errorf("Code = %d, want %d", csErr.Code, http.StatusUnauthorized)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
 			}
 		})
 	}

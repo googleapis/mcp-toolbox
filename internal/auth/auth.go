@@ -43,11 +43,43 @@ type MCPAuthError struct {
 
 func (e *MCPAuthError) Error() string { return e.Message }
 
+// MCPAuthTokenType identifies the kind of bearer token validated by MCP auth.
+type MCPAuthTokenType string
+
+const (
+	// MCPAuthTokenTypeUnknown is the zero value, used when no token was validated.
+	MCPAuthTokenTypeUnknown MCPAuthTokenType = ""
+	// MCPAuthTokenTypeIDToken is an OpenID Connect ID token.
+	MCPAuthTokenTypeIDToken MCPAuthTokenType = "id_token"
+	// MCPAuthTokenTypeAccessToken is an OAuth 2.0 access token.
+	MCPAuthTokenTypeAccessToken MCPAuthTokenType = "access_token"
+)
+
+type mcpAuthTokenTypeKey struct{}
+
+// WithMCPAuthTokenType stores the validated MCP auth token type in the context.
+func WithMCPAuthTokenType(ctx context.Context, tokenType MCPAuthTokenType) context.Context {
+	return context.WithValue(ctx, mcpAuthTokenTypeKey{}, tokenType)
+}
+
+// MCPAuthTokenTypeFromContext returns the validated MCP auth token type stored
+// in the context, or MCPAuthTokenTypeUnknown if none is set.
+func MCPAuthTokenTypeFromContext(ctx context.Context) MCPAuthTokenType {
+	if tokenType, ok := ctx.Value(mcpAuthTokenTypeKey{}).(MCPAuthTokenType); ok {
+		return tokenType
+	}
+	return MCPAuthTokenTypeUnknown
+}
+
 // MCPAuthService is the interface for authentication services that support MCP auth.
 type MCPAuthService interface {
 	AuthService
 	IsMCPEnabled() bool
 	GetScopesRequired() []string
 	GetAuthorizationServer() string
-	ValidateMCPAuth(context.Context, http.Header) (map[string]any, error)
+	// ValidateMCPAuth validates the bearer token in the Authorization header and
+	// returns its claims and whether it is an OIDC ID token or an OAuth access
+	// token. On success, the returned token type must not be
+	// MCPAuthTokenTypeUnknown.
+	ValidateMCPAuth(context.Context, http.Header) (map[string]any, MCPAuthTokenType, error)
 }
