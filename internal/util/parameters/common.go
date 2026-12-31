@@ -21,7 +21,10 @@ import (
 	"text/template"
 )
 
-// ConvertAnySliceToTyped a []any to typed slice ([]string, []int, []float etc.)
+// ConvertAnySliceToTyped converts a []any to a typed slice ([]string, []int64,
+// []float64, []bool). itemType is the array parameter's declared item type; an
+// item type outside the supported set is an error, because callers bind the
+// result as a query parameter and a nil result would silently become NULL.
 func ConvertAnySliceToTyped(s []any, itemType string) (any, error) {
 	var typedSlice any
 	switch itemType {
@@ -65,6 +68,8 @@ func ConvertAnySliceToTyped(s []any, itemType string) (any, error) {
 			tempSlice[j] = b
 		}
 		typedSlice = tempSlice
+	default:
+		return nil, fmt.Errorf("unsupported item type %q: expected one of %q, %q, %q, %q", itemType, TypeString, TypeInt, TypeFloat, TypeBool)
 	}
 	return typedSlice, nil
 }
