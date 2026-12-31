@@ -20,7 +20,7 @@ import (
 	"fmt"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/tools/mysql/mysqlcommon"
@@ -157,23 +157,39 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 	return out, nil
 }
 
-func initOceanBaseConnectionPool(ctx context.Context, tracer trace.Tracer, name, host, port, user, pass, dbname, queryTimeout string) (*sql.DB, error) {
-	_, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
-	defer span.End()
-
-	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true", user, pass, host, port, dbname)
-
+// oceanbaseDriverConfig builds the MySQL driver config for an OceanBase
+// source. Pass it to mysql.NewConnector instead of formatting a DSN: FormatDSN
+// does not escape User, Passwd, or Addr, so re-parsing the DSN can change them.
+func oceanbaseDriverConfig(host, port, user, pass, dbname, queryTimeout string) (*mysql.Config, error) {
+	cfg := mysql.NewConfig()
+	cfg.User = user
+	cfg.Passwd = pass
+	cfg.Net = "tcp"
+	cfg.Addr = fmt.Sprintf("%s:%s", host, port)
+	cfg.DBName = dbname
+	cfg.ParseTime = true
 	if queryTimeout != "" {
 		timeout, err := time.ParseDuration(queryTimeout)
 		if err != nil {
 			return nil, fmt.Errorf("invalid queryTimeout %q: %w", queryTimeout, err)
 		}
-		dsn += "&readTimeout=" + timeout.String()
+		cfg.ReadTimeout = timeout
+	}
+	return cfg, nil
+}
+
+func initOceanBaseConnectionPool(ctx context.Context, tracer trace.Tracer, name, host, port, user, pass, dbname, queryTimeout string) (*sql.DB, error) {
+	_, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
+	defer span.End()
+
+	cfg, err := oceanbaseDriverConfig(host, port, user, pass, dbname, queryTimeout)
+	if err != nil {
+		return nil, err
 	}
 
-	pool, err := sql.Open("mysql", dsn)
+	connector, err := mysql.NewConnector(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("sql.Open: %w", err)
+		return nil, fmt.Errorf("mysql.NewConnector: %w", err)
 	}
-	return pool, nil
+	return sql.OpenDB(connector), nil
 }

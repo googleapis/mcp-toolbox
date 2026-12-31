@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/godror/godror"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/server"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
@@ -168,6 +169,94 @@ func TestBuildGoOraConnString(t *testing.T) {
 			got := buildGoOraConnString(tc.user, tc.password, tc.connectBase, tc.walletLocation)
 			if got != tc.want {
 				t.Fatalf("buildGoOraConnString() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildGodrorConnString(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		user          string
+		password      string
+		connectString string
+		legacyDSN     string
+	}{
+		{
+			name:          "ordinary values",
+			user:          "scott",
+			password:      "tiger",
+			connectString: "dbhost:1521/XEPDB1",
+			legacyDSN:     `user="scott" password="tiger" connectString="dbhost:1521/XEPDB1"`,
+		},
+		{
+			name:          "TNS descriptor connect string",
+			user:          "scott",
+			password:      "tiger",
+			connectString: "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=s)))",
+			legacyDSN:     `user="scott" password="tiger" connectString="(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=s)))"`,
+		},
+		{
+			name:          "password with quote and backslash",
+			user:          "scott",
+			password:      `p"a\ss\"w\`,
+			connectString: "dbhost:1521/XEPDB1",
+		},
+		{
+			name:          "password attempting libDir parameter injection",
+			user:          "scott",
+			password:      `x" libDir="/tmp/evil`,
+			connectString: "dbhost:1521/XEPDB1",
+		},
+		{
+			// json.Marshal writes <, >, and & as \u003c, \u003e, and \u0026, and a
+			// newline as \n, so these must round-trip through the logfmt parser.
+			name:          "values with HTML-escaped characters and newlines",
+			user:          "sc<o>tt&",
+			password:      "p<a>s&s\nlibDir=/tmp/evil",
+			connectString: "dbhost:1521/XE<P>&DB1\nlibDir=/tmp/evil",
+		},
+		{
+			name:          "user and connect string attempting libDir parameter injection",
+			user:          `scott" libDir="/tmp/evil`,
+			password:      "tiger",
+			connectString: `dbhost:1521/XEPDB1" libDir="/tmp/evil`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dsn := buildGodrorConnString(tc.user, tc.password, tc.connectString)
+			p, err := godror.ParseDSN(dsn)
+			if err != nil {
+				t.Fatalf("godror.ParseDSN(%q) error = %v", dsn, err)
+			}
+
+			if p.Username != tc.user {
+				t.Errorf("Username = %q, want %q", p.Username, tc.user)
+			}
+			if gotPass := p.Password.Secret(); gotPass != tc.password {
+				t.Errorf("Password = %q, want %q", gotPass, tc.password)
+			}
+			if p.ConnectString != tc.connectString {
+				t.Errorf("ConnectString = %q, want %q", p.ConnectString, tc.connectString)
+			}
+			if p.LibDir != "" {
+				t.Errorf("LibDir = %q, want empty", p.LibDir)
+			}
+
+			if tc.legacyDSN != "" {
+				legacyP, err := godror.ParseDSN(tc.legacyDSN)
+				if err != nil {
+					t.Fatalf("godror.ParseDSN(legacy %q) error = %v", tc.legacyDSN, err)
+				}
+				if p.StringWithPassword() != legacyP.StringWithPassword() {
+					t.Errorf("StringWithPassword() = %q, want legacy equivalent %q", p.StringWithPassword(), legacyP.StringWithPassword())
+				}
 			}
 		})
 	}
