@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
@@ -149,7 +150,7 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 				}
 			}
 			// Store the value in the map
-			row.Add(name, val)
+			row.Add(name, normalizeValue(val))
 		}
 		out = append(out, row)
 	}
@@ -159,6 +160,24 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 	}
 
 	return out, nil
+}
+
+// normalizeValue returns +Infinity and -Infinity as strings, because JSON has
+// no number form for them and encoding/json fails on the whole result. SQLite
+// stores NaN as NULL, so it never reaches this point. Every other value is
+// returned unchanged.
+func normalizeValue(val any) any {
+	f, ok := val.(float64)
+	if !ok {
+		return val
+	}
+	switch {
+	case math.IsInf(f, 1):
+		return "Infinity"
+	case math.IsInf(f, -1):
+		return "-Infinity"
+	}
+	return val
 }
 
 func initSQLiteConnection(ctx context.Context, tracer trace.Tracer, name, dbPath string) (*sql.DB, error) {
