@@ -3091,7 +3091,7 @@ func testHealthPulseLegacyFeatures(t *testing.T) {
 			if name == "" {
 				t.Errorf("expected non-empty Feature name in entry: %v", f)
 			}
-			if name == "Unable to pull legacy features due to SDK error" {
+			if strings.HasPrefix(name, "Unable to pull legacy features due to SDK error") {
 				t.Errorf("unexpected SDK error checking legacy features: %s", result)
 			}
 		}
