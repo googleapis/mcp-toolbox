@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/server/mcp/jsonrpc"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -1805,6 +1807,88 @@ func RunPostgresListSchemasTest(t *testing.T, ctx context.Context, pool *pgxpool
 			}
 		})
 	}
+
+	// A schema privilege that a role received from two grantors appears
+	// twice in nspacl, once per grantor. The privilege must still be listed
+	// once in "grants".
+	t.Run("list_schemas lists a privilege granted by two grantors once", func(t *testing.T) {
+		suffix := strings.ReplaceAll(uuid.New().String(), "-", "")
+		grantorRole := "test_role_grantor_" + suffix
+		memberRole := "test_role_member_" + suffix
+		// Registered before the roles are created, so a role that was
+		// created is dropped even if creating the other one fails. Runs
+		// after the schema is dropped, so the roles hold no privileges.
+		defer func() {
+			cleanupCtx := context.WithoutCancel(ctx)
+			for _, role := range []string{memberRole, grantorRole} {
+				if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", role)); err != nil {
+					t.Errorf("unable to drop role %s: %v", role, err)
+				}
+			}
+		}()
+		for _, role := range []string{grantorRole, memberRole} {
+			if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s NOLOGIN;", role)); err != nil {
+				t.Fatalf("unable to create role %s: %v", role, err)
+			}
+		}
+
+		grantsSchemaName := "test_schema_grants_" + uniqueID
+		cleanupGrants := setupPostgresSchemas(t, ctx, pool, grantsSchemaName)
+		defer cleanupGrants()
+
+		if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s WITH GRANT OPTION;", grantsSchemaName, grantorRole)); err != nil {
+			t.Fatalf("unable to grant USAGE to %s: %v", grantorRole, err)
+		}
+		if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s;", grantsSchemaName, memberRole)); err != nil {
+			t.Fatalf("unable to grant USAGE to %s: %v", memberRole, err)
+		}
+
+		// Grant the same privilege again as the grantor role, on one
+		// connection, and reset the role before the connection goes back to
+		// the pool.
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("unable to acquire a connection: %v", err)
+		}
+		defer conn.Release()
+		if _, err := conn.Exec(ctx, fmt.Sprintf("GRANT %s TO CURRENT_USER;", grantorRole)); err != nil {
+			t.Skipf("unable to grant %s to the test user: %v", grantorRole, err)
+		}
+		if _, err := conn.Exec(ctx, fmt.Sprintf("SET ROLE %s;", grantorRole)); err != nil {
+			t.Skipf("unable to set role %s: %v", grantorRole, err)
+		}
+		_, grantErr := conn.Exec(ctx, fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s;", grantsSchemaName, memberRole))
+		if _, err := conn.Exec(context.WithoutCancel(ctx), "RESET ROLE;"); err != nil {
+			// Close the connection so that the deferred Release destroys it
+			// instead of returning it to the pool with the role still set.
+			_ = conn.Conn().Close(context.WithoutCancel(ctx))
+			t.Fatalf("unable to reset role: %v", err)
+		}
+		if grantErr != nil {
+			t.Fatalf("unable to grant USAGE to %s as %s: %v", memberRole, grantorRole, grantErr)
+		}
+
+		statusCode, resultString, _ := invokeToolForResult(t, "list_schemas", map[string]any{"schema_name": grantsSchemaName}, config.isMCP)
+		if statusCode != http.StatusOK {
+			t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, http.StatusOK, resultString)
+		}
+		var got []map[string]any
+		if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+			t.Fatalf("failed to unmarshal nested result string: %v, resultString: %s", err, resultString)
+		}
+		if len(got) != 1 {
+			t.Fatalf("expected 1 schema, got %d: %s", len(got), resultString)
+		}
+		grants, ok := got[0]["grants"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected grants to be an object, got: %s", resultString)
+		}
+		for _, role := range []string{grantorRole, memberRole} {
+			if diff := cmp.Diff([]any{"USAGE"}, grants[role]); diff != "" {
+				t.Errorf("unexpected grants for %s (-want +got):\n%s", role, diff)
+			}
+		}
+	})
 }
 
 func RunPostgresDatabaseOverviewTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, opts ...ToolExecOption) {
@@ -2855,10 +2939,13 @@ func RunPostgresListDatabaseStatsTest(t *testing.T, ctx context.Context, pool *p
 		opt(config)
 	}
 
-	dbName1 := "test_db_stats_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	dbOwner1 := "test_user_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	dbName2 := "test_db_stats_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	dbOwner2 := "test_user_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	cleanupStalePostgresDatabasesAndRoles(t, ctx, pool)
+
+	now := time.Now()
+	dbName1 := newTimestampedPostgresIdentifier(postgresTestDBStatsPrefix, now)
+	dbOwner1 := newTimestampedPostgresIdentifier(postgresTestDBOwnerPrefix, now)
+	dbName2 := newTimestampedPostgresIdentifier(postgresTestDBStatsPrefix, now)
+	dbOwner2 := newTimestampedPostgresIdentifier(postgresTestDBOwnerPrefix, now)
 
 	cleanup1 := setUpDatabase(t, ctx, pool, dbName1, dbOwner1)
 	defer cleanup1()
@@ -3031,9 +3118,179 @@ func RunPostgresListDatabaseStatsTest(t *testing.T, ctx context.Context, pool *p
 	})
 }
 
+const (
+	postgresOrphanedResourceTTL = 2 * time.Hour
+	postgresSweepTimeout        = 10 * time.Second
+
+	postgresTestDBStatsPrefix        = "test_db_stats_"
+	postgresTestDBOwnerPrefix        = "test_user_"
+	postgresTestRoleAdminPrefix      = "test_role_admin_"
+	postgresTestRoleSuperPrefix      = "test_role_super_"
+	postgresTestRoleNormalPrefix     = "test_role_normal_"
+	postgresPGPrefixedTestRolePrefix = "pgxtest_"
+)
+
+// newTimestampedPostgresIdentifier returns a lowercase Postgres identifier of the
+// form "<prefix><unix_seconds>_<8-hex-uuid>" so stale test resources can be
+// age-checked and swept without exceeding Postgres's 63-byte NAMEDATALEN limit.
+func newTimestampedPostgresIdentifier(prefix string, now time.Time) string {
+	return fmt.Sprintf("%s%d_%s", prefix, now.Unix(), strings.ReplaceAll(uuid.NewString(), "-", "")[:8])
+}
+
+var postgresTimestampedSuffixPattern = regexp.MustCompile(`^([1-9][0-9]*)_[0-9a-f]{8}$`)
+
+// shouldCleanupPostgresResource reports whether a Postgres test resource name
+// matching one of prefixes carries the full generated identifier format
+// (<prefix><unix_seconds>_<8 lowercase hex characters>) with a timestamp older
+// than postgresOrphanedResourceTTL. Names that do not match this exact format
+// are skipped so unrelated or pre-timestamp resources on shared instances are
+// never disrupted.
+func shouldCleanupPostgresResource(name string, now time.Time, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+
+		matches := postgresTimestampedSuffixPattern.FindStringSubmatch(strings.TrimPrefix(name, prefix))
+		if matches == nil {
+			return false
+		}
+		createdAt, err := strconv.ParseInt(matches[1], 10, 64)
+		if err != nil {
+			return false
+		}
+		return now.Sub(time.Unix(createdAt, 0)) > postgresOrphanedResourceTTL
+	}
+	return false
+}
+
+// filterStalePostgresResources returns the subset of names eligible for cleanup,
+// grouped in the order of orderedPrefixes.
+func filterStalePostgresResources(names []string, now time.Time, orderedPrefixes ...string) []string {
+	var stale []string
+	for _, prefix := range orderedPrefixes {
+		for _, name := range names {
+			if shouldCleanupPostgresResource(name, now, prefix) {
+				stale = append(stale, name)
+			}
+		}
+	}
+	return stale
+}
+
+func queryPostgresNames(ctx context.Context, pool *pgxpool.Pool, query string) ([]string, error) {
+	rows, err := pool.Query(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return names, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
+}
+
+// cleanupStalePostgresDatabasesAndRoles performs a best-effort startup sweep of
+// orphaned test databases and owner roles older than postgresOrphanedResourceTTL.
+// Databases are dropped before owner roles so database ownership does not block
+// DROP ROLE.
+func cleanupStalePostgresDatabasesAndRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	sweepCtx, cancel := context.WithTimeout(ctx, postgresSweepTimeout)
+	defer cancel()
+
+	now := time.Now()
+
+	dbNames, err := queryPostgresNames(sweepCtx, pool, `SELECT datname FROM pg_database WHERE datname LIKE 'test\_db\_stats\_%' ESCAPE '\'`)
+	if err != nil {
+		t.Logf("INTEGRATION CLEANUP: Failed to list stale test databases: %v", err)
+	} else {
+		for _, dbName := range filterStalePostgresResources(dbNames, now, postgresTestDBStatsPrefix) {
+			if sweepCtx.Err() != nil {
+				t.Logf("INTEGRATION CLEANUP: Stopping stale database sweep after timeout (%v)", sweepCtx.Err())
+				return
+			}
+			t.Logf("INTEGRATION CLEANUP: Dropping stale test database %s", dbName)
+			if _, err := pool.Exec(sweepCtx, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", pgx.Identifier{dbName}.Sanitize())); err != nil {
+				t.Logf("INTEGRATION CLEANUP: Failed to drop stale test database %s: %v", dbName, err)
+			}
+		}
+	}
+
+	roleNames, err := queryPostgresNames(sweepCtx, pool, `SELECT rolname FROM pg_roles WHERE rolname LIKE 'test\_user\_%' ESCAPE '\'`)
+	if err != nil {
+		t.Logf("INTEGRATION CLEANUP: Failed to list stale test owner roles: %v", err)
+		return
+	}
+	for _, roleName := range filterStalePostgresResources(roleNames, now, postgresTestDBOwnerPrefix) {
+		if sweepCtx.Err() != nil {
+			t.Logf("INTEGRATION CLEANUP: Stopping stale owner role sweep after timeout (%v)", sweepCtx.Err())
+			return
+		}
+		t.Logf("INTEGRATION CLEANUP: Dropping stale test role %s", roleName)
+		if _, err := pool.Exec(sweepCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", pgx.Identifier{roleName}.Sanitize())); err != nil {
+			t.Logf("INTEGRATION CLEANUP: Failed to drop stale test role %s: %v", roleName, err)
+		}
+	}
+}
+
+// cleanupStalePostgresTestRoles performs a best-effort startup sweep of orphaned
+// roles created by RunPostgresListRolesTest that are older than
+// postgresOrphanedResourceTTL.
+func cleanupStalePostgresTestRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	sweepCtx, cancel := context.WithTimeout(ctx, postgresSweepTimeout)
+	defer cancel()
+
+	now := time.Now()
+	roleNames, err := queryPostgresNames(sweepCtx, pool, `SELECT rolname FROM pg_roles WHERE rolname LIKE 'test\_role\_%' ESCAPE '\' OR rolname LIKE 'pgxtest\_%' ESCAPE '\'`)
+	if err != nil {
+		t.Logf("INTEGRATION CLEANUP: Failed to list stale test roles: %v", err)
+		return
+	}
+	staleRoles := filterStalePostgresResources(
+		roleNames,
+		now,
+		postgresTestRoleNormalPrefix,
+		postgresTestRoleSuperPrefix,
+		postgresTestRoleAdminPrefix,
+		postgresPGPrefixedTestRolePrefix,
+	)
+	for _, roleName := range staleRoles {
+		if sweepCtx.Err() != nil {
+			t.Logf("INTEGRATION CLEANUP: Stopping stale test role sweep after timeout (%v)", sweepCtx.Err())
+			return
+		}
+		t.Logf("INTEGRATION CLEANUP: Dropping stale test role %s", roleName)
+		if _, err := pool.Exec(sweepCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", pgx.Identifier{roleName}.Sanitize())); err != nil {
+			t.Logf("INTEGRATION CLEANUP: Failed to drop stale test role %s: %v", roleName, err)
+		}
+	}
+}
+
+// isTransientDropDatabaseErr reports whether a DROP DATABASE error is a
+// transient backend-contention error on managed Postgres/AlloyDB instances:
+//   - 42501 (insufficient_privilege): WITH (FORCE) encountered a privileged
+//     system/monitoring backend (e.g. AlloyDB telemetry agent) that the test
+//     user does not have permission to terminate.
+//   - 55006 (object_in_use): another session briefly attached to the database.
+func isTransientDropDatabaseErr(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "42501" || pgErr.Code == "55006")
+}
+
 func setUpDatabase(t *testing.T, ctx context.Context, pool *pgxpool.Pool, dbName, dbOwner string) func() {
 	t.Helper()
-	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD 'password';", dbOwner)); err != nil {
+	quotedDB := pgx.Identifier{dbName}.Sanitize()
+	quotedOwner := pgx.Identifier{dbOwner}.Sanitize()
+
+	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD 'password';", quotedOwner)); err != nil {
 		t.Fatalf("failed to create %s: %v", dbOwner, err)
 	}
 	// Roles and databases are cluster-wide; register teardown right after role
@@ -3041,17 +3298,21 @@ func setUpDatabase(t *testing.T, ctx context.Context, pool *pgxpool.Pool, dbName
 	teardown := RegisterTeardown(t, func() {
 		cleanupCtx, cancel := postgresCleanupContext(ctx)
 		defer cancel()
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", dbName)); err != nil {
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", quotedDB)); err != nil {
+			if isTransientDropDatabaseErr(err) {
+				t.Logf("skipping teardown of database %s and role %s after transient error (will be swept after %s): %v", dbName, dbOwner, postgresOrphanedResourceTTL, err)
+				return
+			}
 			t.Errorf("failed to drop database %s: %v", dbName, err)
 		}
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", dbOwner)); err != nil {
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedOwner)); err != nil {
 			t.Errorf("failed to drop role %s: %v", dbOwner, err)
 		}
 	})
-	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO current_user;", dbOwner)); err != nil {
+	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO current_user;", quotedOwner)); err != nil {
 		t.Fatalf("failed to grant %s to current_user: %v", dbOwner, err)
 	}
-	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s OWNER %s;", dbName, dbOwner)); err != nil {
+	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s OWNER %s;", quotedDB, quotedOwner)); err != nil {
 		t.Fatalf("failed to create %s: %v", dbName, err)
 	}
 	return teardown
@@ -3059,48 +3320,51 @@ func setUpDatabase(t *testing.T, ctx context.Context, pool *pgxpool.Pool, dbName
 
 func setupPostgresRoles(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (string, string, string, func(t *testing.T)) {
 	t.Helper()
-	suffix := strings.ReplaceAll(uuid.New().String(), "-", "")
+	now := time.Now()
+	adminUser := newTimestampedPostgresIdentifier(postgresTestRoleAdminPrefix, now)
+	superUser := newTimestampedPostgresIdentifier(postgresTestRoleSuperPrefix, now)
+	normalUser := newTimestampedPostgresIdentifier(postgresTestRoleNormalPrefix, now)
 
-	adminUser := "test_role_admin_" + suffix
-	superUser := "test_role_super_" + suffix
-	normalUser := "test_role_normal_" + suffix
+	quotedAdmin := pgx.Identifier{adminUser}.Sanitize()
+	quotedSuper := pgx.Identifier{superUser}.Sanitize()
+	quotedNormal := pgx.Identifier{normalUser}.Sanitize()
 
-	// Register cluster-wide role drops before creating any role so partial setup
-	// failures cannot leak roles on shared instances.
+	// Roles are cluster-wide; register teardown upfront so partial setup
+	// failures still clean up any roles created before the error.
 	teardown := RegisterTeardown(t, func() {
 		cleanupCtx, cancel := postgresCleanupContext(ctx)
 		defer cancel()
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", normalUser)); err != nil {
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedNormal)); err != nil {
 			t.Errorf("failed to drop role %s: %v", normalUser, err)
 		}
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", superUser)); err != nil {
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedSuper)); err != nil {
 			t.Errorf("failed to drop role %s: %v", superUser, err)
 		}
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", adminUser)); err != nil {
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedAdmin)); err != nil {
 			t.Errorf("failed to drop role %s: %v", adminUser, err)
 		}
 	})
 
-	createAdminStmt := fmt.Sprintf("CREATE ROLE %s NOLOGIN;", adminUser)
+	createAdminStmt := fmt.Sprintf("CREATE ROLE %s NOLOGIN;", quotedAdmin)
 	if _, err := pool.Exec(ctx, createAdminStmt); err != nil {
 		t.Fatalf("unable to create role %s: %v", adminUser, err)
 	}
 
-	createSuperUserStmt := fmt.Sprintf("CREATE ROLE %s LOGIN CREATEDB;", superUser)
+	createSuperUserStmt := fmt.Sprintf("CREATE ROLE %s LOGIN CREATEDB;", quotedSuper)
 	if _, err := pool.Exec(ctx, createSuperUserStmt); err != nil {
 		t.Fatalf("unable to create role %s: %v", superUser, err)
 	}
 
-	createNormalUserStmt := fmt.Sprintf("CREATE ROLE %s LOGIN;", normalUser)
+	createNormalUserStmt := fmt.Sprintf("CREATE ROLE %s LOGIN;", quotedNormal)
 	if _, err := pool.Exec(ctx, createNormalUserStmt); err != nil {
 		t.Fatalf("unable to create role %s: %v", normalUser, err)
 	}
 
 	// Establish Relationships (Admin -> Superuser -> Normal)
-	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s;", adminUser, superUser)); err != nil {
+	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s;", quotedAdmin, quotedSuper)); err != nil {
 		t.Fatalf("unable to grant %s to %s: %v", adminUser, superUser, err)
 	}
-	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s;", superUser, normalUser)); err != nil {
+	if _, err := pool.Exec(ctx, fmt.Sprintf("GRANT %s TO %s;", quotedSuper, quotedNormal)); err != nil {
 		t.Fatalf("unable to grant %s to %s: %v", superUser, normalUser, err)
 	}
 
@@ -3112,6 +3376,8 @@ func RunPostgresListRolesTest(t *testing.T, ctx context.Context, pool *pgxpool.P
 	for _, opt := range opts {
 		opt(config)
 	}
+
+	cleanupStalePostgresTestRoles(t, ctx, pool)
 
 	adminUser, superUser, normalUser, cleanup := setupPostgresRoles(t, ctx, pool)
 	defer cleanup(t)
@@ -3238,14 +3504,15 @@ func RunPostgresListRolesTest(t *testing.T, ctx context.Context, pool *pgxpool.P
 
 	// "_" is a LIKE wildcard, so roles such as "pgbouncer" must not be
 	// hidden by the filter that excludes the built-in "pg_" roles.
-	pgPrefixedRole := "pgx" + strings.ReplaceAll(uuid.New().String(), "-", "")
-	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s NOLOGIN;", pgPrefixedRole)); err != nil {
+	pgPrefixedRole := newTimestampedPostgresIdentifier(postgresPGPrefixedTestRolePrefix, time.Now())
+	quotedPGPrefixedRole := pgx.Identifier{pgPrefixedRole}.Sanitize()
+	if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s NOLOGIN;", quotedPGPrefixedRole)); err != nil {
 		t.Fatalf("unable to create role %s: %v", pgPrefixedRole, err)
 	}
 	dropPgPrefixedRole := RegisterTeardown(t, func() {
 		cleanupCtx, cancel := postgresCleanupContext(ctx)
 		defer cancel()
-		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", pgPrefixedRole)); err != nil {
+		if _, err := pool.Exec(cleanupCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s;", quotedPGPrefixedRole)); err != nil {
 			t.Errorf("unable to drop role %s: %v", pgPrefixedRole, err)
 		}
 	})
@@ -4186,23 +4453,21 @@ func RunMySQLListTableStatsTest(t *testing.T, ctx context.Context, pool *sql.DB,
 
 				statusCode, mcpResp, err := InvokeMCPTool(t, "list_table_stats", args, nil)
 
-				// For the error case (expecting 500 in REST), we expect 200 OK in MCP with IsError=true
-				expectedStatus := tc.wantStatusCode
-				if tc.wantStatusCode == http.StatusInternalServerError {
-					expectedStatus = http.StatusOK
+				if err != nil {
+					t.Fatalf("invoking list_table_stats: %v", err)
 				}
-
-				if statusCode != expectedStatus {
-					t.Fatalf("wrong status code: got %d, want %d, err: %v", statusCode, expectedStatus, err)
+				if statusCode != tc.wantStatusCode {
+					t.Fatalf("wrong status code: got %d, want %d", statusCode, tc.wantStatusCode)
 				}
-
 				if tc.wantStatusCode == http.StatusInternalServerError {
-					if !mcpResp.Result.IsError {
-						t.Fatalf("expected error result for list_table_stats")
+					if mcpResp.Error == nil || mcpResp.Error.Code != jsonrpc.INTERNAL_ERROR || !strings.Contains(mcpResp.Error.Message, "schema match failed") {
+						t.Fatalf("expected a schema mismatch JSON-RPC error, got %v", mcpResp.Error)
 					}
-					return // Error case, no need to check result body
+					return
 				}
-
+				if mcpResp.Error != nil {
+					t.Fatalf("list_table_stats returned RPC error: %v", mcpResp.Error)
+				}
 				if mcpResp.Result.IsError {
 					t.Fatalf("list_table_stats returned error result: %v", mcpResp.Result)
 				}
@@ -4583,7 +4848,11 @@ func RunMySQLGetQueryPlanTest(t *testing.T, ctx context.Context, pool *sql.DB, d
 	}
 }
 
-func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, databaseName string) {
+func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, databaseName string, opts ...ToolExecOption) {
+	config := &ToolExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
 
 	// Generating stats for query
 	selectStmt := "SELECT 1"
@@ -4593,28 +4862,28 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 
 	invokeTcs := []struct {
 		name           string
-		requestBody    io.Reader
+		requestBody    string
 		wantStatusCode int
 		wantError      string
 	}{
 		{
 			name:           "list query stats with default limit",
-			requestBody:    bytes.NewBufferString(`{}`),
+			requestBody:    `{}`,
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list query stats with custom limit",
-			requestBody:    bytes.NewBufferString(`{"limit": 1}`),
+			requestBody:    `{"limit": 1}`,
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list query stats for specific database",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)),
+			requestBody:    fmt.Sprintf(`{"table_schema": "%s"}`, databaseName),
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list query stats with with schema other than connected schema, expected error",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_schema": "%s"}`, "some_random_db_name_foo_bar")),
+			requestBody:    fmt.Sprintf(`{"table_schema": "%s"}`, "some_random_db_name_foo_bar"),
 			wantStatusCode: http.StatusOK,
 			wantError:      "SCHEMA_MATCH_FAILED",
 		},
@@ -4622,38 +4891,33 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			const api = "http://127.0.0.1:5000/api/tool/show_query_stats/invoke"
-			resp, respBody := RunRequest(t, http.MethodPost, api, tc.requestBody, nil)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, tc.wantStatusCode, string(respBody))
+			var args map[string]any
+			if tc.requestBody != "" {
+				if err := json.Unmarshal([]byte(tc.requestBody), &args); err != nil {
+					t.Fatalf("failed to unmarshal request body: %v", err)
+				}
+			}
+
+			statusCode, resultString, mcpResp := invokeToolForResult(t, "show_query_stats", args, config.isMCP)
+			if statusCode != tc.wantStatusCode {
+				t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, tc.wantStatusCode, resultString)
 			}
 			if tc.wantStatusCode != http.StatusOK {
 				return
 			}
 
-			var bodyWrapper struct {
-				Result json.RawMessage `json:"result"`
-			}
-			if err := json.Unmarshal(respBody, &bodyWrapper); err != nil {
-				t.Fatalf("error decoding response wrapper: %v", err)
-			}
-
-			var resultString string
-			if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
-				resultString = string(bodyWrapper.Result)
-			}
-
 			if tc.wantError != "" {
-				var got map[string]any
-				if err := json.Unmarshal([]byte(resultString), &got); err != nil {
-					t.Fatalf("failed to unmarshal error result: %v, resultString: %s", err, resultString)
-				}
-				errVal, ok := got["error"].(string)
-				if !ok {
-					t.Fatalf("expected error key in response, got: %v", got)
-				}
-				if !strings.Contains(errVal, tc.wantError) {
-					t.Fatalf("expected error containing %q, got: %q", tc.wantError, errVal)
+				if config.isMCP {
+					AssertMCPError(t, mcpResp, tc.wantError)
+				} else {
+					var got map[string]any
+					if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+						t.Fatalf("failed to unmarshal error result: %v, resultString: %s", err, resultString)
+					}
+					errVal, ok := got["error"].(string)
+					if !ok || !strings.Contains(errVal, tc.wantError) {
+						t.Fatalf("expected error containing %q, got: %q", tc.wantError, errVal)
+					}
 				}
 				return
 			}
@@ -4663,7 +4927,7 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 				t.Fatalf("failed to unmarshal nested result string: %v, resultString: %s", err, resultString)
 			}
 
-			//verify if results have expected fields
+			// verify if results have expected fields
 			if len(got) > 0 {
 				requiredFields := []string{"db", "query", "execution_count", "total_latency_ms", "average_latency_ms", "max_latency_ms", "total_rows_sent", "total_rows_examined", "full_table_scan_count", "inefficient_index_used_count", "last_executed"}
 				for _, field := range requiredFields {
@@ -4672,12 +4936,15 @@ func RunMySQLShowQueryStats(t *testing.T, ctx context.Context, pool *sql.DB, dat
 					}
 				}
 			}
-
 		})
 	}
 }
 
-func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, databaseName string) {
+func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, databaseName string, opts ...ToolExecOption) {
+	config := &ToolExecConfig{}
+	for _, opt := range opts {
+		opt(config)
+	}
 
 	// Create table and lock the table for test
 	testTableName := "test_list_table_stats_" + strings.ReplaceAll(uuid.New().String(), "-", "")
@@ -4692,12 +4959,12 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 	if _, err := pool.ExecContext(ctx, createTableStmt); err != nil {
 		t.Fatalf("unable to create test table: %s", err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		dropTableStmt := fmt.Sprintf("DROP TABLE IF EXISTS %s", testTableName)
-		if _, err := pool.ExecContext(ctx, dropTableStmt); err != nil {
+		if _, err := pool.ExecContext(context.WithoutCancel(ctx), dropTableStmt); err != nil {
 			t.Logf("warning: unable to drop test table: %v", err)
 		}
-	}()
+	})
 
 	// insert sample data
 	insertStmt := fmt.Sprintf(`
@@ -4712,6 +4979,7 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 	// Generating stats for query
 	var wg sync.WaitGroup
 	wg.Add(1)
+
 	go func() {
 		defer wg.Done()
 		tx, err := pool.BeginTx(ctx, nil)
@@ -4738,28 +5006,28 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 
 	invokeTcs := []struct {
 		name           string
-		requestBody    io.Reader
+		requestBody    string
 		wantStatusCode int
 		wantError      string
 	}{
 		{
 			name:           "list all locks with default limit",
-			requestBody:    bytes.NewBufferString(`{}`),
+			requestBody:    `{}`,
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list all locks with custom limit",
-			requestBody:    bytes.NewBufferString(`{"limit": 1}`),
+			requestBody:    `{"limit": 1}`,
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list all locks for specific database",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_schema": "%s"}`, databaseName)),
+			requestBody:    fmt.Sprintf(`{"table_schema": "%s"}`, databaseName),
 			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:           "list all locks with with schema other than connected schema, expected error",
-			requestBody:    bytes.NewBufferString(fmt.Sprintf(`{"table_schema": "%s"}`, "some_random_db_name_foo_bar")),
+			requestBody:    fmt.Sprintf(`{"table_schema": "%s"}`, "some_random_db_name_foo_bar"),
 			wantStatusCode: http.StatusOK,
 			wantError:      "SCHEMA_MATCH_FAILED",
 		},
@@ -4767,38 +5035,33 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 
 	for _, tc := range invokeTcs {
 		t.Run(tc.name, func(t *testing.T) {
-			const api = "http://127.0.0.1:5000/api/tool/list_all_locks/invoke"
-			resp, respBody := RunRequest(t, http.MethodPost, api, tc.requestBody, nil)
-			if resp.StatusCode != tc.wantStatusCode {
-				t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, tc.wantStatusCode, string(respBody))
+			var args map[string]any
+			if tc.requestBody != "" {
+				if err := json.Unmarshal([]byte(tc.requestBody), &args); err != nil {
+					t.Fatalf("failed to unmarshal request body: %v", err)
+				}
+			}
+
+			statusCode, resultString, mcpResp := invokeToolForResult(t, "list_all_locks", args, config.isMCP)
+			if statusCode != tc.wantStatusCode {
+				t.Fatalf("wrong status code: got %d, want %d, body: %s", statusCode, tc.wantStatusCode, resultString)
 			}
 			if tc.wantStatusCode != http.StatusOK {
 				return
 			}
 
-			var bodyWrapper struct {
-				Result json.RawMessage `json:"result"`
-			}
-			if err := json.Unmarshal(respBody, &bodyWrapper); err != nil {
-				t.Fatalf("error decoding response wrapper: %v", err)
-			}
-
-			var resultString string
-			if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
-				resultString = string(bodyWrapper.Result)
-			}
-
 			if tc.wantError != "" {
-				var got map[string]any
-				if err := json.Unmarshal([]byte(resultString), &got); err != nil {
-					t.Fatalf("failed to unmarshal error result: %v, resultString: %s", err, resultString)
-				}
-				errVal, ok := got["error"].(string)
-				if !ok {
-					t.Fatalf("expected error key in response, got: %v", got)
-				}
-				if !strings.Contains(errVal, tc.wantError) {
-					t.Fatalf("expected error containing %q, got: %q", tc.wantError, errVal)
+				if config.isMCP {
+					AssertMCPError(t, mcpResp, tc.wantError)
+				} else {
+					var got map[string]any
+					if err := json.Unmarshal([]byte(resultString), &got); err != nil {
+						t.Fatalf("failed to unmarshal error result: %v, resultString: %s", err, resultString)
+					}
+					errVal, ok := got["error"].(string)
+					if !ok || !strings.Contains(errVal, tc.wantError) {
+						t.Fatalf("expected error containing %q, got: %q", tc.wantError, errVal)
+					}
 				}
 				return
 			}
@@ -4808,16 +5071,15 @@ func RunMySQLListAllLocks(t *testing.T, ctx context.Context, pool *sql.DB, datab
 				t.Fatalf("failed to unmarshal nested result string: %v, resultString: %s", err, resultString)
 			}
 
-			//verify if results have expected fields
+			// verify if results have expected fields
 			if len(got) > 0 {
 				requiredFields := []string{"thread_id", "process_id", "table_schema", "table_name", "lock_type", "lock_mode", "lock_status", "transaction_state", "current_operation", "query"}
 				for _, field := range requiredFields {
 					if _, ok := got[0][field]; !ok {
-						t.Errorf("missing expected field: %s in result: %v", field, got[0])
+						t.Errorf("missing expected field in result: %s", field)
 					}
 				}
 			}
-
 		})
 	}
 	wg.Wait()
