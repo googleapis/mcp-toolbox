@@ -62,6 +62,8 @@ func multiTool(w http.ResponseWriter, r *http.Request) {
 		handleTool3(w, r)
 	case "toolQueryTest":
 		handleQueryTest(w, r)
+	case "toolBigInt":
+		handleToolBigInt(w, r)
 	default:
 		http.NotFound(w, r) // Return 404 for unknown paths
 	}
@@ -84,6 +86,19 @@ func handleQueryTest(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "Failed to write response", http.StatusInternalServerError)
 		return
+	}
+}
+
+// handleToolBigInt returns an integer above 2^53, which float64 cannot hold.
+func handleToolBigInt(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		errorMessage := fmt.Sprintf("expected GET method but got: %s", string(r.Method))
+		http.Error(w, errorMessage, http.StatusBadRequest)
+		return
+	}
+	_, err := w.Write([]byte(`{"id": 9007199254740993, "amount": 0.1}`))
+	if err != nil {
+		http.Error(w, "Failed to write response", http.StatusInternalServerError)
 	}
 }
 
@@ -343,6 +358,13 @@ func getHTTPToolsConfig(sourceConfig map[string]any, toolType string, jwksURL st
 				"queryParams": []parameters.Parameter{
 					parameters.NewStringParameter("name", "user name", parameters.WithStringRequired(false))},
 				"headers": map[string]string{"Content-Type": "application/json"},
+			},
+			"my-big-int-tool": map[string]any{
+				"type":        toolType,
+				"source":      "my-instance",
+				"method":      "GET",
+				"path":        "/toolBigInt",
+				"description": "Tool to test that large integers in the response keep their value.",
 			},
 			"my-query-param-tool": map[string]any{
 				"type":        toolType,
@@ -620,6 +642,9 @@ func TestHTTPCallTool(t *testing.T) {
 	// Run URL Parameter Binding Tests
 	runURLParamMCPBindingTest(t)
 
+	// Run Response Number Precision Tests
+	runBigIntMCPInvokeTest(t)
+
 	// Use shared helper for standard tools
 	tests.RunToolInvokeTest(t, `["hello world"]`, tests.DisableArrayTest(), tests.WithMCP())
 }
@@ -773,6 +798,26 @@ func runQueryParamMCPInvokeTest(t *testing.T) {
 			t.Fatalf("expected status 200, got %d", statusCode)
 		}
 		tests.AssertMCPError(t, mcpResp, "required")
+	})
+}
+
+func runBigIntMCPInvokeTest(t *testing.T) {
+	t.Run("invoke my-big-int-tool keeps integer above 2^53", func(t *testing.T) {
+		statusCode, mcpResp, err := tests.InvokeMCPTool(t, "my-big-int-tool", map[string]any{}, nil)
+		if err != nil {
+			t.Fatalf("native error executing %s: %s", "my-big-int-tool", err)
+		}
+		if statusCode != http.StatusOK {
+			t.Fatalf("expected status 200, got %d", statusCode)
+		}
+		if mcpResp.Result.IsError || len(mcpResp.Result.Content) != 1 {
+			t.Fatalf("unexpected result: %+v", mcpResp.Result)
+		}
+		// Compare the raw text: decoding it into float64 would round the ID again.
+		want := `{"amount":0.1,"id":9007199254740993}`
+		if got := mcpResp.Result.Content[0].Text; got != want {
+			t.Fatalf("unexpected result: got %s, want %s", got, want)
+		}
 	})
 }
 

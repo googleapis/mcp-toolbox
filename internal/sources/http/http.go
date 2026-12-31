@@ -14,6 +14,7 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -240,9 +241,13 @@ func (s *Source) RunRequest(ctx context.Context, req *http.Request) (any, error)
 		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
+	// Decode numbers as json.Number, not float64, so integers above 2^53
+	// (such as int64 IDs) keep their exact value.
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
 	var data any
-	if err = json.Unmarshal(body, &data); err != nil {
-		// if unable to unmarshal data, return result as string.
+	if err = decoder.Decode(&data); err != nil || decoder.Decode(new(any)) != io.EOF {
+		// if unable to unmarshal data as a single JSON value, return result as string.
 		return string(body), nil
 	}
 	return data, nil

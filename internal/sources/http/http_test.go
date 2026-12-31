@@ -17,6 +17,7 @@ package http
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -230,6 +231,86 @@ func TestRunRequestIncludesErrorBodyWhenEnabled(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "response body: sensitive details") {
 		t.Fatalf("expected response body in error message, got %q", err.Error())
+	}
+}
+
+func TestRunRequestResponseBody(t *testing.T) {
+	tcs := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "integers above 2^53 keep their value",
+			body: `{"id": 9007199254740993, "amount": 0.1}`,
+			want: `{"amount":0.1,"id":9007199254740993}`,
+		},
+		{
+			name: "list of int64 values",
+			body: `[1234567890123456789, -9223372036854775808]`,
+			want: `[1234567890123456789,-9223372036854775808]`,
+		},
+		{
+			name: "trailing newline",
+			body: "{\"id\": 1}\n",
+			want: `{"id":1}`,
+		},
+		{
+			name: "non-JSON body is returned as string",
+			body: "hello world",
+			want: `"hello world"`,
+		},
+		{
+			name: "data after the JSON value is returned as string",
+			body: `{"id": 1} {"id": 2}`,
+			want: `"{\"id\": 1} {\"id\": 2}"`,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			logger, err := log.NewLogger("standard", log.Info, &bytes.Buffer{}, &bytes.Buffer{})
+			if err != nil {
+				t.Fatalf("failed to create logger: %v", err)
+			}
+			ctx := util.WithLogger(context.Background(), logger)
+
+			sourceConfig := Config{
+				Name:                 "test-http",
+				Type:                 SourceType,
+				BaseURL:              server.URL,
+				Timeout:              "30s",
+				AllowPrivateNetworks: true,
+			}
+			initialized, err := sourceConfig.Initialize(ctx, nil)
+			if err != nil {
+				t.Fatalf("failed to initialize source: %v", err)
+			}
+			source := initialized.(*Source)
+
+			req, err := nethttp.NewRequestWithContext(ctx, nethttp.MethodGet, server.URL, nil)
+			if err != nil {
+				t.Fatalf("failed to build request: %v", err)
+			}
+
+			res, err := source.RunRequest(ctx, req)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			// The MCP and API handlers marshal the result like this.
+			got, err := json.Marshal(res)
+			if err != nil {
+				t.Fatalf("failed to marshal result: %v", err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("unexpected result: got %s, want %s", got, tc.want)
+			}
+		})
 	}
 }
 
