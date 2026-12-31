@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -181,19 +182,32 @@ func toolInvokeHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Extract OAuth access token from the "Authorization" header (currently for
-	// BigQuery end-user credentials usage only)
-	accessToken := tools.AccessToken(r.Header.Get("Authorization"))
-
-	// Check if this specific tool requires the standard authorization header
+	// Check if this tool requires a client-supplied authorization token and, if so,
+	// extract it from the header configured for the tool's source.
 	clientAuth, err := tool.RequiresClientAuthorization(src)
 	if err != nil {
 		errMsg := fmt.Errorf("error during invocation: %w", err)
-		s.logger.DebugContext(ctx, errMsg.Error())
-		_ = render.Render(w, r, newErrResponse(errMsg, http.StatusNotFound))
+		s.logger.ErrorContext(ctx, errMsg.Error())
+		_ = render.Render(w, r, newErrResponse(errMsg, http.StatusInternalServerError))
 		return
 	}
+
+	var accessToken tools.AccessToken
 	if clientAuth {
+		authTokenHeaderName, err := tool.GetAuthTokenHeaderName(src)
+		if err != nil {
+			errMsg := fmt.Errorf("error during invocation: %w", err)
+			s.logger.ErrorContext(ctx, errMsg.Error())
+			_ = render.Render(w, r, newErrResponse(errMsg, http.StatusInternalServerError))
+			return
+		}
+		if strings.TrimSpace(authTokenHeaderName) == "" {
+			errMsg := fmt.Errorf("error during invocation: empty auth token header name")
+			s.logger.ErrorContext(ctx, errMsg.Error())
+			_ = render.Render(w, r, newErrResponse(errMsg, http.StatusInternalServerError))
+			return
+		}
+		accessToken = tools.AccessToken(r.Header.Get(authTokenHeaderName))
 		if accessToken == "" {
 			err = fmt.Errorf("tool requires client authorization but access token is missing from the request header")
 			s.logger.DebugContext(ctx, err.Error())
