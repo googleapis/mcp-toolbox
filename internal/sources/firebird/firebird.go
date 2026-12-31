@@ -18,6 +18,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
+	"net/url"
 	"time"
 
 	"github.com/goccy/go-yaml"
@@ -152,10 +154,7 @@ func initFirebirdConnectionPool(ctx context.Context, tracer trace.Tracer, name, 
 	_, span := sources.InitConnectionSpan(ctx, tracer, SourceType, name)
 	defer span.End()
 
-	// urlExample := "user:password@host:port/path/to/database.fdb"
-	dsn := fmt.Sprintf("%s:%s@%s:%s/%s", user, pass, host, port, dbname)
-
-	db, err := sql.Open("firebirdsql", dsn)
+	db, err := sql.Open("firebirdsql", buildFirebirdDSN(host, port, user, pass, dbname))
 	if err != nil {
 		return nil, fmt.Errorf("unable to create connection pool: %w", err)
 	}
@@ -167,4 +166,19 @@ func initFirebirdConnectionPool(ctx context.Context, tracer trace.Tracer, name, 
 	db.SetConnMaxIdleTime(1 * time.Minute)
 
 	return db, nil
+}
+
+// buildFirebirdDSN returns the DSN for the firebirdsql driver, which parses it
+// as a URL. The user, password and database path are escaped, so values that
+// contain URL-reserved characters such as '@', '#', '/', '?' or '%' reach the
+// server unchanged.
+func buildFirebirdDSN(host, port, user, pass, dbname string) string {
+	// urlExample := "firebird://user:password@host:port/path/to/database.fdb"
+	u := &url.URL{
+		Scheme: "firebird",
+		User:   url.UserPassword(user, pass),
+		Host:   net.JoinHostPort(host, port),
+		Path:   "/" + dbname,
+	}
+	return u.String()
 }
