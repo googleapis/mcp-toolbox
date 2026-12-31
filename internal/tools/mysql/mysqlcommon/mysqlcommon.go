@@ -24,10 +24,14 @@ import (
 // types for mysql driver: https://github.com/go-sql-driver/mysql/blob/v1.9.3/fields.go
 // all numeric type or unknown type will be return as is.
 func ConvertToType(t *sql.ColumnType, v any) (any, error) {
-	switch t.ScanType() {
+	return convertValue(t.ScanType(), t.DatabaseTypeName(), v)
+}
+
+func convertValue(scanType reflect.Type, dbType string, v any) (any, error) {
+	switch scanType {
 	case reflect.TypeOf(""), reflect.TypeOf([]byte{}), reflect.TypeOf(sql.NullString{}):
 		// unmarshal JSON data before returning to prevent double marshaling
-		if t.DatabaseTypeName() == "JSON" {
+		if dbType == "JSON" {
 			// unmarshal JSON data before storing to prevent double marshaling
 			var unmarshaledData any
 			err := json.Unmarshal(v.([]byte), &unmarshaledData)
@@ -38,6 +42,11 @@ func ConvertToType(t *sql.ColumnType, v any) (any, error) {
 		}
 		return string(v.([]byte)), nil
 	default:
+		// The driver returns an UNSIGNED BIGINT above math.MaxInt64 as its
+		// decimal digits in a []byte, which encoding/json would write as base64.
+		if b, ok := v.([]byte); ok && dbType == "UNSIGNED BIGINT" {
+			return json.Number(b), nil
+		}
 		return v, nil
 	}
 }
