@@ -217,8 +217,11 @@ func buildDSN(user, pass, driverName, project, region, instance, dbname, userAge
 		connAttrs += ",read_only_connection:true"
 	}
 
+	// parseTime=true makes the driver return DATE, DATETIME and TIMESTAMP
+	// values as time.Time, as the mysql source does. Without it they are
+	// returned as []byte and end up base64-encoded in tool results.
 	if useIAM {
-		return fmt.Sprintf("%s@%s(%s:%s:%s)/%s?connectionAttributes=%s",
+		return fmt.Sprintf("%s@%s(%s:%s:%s)/%s?parseTime=true&connectionAttributes=%s",
 			user,
 			driverName,
 			project,
@@ -228,7 +231,7 @@ func buildDSN(user, pass, driverName, project, region, instance, dbname, userAge
 			connAttrs,
 		)
 	}
-	return fmt.Sprintf("%s:%s@%s(%s:%s:%s)/%s?connectionAttributes=%s",
+	return fmt.Sprintf("%s:%s@%s(%s:%s:%s)/%s?parseTime=true&connectionAttributes=%s",
 		user,
 		pass,
 		driverName,
