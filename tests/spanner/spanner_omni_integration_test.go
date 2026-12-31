@@ -284,13 +284,13 @@ func TestSpannerOmniToolEndpoints(t *testing.T) {
 	)
 	runSpannerSchemaToolInvokeTest(t, accessSchemaWant)
 	runSpannerListTablesTest(t, tableNameParam, tableNameAuth, tableNameTemplateParam)
-	runSpannerListTableDetailsTest(t, edgeTableName,
+	runSpannerListTableDetailsTest(t, edgeTableName, []string{
 		`"constraint_columns":["id","target_id"]`,
 		`"foreign_key_referenced_columns":["id"]`,
 		`"foreign_key_referenced_columns":[]`,
 		`"column_default":"\"active\""`,
 		`"constraint_definition":"status IN (\"active\", \"inactive\")"`,
-	)
+	})
 	runSpannerListGraphsTest(t, graphName)
 	runSpannerOmniSearchCatalogTest(t)
 	if runSemanticSearch {

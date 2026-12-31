@@ -222,6 +222,8 @@ func TestSpannerOmniMCPCallTool(t *testing.T) {
 	CREATE TABLE %[1]s (
 		id INT64 NOT NULL,
 		target_id INT64 NOT NULL,
+		status STRING(16) DEFAULT ("active"),
+		CHECK (status IN ("active", "inactive")),
 		FOREIGN KEY (target_id) REFERENCES %[2]s (id)
 	) PRIMARY KEY (id, target_id),
 	 INTERLEAVE IN PARENT %[2]s ON DELETE CASCADE
@@ -318,6 +320,13 @@ func TestSpannerOmniMCPCallTool(t *testing.T) {
 	)
 	runSpannerSchemaToolInvokeTest(t, accessSchemaWant, withMCPExec())
 	runSpannerListTablesTest(t, tableNameParam, tableNameAuth, tableNameTemplateParam, withMCPExec())
+	runSpannerListTableDetailsTest(t, edgeTableName, []string{
+		`"constraint_columns":["id","target_id"]`,
+		`"foreign_key_referenced_columns":["id"]`,
+		`"foreign_key_referenced_columns":[]`,
+		`"column_default":"\"active\""`,
+		`"constraint_definition":"status IN (\"active\", \"inactive\")"`,
+	}, withMCPExec())
 	runSpannerListGraphsTest(t, graphName, withMCPExec())
 	runSpannerOmniSearchCatalogTest(t, withMCPExec())
 	if runSemanticSearch {

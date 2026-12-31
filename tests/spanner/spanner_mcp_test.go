@@ -314,6 +314,11 @@ func TestSpannerMCPCallTool(t *testing.T) {
 	runSpannerSchemaToolInvokeTest(t, accessSchemaWant, withMCPExec())
 	runSpannerExecuteSqlToolInvokeTest(t, select1Want, invokeParamWant, tableNameParam, withMCPExec())
 	runSpannerListTablesTest(t, tableNameParam, tableNameAuth, tableNameTemplateParam, withMCPExec())
+	runSpannerListTableDetailsTest(t, edgeTableName, []string{
+		`"constraint_columns":["id","target_id"]`,
+		`"foreign_key_referenced_columns":["id"]`,
+		`"foreign_key_referenced_columns":[]`,
+	}, withMCPExec())
 	runSpannerListGraphsTest(t, graphName, withMCPExec())
 	tests.RunSearchCatalogToolTest(t, tests.SearchCatalogTestParams{
 		ContainerParamName: "databaseIds",

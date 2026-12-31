@@ -58,6 +58,7 @@ func TestSpannerPostgresqlMCPListTools(t *testing.T) {
 	}
 
 	toolsConfig := tests.AddSemanticSearchConfig(t, config, SpannerToolType, insertStmt, searchStmt)
+	toolsConfig = addSpannerListTablesConfig(t, toolsConfig)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsConfig)
 	if err != nil {
@@ -75,6 +76,17 @@ func TestSpannerPostgresqlMCPListTools(t *testing.T) {
 
 	expectedTools := []tests.MCPToolManifest{
 		{
+			Name:        "list-tables-tool",
+			Description: "Lists tables with their schema information",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"table_names":   map[string]any{"type": "string", "default": "", "description": "Optional: A comma-separated list of table names. If empty, details for all tables in user-accessible schemas will be listed."},
+					"output_format": map[string]any{"type": "string", "default": "detailed", "description": "Optional: Use 'simple' to return table names only or use 'detailed' to return the full information schema."},
+				},
+				"required": []any{},
+			},
+		}, {
 			Name:        "insert_docs",
 			Description: "Stores content and its vector embedding into the documents table.",
 			InputSchema: map[string]any{
@@ -113,7 +125,8 @@ func TestSpannerPostgresqlMCPCallTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create admin client: %s", err)
 	}
-	defer adminClient.Close()
+	// Closed after applySpannerDdlBatch drops its table.
+	t.Cleanup(func() { _ = adminClient.Close() })
 
 	dbName := SpannerPgDatabase
 	if dbName == "" {
@@ -134,6 +147,16 @@ func TestSpannerPostgresqlMCPCallTool(t *testing.T) {
 	vectorTableName, tearDownVectorTable := setupSpannerPgVectorTable(t, ctx, adminClient, dbString)
 	defer tearDownVectorTable(t)
 
+	// Set up table for the list tables tool
+	keysTableName := newSpannerTestResourceName("keys_table")
+	applySpannerDdlBatch(t, ctx, adminClient, dbString, []string{fmt.Sprintf(`CREATE TABLE %[1]s (
+		id bigint,
+		target_id bigint,
+		status text DEFAULT '"active"' CHECK (status = '"active"'),
+		PRIMARY KEY (id, target_id),
+		FOREIGN KEY (target_id, id) REFERENCES %[1]s (id, target_id)
+	)`, keysTableName)}, []string{"DROP TABLE IF EXISTS " + keysTableName})
+
 	// Add semantic search tool config
 	insertStmt, searchStmt := getSpannerPgVectorSearchStmts(vectorTableName)
 
@@ -151,6 +174,7 @@ func TestSpannerPostgresqlMCPCallTool(t *testing.T) {
 	}
 
 	toolsConfig := tests.AddSemanticSearchConfig(t, config, SpannerToolType, insertStmt, searchStmt)
+	toolsConfig = addSpannerListTablesConfig(t, toolsConfig)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsConfig)
 	if err != nil {
@@ -165,6 +189,14 @@ func TestSpannerPostgresqlMCPCallTool(t *testing.T) {
 		t.Logf("toolbox command logs: \n%s", out)
 		t.Fatalf("toolbox didn't start successfully: %s", err)
 	}
+
+	runSpannerListTableDetailsTest(t, keysTableName, []string{
+		`"constraint_columns":["id","target_id"]`,
+		`"foreign_key_referenced_columns":["id","target_id"]`,
+		`"foreign_key_referenced_columns":[]`,
+		`"column_default":"'\"active\"'::text"`,
+		`"constraint_definition":"(status = '\"active\"'::text)"`,
+	}, withMCPExec())
 
 	// Run semantic search test
 	tests.RunSemanticSearchToolInvokeTest(t, "[]", "", "The quick brown fox", tests.WithMCPExec())
