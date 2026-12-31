@@ -2625,7 +2625,10 @@ func runListTableIdsWithRestriction(t *testing.T, allowedDatasetName, disallowed
 				}
 				gotJSON, _ = respBody["result"].(string)
 				errText = string(bodyBytes)
-				failed = strings.Contains(gotJSON, `{"error":`)
+				var inner map[string]any
+				if err := json.Unmarshal([]byte(gotJSON), &inner); err == nil {
+					_, failed = inner["error"]
+				}
 			}
 
 			if tc.wantInError != "" {
