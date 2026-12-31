@@ -166,6 +166,27 @@ func TestTableParser(t *testing.T) {
 			wantErr:          false,
 		},
 		{
+			name:             "CREATE TABLE CLONE captures source table",
+			sql:              "CREATE TABLE `proj.data1.new_tbl` CLONE `proj.data2.src_tbl`",
+			defaultProjectID: "my-project",
+			want:             []string{"proj.data1.new_tbl", "proj.data2.src_tbl"},
+			wantErr:          false,
+			},
+		{
+			name:             "CREATE TABLE COPY captures source table",
+			sql:              "CREATE TABLE `proj.data1.new_tbl` COPY `proj.data2.src_tbl`",
+			defaultProjectID: "my-project",
+			want:             []string{"proj.data1.new_tbl", "proj.data2.src_tbl"},
+			wantErr:          false,
+			},
+		{
+			name:             "CREATE TABLE CLONE inside multi-statement script",
+			sql:              "BEGIN CREATE TABLE `proj.data1.new_tbl` CLONE `proj.data2.src_tbl`; END",
+			defaultProjectID: "my-project",
+			want:             []string{"proj.data1.new_tbl", "proj.data2.src_tbl"},
+			wantErr:          false,
+			},
+		{
 			name:             "multi-statement with semicolon",
 			sql:              "SELECT * FROM `proj1.data1.tbl1`; SELECT * FROM `proj2.data2.tbl2`",
 			defaultProjectID: "default-proj",
