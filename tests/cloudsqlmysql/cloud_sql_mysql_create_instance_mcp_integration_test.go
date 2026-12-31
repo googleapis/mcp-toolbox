@@ -134,6 +134,72 @@ func (h *masterHandlerMCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func TestCreateInstanceMCPListTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+
+	cmd, cleanup, err := tests.StartCmd(ctx, getCreateInstanceToolsConfigMCP())
+	if err != nil {
+		t.Fatalf("command initialization returned an error: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
+	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
+	if err != nil {
+		t.Logf("toolbox command logs: \n%s", out)
+		t.Fatalf("toolbox didn't start successfully: %v", err)
+	}
+
+	description := "Creates a MySQL instance using `Production` and `Development` presets. For the `Development` template, it chooses a 2 vCPU, 16 GiB RAM, 100 GiB SSD configuration with Non-HA/zonal availability. For the `Production` template, it chooses an 8 vCPU, 64 GiB RAM, 250 GiB SSD configuration with HA/regional availability. The Enterprise Plus edition is used in both cases. The default database version is `MYSQL_8_4`. The agent should ask the user if they want to use a different version."
+	inputSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"databaseVersion": map[string]any{
+				"type":        "string",
+				"description": "The database version for MySQL. If not specified, defaults to the latest available version (e.g., MYSQL_8_4).",
+				"default":     "MYSQL_8_4",
+			},
+			"editionPreset": map[string]any{
+				"type":        "string",
+				"description": "The edition of the instance. Can be `Production` or `Development`. This determines the default machine type and availability. Defaults to `Development`.",
+				"default":     "Development",
+			},
+			"name": map[string]any{
+				"type":        "string",
+				"description": "The name of the instance",
+			},
+			"project": map[string]any{
+				"type":        "string",
+				"description": "The project ID",
+			},
+			"rootPassword": map[string]any{
+				"type":        "string",
+				"description": "The root password for the instance",
+			},
+		},
+		"required": []any{"project", "name", "rootPassword"},
+	}
+
+	expectedTools := []tests.MCPToolManifest{
+		{
+			Name:        "create-instance-prod",
+			Description: description,
+			InputSchema: inputSchema,
+		},
+		{
+			Name:        "create-instance-dev",
+			Description: description,
+			InputSchema: inputSchema,
+		},
+	}
+
+	t.Run("verify tools/list registry returns complete manifest", func(t *testing.T) {
+		tests.RunMCPToolsListMethod(t, expectedTools)
+	})
+}
+
 func TestCreateInstanceToolEndpointsMCP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
