@@ -468,7 +468,7 @@ func sseHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	q.Set("sessionId", sessionId)
 	messageEndpoint := fmt.Sprintf("%s://%s/mcp%s?%s", proto, r.Host, toolsetURL, q.Encode())
-	s.logger.DebugContext(ctx, fmt.Sprintf("sending endpoint event: %s", messageEndpoint))
+	s.logger.DebugContext(ctx, fmt.Sprintf("sending endpoint event: %s://%s/mcp%s?[REDACTED]", proto, r.Host, toolsetURL))
 	fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", messageEndpoint)
 	flusher.Flush()
 
@@ -638,16 +638,9 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 			var mcpErr *auth.MCPAuthError
 			if errors.As(err, &mcpErr) {
 				switch mcpErr.Code {
-				case http.StatusForbidden:
-					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="insufficient_scope", scope="%s", resource_metadata="%s", error_description="%s"`, strings.Join(mcpErr.ScopesRequired, " "), s.getPRMURL(), mcpErr.Message))
-					render.Status(r, http.StatusForbidden)
-				case http.StatusUnauthorized:
-					scopesArg := ""
-					if len(mcpErr.ScopesRequired) > 0 {
-						scopesArg = fmt.Sprintf(`, scope="%s"`, strings.Join(mcpErr.ScopesRequired, " "))
-					}
-					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s"%s`, s.getPRMURL(), scopesArg))
-					render.Status(r, http.StatusUnauthorized)
+				case http.StatusForbidden, http.StatusUnauthorized:
+					w.Header().Set("WWW-Authenticate", s.wwwAuthenticateHeader(mcpErr))
+					render.Status(r, mcpErr.Code)
 				}
 			}
 		case jsonrpc.METHOD_NOT_FOUND:

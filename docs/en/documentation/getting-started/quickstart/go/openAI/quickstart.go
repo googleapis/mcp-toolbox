@@ -7,7 +7,7 @@ import (
 	"log"
 
 	"github.com/googleapis/mcp-toolbox-sdk-go/core"
-	openai "github.com/openai/openai-go/v3"
+	openai "github.com/openai/openai-go/v4"
 )
 
 // ConvertToOpenAITool converts a ToolboxTool into the go-openai library's Tool format.

@@ -172,7 +172,9 @@ func (t Tool) ValidateSource(source sources.Source) error {
 	return nil
 }
 
-// PostgreSQL statement for listing tables
+// PostgreSQL statement for listing tables. Defaults, constraint definitions,
+// and key columns are encoded with to_jsonb, so quotes in them can't break the
+// JSON output.
 const postgresqlStatement = `
 WITH table_info_cte AS (
     SELECT
@@ -204,7 +206,7 @@ WITH table_info_cte AS (
           '"data_type":"', COALESCE(REPLACE(C.SPANNER_TYPE, '"', '\"'), ''), '",',
           '"ordinal_position":', C.ORDINAL_POSITION::TEXT, ',',
           '"is_not_nullable":', CASE WHEN C.IS_NULLABLE = 'NO' THEN 'true' ELSE 'false' END, ',',
-          '"column_default":', CASE WHEN C.COLUMN_DEFAULT IS NULL THEN 'null' ELSE CONCAT('"', REPLACE(C.COLUMN_DEFAULT::text, '"', '\"'), '"') END,
+          '"column_default":', COALESCE(to_jsonb(C.COLUMN_DEFAULT::text)::text, 'null'),
           '}'
         ) ORDER BY C.ORDINAL_POSITION
       ) AS columns_json_array_elements
@@ -219,7 +221,7 @@ WITH table_info_cte AS (
       CONSTRAINT_CATALOG,
       CONSTRAINT_SCHEMA,
       CONSTRAINT_NAME,
-      ARRAY_AGG(REPLACE(COLUMN_NAME, '"', '\"') ORDER BY ORDINAL_POSITION) AS column_names_json_list
+      ARRAY_AGG(COLUMN_NAME::text ORDER BY ORDINAL_POSITION) AS column_names
     FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
     WHERE CONSTRAINT_SCHEMA = 'public'
     GROUP BY CONSTRAINT_CATALOG, CONSTRAINT_SCHEMA, CONSTRAINT_NAME
@@ -234,19 +236,18 @@ WITH table_info_cte AS (
           '{',
           '"constraint_name":"', COALESCE(REPLACE(TC.CONSTRAINT_NAME, '"', '\"'), ''), '",',
           '"constraint_type":"', COALESCE(REPLACE(TC.CONSTRAINT_TYPE, '"', '\"'), ''), '",',
-          '"constraint_definition":',
+          '"constraint_definition":', COALESCE(to_jsonb(
             CASE TC.CONSTRAINT_TYPE
-              WHEN 'CHECK' THEN CASE WHEN CC.CHECK_CLAUSE IS NULL THEN 'null' ELSE CONCAT('"', REPLACE(CC.CHECK_CLAUSE, '"', '\"'), '"') END
-              WHEN 'PRIMARY KEY' THEN CONCAT('"', 'PRIMARY KEY (', array_to_string(COALESCE(KeyCols.column_names_json_list, ARRAY[]::text[]), ', '), ')', '"')
-              WHEN 'UNIQUE' THEN CONCAT('"', 'UNIQUE (', array_to_string(COALESCE(KeyCols.column_names_json_list, ARRAY[]::text[]), ', '), ')', '"')
-              WHEN 'FOREIGN KEY' THEN CONCAT('"', 'FOREIGN KEY (', array_to_string(COALESCE(KeyCols.column_names_json_list, ARRAY[]::text[]), ', '), ') REFERENCES ',
-                                      COALESCE(REPLACE(RefKeyTable.TABLE_NAME, '"', '\"'), ''),
-                                      ' (', array_to_string(COALESCE(RefKeyCols.column_names_json_list, ARRAY[]::text[]), ', '), ')', '"')
-              ELSE 'null'
-            END, ',',
-          '"constraint_columns":["', array_to_string(COALESCE(KeyCols.column_names_json_list, ARRAY[]::text[]), ','), '"],',
+              WHEN 'CHECK' THEN CC.CHECK_CLAUSE
+              WHEN 'PRIMARY KEY' THEN CONCAT('PRIMARY KEY (', array_to_string(COALESCE(KeyCols.column_names, ARRAY[]::text[]), ', '), ')')
+              WHEN 'UNIQUE' THEN CONCAT('UNIQUE (', array_to_string(COALESCE(KeyCols.column_names, ARRAY[]::text[]), ', '), ')')
+              WHEN 'FOREIGN KEY' THEN CONCAT('FOREIGN KEY (', array_to_string(COALESCE(KeyCols.column_names, ARRAY[]::text[]), ', '), ') REFERENCES ',
+                                      COALESCE(RefKeyTable.TABLE_NAME, ''),
+                                      ' (', array_to_string(COALESCE(RefKeyCols.column_names, ARRAY[]::text[]), ', '), ')')
+            END)::text, 'null'), ',',
+          '"constraint_columns":', to_jsonb(COALESCE(KeyCols.column_names, ARRAY[]::text[]))::text, ',',
           '"foreign_key_referenced_table":', CASE WHEN RefKeyTable.TABLE_NAME IS NULL THEN 'null' ELSE CONCAT('"', REPLACE(RefKeyTable.TABLE_NAME, '"', '\"'), '"') END, ',',
-          '"foreign_key_referenced_columns":["', array_to_string(COALESCE(RefKeyCols.column_names_json_list, ARRAY[]::text[]), ','), '"]',
+          '"foreign_key_referenced_columns":', to_jsonb(COALESCE(RefKeyCols.column_names, ARRAY[]::text[]))::text,
           '}'
         ) ORDER BY TC.CONSTRAINT_NAME
       ) AS constraints_json_array_elements
@@ -355,7 +356,9 @@ LEFT JOIN indexes_info_cte AS II
   ON TI.TABLE_SCHEMA = II.TABLE_SCHEMA AND TI.TABLE_NAME = II.TABLE_NAME
 ORDER BY TI.TABLE_SCHEMA, TI.TABLE_NAME`
 
-// GoogleSQL statement for listing tables
+// GoogleSQL statement for listing tables. Defaults, constraint definitions, and
+// key columns are encoded with TO_JSON, so quotes in them can't break the JSON
+// output. TO_JSON turns NULL into a JSON null, so it needs no fallback.
 const googleSQLStatement = `
 WITH FilterTableNames AS (
   SELECT DISTINCT TRIM(name) AS TABLE_NAME
@@ -389,7 +392,7 @@ columns_info_cte AS (
         '"data_type":"', IFNULL(C.SPANNER_TYPE, ''), '",',
         '"ordinal_position":', CAST(C.ORDINAL_POSITION AS STRING), ',',
         '"is_not_nullable":', IF(C.IS_NULLABLE = 'NO', 'true', 'false'), ',',
-        '"column_default":', IF(C.COLUMN_DEFAULT IS NULL, 'null', CONCAT('"', C.COLUMN_DEFAULT, '"')),
+        '"column_default":', TO_JSON_STRING(TO_JSON(C.COLUMN_DEFAULT)),
         '}'
       ) ORDER BY C.ORDINAL_POSITION
     ) AS columns_json_array_elements
@@ -404,7 +407,7 @@ constraint_columns_agg_cte AS (
     CONSTRAINT_CATALOG,
     CONSTRAINT_SCHEMA,
     CONSTRAINT_NAME,
-    ARRAY_AGG(REPLACE(COLUMN_NAME, '"', '\"') ORDER BY ORDINAL_POSITION) AS column_names_json_list
+    ARRAY_AGG(COLUMN_NAME ORDER BY ORDINAL_POSITION) AS column_names
   FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
   GROUP BY CONSTRAINT_CATALOG, CONSTRAINT_SCHEMA, CONSTRAINT_NAME
 ),
@@ -419,19 +422,18 @@ constraints_info_cte AS (
         '{',
         '"constraint_name":"', IFNULL(TC.CONSTRAINT_NAME, ''), '",',
         '"constraint_type":"', IFNULL(TC.CONSTRAINT_TYPE, ''), '",',
-        '"constraint_definition":',
+        '"constraint_definition":', TO_JSON_STRING(TO_JSON(
           CASE TC.CONSTRAINT_TYPE
-            WHEN 'CHECK' THEN IF(CC.CHECK_CLAUSE IS NULL, 'null', CONCAT('"', CC.CHECK_CLAUSE, '"'))
-            WHEN 'PRIMARY KEY' THEN CONCAT('"', 'PRIMARY KEY (', ARRAY_TO_STRING(COALESCE(KeyCols.column_names_json_list, []), ', '), ')', '"')
-            WHEN 'UNIQUE' THEN CONCAT('"', 'UNIQUE (', ARRAY_TO_STRING(COALESCE(KeyCols.column_names_json_list, []), ', '), ')', '"')
-            WHEN 'FOREIGN KEY' THEN CONCAT('"', 'FOREIGN KEY (', ARRAY_TO_STRING(COALESCE(KeyCols.column_names_json_list, []), ', '), ') REFERENCES ',
+            WHEN 'CHECK' THEN CC.CHECK_CLAUSE
+            WHEN 'PRIMARY KEY' THEN CONCAT('PRIMARY KEY (', ARRAY_TO_STRING(COALESCE(KeyCols.column_names, []), ', '), ')')
+            WHEN 'UNIQUE' THEN CONCAT('UNIQUE (', ARRAY_TO_STRING(COALESCE(KeyCols.column_names, []), ', '), ')')
+            WHEN 'FOREIGN KEY' THEN CONCAT('FOREIGN KEY (', ARRAY_TO_STRING(COALESCE(KeyCols.column_names, []), ', '), ') REFERENCES ',
                                     IFNULL(RefKeyTable.TABLE_NAME, ''),
-                                    ' (', ARRAY_TO_STRING(COALESCE(RefKeyCols.column_names_json_list, []), ', '), ')', '"')
-            ELSE 'null'
-          END, ',',
-        '"constraint_columns":["', ARRAY_TO_STRING(COALESCE(KeyCols.column_names_json_list, []), ','), '"],',
+                                    ' (', ARRAY_TO_STRING(COALESCE(RefKeyCols.column_names, []), ', '), ')')
+          END)), ',',
+        '"constraint_columns":', TO_JSON_STRING(TO_JSON(COALESCE(KeyCols.column_names, []))), ',',
         '"foreign_key_referenced_table":', IF(RefKeyTable.TABLE_NAME IS NULL, 'null', CONCAT('"', RefKeyTable.TABLE_NAME, '"')), ',',
-        '"foreign_key_referenced_columns":["', ARRAY_TO_STRING(COALESCE(RefKeyCols.column_names_json_list, []), ','), '"]',
+        '"foreign_key_referenced_columns":', TO_JSON_STRING(TO_JSON(COALESCE(RefKeyCols.column_names, []))),
         '}'
       ) ORDER BY TC.CONSTRAINT_NAME
     ) AS constraints_json_array_elements

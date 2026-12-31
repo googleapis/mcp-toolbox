@@ -144,19 +144,21 @@ func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (an
 // snowflakeDSN builds a Snowflake driver DSN from connection parameters.
 // Values are query-escaped because gosnowflake's ParseDSN query-unescapes
 // user, password, database, schema, warehouse, and role. The account is passed
-// through unchanged because the driver reads it as the host authority. An empty
-// role is omitted so Snowflake applies the user's default role.
+// through unchanged because the driver reads it as the host authority.
 func snowflakeDSN(account, user, password, database, schema, warehouse, role string) string {
+	// Set defaults for optional parameters
 	if warehouse == "" {
 		warehouse = "COMPUTE_WH"
 	}
-	dsn := fmt.Sprintf("%s:%s@%s/%s/%s?warehouse=%s",
-		url.QueryEscape(user), url.QueryEscape(password), account,
-		url.QueryEscape(database), url.QueryEscape(schema), url.QueryEscape(warehouse))
-	if role != "" {
-		dsn += "&role=" + url.QueryEscape(role)
+	if role == "" {
+		role = "ACCOUNTADMIN"
 	}
-	return dsn
+
+	// Snowflake DSN format: user:password@account/database/schema?warehouse=warehouse&role=role
+	return fmt.Sprintf("%s:%s@%s/%s/%s?warehouse=%s&role=%s",
+		url.QueryEscape(user), url.QueryEscape(password), account,
+		url.QueryEscape(database), url.QueryEscape(schema),
+		url.QueryEscape(warehouse), url.QueryEscape(role))
 }
 
 func initSnowflakeConnection(ctx context.Context, tracer trace.Tracer, name, account, user, password, database, schema, warehouse, role string) (*sqlx.DB, error) {
