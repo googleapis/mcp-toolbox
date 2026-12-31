@@ -25,6 +25,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	lkr "github.com/googleapis/mcp-toolbox/internal/tools/looker/lookergetagent"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 	"github.com/looker-open-source/sdk-codegen/go/rtl"
 	v4 "github.com/looker-open-source/sdk-codegen/go/sdk/v4"
@@ -163,6 +164,11 @@ func TestInvokeValidation(t *testing.T) {
 			params:  parameters.ParamValues{},
 			wantErr: "agent_id must be specified",
 		},
+		{
+			desc:    "empty agent_id",
+			params:  parameters.ParamValues{{Name: "agent_id", Value: ""}},
+			wantErr: "agent_id must be specified",
+		},
 	}
 
 	for _, tc := range tcs {
@@ -170,6 +176,9 @@ func TestInvokeValidation(t *testing.T) {
 			_, err := tool.Invoke(ctx, src, tc.params, "")
 			if err == nil {
 				t.Fatalf("expect error, got nil")
+			}
+			if err.Category() != util.CategoryAgent {
+				t.Fatalf("expected error category %q, got %q", util.CategoryAgent, err.Category())
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("unexpected error: got %q, want substring %q", err.Error(), tc.wantErr)
@@ -202,18 +211,31 @@ func TestManifest(t *testing.T) {
 		t.Errorf("manifest description mismatch: got %q, want %q", manifest.Description, cfg.Description)
 	}
 
-	expectedParams := []string{"agent_id"}
-	for _, p := range expectedParams {
+	expectedParams := map[string]bool{
+		"agent_id": true,
+	}
+	for name, wantRequired := range expectedParams {
 		found := false
 		for _, mp := range manifest.Parameters {
-			if mp.Name == p {
+			if mp.Name == name {
 				found = true
+				if mp.Required != wantRequired {
+					t.Errorf("parameter %q required mismatch: got %v, want %v", name, mp.Required, wantRequired)
+				}
 				break
 			}
 		}
 		if !found {
-			t.Errorf("expected parameter %q not found in manifest", p)
+			t.Errorf("expected parameter %q not found in manifest", name)
 		}
+	}
+
+	toolParams, err := tool.GetParameters(nil)
+	if err != nil {
+		t.Fatalf("GetParameters() returned unexpected error: %v", err)
+	}
+	if _, err := parameters.ParseParams(toolParams, map[string]any{}, nil); err == nil {
+		t.Errorf("expected ParseParams to fail when required agent_id is omitted")
 	}
 }
 

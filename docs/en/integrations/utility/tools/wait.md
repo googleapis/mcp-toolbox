@@ -31,8 +31,8 @@ timeout: 30s
 
 ## Reference
 
-| **field**   |    **type**    | **required** | **description**                                       |
-|-------------|:--------------:|:------------:|-------------------------------------------------------|
-| type        |     string     |     true     | Must be "wait".                                       |
-| description |     string     |     true     | Description of the tool that is passed to the LLM.    |
-| timeout     |     string     |     true     | The default duration the tool can wait for.           |
+| **field**   |    **type**    | **required** | **description**                                                                                               |
+|-------------|:--------------:|:------------:|---------------------------------------------------------------------------------------------------------------|
+| type        |     string     |     true     | Must be "wait".                                                                                               |
+| description |     string     |     true     | Description of the tool that is passed to the LLM.                                                            |
+| timeout     |     string     |     true     | The maximum duration the tool can wait for, with a unit (e.g., "30s"). Longer `duration` values are rejected. |

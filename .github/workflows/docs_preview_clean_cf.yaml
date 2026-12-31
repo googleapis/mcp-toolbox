@@ -14,37 +14,36 @@
 
 name: "CF: Cleanup PR Preview"
 
-permissions:
-  pull-requests: write
+permissions: {}
 
-# This Workflow depends on 'github.event.number',
-# not compatible with branch or manual triggers.
-on:
-  pull_request:
+# zizmor flags pull_request_target, but this workflow performs no repository checkout or untrusted code execution.
+on: # zizmor: ignore[dangerous-triggers]
+  pull_request_target:
     types:
       - closed
 
 jobs:
   clean:
-    # Only run for PRs from the same repository to ensure secret access
-    if: "${{ github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name }}"
     runs-on: ubuntu-26.04
+    permissions:
+      pull-requests: write
     concurrency:
       # Shared concurrency group with preview staging.
-      group: "cf-preview-${{ github.event.number }}"
+      group: "cf-preview-${{ github.event.pull_request.number }}"
       cancel-in-progress: true
     steps:
       - name: Delete Cloudflare Pages Deployments via API
+        id: delete_preview
         env:
           ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           PROJECT_NAME: toolbox-docs
-          BRANCH_NAME: pr-${{ github.event.number }}
+          BRANCH_NAME: pr-${{ github.event.pull_request.number }}
         run: |
           echo "Fetching deployments for preview branch: $BRANCH_NAME"
 
           # Fetch the most recent deployments from your Cloudflare project
-          RESPONSE=$(curl -s -X GET "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/pages/projects/$PROJECT_NAME/deployments" \
+          RESPONSE=$(curl -sSf -X GET "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/pages/projects/$PROJECT_NAME/deployments" \
             -H "Authorization: Bearer $API_TOKEN")
 
           # Use 'jq' to extract all deployment IDs that match this specific PR branch alias
@@ -52,22 +51,28 @@ jobs:
 
           if [ -z "$IDS" ]; then
             echo "No preview deployments found to clean up."
+            echo "deleted=false" >> "$GITHUB_OUTPUT"
           else
             for id in $IDS; do
               echo "Deleting Cloudflare deployment ID: $id"
-              curl -s -X DELETE "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/pages/projects/$PROJECT_NAME/deployments/$id?force=true" \
+              curl -sSf -X DELETE "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/pages/projects/$PROJECT_NAME/deployments/$id?force=true" \
                 -H "Authorization: Bearer $API_TOKEN"
             done
+            echo "deleted=true" >> "$GITHUB_OUTPUT"
             echo "Successfully removed preview environment."
           fi
 
       - name: Comment
+        if: steps.delete_preview.outputs.deleted == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         with:
           script: |
+            const prNumber = Number(process.env.PR_NUMBER);
             github.rest.issues.createComment({
-              issue_number: context.payload.number,
+              issue_number: prNumber,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              body: "🧨 **Preview deployments removed.**\n\nCloudflare Pages environments for `pr-${{ github.event.number }}` have been deleted."
+              body: `🧨 **Preview deployments removed.**\n\nCloudflare Pages environments for \`pr-${prNumber}\` have been deleted.`
             })

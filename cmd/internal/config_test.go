@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -95,6 +96,43 @@ func TestParseEnv(t *testing.T) {
 			},
 			in:   "${FOO}",
 			want: "bar",
+		},
+		{
+			desc:      "without default with empty env",
+			env:       map[string]string{"FOO": ""},
+			in:        "${FOO}",
+			want:      "",
+			err:       true,
+			errString: `environment variable not found: "FOO" (set but empty, line 1, column 1)`,
+		},
+		{
+			desc:      "empty and unset required vars reported together",
+			env:       map[string]string{"USER_NAME": ""},
+			in:        "host: ${HOST}, user: ${USER_NAME}",
+			want:      "host: , user: ",
+			err:       true,
+			errString: "environment variables not found:\n  - \"HOST\" (line 1, column 7)\n  - \"USER_NAME\" (set but empty, line 1, column 22)",
+		},
+		{
+			desc:    "without default with empty env, lenient",
+			env:     map[string]string{"FOO": ""},
+			in:      "${FOO}",
+			want:    "FOO",
+			lenient: true,
+		},
+		{
+			desc:         "empty optional with empty env",
+			env:          map[string]string{"FOO": ""},
+			in:           "${FOO:}",
+			want:         "",
+			wantOptional: []string{"FOO"},
+		},
+		{
+			desc:         "with default with empty env",
+			env:          map[string]string{"FOO": ""},
+			in:           "${FOO:bar}",
+			want:         "bar",
+			wantOptional: []string{"FOO"},
 		},
 		{
 			desc: "skip commented out env var",
@@ -1893,6 +1931,7 @@ func TestPrebuiltTools(t *testing.T) {
 	elasticsearch_config, _ := prebuiltconfigs.Get("elasticsearch")
 	firestoreconfig, _ := prebuiltconfigs.Get("firestore")
 	looker_config, _ := prebuiltconfigs.Get("looker")
+	looker_agents_config, _ := prebuiltconfigs.Get("looker-agents")
 	looker_dev_config, _ := prebuiltconfigs.Get("looker-dev")
 	lookerca_config, _ := prebuiltconfigs.Get("looker-conversational-analytics")
 	mindsdb_config, _ := prebuiltconfigs.Get("mindsdb")
@@ -2430,6 +2469,17 @@ func TestPrebuiltTools(t *testing.T) {
 			},
 		},
 		{
+			name: "looker agents prebuilt tools",
+			in:   looker_agents_config,
+			wantGroups: server.GroupConfigs{
+				"looker_agents_tools": group.GroupConfig{
+					Name:        "looker_agents_tools",
+					Description: "These skills are built for managing Looker Conversational Analytics Data Agents via the Looker API.",
+					ToolNames:   []string{"list_agents", "get_agent", "create_agent", "update_agent", "delete_agent"},
+				},
+			},
+		},
+		{
 			name: "looker-conversational-analytics prebuilt tools",
 			in:   lookerca_config,
 			wantGroups: server.GroupConfigs{
@@ -2708,6 +2758,155 @@ func TestPrebuiltTools(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestMergeLookerPrebuiltConfigs(t *testing.T) {
+	t.Setenv("LOOKER_BASE_URL", "https://looker.example.com")
+	t.Setenv("LOOKER_CLIENT_ID", "your_client_id")
+	t.Setenv("LOOKER_CLIENT_SECRET", "your_client_secret")
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	parser := ConfigParser{}
+	parsePrebuilt := func(name string) Config {
+		t.Helper()
+		raw, err := prebuiltconfigs.Get(name)
+		if err != nil {
+			t.Fatalf("failed to load prebuilt config %q: %v", name, err)
+		}
+		cfg, err := parser.ParseConfig(ctx, raw)
+		if err != nil {
+			t.Fatalf("failed to parse prebuilt config %q: %v", name, err)
+		}
+		return cfg
+	}
+
+	lookerCfg := parsePrebuilt("looker")
+	lookerDevCfg := parsePrebuilt("looker-dev")
+	lookerAgentsCfg := parsePrebuilt("looker-agents")
+
+	t.Run("merge looker and looker-agents", func(t *testing.T) {
+		merged, err := mergeConfigs(lookerCfg, lookerAgentsCfg)
+		if err != nil {
+			t.Fatalf("expected looker and looker-agents to merge without conflicts, got: %v", err)
+		}
+		if len(merged.Sources) != 1 {
+			t.Errorf("expected 1 shared source, got %d: %v", len(merged.Sources), merged.Sources)
+		}
+		if _, ok := merged.Groups["looker_tools"]; !ok {
+			t.Errorf("expected group looker_tools in merged config")
+		}
+		if _, ok := merged.Groups["looker_agents_tools"]; !ok {
+			t.Errorf("expected group looker_agents_tools in merged config")
+		}
+	})
+
+	t.Run("merge looker, looker-dev, and looker-agents", func(t *testing.T) {
+		merged, err := mergeConfigs(lookerCfg, lookerDevCfg, lookerAgentsCfg)
+		if err != nil {
+			t.Fatalf("expected looker, looker-dev, and looker-agents to merge without conflicts, got: %v", err)
+		}
+		if len(merged.Sources) != 1 {
+			t.Errorf("expected 1 shared source, got %d: %v", len(merged.Sources), merged.Sources)
+		}
+		for _, grp := range []string{"looker_tools", "looker_dev_tools", "looker_agents_tools"} {
+			if _, ok := merged.Groups[grp]; !ok {
+				t.Errorf("expected group %q in merged config", grp)
+			}
+		}
+	})
+}
+
+// TestPrebuiltLookerDevModeDescription checks that the looker-dev dev_mode
+// description documents the parameter the tool accepts, and that the example on
+// the tool's docs page uses the same description
+// (https://github.com/googleapis/mcp-toolbox/issues/4850).
+func TestPrebuiltLookerDevModeDescription(t *testing.T) {
+	t.Setenv("LOOKER_BASE_URL", "https://looker.example.com")
+	t.Setenv("LOOKER_CLIENT_ID", "your_client_id")
+	t.Setenv("LOOKER_CLIENT_SECRET", "your_client_secret")
+
+	ctx, err := testutils.ContextWithNewLogger()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	raw, err := prebuiltconfigs.Get("looker-dev")
+	if err != nil {
+		t.Fatalf("failed to load prebuilt config: %v", err)
+	}
+	parser := ConfigParser{}
+	configFile, err := parser.ParseConfig(ctx, raw)
+	if err != nil {
+		t.Fatalf("failed to parse prebuilt config: %v", err)
+	}
+	toolCfg, ok := configFile.Tools["dev_mode"]
+	if !ok {
+		t.Fatalf("tool %q not found in prebuilt config", "dev_mode")
+	}
+	tool, err := toolCfg.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("failed to initialize tool: %v", err)
+	}
+	manifest, err := tool.Manifest(nil)
+	if err != nil {
+		t.Fatalf("failed to get manifest: %v", err)
+	}
+
+	desc := tool.GetDescription()
+
+	// Parameters are documented as "- name (required|optional): ...".
+	documented := make(map[string]bool)
+	for _, m := range regexp.MustCompile(`(?m)^\s*- (\w+) \((required|optional)\):`).FindAllStringSubmatch(desc, -1) {
+		documented[m[1]] = m[2] == "required"
+	}
+	accepted := make(map[string]bool)
+	for _, p := range manifest.Parameters {
+		accepted[p.Name] = p.Required
+		if p.Default != nil && !strings.Contains(desc, fmt.Sprintf("Defaults to `%v`", p.Default)) {
+			t.Errorf("description does not state the default of %q (want \"Defaults to `%v`\"):\n%s", p.Name, p.Default, desc)
+		}
+	}
+	if diff := cmp.Diff(accepted, documented); diff != "" {
+		t.Errorf("description does not match the tool's parameters (-accepted +documented, true means required):\n%s\ndescription:\n%s", diff, desc)
+	}
+
+	// The tool switches to the "dev" workspace for true and "production" for false.
+	for value, mode := range map[string]string{"true": "development mode", "false": "production mode"} {
+		m := regexp.MustCompile("(?m)^\\s*- `" + value + "`: (.+)$").FindStringSubmatch(desc)
+		if m == nil || !strings.Contains(strings.ToLower(m[1]), mode) {
+			t.Errorf("description must say that `%s` switches to %s:\n%s", value, mode, desc)
+		}
+	}
+
+	t.Run("docs example uses the prebuilt description", func(t *testing.T) {
+		docPath := filepath.Join("..", "..", "docs", "en", "integrations", "looker", "tools", "looker-dev-mode.md")
+		doc, err := os.ReadFile(docPath)
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", docPath, err)
+		}
+		example := regexp.MustCompile("(?s)```yaml\n(.*?\n)```").FindStringSubmatch(strings.ReplaceAll(string(doc), "\r\n", "\n"))
+		if example == nil {
+			t.Fatalf("no yaml example found in %s", docPath)
+		}
+		_, _, _, docTools, _, _, _, _, err := server.UnmarshalPrimitiveConfig(ctx, []byte(example[1]))
+		if err != nil {
+			t.Fatalf("failed to parse the docs example: %v", err)
+		}
+		docToolCfg, ok := docTools["dev_mode"]
+		if !ok {
+			t.Fatalf("tool %q not found in the docs example", "dev_mode")
+		}
+		docTool, err := docToolCfg.Initialize(ctx)
+		if err != nil {
+			t.Fatalf("failed to initialize the docs example tool: %v", err)
+		}
+		if diff := cmp.Diff(desc, docTool.GetDescription()); diff != "" {
+			t.Errorf("docs example description differs from the looker-dev prebuilt (-prebuilt +docs):\n%s", diff)
+		}
+	})
 }
 
 func TestPrebuiltConversationalAnalyticsReadOnly(t *testing.T) {
@@ -3008,6 +3207,47 @@ tools:
         description: c
         valueFromParam: a`,
 			wantErr: false,
+		},
+		{
+			desc: "valid templateParameters reference to a parameter",
+			params: `
+      - name: source_param
+        type: string
+        description: source
+    templateParameters:
+      - name: copy_param
+        type: string
+        description: copy
+        valueFromParam: source_param`,
+			wantErr: false,
+		},
+		{
+			desc: "invalid missing reference in templateParameters",
+			params: `
+      - name: source_param
+        type: string
+        description: source
+    templateParameters:
+      - name: copy_param
+        type: string
+        description: copy
+        valueFromParam: non_existent_param`,
+			wantErr:   true,
+			errSubstr: "references '\"non_existent_param\"' in the 'valueFromParam' field",
+		},
+		{
+			desc: "invalid self reference in templateParameters",
+			params: `
+      - name: source_param
+        type: string
+        description: source
+    templateParameters:
+      - name: myself
+        type: string
+        description: self
+        valueFromParam: myself`,
+			wantErr:   true,
+			errSubstr: "parameter \"myself\" cannot copy value from itself",
 		},
 	}
 

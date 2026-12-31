@@ -45,6 +45,13 @@ toolbox <tool-source> skills-generate \
 - `--invocation-mode`: (Optional) Invocation mode for the generated scripts: 'binary' or 'npx' (default: "npx").
 - `--toolbox-version`: (Optional) Version of @toolbox-sdk/server to use for npx approach (defaults to current toolbox version).
 
+Generated scripts load their tool configuration from the skill package, not from the directory they are run from:
+
+- `--config` and `--configs`: the given files (and any relative `type: file` resources they reference) are copied into the skill's `assets/` directory and loaded from there.
+- `--config-folder`: only the `.yaml` and `.yml` configuration files that Toolbox loads from the folder (and any relative `type: file` resources they reference) are copied into `assets/`. Other files in the folder are not included.
+- No `<tool-source>`: the `tools.yaml` file in the current directory (and any relative `type: file` resources it references) is used and copied into `assets/` the same way as `--config`.
+- `--prebuilt`: when used alone, nothing is copied. The scripts reference the prebuilt configuration by name. When combined with `--config`, `--configs`, or `--config-folder`, those configuration files are still copied.
+
 {{< notice note >}}
 **Note:** The `<skill-name>` must follow the Agent Skill [naming convention](https://agentskills.io/specification): it must contain only lowercase alphanumeric characters and hyphens, cannot start or end with a hyphen, and cannot contain consecutive hyphens (e.g., `my-skill`, `data-processing`).
 {{< /notice >}}
@@ -124,6 +131,10 @@ You can also generate skills from prebuilt configurations. When exactly one `--p
 toolbox --prebuilt alloydb-postgres-admin skills-generate \
   --description "skill for performing administrative operations on alloydb"
 ```
+
+### Environment Variables in Generated Scripts
+
+When generated scripts load environment variables from Claude Code plugin options (`CLAUDE_PLUGIN_OPTION_*`) or a Gemini CLI `.env` file, variables already set in the host shell environment are preserved and are not overwritten. Sensitive runtime, loader, shell, proxy, and credential variables (such as `PATH`, `COMSPEC`, `NODE_OPTIONS`, `LD_PRELOAD`, `HTTPS_PROXY`, and `GOOGLE_APPLICATION_CREDENTIALS`) are ignored.
 
 ## Installing the Generated Skill in Gemini CLI
 

@@ -31,6 +31,14 @@ linters:
         linters:
           - staticcheck
         text: "SA1019: github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/"
+      # The handwritten cloud.google.com/go/bigtable AdminClient and
+      # InstanceAdminClient APIs are deprecated in favor of admin/apiv2.
+      # Migrating changes returned struct types and JSON tool responses, so it
+      # is tracked separately in #4935.
+      - path: ^(internal/sources/bigtable/|tests/bigtable/|tests/common\.go$)
+        linters:
+          - staticcheck
+        text: 'SA1019: \(?\*?cloud\.google\.com/go/bigtable\.(New)?(Instance)?AdminClient'
 formatters:
   enable:
     - goimports
