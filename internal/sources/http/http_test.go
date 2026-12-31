@@ -595,6 +595,138 @@ func TestParseCIDRs(t *testing.T) {
 	}
 }
 
+func TestParseCIDRsSingleAndMappedIPs(t *testing.T) {
+	tcs := []struct {
+		desc         string
+		entry        string
+		wantCIDR     string
+		wantMaskOnes int
+		wantMaskBits int
+		contains     []string
+		excludes     []string
+	}{
+		{
+			desc:         "IPv4 single address",
+			entry:        "203.0.113.10",
+			wantCIDR:     "203.0.113.10/32",
+			wantMaskOnes: 32,
+			wantMaskBits: 32,
+			contains:     []string{"203.0.113.10", "::ffff:203.0.113.10"},
+			excludes:     []string{"203.0.113.11", "127.0.0.1", "::1", "::"},
+		},
+		{
+			desc:         "IPv6 single address",
+			entry:        "2001:db8::1",
+			wantCIDR:     "2001:db8::1/128",
+			wantMaskOnes: 128,
+			wantMaskBits: 128,
+			contains:     []string{"2001:db8::1"},
+			excludes:     []string{"2001:db8::2", "::1", "127.0.0.1"},
+		},
+		{
+			desc:         "IPv6 loopback single address",
+			entry:        "::1",
+			wantCIDR:     "::1/128",
+			wantMaskOnes: 128,
+			wantMaskBits: 128,
+			contains:     []string{"::1"},
+			excludes:     []string{"::", "::2", "127.0.0.1"},
+		},
+		{
+			desc:         "IPv4-mapped IPv6 dotted single address",
+			entry:        "::ffff:203.0.113.10",
+			wantCIDR:     "203.0.113.10/32",
+			wantMaskOnes: 32,
+			wantMaskBits: 32,
+			contains:     []string{"203.0.113.10", "::ffff:203.0.113.10", "::ffff:cb00:710a"},
+			excludes:     []string{"203.0.113.11", "127.0.0.1", "::ffff:127.0.0.1", "::1", "::", "::203.0.113.10"},
+		},
+		{
+			desc:         "IPv4-mapped IPv6 hex single address",
+			entry:        "::ffff:cb00:710a",
+			wantCIDR:     "203.0.113.10/32",
+			wantMaskOnes: 32,
+			wantMaskBits: 32,
+			contains:     []string{"203.0.113.10", "::ffff:203.0.113.10"},
+			excludes:     []string{"203.0.113.11", "127.0.0.1", "::1"},
+		},
+		{
+			desc:         "IPv4-mapped IPv6 expanded single address",
+			entry:        "0:0:0:0:0:FFFF:203.0.113.10",
+			wantCIDR:     "203.0.113.10/32",
+			wantMaskOnes: 32,
+			wantMaskBits: 32,
+			contains:     []string{"203.0.113.10", "::ffff:203.0.113.10"},
+			excludes:     []string{"203.0.113.11", "127.0.0.1", "::1"},
+		},
+		{
+			desc:         "IPv4-mapped IPv6 explicit CIDR",
+			entry:        "::ffff:203.0.113.0/120",
+			wantCIDR:     "203.0.113.0/24",
+			wantMaskOnes: 120,
+			wantMaskBits: 128,
+			contains:     []string{"203.0.113.10", "::ffff:203.0.113.10", "203.0.113.255"},
+			excludes:     []string{"203.0.114.1", "127.0.0.1", "::ffff:127.0.0.1", "::1", "::"},
+		},
+		{
+			desc:         "IPv4-compatible IPv6 single address",
+			entry:        "::203.0.113.10",
+			wantCIDR:     "::cb00:710a/128",
+			wantMaskOnes: 128,
+			wantMaskBits: 128,
+			contains:     []string{"::203.0.113.10"},
+			excludes:     []string{"203.0.113.10", "::ffff:203.0.113.10", "::1", "127.0.0.1"},
+		},
+		{
+			desc:         "IPv4-mapped IPv6 with surrounding whitespace",
+			entry:        "  ::ffff:203.0.113.10  ",
+			wantCIDR:     "203.0.113.10/32",
+			wantMaskOnes: 32,
+			wantMaskBits: 32,
+			contains:     []string{"203.0.113.10", "::ffff:203.0.113.10"},
+			excludes:     []string{"127.0.0.1", "::1"},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			nets, err := parseCIDRs([]string{tc.entry})
+			if err != nil {
+				t.Fatalf("parseCIDRs(%q) unexpected error: %v", tc.entry, err)
+			}
+			if len(nets) != 1 {
+				t.Fatalf("parseCIDRs(%q) returned %d networks, want 1", tc.entry, len(nets))
+			}
+			got := nets[0]
+			if got.String() != tc.wantCIDR {
+				t.Errorf("parseCIDRs(%q) = %q, want %q", tc.entry, got.String(), tc.wantCIDR)
+			}
+			ones, bits := got.Mask.Size()
+			if ones != tc.wantMaskOnes || bits != tc.wantMaskBits {
+				t.Errorf("parseCIDRs(%q) mask size = %d/%d, want %d/%d", tc.entry, ones, bits, tc.wantMaskOnes, tc.wantMaskBits)
+			}
+			for _, addr := range tc.contains {
+				ip := net.ParseIP(addr)
+				if ip == nil {
+					t.Fatalf("net.ParseIP(%q) returned nil", addr)
+				}
+				if !got.Contains(ip) {
+					t.Errorf("expected %s (from %q) to contain %s", got, tc.entry, addr)
+				}
+			}
+			for _, addr := range tc.excludes {
+				ip := net.ParseIP(addr)
+				if ip == nil {
+					t.Fatalf("net.ParseIP(%q) returned nil", addr)
+				}
+				if got.Contains(ip) {
+					t.Errorf("expected %s (from %q) not to contain %s", got, tc.entry, addr)
+				}
+			}
+		})
+	}
+}
+
 func TestSSRFGuard(t *testing.T) {
 	guard := &SSRFGuard{
 		AllowedRanges:        mustParseCIDRs(t, []string{"10.0.0.1"}),
@@ -724,6 +856,100 @@ func TestSSRFGuard(t *testing.T) {
 	}
 	if guardAllowIPA.IsIPBlocked(net.ParseIP("192.0.0.1")) {
 		t.Error("expected IETF protocol assignment IP to be allowed when explicitly whitelisted via AllowedRanges")
+	}
+}
+
+func TestSSRFGuardIPv4MappedIPv6(t *testing.T) {
+	type ipCheck struct {
+		addr        string
+		wantBlocked bool
+	}
+
+	tcs := []struct {
+		desc                 string
+		allowed              []string
+		customBlocked        []string
+		allowPrivateNetworks bool
+		checks               []ipCheck
+	}{
+		{
+			desc:          "single IPv4-mapped IPv6 in allowedIpRanges only matches target host",
+			allowed:       []string{"::ffff:203.0.113.10"},
+			customBlocked: []string{"203.0.113.0/24", "::1"},
+			checks: []ipCheck{
+				{addr: "203.0.113.10", wantBlocked: false},
+				{addr: "::ffff:203.0.113.10", wantBlocked: false},
+				{addr: "203.0.113.11", wantBlocked: true},
+				{addr: "::ffff:203.0.113.11", wantBlocked: true},
+				{addr: "::1", wantBlocked: true},
+				{addr: "::", wantBlocked: true},
+				{addr: "127.0.0.1", wantBlocked: true},
+				{addr: "::ffff:127.0.0.1", wantBlocked: true},
+			},
+		},
+		{
+			desc:    "private IPv4-mapped IPv6 in allowedIpRanges keeps loopbacks and neighbors blocked",
+			allowed: []string{"::ffff:10.0.0.5"},
+			checks: []ipCheck{
+				{addr: "10.0.0.5", wantBlocked: false},
+				{addr: "::ffff:10.0.0.5", wantBlocked: false},
+				{addr: "10.0.0.6", wantBlocked: true},
+				{addr: "::1", wantBlocked: true},
+				{addr: "127.0.0.1", wantBlocked: true},
+			},
+		},
+		{
+			desc:          "single IPv4-mapped IPv6 in customBlockedIpRanges blocks IPv4 and mapped form",
+			customBlocked: []string{"::ffff:203.0.113.10"},
+			checks: []ipCheck{
+				{addr: "203.0.113.10", wantBlocked: true},
+				{addr: "::ffff:203.0.113.10", wantBlocked: true},
+				{addr: "203.0.113.11", wantBlocked: false},
+				{addr: "::1", wantBlocked: true},
+				{addr: "127.0.0.1", wantBlocked: true},
+			},
+		},
+		{
+			desc:                 "single IPv4-mapped IPv6 in customBlockedIpRanges does not block ::1 when private networks allowed",
+			customBlocked:        []string{"::ffff:203.0.113.10"},
+			allowPrivateNetworks: true,
+			checks: []ipCheck{
+				{addr: "203.0.113.10", wantBlocked: true},
+				{addr: "::ffff:203.0.113.10", wantBlocked: true},
+				{addr: "::1", wantBlocked: false},
+				{addr: "127.0.0.1", wantBlocked: false},
+			},
+		},
+		{
+			desc:          "explicit IPv4-mapped IPv6 CIDR in allowedIpRanges matches subnet only",
+			allowed:       []string{"::ffff:203.0.113.0/120"},
+			customBlocked: []string{"203.0.113.0/24", "::1"},
+			checks: []ipCheck{
+				{addr: "203.0.113.10", wantBlocked: false},
+				{addr: "::ffff:203.0.113.10", wantBlocked: false},
+				{addr: "::1", wantBlocked: true},
+				{addr: "127.0.0.1", wantBlocked: true},
+			},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			guard := &SSRFGuard{
+				AllowedRanges:        mustParseCIDRs(t, tc.allowed),
+				CustomBlocked:        mustParseCIDRs(t, tc.customBlocked),
+				AllowPrivateNetworks: tc.allowPrivateNetworks,
+			}
+			for _, check := range tc.checks {
+				ip := net.ParseIP(check.addr)
+				if ip == nil {
+					t.Fatalf("net.ParseIP(%q) returned nil", check.addr)
+				}
+				if got := guard.IsIPBlocked(ip); got != check.wantBlocked {
+					t.Errorf("IsIPBlocked(%q) = %v, want %v", check.addr, got, check.wantBlocked)
+				}
+			}
+		})
 	}
 }
 
