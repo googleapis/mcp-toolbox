@@ -536,6 +536,31 @@ func runSpannerListTablesTest(t *testing.T, tableNameParam, tableNameAuth, table
 	}
 }
 
+// runSpannerListTableDetailsTest checks that the detailed output for one table
+// contains every string in want.
+func runSpannerListTableDetailsTest(t *testing.T, tableName string, want ...string) {
+	t.Run("list table details", func(t *testing.T) {
+		url := "http://127.0.0.1:5000/api/tool/list-tables-tool/invoke"
+		requestBody := strings.NewReader(fmt.Sprintf(`{"table_names": %q}`, tableName))
+		resp, respBody := tests.RunRequest(t, http.MethodPost, url, requestBody, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, respBody)
+		}
+
+		var body struct {
+			Result string `json:"result"`
+		}
+		if err := json.Unmarshal(respBody, &body); err != nil {
+			t.Fatalf("error parsing response body: %s", err)
+		}
+		for _, w := range want {
+			if !strings.Contains(body.Result, w) {
+				t.Errorf("missing %s in result: %s", w, body.Result)
+			}
+		}
+	})
+}
+
 // Helper function to verify graph list results
 func verifyGraphListResult(t *testing.T, body map[string]interface{}, expectedGraphs []string, expectedSimpleFormat bool) {
 	// Parse the result
