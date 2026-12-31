@@ -506,16 +506,8 @@ func runBigQueryMCPDefaultEndpoints(t *testing.T) {
 	runBigQueryListTableIdsToolInvokeTest(t, datasetName, tableName, withMCPExec())
 	runBigQueryGetTableInfoToolInvokeTest(t, datasetName, tableName, tableInfoWant, withMCPExec())
 	runBigQueryConversationalAnalyticsInvokeTest(t, datasetName, tableName, dataInsightsWant, withMCPExec())
-	tests.RunSearchCatalogToolTest(t, tests.SearchCatalogTestParams{
-		ContainerParamName: "datasetIds",
-		ContainerName:      datasetName,
-		ProjectID:          BigqueryProject,
-		TargetName:         tableName,
-		WantKey:            "DisplayName",
-		AllowEmpty:         false,
-		CheckValue:         true,
-	}, tests.WithMCPExec())
-	tests.RunSemanticSearchToolInvokeTest(t, ddlWant, "", "The quick brown fox", tests.WithMCPExec())
+	// TODO: run tests.RunSearchCatalogToolTest and tests.RunSemanticSearchToolInvokeTest here with
+	// tests.WithMCPExec() once #4744 adds that option to them.
 }
 
 func runBigQueryMCPDatasetRestriction(t *testing.T) {
