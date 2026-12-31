@@ -297,7 +297,27 @@ func (b BaseTool[T]) GetParameters(_ sources.Source) (parameters.Parameters, err
 	return b.StaticParameters, nil
 }
 
-func (b BaseTool[T]) RequiresClientAuthorization(_ sources.Source) (bool, error) {
+type clientAuthorizableSource interface {
+	UseClientAuthorization() bool
+}
+
+// RequiresClientAuthorization reports whether invoking this tool requires an
+// inbound client authorization token. When the tool specifies a source name, a
+// nil source fails closed; otherwise it delegates to sources that implement
+// UseClientAuthorization() or sources.OAuthProxySource.
+func (b BaseTool[T]) RequiresClientAuthorization(src sources.Source) (bool, error) {
+	if src == nil {
+		if b.Cfg.GetSourceName() != "" {
+			return false, fmt.Errorf("source %q is required to check client authorization for tool %q", b.Cfg.GetSourceName(), b.Cfg.GetName())
+		}
+		return false, nil
+	}
+	if s, ok := src.(clientAuthorizableSource); ok && s.UseClientAuthorization() {
+		return true, nil
+	}
+	if p, ok := src.(sources.OAuthProxySource); ok && p.ClientOAuthEnabled() {
+		return true, nil
+	}
 	return false, nil
 }
 
