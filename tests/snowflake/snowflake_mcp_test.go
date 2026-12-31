@@ -137,6 +137,16 @@ func TestSnowflakeMCPCallTool(t *testing.T) {
 			t.Fatalf("unexpected my-auth-tool result: %s", string(gotBytes))
 		}
 	})
+	t.Run("Invoke my-auth-tool with invalid auth token", func(t *testing.T) {
+		statusCode, mcpResp, err := tests.InvokeMCPTool(t, "my-auth-tool", map[string]any{}, map[string]string{"my-google-auth_token": "INVALID_TOKEN"})
+		if err != nil {
+			t.Fatalf("native error executing my-auth-tool: %s", err)
+		}
+		if statusCode != http.StatusOK {
+			t.Fatalf("expected status 200, got %d", statusCode)
+		}
+		tests.AssertMCPError(t, mcpResp, "missing or invalid authentication header")
+	})
 	tests.RunMCPToolCallMethod(t, failInvocationWant, mcpSelect1Want,
 		tests.WithMcpMyToolId3NameAliceWant(`{"jsonrpc":"2.0","id":"my-tool","result":{"content":[{"type":"text","text":"{\"ID\":\"1\",\"NAME\":\"Alice\"}"},{"type":"text","text":"{\"ID\":\"3\",\"NAME\":\"Sid\"}"}]}}`),
 		tests.WithMcpMySecureToolWant(`[{"ID":"1","NAME":"Alice"},{"ID":"3","NAME":"Sid"}]`),
