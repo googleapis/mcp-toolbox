@@ -155,7 +155,7 @@ func TestBigtableMCPCallTool(t *testing.T) {
 	)
 	tests.RunMCPToolCallMethod(t, mcpMyFailToolWant, mcpSelect1Want)
 	if os.Getenv("RUN_EXPENSIVE_TESTS") == "true" {
-		runBigTableAdminToolsTest(t, ctx, env.instanceID, env.adminClient, env.instanceAdminClient)
+		runBigTableAdminToolsTest(t, env.instanceID, env.adminClient, env.instanceAdminClient)
 	} else {
 		t.Log("Skipping expensive Bigtable admin tools tests (RUN_EXPENSIVE_TESTS is not true)")
 	}
