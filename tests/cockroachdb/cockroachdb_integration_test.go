@@ -173,6 +173,14 @@ func TestCockroachDB(t *testing.T) {
 		"description": "Tool to execute sql on a read-only source",
 	}
 
+	// Add a cockroachdb-sql tool that returns UUID and BIT values
+	toolsFile["tools"].(map[string]any)["my-value-format-tool"] = map[string]any{
+		"type":        CockroachDBToolType,
+		"source":      "my-instance",
+		"description": "Tool that returns UUID and BIT values",
+		"statement":   valueFormatStmt,
+	}
+
 	tmplSelectCombined, tmplSelectFilterCombined := tests.GetPostgresSQLTmplToolStatement()
 	toolsFile = tests.AddTemplateParamConfig(t, toolsFile, CockroachDBToolType, tmplSelectCombined, tmplSelectFilterCombined, "")
 	toolsFile = configureReadOnlyCockroachDBTools(t, toolsFile)
@@ -217,6 +225,10 @@ func TestCockroachDB(t *testing.T) {
 
 	t.Run("ReadOnlyModeRejectsWrites", func(t *testing.T) {
 		runReadOnlyModeRejectsWritesTest(t, ctx, pool, tableNameParam)
+	})
+
+	t.Run("ReturnsUUIDAndBitValuesAsText", func(t *testing.T) {
+		runValueFormatTest(t)
 	})
 
 	t.Logf("✅✅✅ All CockroachDB integration tests passed!")
@@ -344,5 +356,45 @@ func runReadOnlyModeRejectsWritesTest(t *testing.T, ctx context.Context, pool *p
 	followerRead := fmt.Sprintf("SELECT count(*) AS n FROM %s AS OF SYSTEM TIME '-1us'", tableName)
 	if status, body := invoke(followerRead); status != http.StatusOK || strings.Contains(body, "error") {
 		t.Fatalf("%q failed: %d %s", followerRead, status, body)
+	}
+}
+
+const valueFormatStmt = "SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::UUID AS id, ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::UUID, NULL] AS ids, B'1010'::BIT(4) AS b, '101'::VARBIT AS vb"
+
+const valueFormatWant = `[{"id":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","ids":["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",null],"b":"1010","vb":"101"}]`
+
+// runValueFormatTest checks that cockroachdb-sql and cockroachdb-execute-sql
+// return UUID and BIT values as text, not as a byte array or a pgtype.Bits
+// struct.
+func runValueFormatTest(t *testing.T) {
+	execBody, err := json.Marshal(map[string]any{"sql": valueFormatStmt})
+	if err != nil {
+		t.Fatalf("unable to marshal request: %s", err)
+	}
+	for _, tc := range []struct {
+		name string
+		api  string
+		body []byte
+	}{
+		{name: "cockroachdb-sql", api: "http://127.0.0.1:5000/api/tool/my-value-format-tool/invoke", body: []byte(`{}`)},
+		{name: "cockroachdb-execute-sql", api: "http://127.0.0.1:5000/api/tool/my-readonly-exec-sql-tool/invoke", body: execBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, respBody := tests.RunRequest(t, http.MethodPost, tc.api, bytes.NewBuffer(tc.body), nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("response status code is not 200, got %d: %s", resp.StatusCode, string(respBody))
+			}
+			var body map[string]any
+			if err := json.Unmarshal(respBody, &body); err != nil {
+				t.Fatalf("error parsing response body: %s", err)
+			}
+			got, ok := body["result"].(string)
+			if !ok {
+				t.Fatalf("unable to find result in response body: %s", string(respBody))
+			}
+			if !strings.Contains(got, valueFormatWant) {
+				t.Fatalf("unexpected result: got %s, want %s", got, valueFormatWant)
+			}
+		})
 	}
 }
