@@ -15,6 +15,7 @@
 package postgreslistdatabasestats_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -22,6 +23,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/tools/postgres/postgreslistdatabasestats"
+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
 func TestParseFromYamlPostgresListDatabaseStats(t *testing.T) {
@@ -92,4 +94,47 @@ func TestParseFromYamlPostgresListDatabaseStats(t *testing.T) {
 		})
 	}
 
+}
+
+func TestOrderBy(t *testing.T) {
+	cfg := postgreslistdatabasestats.Config{
+		ConfigBase: tools.ConfigBase{Name: "example_tool"},
+		Type:       "postgres-list-database-stats",
+		Source:     "my-postgres-instance",
+	}
+	tool, err := cfg.Initialize(t.Context())
+	if err != nil {
+		t.Fatalf("unable to initialize tool: %s", err)
+	}
+	toolParams, err := tool.GetParameters(nil)
+	if err != nil {
+		t.Fatalf("unable to get parameters: %s", err)
+	}
+
+	tcs := []struct {
+		desc    string
+		in      map[string]any
+		wantErr string
+	}{
+		{desc: "omitted", in: map[string]any{}},
+		{desc: "empty", in: map[string]any{"order_by": ""}},
+		{desc: "size", in: map[string]any{"order_by": "size"}},
+		{desc: "commit", in: map[string]any{"order_by": "commit"}},
+		{desc: "unknown", in: map[string]any{"order_by": "sizes"}, wantErr: `"order_by"`},
+		{desc: "column of the result", in: map[string]any{"order_by": "xact_commit"}, wantErr: `"order_by"`},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			_, err := parameters.ParseParams(toolParams, tc.in, nil)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %s", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got error %v, want one that names %s", err, tc.wantErr)
+			}
+		})
+	}
 }

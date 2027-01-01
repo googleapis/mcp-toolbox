@@ -139,7 +139,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 		parameters.NewBooleanParameter("include_templates", "Optional: Whether to include template databases in the results.", parameters.WithBooleanDefault(false)),
 		parameters.NewStringParameter("database_owner", "Optional: A specific database owner name pattern to search for.", parameters.WithStringDefault("")),
 		parameters.NewStringParameter("default_tablespace", "Optional: A specific default tablespace name pattern to search for.", parameters.WithStringDefault("")),
-		parameters.NewStringParameter("order_by", "Optional: The field to order the results by. Valid values are 'size' and 'commit'.", parameters.WithStringDefault("")),
+		parameters.NewStringParameter("order_by", "Optional: The field to order the results by. Valid values are 'size' and 'commit'.", parameters.WithStringDefault(""), parameters.WithStringAllowedValues([]any{"", "size", "commit"})),
 		parameters.NewIntParameter("limit", "Optional: The maximum number of rows to return.", parameters.WithIntDefault(10)),
 	}
 	if cfg.Description == "" {

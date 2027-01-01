@@ -116,7 +116,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 		parameters.NewStringParameter("schema_name", "Optional: A specific schema name to filter by", parameters.WithStringDefault("public")),
 		parameters.NewStringParameter("table_name", "Optional: A specific table name to filter by", parameters.WithStringRequired(false)),
 		parameters.NewStringParameter("owner", "Optional: A specific owner to filter by", parameters.WithStringRequired(false)),
-		parameters.NewStringParameter("sort_by", "Optional: The column to sort by", parameters.WithStringRequired(false)),
+		parameters.NewStringParameter("sort_by", "Optional: The column to sort by. Valid values are 'size', 'dead_rows', 'seq_scan' and 'idx_scan'. Defaults to 'seq_scan'.", parameters.WithStringRequired(false), parameters.WithStringAllowedValues([]any{"", "size", "dead_rows", "seq_scan", "idx_scan"})),
 		parameters.NewIntParameter("limit", "Optional: The maximum number of results to return", parameters.WithIntDefault(50)),
 	}
 
