@@ -246,13 +246,15 @@ steps:
     entrypoint: /bin/bash
     env:
       - "GOPATH=/gopath"
+      - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
+    secretEnv: ["CLIENT_ID", "API_KEY"]
     volumes:
       - name: "go"
         path: "/gopath"
     args:
       - -c
       - |
-        PATTERN="(^|/)alloydbomni/|(^|/)internal/sources/postgres/|$$(cat .ci/core_pattern.txt)"
+        PATTERN="(^|/)alloydbomni/|(^|/)internal/sources/postgres/|(^|/)internal/tools/postgres/|$$(cat .ci/core_pattern.txt)"
 
         if grep -qE "$$PATTERN" /workspace/changed_files.txt; then
           echo "Changes detected. Running AlloyDB Omni tests..."
@@ -394,6 +396,7 @@ steps:
       - "GOPATH=/gopath"
       - "DATALINEAGE_PROJECT=$PROJECT_ID"
       - "SERVICE_ACCOUNT_EMAIL=$SERVICE_ACCOUNT_EMAIL"
+      - "TRIGGER_NAME=$TRIGGER_NAME"
     secretEnv: ["CLIENT_ID"]
     volumes:
       - name: "go"
@@ -405,6 +408,11 @@ steps:
 
         if grep -qE "$$PATTERN" /workspace/changed_files.txt; then
           echo "Changes detected. Running Data Lineage tests..."
+          if [ "$$TRIGGER_NAME" = "toolbox-test-nightly" ] && [ "$$(date -u +%u)" = "7" ]; then
+            echo "Sunday nightly detected. Running Data Lineage tests with ephemeral cold-start fixture..."
+            export DATALINEAGE_EPHEMERAL_FIXTURE="true"
+            export EXTRA_TEST_ARGS="-test.timeout=35m"
+          fi
           .ci/test_with_coverage.sh \
             "Data Lineage" \
             datalineage \

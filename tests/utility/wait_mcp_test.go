@@ -74,7 +74,7 @@ func TestWaitMCPListTools(t *testing.T) {
 				"properties": map[string]any{
 					"duration": map[string]any{
 						"type":        "string",
-						"description": "The duration to wait for, specified as a string (e.g., '10s', '2m', '1h').",
+						"description": "The duration to wait for, specified as a string with a unit (e.g., '500ms', '10s'). Must be positive and at most 30s.",
 					},
 				},
 				"required": []any{"duration"},
