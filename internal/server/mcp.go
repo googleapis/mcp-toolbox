@@ -819,6 +819,9 @@ func processMcpMessage(ctx context.Context, body []byte, s *Server, protocolVers
 	ctx = util.WithDisableExtensionCheck(ctx, s.disableExtensionCheck)
 	if header != nil {
 		ctx = util.WithRequestHeader(ctx, header)
+		if ua := header.Get("User-Agent"); ua != "" {
+			ctx = util.WithClientUserAgent(ctx, ua)
+		}
 	}
 	// Process the method
 	switch baseMessage.Method {
