@@ -399,6 +399,11 @@ func TestLooker(t *testing.T) {
 				"source":      "my-instance",
 				"description": "Simple tool to test end to end functionality.",
 			},
+			"publish_data_app": map[string]any{
+				"type":        "looker-publish-data-app",
+				"source":      "my-instance",
+				"description": "Simple tool to test end to end functionality.",
+			},
 		},
 	}
 
@@ -2850,6 +2855,60 @@ func TestLooker(t *testing.T) {
 						"required":     false,
 						"type":         "string",
 						"default":      "",
+					},
+				},
+			},
+		},
+	)
+	tests.RunToolGetTestByName(t, "publish_data_app",
+		map[string]any{
+			"publish_data_app": map[string]any{
+				"description":  "Simple tool to test end to end functionality.",
+				"authRequired": []any{},
+				"parameters": []any{
+					map[string]any{
+						"authServices": []any{},
+						"description":  "The display title for the Data App dashboard and extension label (up to 255 characters).",
+						"name":         "title",
+						"required":     true,
+						"type":         "string",
+					},
+					map[string]any{
+						"authServices": []any{},
+						"description":  "The uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (<script type=\"module\">), not CommonJS or an IIFE bundle. To connect to Looker's extension host (avoiding 'Cannot connect to extension'), import { DataApp, html } from the Looker Data Apps runtime (https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js — resolve <version> from the project's VERSION / @toolkit-version or https://dl.google.com/looker-data-apps/latest-version.txt rather than hardcoding an old version; if offline without file/HTTP tools, fall back to 1.3.0 rather than guessing), extend DataApp, and end with the custom element registration guard (if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;). Inside a DataApp subclass, execute Looker queries via await this.runQuery({ model, explore, fields, filters, sorts, limit }) (returns an array of row objects keyed by dotted LookML fields; do not call this.query or this.sdk). Rewrite any relative imports (e.g. '/runtime/data-app.js') to absolute HTTPS URLs hosted on https://www.gstatic.com (bare npm specifiers and non-gstatic CDNs are blocked by Looker's iframe CSP).",
+						"name":         "code",
+						"required":     true,
+						"type":         "string",
+					},
+					map[string]any{
+						"authServices": []any{},
+						"description":  "Optional description for the Data App dashboard and extension.",
+						"name":         "description",
+						"required":     false,
+						"type":         "string",
+					},
+					map[string]any{
+						"authServices": []any{},
+						"description":  "Optional target folder ID when creating a new Data App dashboard. Leave blank to use the authenticated user's personal folder; when using a service account (which has no personal folder), pass an explicit folder ID such as '1' for Shared (discover folders via get_dashboards). Ignored when dashboard_id is provided.",
+						"name":         "folder",
+						"required":     false,
+						"type":         "string",
+						"default":      "",
+					},
+					map[string]any{
+						"authServices": []any{},
+						"description":  "Optional existing dashboard ID or 22-character portable slug to update in-place (server-side resolution updates the mounted db:: extension, full-bleed appearance, and extension layout automatically). When omitted, creates a new full-bleed Data App dashboard.",
+						"name":         "dashboard_id",
+						"required":     false,
+						"type":         "string",
+						"default":      "",
+					},
+					map[string]any{
+						"authServices": []any{},
+						"description":  "Optional JSON string (e.g. '{\"data_app_queries_version\": 1, \"data_app_queries\": [...]}') to attach to the extension dashboard element.",
+						"name":         "rich_content_json",
+						"required":     false,
+						"type":         "string",
 					},
 				},
 			},
