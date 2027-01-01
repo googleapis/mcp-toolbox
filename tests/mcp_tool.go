@@ -648,7 +648,7 @@ func GetPostgresPrebuiltMCPExpectedTools() []MCPToolManifest {
 					"limit":       map[string]any{"default": float64(50), "description": "Optional: The maximum number of results to return", "type": "integer"},
 					"owner":       map[string]any{"description": "Optional: A specific owner to filter by", "type": "string"},
 					"schema_name": map[string]any{"default": "public", "description": "Optional: A specific schema name to filter by", "type": "string"},
-					"sort_by":     map[string]any{"description": "Optional: The column to sort by", "type": "string"},
+					"sort_by":     map[string]any{"description": "Optional: The column to sort by. Valid values are 'size', 'dead_rows', 'seq_scan' and 'idx_scan'. Defaults to 'seq_scan'.", "type": "string"},
 					"table_name":  map[string]any{"description": "Optional: A specific table name to filter by", "type": "string"},
 				},
 				"required": []any{},

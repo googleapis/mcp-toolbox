@@ -3004,7 +3004,7 @@ func RunPostgresListDatabaseStatsTest(t *testing.T, ctx context.Context, pool *p
 		{
 			name:           "sort by size",
 			toolName:       "list_database_stats",
-			args:           map[string]any{"sort_by": "size", "database_name": dbName2},
+			args:           map[string]any{"order_by": "size", "database_name": dbName2},
 			wantStatusCode: http.StatusOK,
 			want:           []map[string]interface{}{db2Want},
 		},
@@ -3114,6 +3114,13 @@ func RunPostgresListDatabaseStatsTest(t *testing.T, ctx context.Context, pool *p
 		want := rolledBack * 100 / (commits + rolledBack)
 		if diff := ratio - want; diff > 0.006 || diff < -0.006 {
 			t.Errorf("rollback_ratio_percent = %v, want %.2f (xact_commit=%v, xact_rollback=%v)", ratio, want, commits, rolledBack)
+		}
+	})
+
+	t.Run("unknown order_by", func(t *testing.T) {
+		_, resultString, _ := invokeToolForResult(t, "list_database_stats", map[string]any{"order_by": "sizes"}, config.isMCP)
+		if !strings.Contains(resultString, `"order_by"`) {
+			t.Fatalf("expected an error that names order_by, got: %s", resultString)
 		}
 	})
 }
@@ -6243,6 +6250,13 @@ func RunPostgresListTableStatsTest(t *testing.T, ctx context.Context, pool *pgxp
 			}
 		})
 	}
+
+	t.Run("list table stats with unknown sort_by", func(t *testing.T) {
+		_, resultString, _ := invokeToolForResult(t, "list_table_stats", map[string]any{"sort_by": "sizes"}, config.isMCP)
+		if !strings.Contains(resultString, `"sort_by"`) {
+			t.Fatalf("expected an error that names sort_by, got: %s", resultString)
+		}
+	})
 }
 
 // cleanupOldSchemas cleans up schemas that were created more than 1 hour ago
