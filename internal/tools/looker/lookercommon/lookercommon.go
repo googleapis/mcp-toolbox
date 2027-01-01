@@ -207,7 +207,7 @@ func GetDashboardElementParameters() parameters.Parameters {
 		parameters.NewStringParameter("body_text", "The text, Markdown, HTML, or Slate JSON body content for 'text' tiles.", parameters.WithStringRequired(false)),
 		parameters.NewStringParameter("title_text", "The title text for 'text' tiles.", parameters.WithStringRequired(false)),
 		parameters.NewStringParameter("subtitle_text", "The subtitle text displayed below the title.", parameters.WithStringRequired(false)),
-		parameters.NewStringParameter("rich_content_json", "A JSON string containing properties for rich text (Slate) elements (e.g. '{\"format\":\"slate\"}').", parameters.WithStringRequired(false)),
+		parameters.NewStringParameter("rich_content_json", "A JSON string containing properties for rich text (Slate) elements (e.g. '{\"format\":\"slate\"}') or Data App extension query manifests (e.g. '{\"data_app_queries_version\": 1, \"data_app_queries\": [...]}').", parameters.WithStringRequired(false)),
 		parameters.NewStringParameter("note_text", "The note text attached to the tile.", parameters.WithStringRequired(false)),
 		parameters.NewStringParameter("note_display", "Where the note appears on the tile: 'above', 'below', or 'hover'.", parameters.WithStringRequired(false)),
 		parameters.NewStringParameter("note_state", "The display state of the note: 'expanded' or 'collapsed'.", parameters.WithStringRequired(false)),

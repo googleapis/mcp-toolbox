@@ -17,13 +17,7 @@ CRITICAL ORDER OF OPERATIONS:
 2. Add any dashboard-level filters using `add_dashboard_filter`.
 3. Then, add elements (tiles) using this tool.
 
-DATA APP EXTENSION PUBLISHING LIFECYCLE:
-To mount a Data App Extension on a dashboard:
-1. Create or identify the target dashboard using `make_dashboard` (leave folder empty for personal folder) or `get_dashboards`.
-2. Switch active layout to full bleed using `update_dashboard_layout` (sets `type: "extension"`).
-3. Configure full-bleed container appearance using `update_dashboard` (sets `show_dashboard_header: false`, `page_side_margins: 0`, `tile_space_between: 0`, `tile_shadow: false`).
-4. Create the extension using `create_data_app_extension`, obtaining `extension_id` (`"db::<uuid>"`).
-5. Mount the extension using this tool (`add_dashboard_element`) with `type: "extension"`, `extension_id: "db::<uuid>"`, and `title_hidden: true`.
+For Data App Extension tiles (`type: "extension"`), pass `extension_id` (`"db::<uuid>"` from `create_data_app_extension`), set `title_hidden: true`, optionally include `rich_content_json`, and omit `model`, `explore`, and `fields`. See `create_data_app_extension` for the end-to-end sequential publishing workflow.
 
 ## Compatible Sources
 
@@ -47,13 +41,8 @@ description: |
   2. Add any dashboard-level filters using `add_dashboard_filter`.
   3. Then, add elements (tiles) using this tool.
 
-  DATA APP EXTENSION PUBLISHING LIFECYCLE:
-  To mount a Data App Extension on a dashboard:
-  1. Create or identify the target dashboard using `make_dashboard` (leave folder empty for personal folder) or `get_dashboards`.
-  2. Switch active layout to full bleed using `update_dashboard_layout` (sets `type: "extension"`).
-  3. Configure full-bleed container appearance using `update_dashboard` (sets `show_dashboard_header: false`, `page_side_margins: 0`, `tile_space_between: 0`, `tile_shadow: false`).
-  4. Create the extension using `create_data_app_extension`, obtaining `extension_id` (`"db::<uuid>"`).
-  5. Mount the extension using this tool (`add_dashboard_element`) with `type: "extension"`, `extension_id: "db::<uuid>"`, and `title_hidden: true`.
+  DATA APP EXTENSION TILES:
+  For Data App Extension tiles (`type: "extension"`), pass `extension_id` (`"db::<uuid>"` from `create_data_app_extension`), set `title_hidden: true`, optionally include `rich_content_json`, and omit `model`, `explore`, and `fields`. See `create_data_app_extension` for the end-to-end sequential publishing workflow.
 
   Required Parameters:
   - dashboard_id: The ID of the target dashboard, obtained from `make_dashboard`.
@@ -67,7 +56,7 @@ description: |
   - title_text: The header title text for `'text'` tiles.
   - subtitle_text: The subtitle text displayed below the title.
   - body_text: The text, Markdown, HTML, or Slate JSON body content for `'text'` tiles.
-  - rich_content_json: A JSON string containing properties for rich text (Slate) elements (e.g., `'{"format":"slate"}'`).
+  - rich_content_json: A JSON string containing properties for rich text (Slate) elements (e.g., `'{"format":"slate"}'`) or Data App extension query manifests (e.g., `'{"data_app_queries_version": 1, "data_app_queries": [...]}'`).
   - note_text: Note text attached to the tile.
   - note_display: Where the note appears on the tile (`'above'`, `'below'`, or `'hover'`).
   - note_state: The display state of the note (`'expanded'` or `'collapsed'`).

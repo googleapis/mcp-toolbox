@@ -25,6 +25,7 @@ description: |
   This tool retrieves the JSON design of a Looker dashboard by its ID.
   The output is trimmed to essential fields (including certification_metadata), excluding alerts and scheduled plans,
   making it suitable for replicating or analyzing the dashboard structure.
+  Note: Includes `dashboard_layouts[0].id` (required by `update_dashboard_layout`).
 
   Parameters:
   - dashboard_id (required): The unique identifier of the dashboard.

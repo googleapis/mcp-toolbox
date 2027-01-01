@@ -1390,7 +1390,7 @@ func TestLooker(t *testing.T) {
 					},
 					map[string]any{
 						"authServices": []any{},
-						"description":  "The folder id where the Dashboard will be created. Leave blank to use the user's personal folder",
+						"description":  "Optional folder ID where the Dashboard will be created. Leave blank to use the user's personal folder; when using a service account, pass an explicit folder ID such as '1' for Shared.",
 						"name":         "folder",
 						"required":     false,
 						"type":         "string",
@@ -1696,7 +1696,7 @@ func TestLooker(t *testing.T) {
 					},
 					map[string]any{
 						"authServices": []any{},
-						"description":  "A JSON string containing properties for rich text (Slate) elements (e.g. '{\"format\":\"slate\"}').",
+						"description":  "A JSON string containing properties for rich text (Slate) elements (e.g. '{\"format\":\"slate\"}') or Data App extension query manifests (e.g. '{\"data_app_queries_version\": 1, \"data_app_queries\": [...]}').",
 						"name":         "rich_content_json",
 						"required":     false,
 						"type":         "string",
@@ -2508,7 +2508,7 @@ func TestLooker(t *testing.T) {
 					},
 					map[string]any{
 						"authServices": []any{},
-						"description":  "A JSON string containing properties for rich text (Slate) elements (e.g. '{\"format\":\"slate\"}').",
+						"description":  "A JSON string containing properties for rich text (Slate) elements (e.g. '{\"format\":\"slate\"}') or Data App extension query manifests (e.g. '{\"data_app_queries_version\": 1, \"data_app_queries\": [...]}').",
 						"name":         "rich_content_json",
 						"required":     false,
 						"type":         "string",
@@ -2778,7 +2778,7 @@ func TestLooker(t *testing.T) {
 					},
 					map[string]any{
 						"authServices": []any{},
-						"description":  "The uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (<script type=\"module\">), not CommonJS or an IIFE bundle. Relative imports (e.g. '/runtime/data-app.js') must be rewritten to absolute CDN URLs (e.g. 'https://www.gstatic.com/looker-data-apps/versions/1.2.0/data-app.js' and 'https://www.gstatic.com/looker-data-apps/vendor/lit/3.3.1/lit.mjs'). Must end with the custom element registration guard: if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;",
+						"description":  "Uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (<script type=\"module\">), not CommonJS or an IIFE bundle. To connect to Looker's extension host (avoiding 'Cannot connect to extension'), import { DataApp, html } from 'https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js' (resolve <version> from the project's VERSION / @toolkit-version or https://dl.google.com/looker-data-apps/latest-version.txt rather than hardcoding an old version; if offline without file/HTTP tools, fall back to 1.3.0 rather than guessing), extend DataApp, and end with if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;. Inside a DataApp subclass, execute Looker queries via await this.runQuery({ model, explore, fields, filters, sorts, limit }) (returns an array of row objects keyed by dotted LookML fields; do not call this.query or this.sdk). Rewrite relative imports (e.g. '/runtime/data-app.js') to absolute HTTPS URLs hosted on https://www.gstatic.com (bare npm specifiers and non-gstatic CDNs are blocked by Looker's iframe CSP).",
 						"name":         "code",
 						"required":     true,
 						"type":         "string",
@@ -2824,7 +2824,7 @@ func TestLooker(t *testing.T) {
 					},
 					map[string]any{
 						"authServices": []any{},
-						"description":  "Optional updated uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (<script type=\"module\">), not CommonJS or an IIFE bundle. Relative imports (e.g. '/runtime/data-app.js') must be rewritten to absolute CDN URLs (e.g. 'https://www.gstatic.com/looker-data-apps/versions/1.2.0/data-app.js' and 'https://www.gstatic.com/looker-data-apps/vendor/lit/3.3.1/lit.mjs'). Must end with the custom element registration guard: if (!customElements.get(elementName)) { customElements.define(elementName, AppClass); } export default AppClass;",
+						"description":  "Optional updated uncompressed JavaScript ES module source code payload (up to 5 MB). Must be a native ES module (<script type=\"module\">), not CommonJS or an IIFE bundle. Must complete the Looker Extension SDK handshake (extends DataApp from 'https://www.gstatic.com/looker-data-apps/versions/<version>/data-app.js'—resolving <version> from the app's @toolkit-version, local VERSION, or https://dl.google.com/looker-data-apps/latest-version.txt, or falling back to 1.3.0 only when offline without file/HTTP access—with customElements.define + export default). Inside a DataApp subclass, execute Looker queries via await this.runQuery({ model, explore, fields, filters, sorts, limit }) (returns an array of row objects keyed by dotted LookML fields; do not call this.query or this.sdk). Rewrite relative imports to absolute HTTPS URLs hosted on https://www.gstatic.com (bare npm specifiers and non-gstatic CDNs are blocked by Looker's iframe CSP).",
 						"name":         "code",
 						"required":     false,
 						"type":         "string",
