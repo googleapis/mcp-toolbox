@@ -168,7 +168,7 @@ func gcpMetricExporterOpts(telemetryGCPProject string, extraClientOpts ...option
 // newMeterProvider creates MeterProvider.
 // MeterProvider is a factory for Meters, and is responsible for creating metrics.
 func newMeterProvider(ctx context.Context, r *resource.Resource, telemetryOTLP string, telemetryGCP bool, telemetryGCPProject string) (*metric.MeterProvider, error) {
-	metricOpts := []metric.Option{}
+	metricOpts := []metric.Option{metric.WithResource(r)}
 	if telemetryOTLP != "" {
 		// otlpmetrichttp provides an OTLP metrics exporter using HTTP with protobuf payloads.
 		// By default, the telemetry is sent to https://localhost:4318/v1/metrics.
