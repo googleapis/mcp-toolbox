@@ -769,3 +769,5 @@ func getNeo4jInvokeTestCases() []neo4jInvokeTestCase {
 		},
 	}
 }
+
+// GE01 CI probe touch
