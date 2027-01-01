@@ -15,8 +15,11 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -186,6 +189,7 @@ func TestPostgres(t *testing.T) {
 
 	// Run Postgres prebuilt tool tests
 	tests.RunPostgresListTablesTest(t, tableNameParam, tableNameAuth, PostgresUser)
+	runPostgresListTablesConstraintTypesTest(t, ctx, pool, uniqueID)
 	tests.RunPostgresListViewsTest(t, ctx, pool)
 	tests.RunPostgresListSchemasTest(t, ctx, pool, PostgresUser, uniqueID)
 	tests.RunPostgresListActiveQueriesTest(t, ctx, pool)
@@ -208,4 +212,71 @@ func TestPostgres(t *testing.T) {
 	tests.RunPostgresListRolesTest(t, ctx, pool)
 	tests.RunPostgresListStoredProcedureTest(t, ctx, pool)
 	tests.RunSemanticSearchToolInvokeTest(t, "[]", "", "The quick brown fox")
+}
+
+// runPostgresListTablesConstraintTypesTest checks that list_tables reports
+// exclusion constraints as "EXCLUDE" and does not list NOT NULL constraints,
+// which PostgreSQL 18 and later store in pg_constraint, as constraints.
+func runPostgresListTablesConstraintTypesTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, uniqueID string) {
+	tableName := "excl_table_" + uniqueID
+	exclName := "excl_during_" + uniqueID
+	createStmt := fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, during TSTZRANGE NOT NULL, CONSTRAINT %s EXCLUDE USING gist (during WITH &&))", tableName, exclName)
+	if _, err := pool.Exec(ctx, createStmt); err != nil {
+		t.Fatalf("unable to create table %s: %s", tableName, err)
+	}
+	defer func() {
+		if _, err := pool.Exec(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName)); err != nil {
+			t.Errorf("unable to drop table %s: %s", tableName, err)
+		}
+	}()
+
+	const api = "http://127.0.0.1:5000/api/tool/list_tables/invoke"
+	reqBody := bytes.NewBufferString(fmt.Sprintf(`{"table_names": "%s"}`, tableName))
+	resp, body := tests.RunRequest(t, http.MethodPost, api, reqBody, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("wrong status code: got %d, want %d, body: %s", resp.StatusCode, http.StatusOK, string(body))
+	}
+
+	var bodyWrapper struct {
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(body, &bodyWrapper); err != nil {
+		t.Fatalf("error decoding response wrapper: %v", err)
+	}
+	var resultString string
+	if err := json.Unmarshal(bodyWrapper.Result, &resultString); err != nil {
+		resultString = string(bodyWrapper.Result)
+	}
+
+	var tables []struct {
+		ObjectDetails struct {
+			Constraints []struct {
+				ConstraintName string `json:"constraint_name"`
+				ConstraintType string `json:"constraint_type"`
+			} `json:"constraints"`
+		} `json:"object_details"`
+	}
+	if err := json.Unmarshal([]byte(resultString), &tables); err != nil {
+		t.Fatalf("failed to unmarshal result: %v, result: %s", err, resultString)
+	}
+	if len(tables) != 1 {
+		t.Fatalf("expected 1 table, got %d: %s", len(tables), resultString)
+	}
+
+	got := map[string]string{}
+	for _, c := range tables[0].ObjectDetails.Constraints {
+		got[c.ConstraintName] = c.ConstraintType
+	}
+	want := map[string]string{
+		tableName + "_pkey": "PRIMARY KEY",
+		exclName:            "EXCLUDE",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("unexpected constraints: got %v, want %v", got, want)
+	}
+	for name, wantType := range want {
+		if got[name] != wantType {
+			t.Errorf("constraint %s: got type %q, want %q (all constraints: %v)", name, got[name], wantType, got)
+		}
+	}
 }
