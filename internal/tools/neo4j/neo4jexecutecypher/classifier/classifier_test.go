@@ -328,6 +328,143 @@ func TestQueryClassifier_AbuseCases(t *testing.T) {
 			expectedWrite: []string{"CREATE", "WRITE_IN_SUBQUERY"},
 			expectedRead:  []string{"MATCH", "RETURN", "RETURN"},
 		},
+		{
+			name:          "single-line comment marker inside single-quoted string before write",
+			query:         `MATCH (n) WHERE n.url = 'https://example.com' DETACH DELETE n`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"DETACH_DELETE"},
+			expectedRead:  []string{"MATCH", "WHERE"},
+		},
+		{
+			name:          "single-line comment marker inside double-quoted string before write",
+			query:         `MATCH (n) WHERE n.url = "https://example.com" CREATE (x:Pwned) RETURN n`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "block comment markers inside strings wrapping write clause",
+			query:         `MATCH (n) WHERE n.a = '/*' DETACH DELETE n WITH n WHERE n.b = '*/' RETURN n`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"DETACH_DELETE"},
+			expectedRead:  []string{"MATCH", "WHERE", "WITH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "escaped single quote inside string before write",
+			query:         `MATCH (n) WHERE n.a = '\'' CREATE (x:Pwned) RETURN '\''`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "escaped quote and comment marker inside string before write",
+			query:         `MATCH (n) WHERE n.a = 'it\'s // not a comment' SET n.x = 1 RETURN n`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"SET"},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "escaped backslash before closing quote followed by write",
+			query:         `MATCH (n) WHERE n.a = '\\' CREATE (x:Pwned) RETURN '\\'`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name: "quote inside real single-line comment before write",
+			query: `// don't hide the next clause
+CREATE (x:Pwned)
+RETURN 'ok'`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"RETURN"},
+		},
+		{
+			name:          "quote inside real block comment before write",
+			query:         `/* it's a comment */ DELETE n RETURN 'ok'`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"DELETE"},
+			expectedRead:  []string{"RETURN"},
+		},
+		{
+			name:          "comment marker inside backtick-quoted identifier before write",
+			query:         "MATCH (n) WHERE n.`a//b` = 1 CREATE (x:Pwned) RETURN n",
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CREATE"},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name:          "escaped backtick and comment marker inside backtick-quoted identifier before write",
+			query:         "MATCH (n) WHERE n.`a``//b` = 1 DELETE n",
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"DELETE"},
+			expectedRead:  []string{"MATCH", "WHERE"},
+		},
+		{
+			name:          "write clause adjacent to closing string literal without whitespace",
+			query:         `MATCH (n) WHERE n.url='https://example.com'DELETE n`,
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"DELETE"},
+			expectedRead:  []string{"MATCH", "WHERE"},
+		},
+		{
+			name:          "procedure and subquery syntax inside string literal",
+			query:         `MATCH (n) WHERE n.note = 'CALL db.drop() and CALL { CREATE (x) }' RETURN n`,
+			expectedType:  ReadQuery,
+			expectedWrite: []string{},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
+		{
+			name: "write keywords inside actual comments remain read-only",
+			query: `// CREATE (x:Fake)
+/* DETACH DELETE n */
+MATCH (n) RETURN n`,
+			expectedType:  ReadQuery,
+			expectedWrite: []string{},
+			expectedRead:  []string{"MATCH", "RETURN"},
+		},
+		{
+			name:          "unclosed string literal ending with backslash does not panic",
+			query:         `MATCH (n) WHERE n.a = '\`,
+			expectedType:  ReadQuery,
+			expectedWrite: []string{},
+			expectedRead:  []string{"MATCH", "WHERE"},
+		},
+		{
+			name:          "backtick-quoted write procedure call",
+			query:         "CALL `db.create`('test')",
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CALL db.create"},
+			expectedRead:  []string{},
+		},
+		{
+			name:          "partially backtick-quoted write procedure call",
+			query:         "CALL `db`.`create`('test')",
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"CALL db.create"},
+			expectedRead:  []string{},
+		},
+		{
+			name:          "backtick-quoted read procedure call",
+			query:         "CALL `db.labels`() YIELD label RETURN label",
+			expectedType:  ReadQuery,
+			expectedWrite: []string{},
+			expectedRead:  []string{"RETURN", "CALL db.labels"},
+		},
+		{
+			name:          "write clause adjacent to closing backtick-quoted identifier without whitespace",
+			query:         "MATCH (n) WITH n.`a`DELETE n",
+			expectedType:  WriteQuery,
+			expectedWrite: []string{"DELETE"},
+			expectedRead:  []string{"MATCH", "WITH"},
+		},
+		{
+			name:          "write keyword inside backtick-quoted identifier remains read-only",
+			query:         "MATCH (n) WHERE n.`DELETE` = 1 RETURN n",
+			expectedType:  ReadQuery,
+			expectedWrite: []string{},
+			expectedRead:  []string{"MATCH", "WHERE", "RETURN"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -359,6 +496,22 @@ func TestNormalizeQuery(t *testing.T) {
 	t.Run("single line comment", func(t *testing.T) {
 		input := "MATCH (n) // comment\nRETURN n"
 		expected := "MATCH (n) RETURN n"
+		result := classifier.normalizeQuery(input)
+		if expected != result {
+			t.Errorf("normalizeQuery failed:\nexpected: %q\n     got: %q", expected, result)
+		}
+	})
+	t.Run("comment marker inside string literal preserved", func(t *testing.T) {
+		input := "MATCH (n) WHERE n.url = 'https://example.com' DETACH DELETE n"
+		expected := "MATCH (n) WHERE n.url = 'https://example.com' DETACH DELETE n"
+		result := classifier.normalizeQuery(input)
+		if expected != result {
+			t.Errorf("normalizeQuery failed:\nexpected: %q\n     got: %q", expected, result)
+		}
+	})
+	t.Run("block comment markers inside string literals preserved", func(t *testing.T) {
+		input := "MATCH (n) WHERE n.a = '/*' DETACH DELETE n WITH n WHERE n.b = '*/' RETURN n"
+		expected := "MATCH (n) WHERE n.a = '/*' DETACH DELETE n WITH n WHERE n.b = '*/' RETURN n"
 		result := classifier.normalizeQuery(input)
 		if expected != result {
 			t.Errorf("normalizeQuery failed:\nexpected: %q\n     got: %q", expected, result)

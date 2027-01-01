@@ -83,8 +83,6 @@ type QueryClassifier struct {
 	readProcedures         map[string]struct{}
 	multiWordWriteKeywords []string
 	multiWordReadKeywords  []string
-	commentPattern         *regexp.Regexp
-	stringLiteralPattern   *regexp.Regexp
 	procedureCallPattern   *regexp.Regexp
 	subqueryPattern        *regexp.Regexp
 	whitespacePattern      *regexp.Regexp
@@ -100,9 +98,7 @@ func NewQueryClassifier() *QueryClassifier {
 		readKeywords:         make(map[string]struct{}),
 		writeProcedures:      make(map[string]struct{}),
 		readProcedures:       make(map[string]struct{}),
-		commentPattern:       regexp.MustCompile(`(?m)//.*?$|/\*[\s\S]*?\*/`),
-		stringLiteralPattern: regexp.MustCompile(`'[^']*'|"[^"]*"`),
-		procedureCallPattern: regexp.MustCompile(`(?i)\bCALL\s+([a-zA-Z0-9_.]+)`),
+		procedureCallPattern: regexp.MustCompile("(?i)\\bCALL\\s+([a-zA-Z0-9_.`]+)"),
 		subqueryPattern:      regexp.MustCompile(`(?i)\bCALL\s*\{`),
 		whitespacePattern:    regexp.MustCompile(`\s+`),
 		tokenSplitPattern:    regexp.MustCompile(`[\s,(){}[\]]+`),
@@ -196,19 +192,23 @@ func (c *QueryClassifier) Classify(query string) QueryClassification {
 		Confidence: 1.0,
 	}
 
-	normalizedQuery := c.normalizeQuery(query)
-	if normalizedQuery == "" {
+	// Strip comments and replace string literals in a single lexical pass so comment
+	// markers inside string literals (e.g. 'https://example.com') cannot hide
+	// subsequent write clauses, and quotes inside comments cannot swallow clauses.
+	sanitizedQuery := c.sanitizeQuery(query)
+	if sanitizedQuery == "" {
 		return result // Return default for empty queries.
 	}
 
 	// Early check for subqueries to set the flag.
-	result.HasSubquery = c.subqueryPattern.MatchString(normalizedQuery)
-	procedures := c.extractProcedureCalls(normalizedQuery)
+	result.HasSubquery = c.subqueryPattern.MatchString(sanitizedQuery)
+	procedures := c.extractProcedureCalls(sanitizedQuery)
 
-	// Sanitize the query by replacing string literals to avoid misinterpreting their contents.
-	sanitizedQuery := c.stringLiteralPattern.ReplaceAllString(normalizedQuery, "STRING_LITERAL")
 	// Unify multi-word keywords to treat them as single tokens.
-	unifiedQuery := c.unifyMultiWordKeywords(sanitizedQuery)
+	// Replace backtick-quoted identifiers with a space-padded placeholder so
+	// adjacent write keywords remain separate tokens and keyword-named
+	// identifiers do not trigger false positives.
+	unifiedQuery := c.unifyMultiWordKeywords(c.sanitizeQueryForTokens(query))
 	tokens := c.extractTokens(unifiedQuery)
 
 	// Classify based on standard keywords.
@@ -285,14 +285,127 @@ func (c *QueryClassifier) unifyMultiWordKeywords(query string) string {
 	return upperQuery
 }
 
-// normalizeQuery cleans a query string by removing comments and collapsing
-// all whitespace into single spaces.
+// normalizeQuery cleans a query string by removing comments outside string
+// literals and backtick-quoted identifiers, then collapsing whitespace into
+// single spaces.
 func (c *QueryClassifier) normalizeQuery(query string) string {
-	// Remove single-line and multi-line comments.
-	query = c.commentPattern.ReplaceAllString(query, " ")
-	// Collapse consecutive whitespace characters into a single space.
+	query = scanQuery(query, false, false)
 	query = c.whitespacePattern.ReplaceAllString(query, " ")
 	return strings.TrimSpace(query)
+}
+
+// sanitizeQuery removes comments and replaces string literals with a placeholder
+// in a single lexical pass, then collapses whitespace into single spaces.
+func (c *QueryClassifier) sanitizeQuery(query string) string {
+	query = scanQuery(query, true, false)
+	query = c.whitespacePattern.ReplaceAllString(query, " ")
+	return strings.TrimSpace(query)
+}
+
+// sanitizeQueryForTokens removes comments and replaces both string literals and
+// backtick-quoted identifiers with space-padded placeholders in a single lexical
+// pass, then collapses whitespace into single spaces.
+func (c *QueryClassifier) sanitizeQueryForTokens(query string) string {
+	query = scanQuery(query, true, true)
+	query = c.whitespacePattern.ReplaceAllString(query, " ")
+	return strings.TrimSpace(query)
+}
+
+// scanQuery performs a single-pass lexical scan of a Cypher query.
+// It strips single-line (// ...) and multi-line (/* ... */) comments outside of
+// string literals and backtick-quoted identifiers. When replaceStrings is true,
+// single- and double-quoted string literals are replaced with a space-padded
+// STRING_LITERAL placeholder so adjacent keywords remain separate tokens. When
+// replaceBackticks is true, backtick-quoted identifiers are replaced with a
+// space-padded IDENTIFIER placeholder.
+func scanQuery(query string, replaceStrings, replaceBackticks bool) string {
+	var b strings.Builder
+	b.Grow(len(query))
+
+	n := len(query)
+	i := 0
+	for i < n {
+		ch := query[i]
+
+		// Single-line comment: // ... until end of line.
+		if ch == '/' && i+1 < n && query[i+1] == '/' {
+			b.WriteByte(' ')
+			i += 2
+			for i < n && query[i] != '\n' && query[i] != '\r' {
+				i++
+			}
+			continue
+		}
+
+		// Multi-line block comment: /* ... */.
+		if ch == '/' && i+1 < n && query[i+1] == '*' {
+			b.WriteByte(' ')
+			i += 2
+			for i < n {
+				if query[i] == '*' && i+1 < n && query[i+1] == '/' {
+					i += 2
+					break
+				}
+				i++
+			}
+			continue
+		}
+
+		// Single- or double-quoted string literal (supports backslash escapes).
+		if ch == '\'' || ch == '"' {
+			quote := ch
+			start := i
+			i++
+			for i < n {
+				if query[i] == '\\' {
+					i += 2
+					continue
+				}
+				if query[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+			if i > n {
+				i = n
+			}
+			if replaceStrings {
+				b.WriteString(" STRING_LITERAL ")
+			} else {
+				b.WriteString(query[start:i])
+			}
+			continue
+		}
+
+		// Backtick-quoted identifier (supports doubled-backtick escapes).
+		if ch == '`' {
+			start := i
+			i++
+			for i < n {
+				if query[i] == '`' {
+					if i+1 < n && query[i+1] == '`' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			if replaceBackticks {
+				b.WriteString(" IDENTIFIER ")
+			} else {
+				b.WriteString(query[start:i])
+			}
+			continue
+		}
+
+		b.WriteByte(ch)
+		i++
+	}
+
+	return b.String()
 }
 
 // extractTokens splits a query string into a slice of individual tokens.
@@ -310,13 +423,17 @@ func (c *QueryClassifier) extractTokens(query string) []string {
 }
 
 // extractProcedureCalls finds all procedure calls (e.g., `CALL db.labels`)
-// in the query and returns a slice of their names.
+// in the query and returns a slice of their normalized names with any
+// backtick quoting stripped.
 func (c *QueryClassifier) extractProcedureCalls(query string) []string {
 	matches := c.procedureCallPattern.FindAllStringSubmatch(query, -1)
 	procedures := make([]string, 0, len(matches))
 	for _, match := range matches {
 		if len(match) > 1 {
-			procedures = append(procedures, strings.ToLower(match[1]))
+			proc := strings.ReplaceAll(match[1], "`", "")
+			if proc != "" {
+				procedures = append(procedures, strings.ToLower(proc))
+			}
 		}
 	}
 	return procedures
