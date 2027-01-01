@@ -17,6 +17,10 @@ package serve
 import (
 	"bytes"
 	"context"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -59,5 +63,60 @@ func TestServe(t *testing.T) {
 
 	if !strings.Contains(output, "Shutting down gracefully...") {
 		t.Errorf("expected to find graceful shutdown message in output, got: %s", output)
+	}
+}
+
+func TestServeShutdownTimeout(t *testing.T) {
+	// Reserve a free port so the test can connect to the server.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("unable to reserve a port: %v", err)
+	}
+	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+	l.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		// The SSE handler outlives Execute and keeps logging, so discard the
+		// output instead of sharing serveCommand's bytes.Buffer with it.
+		parentCmd := &cobra.Command{Use: "toolbox", SilenceUsage: true, SilenceErrors: true}
+		opts := internal.NewToolboxOptions(internal.WithIOStreams(io.Discard, io.Discard))
+		internal.PersistentFlags(parentCmd, opts)
+		parentCmd.AddCommand(NewCommand(opts))
+		parentCmd.SetArgs([]string{"serve", "--port", port, "--shutdown-timeout", "100ms"})
+		parentCmd.SetContext(ctx)
+		errCh <- parentCmd.Execute()
+	}()
+
+	// Open an SSE stream: it never goes idle, so graceful shutdown has to
+	// wait for the full shutdown timeout.
+	var resp *http.Response
+	for i := 0; i < 50; i++ {
+		resp, err = http.Get("http://127.0.0.1:" + port + "/mcp/sse")
+		if err == nil {
+			break
+		}
+		select {
+		case serveErr := <-errCh:
+			t.Fatalf("server exited before the SSE stream was opened: %v", serveErr)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if err != nil {
+		t.Fatalf("unable to open SSE stream: %v", err)
+	}
+	defer resp.Body.Close()
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "graceful shutdown timed out") {
+			t.Fatalf("expected graceful shutdown timeout error, got: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not honor --shutdown-timeout")
 	}
 }
