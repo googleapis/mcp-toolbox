@@ -690,9 +690,12 @@ func (s *Source) RunSQL(ctx context.Context, bqClient *bigqueryapi.Client, state
 }
 
 // NormalizeValue converts BigQuery specific types to standard JSON-compatible types.
-// Specifically, it handles *big.Rat (used for NUMERIC/BIGNUMERIC) by converting
-// them to decimal strings with up to 38 digits of precision, trimming trailing zeros.
-// It recursively handles slices (arrays) and maps (structs) using reflection.
+// It handles *bigqueryapi.IntervalValue (INTERVAL) by returning BigQuery's canonical
+// string form, FLOAT64 NaN and ±Infinity by returning "NaN", "Infinity" and
+// "-Infinity", and *big.Rat (NUMERIC/BIGNUMERIC) by converting it to a decimal
+// string with up to 38 digits of precision, trimming trailing zeros.
+// It recursively handles slices (arrays) and maps using reflection. STRUCT values
+// need their schema to keep field names; see NormalizeFieldValue.
 func NormalizeValue(v any) any {
 	if v == nil {
 		return nil
