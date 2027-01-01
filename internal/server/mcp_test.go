@@ -2044,6 +2044,202 @@ func TestInvalidProtocolVersionHeader(t *testing.T) {
 	}
 }
 
+func TestProtocolVersionHeaderMismatch(t *testing.T) {
+	mockTools := []testutils.MockTool{testutils.MockTool1, testutils.MockTool2, testutils.MockTool3, testutils.MockTool4, testutils.MockTool5}
+	mockPrompts := []testutils.MockPrompt{testutils.MockPrompt1}
+	mockResources := []testutils.MockResource{
+		testutils.NewMockResource("res1", "file:///res1", "", "", "", nil, nil),
+	}
+	mockTemplates := []testutils.MockResourceTemplate{
+		testutils.NewMockResourceTemplate("tmpl1", "file:///tmpl/{path}", "", "", "", nil),
+	}
+	toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups := testutils.SetUpPrimitives(t, mockTools, mockPrompts, mockResources, mockTemplates)
+	r, shutdown := setUpServer(t, "mcp", toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groups)
+	defer shutdown()
+	ts := runServer(r, false)
+	defer ts.Close()
+
+	makeMeta := func(version string) map[string]any {
+		return map[string]any{
+			"io.modelcontextprotocol/protocolVersion": version,
+			"io.modelcontextprotocol/clientInfo": map[string]any{
+				"version": "1.0.0",
+				"name":    "test-client",
+			},
+			"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+		}
+	}
+
+	testCases := []struct {
+		name           string
+		method         string
+		metaVersion    string
+		extraParams    map[string]any
+		header         map[string]string
+		wantStatusCode int
+		wantErrCode    float64
+		wantErrMsg     string
+	}{
+		{
+			name:        "older 2025-11-25 header on 2026-07-28 request",
+			method:      "tools/list",
+			metaVersion: protocolVersion20260728,
+			header: map[string]string{
+				"MCP-Protocol-Version": protocolVersion20251125,
+			},
+			wantStatusCode: http.StatusBadRequest,
+			wantErrCode:    float64(jsonrpc.HEADER_MISMATCH),
+			wantErrMsg:     "_meta error: header mismatch: MCP-Protocol-Version header value '2025-11-25' does not match body value '2026-07-28'",
+		},
+		{
+			name:        "older 2025-06-18 header on 2026-07-28 request",
+			method:      "tools/list",
+			metaVersion: protocolVersion20260728,
+			header: map[string]string{
+				"MCP-Protocol-Version": protocolVersion20250618,
+			},
+			wantStatusCode: http.StatusBadRequest,
+			wantErrCode:    float64(jsonrpc.HEADER_MISMATCH),
+			wantErrMsg:     "_meta error: header mismatch: MCP-Protocol-Version header value '2025-06-18' does not match body value '2026-07-28'",
+		},
+		{
+			name:           "missing MCP-Protocol-Version header on 2026-07-28 request",
+			method:         "tools/list",
+			metaVersion:    protocolVersion20260728,
+			header:         map[string]string{},
+			wantStatusCode: http.StatusBadRequest,
+			wantErrCode:    float64(jsonrpc.HEADER_MISMATCH),
+			wantErrMsg:     "_meta error: header mismatch: MCP-Protocol-Version header value '' does not match body value '2026-07-28'",
+		},
+		{
+			name:        "legacy Mcp-Session-Id without MCP-Protocol-Version on 2026-07-28 request",
+			method:      "tools/list",
+			metaVersion: protocolVersion20260728,
+			header: map[string]string{
+				"Mcp-Session-Id": "legacy-session-id",
+			},
+			wantStatusCode: http.StatusBadRequest,
+			wantErrCode:    float64(jsonrpc.HEADER_MISMATCH),
+			wantErrMsg:     "_meta error: header mismatch: MCP-Protocol-Version header value '' does not match body value '2026-07-28'",
+		},
+		{
+			name:        "2026-07-28 header with older 2025-11-25 body _meta",
+			method:      "tools/list",
+			metaVersion: protocolVersion20251125,
+			header: map[string]string{
+				"MCP-Protocol-Version": protocolVersion20260728,
+				"Mcp-Method":           "tools/list",
+			},
+			wantStatusCode: http.StatusBadRequest,
+			wantErrCode:    float64(jsonrpc.HEADER_MISMATCH),
+			wantErrMsg:     "_meta error: header mismatch: MCP-Protocol-Version header value '2026-07-28' does not match body value '2025-11-25'",
+		},
+		{
+			name:        "matching 2026-07-28 header and body with missing Mcp-Method still fails header validation",
+			method:      "tools/list",
+			metaVersion: protocolVersion20260728,
+			header: map[string]string{
+				"MCP-Protocol-Version": protocolVersion20260728,
+			},
+			wantStatusCode: http.StatusBadRequest,
+			wantErrCode:    float64(jsonrpc.HEADER_MISMATCH),
+			wantErrMsg:     "Mcp-Method header value '' does not match body value 'tools/list'",
+		},
+		{
+			name:        "matching 2026-07-28 header and body with valid Mcp-Method succeeds",
+			method:      "tools/list",
+			metaVersion: protocolVersion20260728,
+			header: map[string]string{
+				"MCP-Protocol-Version": protocolVersion20260728,
+				"Mcp-Method":           "tools/list",
+			},
+			wantStatusCode: http.StatusOK,
+		},
+		{
+			name:        "tools/call with 2025-11-25 header and mismatched Mcp-Method and Mcp-Name on 2026-07-28 request",
+			method:      "tools/call",
+			metaVersion: protocolVersion20260728,
+			extraParams: map[string]any{
+				"name":      "no_params",
+				"arguments": map[string]any{},
+			},
+			header: map[string]string{
+				"MCP-Protocol-Version": protocolVersion20251125,
+				"Mcp-Method":           "tools/list",
+				"Mcp-Name":             "other",
+			},
+			wantStatusCode: http.StatusBadRequest,
+			wantErrCode:    float64(jsonrpc.HEADER_MISMATCH),
+			wantErrMsg:     "_meta error: header mismatch: MCP-Protocol-Version header value '2025-11-25' does not match body value '2026-07-28'",
+		},
+		{
+			name:        "unsupported MCP-Protocol-Version header on 2026-07-28 request returns unsupported protocol version",
+			method:      "tools/list",
+			metaVersion: protocolVersion20260728,
+			header: map[string]string{
+				"MCP-Protocol-Version": "foo",
+			},
+			wantStatusCode: http.StatusBadRequest,
+			wantErrCode:    float64(jsonrpc.UNSUPPORTED_PROTOCOL_VERSION),
+			wantErrMsg:     "unsupported protocol version",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			params := map[string]any{
+				"_meta": makeMeta(tc.metaVersion),
+			}
+			for k, v := range tc.extraParams {
+				params[k] = v
+			}
+			reqBody := jsonrpc.JSONRPCRequest{
+				Jsonrpc: jsonrpcVersion,
+				Id:      "protocol-mismatch-test",
+				Request: jsonrpc.Request{
+					Method: tc.method,
+				},
+				Params: params,
+			}
+			reqMarshal, err := json.Marshal(reqBody)
+			if err != nil {
+				t.Fatalf("unexpected error during marshaling of body: %s", err)
+			}
+
+			resp, body, err := runRequest(ts, http.MethodPost, "/", bytes.NewBuffer(reqMarshal), tc.header)
+			if err != nil {
+				t.Fatalf("unexpected error during request: %s", err)
+			}
+			if resp.StatusCode != tc.wantStatusCode {
+				t.Fatalf("status code mismatch: got %d, want %d; body: %s", resp.StatusCode, tc.wantStatusCode, body)
+			}
+
+			var got map[string]any
+			if err := json.Unmarshal(body, &got); err != nil {
+				t.Fatalf("unexpected error unmarshalling body: %s", err)
+			}
+
+			if tc.wantErrMsg == "" {
+				if _, hasErr := got["error"]; hasErr {
+					t.Fatalf("unexpected error response: %#v", got["error"])
+				}
+				return
+			}
+
+			errMap, ok := got["error"].(map[string]any)
+			if !ok {
+				t.Fatalf("expected 'error' field to be a map, got %T (%#v)", got["error"], got)
+			}
+			if errMap["code"] != tc.wantErrCode {
+				t.Errorf("error code mismatch: got %v, want %v", errMap["code"], tc.wantErrCode)
+			}
+			if errMap["message"] != tc.wantErrMsg {
+				t.Errorf("error message mismatch:\ngot:  %q\nwant: %q", errMap["message"], tc.wantErrMsg)
+			}
+		})
+	}
+}
+
 func TestDeleteEndpoint(t *testing.T) {
 	r, shutdown := setUpServer(t, "mcp", nil, nil, nil, nil, nil)
 	defer shutdown()

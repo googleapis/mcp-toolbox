@@ -276,7 +276,7 @@ func (s *stdioSession) readInputStream(ctx context.Context) error {
 
 			var v string
 			var res any
-			v, res, err = processMcpMessage(msgCtx, []byte(line), s.server, protocol, "", nil, "")
+			v, res, err = processMcpMessage(msgCtx, []byte(line), s.server, protocol, metaProtocolVersion, "", nil, "")
 			if err != nil {
 				// errors during the processing of message will generate a valid MCP Error response.
 				// server can continue to run.
@@ -537,9 +537,8 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// This ensures the transport span becomes a child of the client span
-	// _meta.ProtocolVersion is not checked here for http transport.
-	_, ctx = extractMeta(ctx, body)
+	// This ensures the transport span becomes a child of the client span.
+	metaProtocolVersion, ctx := extractMeta(ctx, body)
 
 	// Create span for HTTP transport
 	ctx, span := s.instrumentation.Tracer.Start(ctx, "toolbox/server/mcp/http",
@@ -593,7 +592,7 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 
 	networkProtocolVersion := fmt.Sprintf("%d.%d", r.ProtoMajor, r.ProtoMinor)
 
-	v, res, err := processMcpMessage(ctx, body, s, protocolVersion, groupName, r.Header, networkProtocolVersion)
+	v, res, err := processMcpMessage(ctx, body, s, protocolVersion, metaProtocolVersion, groupName, r.Header, networkProtocolVersion)
 	if err != nil {
 		s.logger.DebugContext(ctx, fmt.Errorf("error processing message: %w", err).Error())
 	}
@@ -659,7 +658,7 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 }
 
 // processMcpMessage process the messages received from clients
-func processMcpMessage(ctx context.Context, body []byte, s *Server, protocolVersion string, groupName string, header http.Header, networkProtocolVersion string) (string, any, error) {
+func processMcpMessage(ctx context.Context, body []byte, s *Server, protocolVersion string, metaProtocolVersion string, groupName string, header http.Header, networkProtocolVersion string) (string, any, error) {
 	operationStart := time.Now()
 
 	logger, err := util.LoggerFromContext(ctx)
@@ -820,6 +819,27 @@ func processMcpMessage(ctx context.Context, body []byte, s *Server, protocolVers
 	if header != nil {
 		ctx = util.WithRequestHeader(ctx, header)
 	}
+
+	// For HTTP transport, if params._meta carries io.modelcontextprotocol/protocolVersion
+	// (introduced in 2026-07-28), it MUST match the MCP-Protocol-Version header.
+	// Validating this before version dispatch prevents an older or missing
+	// MCP-Protocol-Version header from routing a 2026-07-28 request to a legacy
+	// handler and bypassing 2026-07-28 header validation checks. Unsupported
+	// non-empty headers fall through so ProcessMethod reports UNSUPPORTED_PROTOCOL_VERSION.
+	if header != nil && metaProtocolVersion != "" {
+		headerProtocolVersion := header.Get("Mcp-Protocol-Version")
+		if headerProtocolVersion != metaProtocolVersion &&
+			(headerProtocolVersion == "" || slices.Contains(mcputil.GetSupportedVersions(s.enableDraftSpecs), headerProtocolVersion)) {
+			metaErr := fmt.Errorf("_meta error: header mismatch: MCP-Protocol-Version header value '%s' does not match body value '%s'", headerProtocolVersion, metaProtocolVersion)
+			rpcErr := jsonrpc.NewHeaderMismatchedError(baseMessage.Id, metaErr)
+			metricErrorType = rpcErr.Error.String()
+			span.SetStatus(codes.Error, metaErr.Error())
+			span.SetAttributes(attribute.Int("jsonrpc.error.code", rpcErr.Error.Code))
+			span.SetAttributes(attribute.String("error.type", metricErrorType))
+			return "", rpcErr, metaErr
+		}
+	}
+
 	// Process the method
 	switch baseMessage.Method {
 	// This is only used for <v2026
