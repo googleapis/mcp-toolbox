@@ -168,7 +168,7 @@ By default, traffic is unencrypted (HTTP). In production or shared networks, you
   ```
 
 #### Restricting Source and Tool Types
-Two environment variables limit which source and tool types Toolbox will load.
+Three environment variables limit which sources and tools Toolbox will load.
 They apply to every configuration, including `--prebuilt` configs. If the
 configuration contains a source or tool that is not permitted, Toolbox fails to
 start (or rejects a hot-reloaded configuration) and lists every violation. The
@@ -181,8 +181,15 @@ check runs before any source opens a connection.
 * `TOOLBOX_DISALLOWED_TOOLS`: Comma-separated denylist of tool types (e.g.,
   `bigquery-execute-sql,postgres-execute-sql`). Any tool with a listed type is
   rejected.
-* Matching is case-insensitive, and surrounding whitespace is ignored. When a
-  variable is unset or empty, it does not restrict anything.
+* `TOOLBOX_DISABLE_CLIENT_OAUTH`: Boolean (default: `false`). When `true`, any
+  source configured to authenticate with the caller's OAuth token
+  (`useClientOAuth` / `use_client_oauth`, including custom token header names)
+  is rejected. Accepted values are `1`, `t`, `T`, `true`, `TRUE`, `True`, `0`,
+  `f`, `F`, `false`, `FALSE`, and `False`. Any other value makes Toolbox fail
+  to start.
+* Source and tool types are matched case-insensitively. Surrounding whitespace
+  is ignored for all three variables. When a variable is unset or empty, it
+  does not restrict anything.
 * Example:
   ```
   TOOLBOX_ALLOWED_SOURCES="gcp-sources,sqlite" \

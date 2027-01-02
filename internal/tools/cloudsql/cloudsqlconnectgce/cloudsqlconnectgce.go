@@ -25,10 +25,10 @@
 // floor-pinned dependency versions.
 //
 // Identity boundary: both the Cloud SQL Admin call and the Compute
-// Engine call now honor the caller's access token when the underlying
-// cloud-sql-admin source is configured with useClientOAuth. When no
-// caller token is supplied the tool falls back to Application Default
-// Credentials for the Compute Engine call.
+// Engine call honor the caller's access token only when the underlying
+// cloud-sql-admin source is configured with useClientOAuth. Otherwise
+// both calls use Application Default Credentials and the caller's token
+// is ignored.
 package cloudsqlconnectgce
 
 import (
@@ -149,6 +149,17 @@ func (t Tool) ToConfig() tools.ToolConfig {
 	return t.Cfg
 }
 
+// computeAccessToken returns the token for the Compute Engine client: the
+// caller's token when the source is configured for client OAuth, and ""
+// otherwise. An empty token makes the client use the server's own
+// credentials, the same as the Cloud SQL Admin client.
+func computeAccessToken(source compatibleSource, accessToken tools.AccessToken) string {
+	if source.UseClientAuthorization() {
+		return string(accessToken)
+	}
+	return ""
+}
+
 // Invoke fetches the Cloud SQL instance, detects its engine, validates
 // connectivity to the target VM, and returns connection recommendations.
 func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.ParamValues, accessToken tools.AccessToken) (any, util.ToolboxError) {
@@ -162,7 +173,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		return nil, util.ProcessGcpError(err)
 	}
 
-	computeService, err := cloudsqlconnect.GetComputeService(ctx, string(accessToken))
+	computeService, err := cloudsqlconnect.GetComputeService(ctx, computeAccessToken(source, accessToken))
 	if err != nil {
 		return nil, util.NewClientServerError("failed to initialize Compute Engine service", http.StatusInternalServerError, err)
 	}

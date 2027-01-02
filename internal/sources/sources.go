@@ -62,6 +62,15 @@ type SourceConfig interface {
 	Initialize(ctx context.Context, tracer trace.Tracer) (Source, error)
 }
 
+// ClientOAuthConfig is implemented by a SourceConfig that can authenticate
+// with the caller's OAuth token instead of the server's own credentials.
+// UseClientAuthorization reads only the config, so the server can reject a
+// client OAuth source before it is initialized.
+type ClientOAuthConfig interface {
+	SourceConfig
+	UseClientAuthorization() bool
+}
+
 // Source is the interface for the source itself.
 type Source interface {
 	SourceType() string

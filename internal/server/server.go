@@ -112,9 +112,10 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to get logger from context: %w", err)
 	}
 
-	// Check source and tool types against TOOLBOX_ALLOWED_SOURCES and
-	// TOOLBOX_DISALLOWED_TOOLS. This runs before any source opens a
-	// connection. When neither is set, nothing is restricted.
+	// Check the config against TOOLBOX_ALLOWED_SOURCES,
+	// TOOLBOX_DISALLOWED_TOOLS and TOOLBOX_DISABLE_CLIENT_OAUTH. This runs
+	// before any source opens a connection. When none is set, nothing is
+	// restricted.
 	if err := checkRestrictions(ctx, cfg, l); err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
@@ -140,6 +141,9 @@ func InitializeConfigs(ctx context.Context, cfg ServerConfig) (
 			return nil, nil, nil, nil, nil, nil, nil, nil, err
 		}
 		sourcesMap[name] = s
+	}
+	if err := checkClientOAuthSources(cfg, sourcesMap); err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 	sourceNames := make([]string, 0, len(sourcesMap))
 	for name := range sourcesMap {
@@ -426,6 +430,9 @@ func InitializeOfflineConfigs(ctx context.Context, cfg ServerConfig) (
 // initializeTools initializes and validates the tools from the config.
 func initializeTools(ctx context.Context, cfg ServerConfig, sourcesMap map[string]sources.Source, instrumentation *telemetry.Instrumentation, l log.Logger) (map[string]tools.Tool, error) {
 	toolsMap := make(map[string]tools.Tool)
+	// clientOAuthTools lists the tools that require client OAuth while
+	// TOOLBOX_DISABLE_CLIENT_OAUTH is set.
+	var clientOAuthTools []string
 	for name, tc := range cfg.ToolConfigs {
 		var src sources.Source
 		t, err := func() (tools.Tool, error) {
@@ -454,6 +461,15 @@ func initializeTools(ctx context.Context, cfg ServerConfig, sourcesMap map[strin
 				if err != nil {
 					return nil, err
 				}
+				if cfg.DisableClientOAuth {
+					clientAuth, err := t.RequiresClientAuthorization(src)
+					if err != nil {
+						return nil, fmt.Errorf("unable to check client authorization requirement for tool %q: %w", name, err)
+					}
+					if clientAuth {
+						clientOAuthTools = append(clientOAuthTools, fmt.Sprintf("%s (type: %s)", name, tc.ToolConfigType()))
+					}
+				}
 			}
 			return t, nil
 		}()
@@ -466,6 +482,10 @@ func initializeTools(ctx context.Context, cfg ServerConfig, sourcesMap map[strin
 		}
 
 		toolsMap[name] = t
+	}
+	slices.Sort(clientOAuthTools)
+	if err := clientOAuthError("tools requiring client OAuth", clientOAuthTools); err != nil {
+		return nil, err
 	}
 	toolNames := make([]string, 0, len(toolsMap))
 	for name := range toolsMap {

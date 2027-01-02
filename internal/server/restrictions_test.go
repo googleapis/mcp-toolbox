@@ -16,10 +16,21 @@ package server
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/googleapis/mcp-toolbox/internal/sources"
+	"github.com/googleapis/mcp-toolbox/internal/sources/alloydbadmin"
+	"github.com/googleapis/mcp-toolbox/internal/sources/bigquery"
+	"github.com/googleapis/mcp-toolbox/internal/sources/cloudgda"
+	"github.com/googleapis/mcp-toolbox/internal/sources/cloudhealthcare"
+	"github.com/googleapis/mcp-toolbox/internal/sources/cloudloggingadmin"
+	"github.com/googleapis/mcp-toolbox/internal/sources/cloudmonitoring"
+	"github.com/googleapis/mcp-toolbox/internal/sources/cloudsqladmin"
+	"github.com/googleapis/mcp-toolbox/internal/sources/looker"
+	"github.com/googleapis/mcp-toolbox/internal/sources/spanner"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
@@ -27,16 +38,24 @@ import (
 )
 
 // recordingSourceConfig records whether Initialize was called, so tests can
-// check that a rejected config never opens a source connection.
+// check that a rejected config never opens a source connection. It implements
+// sources.ClientOAuthConfig, and clientOAuth sets what it reports.
 type recordingSourceConfig struct {
 	sourceType  string
-	initialized *bool
+	clientOAuth bool
+	initialized *bool // not recorded if nil
 }
+
+var _ sources.ClientOAuthConfig = recordingSourceConfig{}
 
 func (c recordingSourceConfig) SourceConfigType() string { return c.sourceType }
 
+func (c recordingSourceConfig) UseClientAuthorization() bool { return c.clientOAuth }
+
 func (c recordingSourceConfig) Initialize(ctx context.Context, tracer trace.Tracer) (sources.Source, error) {
-	*c.initialized = true
+	if c.initialized != nil {
+		*c.initialized = true
+	}
 	return testutils.MockSource{MockSourceConfig: testutils.MockSourceConfig{Type: c.sourceType}}, nil
 }
 
@@ -101,14 +120,24 @@ func TestCheckRestrictions(t *testing.T) {
 	for _, st := range sourcePresets["gcp-sources"] {
 		gcpSources[st] = testutils.MockSourceConfig{Name: st, Type: st}
 	}
+	// clientOAuthSources has two sources that use client OAuth (bq, sp), one
+	// that supports it but has it off (mon), and one that does not support
+	// it (pg).
+	clientOAuthSources := SourceConfigs{
+		"pg":  testutils.MockSourceConfig{Name: "pg", Type: "cloud-sql-postgres"},
+		"bq":  recordingSourceConfig{sourceType: "bigquery", clientOAuth: true},
+		"sp":  recordingSourceConfig{sourceType: "spanner", clientOAuth: true},
+		"mon": recordingSourceConfig{sourceType: "cloud-monitoring"},
+	}
 
 	tests := []struct {
-		name            string
-		allowedSources  []string
-		disallowedTools []string
-		sources         SourceConfigs // defaultSources if nil
-		tools           ToolConfigs   // defaultTools if nil
-		wantErr         string
+		name               string
+		allowedSources     []string
+		disallowedTools    []string
+		disableClientOAuth bool
+		sources            SourceConfigs // defaultSources if nil
+		tools              ToolConfigs   // defaultTools if nil
+		wantErr            string
 	}{
 		{
 			name: "no restrictions",
@@ -250,14 +279,66 @@ func TestCheckRestrictions(t *testing.T) {
 				"    - bq-exec (type: bigquery-execute-sql)",
 			),
 		},
+		{
+			name:    "client OAuth sources pass when TOOLBOX_DISABLE_CLIENT_OAUTH is unset",
+			sources: clientOAuthSources,
+		},
+		{
+			name:               "sources without client OAuth pass",
+			disableClientOAuth: true,
+			sources: SourceConfigs{
+				"pg":  testutils.MockSourceConfig{Name: "pg", Type: "cloud-sql-postgres"},
+				"mon": recordingSourceConfig{sourceType: "cloud-monitoring"},
+			},
+		},
+		{
+			name:               "client OAuth sources are rejected in sorted order with the tools using them",
+			disableClientOAuth: true,
+			sources:            clientOAuthSources,
+			tools: ToolConfigs{
+				"bq-query":  testutils.MockToolConfig{Type: "bigquery-sql", Source: "bq"},
+				"bq-schema": testutils.MockToolConfig{Type: "bigquery-get-table-info", Source: "bq"},
+				"pg-query":  testutils.MockToolConfig{Type: "postgres-sql", Source: "pg"},
+				"sleeper":   testutils.MockToolConfig{Type: "wait"},
+			},
+			wantErr: errLines(
+				"config contains disallowed sources or tools:",
+				"  sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"    - bq (type: bigquery), used by tools: bq-query, bq-schema",
+				"    - sp (type: spanner)",
+			),
+		},
+		{
+			name:               "client OAuth, allowlist and denylist violations are all reported",
+			allowedSources:     []string{"bigquery", "cloud-sql-postgres", "cloud-monitoring"},
+			disallowedTools:    []string{"wait"},
+			disableClientOAuth: true,
+			sources:            clientOAuthSources,
+			tools: ToolConfigs{
+				"bq-query": testutils.MockToolConfig{Type: "bigquery-sql", Source: "bq"},
+				"sp-query": testutils.MockToolConfig{Type: "spanner-sql", Source: "sp"},
+				"sleeper":  testutils.MockToolConfig{Type: "wait"},
+			},
+			wantErr: errLines(
+				"config contains disallowed sources or tools:",
+				"  sources not allowed by TOOLBOX_ALLOWED_SOURCES:",
+				"    - sp (type: spanner), used by tools: sp-query",
+				"  sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"    - bq (type: bigquery), used by tools: bq-query",
+				"    - sp (type: spanner), used by tools: sp-query",
+				"  tools disallowed by TOOLBOX_DISALLOWED_TOOLS:",
+				"    - sleeper (type: wait)",
+			),
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := ServerConfig{
-				AllowedSources:  tc.allowedSources,
-				DisallowedTools: tc.disallowedTools,
-				SourceConfigs:   tc.sources,
-				ToolConfigs:     tc.tools,
+				AllowedSources:     tc.allowedSources,
+				DisallowedTools:    tc.disallowedTools,
+				DisableClientOAuth: tc.disableClientOAuth,
+				SourceConfigs:      tc.sources,
+				ToolConfigs:        tc.tools,
 			}
 			if cfg.SourceConfigs == nil {
 				cfg.SourceConfigs = defaultSources
@@ -274,17 +355,84 @@ func TestCheckRestrictions(t *testing.T) {
 	}
 }
 
+// TestCheckRestrictionsClientOAuthSourceTypes runs the real config of every
+// source type that supports client OAuth through checkRestrictions, so each
+// one is rejected from its config alone, before it is initialized.
+func TestCheckRestrictionsClientOAuthSourceTypes(t *testing.T) {
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
+	l, err := util.LoggerFromContext(ctx)
+	if err != nil {
+		t.Fatalf("error getting logger: %s", err)
+	}
+
+	tests := []struct {
+		name         string
+		source       sources.SourceConfig
+		wantRejected string // source type in the error; "" if the source is allowed
+	}{
+		{name: "alloydb-admin on", source: alloydbadmin.Config{UseClientOAuth: true}, wantRejected: "alloydb-admin"},
+		{name: "alloydb-admin off", source: alloydbadmin.Config{}},
+		{name: "bigquery true", source: bigquery.Config{UseClientOAuth: "true"}, wantRejected: "bigquery"},
+		{name: "bigquery custom header name", source: bigquery.Config{UseClientOAuth: "X-Custom-Auth"}, wantRejected: "bigquery"},
+		{name: "bigquery unset", source: bigquery.Config{}},
+		{name: "bigquery false", source: bigquery.Config{UseClientOAuth: "false"}},
+		{name: "bigquery FALSE", source: bigquery.Config{UseClientOAuth: "FALSE"}},
+		{name: "cloud-gemini-data-analytics on", source: cloudgda.Config{UseClientOAuth: true}, wantRejected: "cloud-gemini-data-analytics"},
+		{name: "cloud-gemini-data-analytics off", source: cloudgda.Config{}},
+		{name: "cloud-healthcare on", source: cloudhealthcare.Config{UseClientOAuth: true}, wantRejected: "cloud-healthcare"},
+		{name: "cloud-healthcare off", source: cloudhealthcare.Config{}},
+		{name: "cloud-logging-admin on", source: cloudloggingadmin.Config{UseClientOAuth: true}, wantRejected: "cloud-logging-admin"},
+		{name: "cloud-logging-admin off", source: cloudloggingadmin.Config{}},
+		{name: "cloud-monitoring on", source: cloudmonitoring.Config{UseClientOAuth: true}, wantRejected: "cloud-monitoring"},
+		{name: "cloud-monitoring off", source: cloudmonitoring.Config{}},
+		{name: "cloud-sql-admin on", source: cloudsqladmin.Config{UseClientOAuth: true}, wantRejected: "cloud-sql-admin"},
+		{name: "cloud-sql-admin off", source: cloudsqladmin.Config{}},
+		{name: "looker true", source: looker.Config{UseClientOAuth: "true"}, wantRejected: "looker"},
+		{name: "looker custom header name", source: looker.Config{UseClientOAuth: "X-Looker-Token"}, wantRejected: "looker"},
+		// Looker treats every value other than "false" as on, including an
+		// empty value. An omitted field defaults to "false".
+		{name: "looker empty string", source: looker.Config{UseClientOAuth: ""}, wantRejected: "looker"},
+		{name: "looker false", source: looker.Config{UseClientOAuth: "false"}},
+		{name: "looker FALSE", source: looker.Config{UseClientOAuth: "FALSE"}},
+		{name: "spanner on", source: spanner.Config{UseClientOAuth: true}, wantRejected: "spanner"},
+		{name: "spanner off", source: spanner.Config{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ServerConfig{
+				DisableClientOAuth: true,
+				SourceConfigs:      SourceConfigs{"my-source": tc.source},
+			}
+			wantErr := ""
+			if tc.wantRejected != "" {
+				wantErr = errLines(
+					"config contains disallowed sources or tools:",
+					"  sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+					"    - my-source (type: "+tc.wantRejected+")",
+				)
+			}
+
+			err := checkRestrictions(ctx, cfg, l)
+			if got := errString(err); got != wantErr {
+				t.Errorf("checkRestrictions() error = %q, want %q", got, wantErr)
+			}
+		})
+	}
+}
+
 func TestInitializeConfigsRestrictions(t *testing.T) {
 	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 
 	tests := []struct {
-		name            string
-		allowedSources  []string
-		disallowedTools []string
-		sourceTypes     map[string]string // defaults to {"my-source": "mock-source"}
-		toolSources     map[string]string // defaults to {"my-tool": "my-source"}
-		wantErr         string
-		wantInitialized bool
+		name               string
+		allowedSources     []string
+		disallowedTools    []string
+		disableClientOAuth bool
+		sourceTypes        map[string]string // defaults to {"my-source": "mock-source"}
+		clientOAuthSources []string          // names of the sources that use client OAuth
+		toolSources        map[string]string // defaults to {"my-tool": "my-source"}
+		wantErr            string
+		wantInitialized    bool
 	}{
 		{
 			name:            "allowed config initializes",
@@ -327,6 +475,29 @@ func TestInitializeConfigsRestrictions(t *testing.T) {
 				"    - my-tool (type: mock-tool)",
 			),
 		},
+		{
+			name:               "client OAuth source initializes when TOOLBOX_DISABLE_CLIENT_OAUTH is unset",
+			clientOAuthSources: []string{"my-source"},
+			wantInitialized:    true,
+		},
+		{
+			name:               "client OAuth source fails before any source or tool initializes",
+			disableClientOAuth: true,
+			sourceTypes: map[string]string{
+				"oauth-source": "mock-source",
+				"plain-source": "mock-source",
+			},
+			clientOAuthSources: []string{"oauth-source"},
+			toolSources: map[string]string{
+				"oauth-tool": "oauth-source",
+				"plain-tool": "plain-source",
+			},
+			wantErr: errLines(
+				"config contains disallowed sources or tools:",
+				"  sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"    - oauth-source (type: mock-source), used by tools: oauth-tool",
+			),
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -337,7 +508,11 @@ func TestInitializeConfigsRestrictions(t *testing.T) {
 			}
 			sourceConfigs := make(SourceConfigs, len(sourceTypes))
 			for name, typ := range sourceTypes {
-				sourceConfigs[name] = recordingSourceConfig{sourceType: typ, initialized: &sourceInitialized}
+				sourceConfigs[name] = recordingSourceConfig{
+					sourceType:  typ,
+					clientOAuth: slices.Contains(tc.clientOAuthSources, name),
+					initialized: &sourceInitialized,
+				}
 			}
 			toolSources := tc.toolSources
 			if toolSources == nil {
@@ -348,11 +523,12 @@ func TestInitializeConfigsRestrictions(t *testing.T) {
 				toolConfigs[name] = recordingToolConfig{name: name, toolType: "mock-tool", source: src, initialized: &toolInitialized}
 			}
 			cfg := ServerConfig{
-				Version:         "0.0.0",
-				AllowedSources:  tc.allowedSources,
-				DisallowedTools: tc.disallowedTools,
-				SourceConfigs:   sourceConfigs,
-				ToolConfigs:     toolConfigs,
+				Version:            "0.0.0",
+				AllowedSources:     tc.allowedSources,
+				DisallowedTools:    tc.disallowedTools,
+				DisableClientOAuth: tc.disableClientOAuth,
+				SourceConfigs:      sourceConfigs,
+				ToolConfigs:        toolConfigs,
 			}
 
 			_, _, _, _, _, _, _, _, err := InitializeConfigs(ctx, cfg)
@@ -373,13 +549,14 @@ func TestInitializeOfflineConfigsRestrictions(t *testing.T) {
 	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
 
 	tests := []struct {
-		name            string
-		allowedSources  []string
-		disallowedTools []string
-		sources         SourceConfigs     // defaults to {"my-source": mock-source}
-		toolSources     map[string]string // defaults to {"my-tool": "my-source"}
-		wantErr         string
-		wantInitialized bool
+		name               string
+		allowedSources     []string
+		disallowedTools    []string
+		disableClientOAuth bool
+		sources            SourceConfigs     // defaults to {"my-source": mock-source}
+		toolSources        map[string]string // defaults to {"my-tool": "my-source"}
+		wantErr            string
+		wantInitialized    bool
 	}{
 		{
 			name:            "allowed config initializes",
@@ -422,6 +599,25 @@ func TestInitializeOfflineConfigsRestrictions(t *testing.T) {
 				"    - my-tool (type: mock-tool)",
 			),
 		},
+		{
+			name: "client OAuth source initializes when TOOLBOX_DISABLE_CLIENT_OAUTH is unset",
+			sources: SourceConfigs{
+				"my-source": recordingSourceConfig{sourceType: "mock-source", clientOAuth: true},
+			},
+			wantInitialized: true,
+		},
+		{
+			name:               "client OAuth source fails before tool initializes",
+			disableClientOAuth: true,
+			sources: SourceConfigs{
+				"my-source": recordingSourceConfig{sourceType: "mock-source", clientOAuth: true},
+			},
+			wantErr: errLines(
+				"config contains disallowed sources or tools:",
+				"  sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"    - my-source (type: mock-source), used by tools: my-tool",
+			),
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -441,11 +637,12 @@ func TestInitializeOfflineConfigsRestrictions(t *testing.T) {
 				toolConfigs[name] = recordingToolConfig{name: name, toolType: "mock-tool", source: src, initialized: &toolInitialized}
 			}
 			cfg := ServerConfig{
-				Version:         "0.0.0",
-				AllowedSources:  tc.allowedSources,
-				DisallowedTools: tc.disallowedTools,
-				SourceConfigs:   sourceConfigs,
-				ToolConfigs:     toolConfigs,
+				Version:            "0.0.0",
+				AllowedSources:     tc.allowedSources,
+				DisallowedTools:    tc.disallowedTools,
+				DisableClientOAuth: tc.disableClientOAuth,
+				SourceConfigs:      sourceConfigs,
+				ToolConfigs:        toolConfigs,
 			}
 
 			_, _, err := InitializeOfflineConfigs(ctx, cfg)
@@ -454,6 +651,220 @@ func TestInitializeOfflineConfigsRestrictions(t *testing.T) {
 			}
 			if toolInitialized != tc.wantInitialized {
 				t.Errorf("tool initialized = %t, want %t", toolInitialized, tc.wantInitialized)
+			}
+		})
+	}
+}
+
+// mockClientOAuthSource reports client OAuth only once initialized: its
+// config, mockClientOAuthSourceConfig, does not implement
+// sources.ClientOAuthConfig. It exercises the check that runs after sources
+// are initialized.
+type mockClientOAuthSource struct {
+	testutils.MockSource
+	clientOAuth bool
+}
+
+func (s mockClientOAuthSource) UseClientAuthorization() bool { return s.clientOAuth }
+
+type mockClientOAuthSourceConfig struct {
+	name        string
+	sourceType  string
+	clientOAuth bool
+}
+
+func (c mockClientOAuthSourceConfig) SourceConfigType() string { return c.sourceType }
+
+func (c mockClientOAuthSourceConfig) Initialize(_ context.Context, _ trace.Tracer) (sources.Source, error) {
+	return mockClientOAuthSource{
+		MockSource:  testutils.MockSource{MockSourceConfig: testutils.MockSourceConfig{Name: c.name, Type: c.sourceType}},
+		clientOAuth: c.clientOAuth,
+	}, nil
+}
+
+// mockOAuthProxySource is a sources.OAuthProxySource whose config does not
+// implement sources.ClientOAuthConfig, so it is also only caught after
+// sources are initialized.
+type mockOAuthProxySource struct {
+	testutils.MockSource
+	proxyEnabled bool
+}
+
+func (s mockOAuthProxySource) ClientOAuthEnabled() bool           { return s.proxyEnabled }
+func (s mockOAuthProxySource) OAuthAuthorizationEndpoint() string { return "https://example.com/auth" }
+func (s mockOAuthProxySource) OAuthTokenEndpoint() string         { return "https://example.com/token" }
+
+type mockOAuthProxySourceConfig struct {
+	name         string
+	sourceType   string
+	proxyEnabled bool
+}
+
+func (c mockOAuthProxySourceConfig) SourceConfigType() string { return c.sourceType }
+
+func (c mockOAuthProxySourceConfig) Initialize(_ context.Context, _ trace.Tracer) (sources.Source, error) {
+	return mockOAuthProxySource{
+		MockSource:   testutils.MockSource{MockSourceConfig: testutils.MockSourceConfig{Name: c.name, Type: c.sourceType}},
+		proxyEnabled: c.proxyEnabled,
+	}, nil
+}
+
+// clientAuthRequiringTool requires client authorization whatever its source
+// reports, or returns clientAuthErr when set.
+type clientAuthRequiringTool struct {
+	testutils.MockTool
+	clientAuthErr error
+}
+
+func (t clientAuthRequiringTool) RequiresClientAuthorization(_ sources.Source) (bool, error) {
+	if t.clientAuthErr != nil {
+		return false, t.clientAuthErr
+	}
+	return true, nil
+}
+
+type clientAuthRequiringToolConfig struct {
+	name          string
+	source        string
+	clientAuthErr error
+}
+
+func (clientAuthRequiringToolConfig) ToolConfigType() string  { return "mock-client-auth-tool" }
+func (c clientAuthRequiringToolConfig) GetSourceName() string { return c.source }
+func (c clientAuthRequiringToolConfig) Initialize(ctx context.Context) (tools.Tool, error) {
+	t, err := testutils.MockToolConfig{
+		ConfigBase: tools.ConfigBase{Name: c.name, Description: "mock tool"},
+		Type:       c.ToolConfigType(),
+		Source:     c.source,
+	}.Initialize(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return clientAuthRequiringTool{
+		MockTool:      t.(testutils.MockTool),
+		clientAuthErr: c.clientAuthErr,
+	}, nil
+}
+
+// TestInitializeConfigsDisableClientOAuth covers the checks that run after
+// initialization, for sources and tools that checkRestrictions cannot see from
+// the config, and checks that a real source is rejected before it is
+// initialized.
+func TestInitializeConfigsDisableClientOAuth(t *testing.T) {
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
+
+	tests := []struct {
+		name               string
+		disableClientOAuth bool
+		sources            SourceConfigs
+		tools              ToolConfigs
+		wantErr            string
+	}{
+		{
+			name:               "allowed when TOOLBOX_DISABLE_CLIENT_OAUTH is false",
+			disableClientOAuth: false,
+			sources: SourceConfigs{
+				"oauth-src": mockClientOAuthSourceConfig{name: "oauth-src", sourceType: "bigquery", clientOAuth: true},
+				"plain":     testutils.MockSourceConfig{Name: "plain", Type: "mock-source"},
+			},
+			tools: ToolConfigs{
+				"auth-tool": clientAuthRequiringToolConfig{name: "auth-tool", source: "plain"},
+			},
+		},
+		{
+			name:               "allows sources with client oauth disabled",
+			disableClientOAuth: true,
+			sources: SourceConfigs{
+				"plain-src": mockClientOAuthSourceConfig{name: "plain-src", sourceType: "bigquery", clientOAuth: false},
+				"proxy-off": mockOAuthProxySourceConfig{name: "proxy-off", sourceType: "looker", proxyEnabled: false},
+			},
+		},
+		{
+			name:               "rejects initialized sources that report client OAuth in sorted order",
+			disableClientOAuth: true,
+			sources: SourceConfigs{
+				"z-src": mockClientOAuthSourceConfig{name: "z-src", sourceType: "spanner", clientOAuth: true},
+				"a-src": mockOAuthProxySourceConfig{name: "a-src", sourceType: "looker", proxyEnabled: true},
+			},
+			wantErr: errLines(
+				"config contains sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"  - a-src (type: looker)",
+				"  - z-src (type: spanner)",
+			),
+		},
+		{
+			name:               "rejects every tool requiring client authorization in sorted order",
+			disableClientOAuth: true,
+			sources: SourceConfigs{
+				"plain": testutils.MockSourceConfig{Name: "plain", Type: "mock-source"},
+			},
+			tools: ToolConfigs{
+				"e-auth-tool": clientAuthRequiringToolConfig{name: "e-auth-tool", source: "plain"},
+				"b-auth-tool": clientAuthRequiringToolConfig{name: "b-auth-tool", source: "plain"},
+				"d-auth-tool": clientAuthRequiringToolConfig{name: "d-auth-tool", source: "plain"},
+				"a-auth-tool": clientAuthRequiringToolConfig{name: "a-auth-tool", source: "plain"},
+				"c-auth-tool": clientAuthRequiringToolConfig{name: "c-auth-tool", source: "plain"},
+				"plain-tool":  testutils.MockToolConfig{ConfigBase: tools.ConfigBase{Name: "plain-tool"}, Source: "plain"},
+			},
+			wantErr: errLines(
+				"config contains tools requiring client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"  - a-auth-tool (type: mock-client-auth-tool)",
+				"  - b-auth-tool (type: mock-client-auth-tool)",
+				"  - c-auth-tool (type: mock-client-auth-tool)",
+				"  - d-auth-tool (type: mock-client-auth-tool)",
+				"  - e-auth-tool (type: mock-client-auth-tool)",
+			),
+		},
+		{
+			name:               "returns error when checking tool client authorization fails",
+			disableClientOAuth: true,
+			sources: SourceConfigs{
+				"plain": testutils.MockSourceConfig{Name: "plain", Type: "mock-source"},
+			},
+			tools: ToolConfigs{
+				"broken-tool": clientAuthRequiringToolConfig{
+					name:          "broken-tool",
+					source:        "plain",
+					clientAuthErr: errors.New("auth check failed"),
+				},
+			},
+			wantErr: `unable to check client authorization requirement for tool "broken-tool": auth check failed`,
+		},
+		{
+			// Initializing this source would fail, or open a client, so the
+			// exact error shows it is rejected from its config instead.
+			name:               "rejects real spanner source before it is initialized",
+			disableClientOAuth: true,
+			sources: SourceConfigs{
+				"my-spanner": spanner.Config{
+					Name:           "my-spanner",
+					Type:           spanner.SourceType,
+					Project:        "test-proj",
+					Instance:       "test-instance",
+					Database:       "test-db",
+					Dialect:        "googlesql",
+					UseClientOAuth: true,
+				},
+			},
+			wantErr: errLines(
+				"config contains disallowed sources or tools:",
+				"  sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"    - my-spanner (type: spanner)",
+			),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ServerConfig{
+				Version:            "0.0.0",
+				DisableClientOAuth: tc.disableClientOAuth,
+				SourceConfigs:      tc.sources,
+				ToolConfigs:        tc.tools,
+			}
+			_, _, _, _, _, _, _, _, err := InitializeConfigs(ctx, cfg)
+			if got := errString(err); got != tc.wantErr {
+				t.Errorf("InitializeConfigs() error = %q, want %q", got, tc.wantErr)
 			}
 		})
 	}

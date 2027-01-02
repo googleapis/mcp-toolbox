@@ -254,26 +254,32 @@ func TestCheckVersion(t *testing.T) {
 
 func TestLoadRestrictionsFromEnv(t *testing.T) {
 	tcs := []struct {
-		desc                string
-		envAllowedSources   string
-		envDisallowedTools  string
-		wantAllowedSources  []string
-		wantDisallowedTools []string
+		desc                   string
+		envAllowedSources      string
+		envDisallowedTools     string
+		envDisableClientOAuth  string
+		wantAllowedSources     []string
+		wantDisallowedTools    []string
+		wantDisableClientOAuth bool
+		wantErr                bool
 	}{
 		{
 			desc: "unset means no restriction",
 		},
 		{
-			desc:                "both set",
-			envAllowedSources:   "cloud-sql-postgres, spanner",
-			envDisallowedTools:  "wait, postgres-execute-sql",
-			wantAllowedSources:  []string{"cloud-sql-postgres", "spanner"},
-			wantDisallowedTools: []string{"wait", "postgres-execute-sql"},
+			desc:                   "all set",
+			envAllowedSources:      "cloud-sql-postgres, spanner",
+			envDisallowedTools:     "wait, postgres-execute-sql",
+			envDisableClientOAuth:  "true",
+			wantAllowedSources:     []string{"cloud-sql-postgres", "spanner"},
+			wantDisallowedTools:    []string{"wait", "postgres-execute-sql"},
+			wantDisableClientOAuth: true,
 		},
 		{
-			desc:               "whitespace only means no restriction",
-			envAllowedSources:  "   ",
-			envDisallowedTools: "\t",
+			desc:                  "whitespace only means no restriction",
+			envAllowedSources:     "   ",
+			envDisallowedTools:    "\t",
+			envDisableClientOAuth: "   ",
 		},
 		{
 			desc:               "commas and whitespace only means no restriction",
@@ -281,20 +287,38 @@ func TestLoadRestrictionsFromEnv(t *testing.T) {
 			envDisallowedTools: " , , ",
 		},
 		{
-			desc:                "empty entries are filtered and whitespace is trimmed",
-			envAllowedSources:   ",spanner,,",
-			envDisallowedTools:  ", wait , ,postgres-execute-sql,",
-			wantAllowedSources:  []string{"spanner"},
-			wantDisallowedTools: []string{"wait", "postgres-execute-sql"},
+			desc:                   "empty entries are filtered and whitespace is trimmed",
+			envAllowedSources:      ",spanner,,",
+			envDisallowedTools:     ", wait , ,postgres-execute-sql,",
+			envDisableClientOAuth:  " 1 ",
+			wantAllowedSources:     []string{"spanner"},
+			wantDisallowedTools:    []string{"wait", "postgres-execute-sql"},
+			wantDisableClientOAuth: true,
+		},
+		{
+			desc:                  "explicit false disables client oauth restriction",
+			envDisableClientOAuth: "false",
+		},
+		{
+			desc:                  "invalid disable client oauth value returns error",
+			envDisableClientOAuth: "not-a-bool",
+			wantErr:               true,
 		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
 			t.Setenv(allowedSourcesEnvVar, tc.envAllowedSources)
 			t.Setenv(disallowedToolsEnvVar, tc.envDisallowedTools)
+			t.Setenv(disableClientOAuthEnvVar, tc.envDisableClientOAuth)
 			opts := NewToolboxOptions()
 
-			opts.loadRestrictionsFromEnv()
+			err := opts.loadRestrictionsFromEnv()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("loadRestrictionsFromEnv() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
 
 			if diff := cmp.Diff(tc.wantAllowedSources, opts.Cfg.AllowedSources); diff != "" {
 				t.Errorf("AllowedSources mismatch (-want +got):\n%s", diff)
@@ -302,6 +326,147 @@ func TestLoadRestrictionsFromEnv(t *testing.T) {
 			if diff := cmp.Diff(tc.wantDisallowedTools, opts.Cfg.DisallowedTools); diff != "" {
 				t.Errorf("DisallowedTools mismatch (-want +got):\n%s", diff)
 			}
+			if opts.Cfg.DisableClientOAuth != tc.wantDisableClientOAuth {
+				t.Errorf("DisableClientOAuth = %t, want %t", opts.Cfg.DisableClientOAuth, tc.wantDisableClientOAuth)
+			}
 		})
 	}
+}
+
+// TestDisableClientOAuthYAMLConfig checks that YAML ${ENV_VAR} expansion and
+// decoder defaults (such as Looker's default "false") feed into server
+// client-OAuth restriction checks before any source initializes.
+func TestDisableClientOAuthYAMLConfig(t *testing.T) {
+	ctx := testutils.ContextWithLoggerAndInstrumentation(t)
+
+	tcs := []struct {
+		desc    string
+		env     map[string]string
+		rawYAML string
+		wantErr string
+	}{
+		{
+			desc: "env var expanding to true rejects bigquery source",
+			env: map[string]string{
+				"TEST_BQ_OAUTH": "true",
+			},
+			rawYAML: `
+kind: source
+name: bq-src
+type: bigquery
+project: test-proj
+useClientOAuth: ${TEST_BQ_OAUTH}
+`,
+			wantErr: strings.Join([]string{
+				"config contains disallowed sources or tools:",
+				"  sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"    - bq-src (type: bigquery)",
+			}, "\n"),
+		},
+		{
+			desc: "env vars expanding to custom headers reject bigquery and looker sources",
+			env: map[string]string{
+				"TEST_BQ_OAUTH":     "X-BQ-Token",
+				"TEST_LOOKER_OAUTH": "X-Looker-Token",
+			},
+			rawYAML: `
+kind: source
+name: lk-src
+type: looker
+base_url: https://looker.example.com
+use_client_oauth: ${TEST_LOOKER_OAUTH}
+---
+kind: source
+name: bq-src
+type: bigquery
+project: test-proj
+useClientOAuth: ${TEST_BQ_OAUTH}
+`,
+			wantErr: strings.Join([]string{
+				"config contains disallowed sources or tools:",
+				"  sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+				"    - bq-src (type: bigquery)",
+				"    - lk-src (type: looker)",
+			}, "\n"),
+		},
+		{
+			desc: "env var default false and omitted looker use_client_oauth are allowed",
+			env: map[string]string{
+				"TEST_BQ_OAUTH": "",
+			},
+			rawYAML: `
+kind: source
+name: bq-src
+type: bigquery
+project: test-proj
+useClientOAuth: ${TEST_BQ_OAUTH:false}
+---
+kind: source
+name: lk-src
+type: looker
+base_url: https://looker.example.com
+`,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			parser := &ConfigParser{}
+			parsed, err := parser.ParseConfig(ctx, []byte(tc.rawYAML))
+			if err != nil {
+				t.Fatalf("ParseConfig() unexpected error: %v", err)
+			}
+			cfg := server.ServerConfig{
+				Version:            "0.0.0",
+				DisableClientOAuth: true,
+				SourceConfigs:      parsed.Sources,
+				ToolConfigs:        parsed.Tools,
+			}
+			if tc.wantErr != "" {
+				_, _, _, _, _, _, _, _, err = server.InitializeConfigs(ctx, cfg)
+				if err == nil {
+					t.Fatalf("InitializeConfigs() error = nil, want %q", tc.wantErr)
+				}
+				if err.Error() != tc.wantErr {
+					t.Errorf("InitializeConfigs() error = %q, want %q", err.Error(), tc.wantErr)
+				}
+				return
+			}
+			if _, _, err := server.InitializeOfflineConfigs(ctx, cfg); err != nil {
+				t.Errorf("InitializeOfflineConfigs() unexpected error: %v", err)
+			}
+		})
+	}
+
+	t.Run("prebuilt bigquery config with BIGQUERY_USE_CLIENT_OAUTH=true is rejected", func(t *testing.T) {
+		t.Setenv(disableClientOAuthEnvVar, "true")
+		t.Setenv("BIGQUERY_PROJECT", "test-proj")
+		t.Setenv("BIGQUERY_USE_CLIENT_OAUTH", "true")
+
+		opts := NewToolboxOptions()
+		opts.PrebuiltConfigs = []string{"bigquery"}
+		if err := opts.loadRestrictionsFromEnv(); err != nil {
+			t.Fatalf("loadRestrictionsFromEnv() unexpected error: %v", err)
+		}
+		if _, err := opts.LoadConfig(ctx, &ConfigParser{}); err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		opts.Cfg.Version = "0.0.0"
+
+		_, _, _, _, _, _, _, _, err := server.InitializeConfigs(ctx, opts.Cfg)
+		wantPrefix := strings.Join([]string{
+			"config contains disallowed sources or tools:",
+			"  sources using client OAuth, disallowed by TOOLBOX_DISABLE_CLIENT_OAUTH:",
+			"    - bigquery-source (type: bigquery), used by tools: ",
+		}, "\n")
+		if err == nil {
+			t.Fatalf("InitializeConfigs() error = nil, want prefix %q", wantPrefix)
+		}
+		if !strings.HasPrefix(err.Error(), wantPrefix) {
+			t.Errorf("InitializeConfigs() error = %q, want prefix %q", err.Error(), wantPrefix)
+		}
+	})
 }

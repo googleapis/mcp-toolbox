@@ -30,8 +30,8 @@ The tool:
 Both the Cloud SQL Admin call and the Compute Engine call honor the
 caller's OAuth access token when the `cloud-sql-admin` source is
 configured with `useClientOAuth: true`, so IAM decisions on both APIs are
-evaluated as the caller. When no caller token is passed, the Compute
-Engine call falls back to Application Default Credentials.
+evaluated as the caller. Otherwise both calls use Application Default
+Credentials, and any caller token is ignored.
 
 ### Input validation
 

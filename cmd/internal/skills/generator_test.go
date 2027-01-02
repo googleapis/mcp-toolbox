@@ -620,6 +620,7 @@ func main() {
 			"GOPATH":                         "/tmp/evil-go",
 			"PYTHONPATH":                     "/tmp/evil-py",
 			"TOOLBOX_ALLOWED_SOURCES":        "evil",
+			"TOOLBOX_DISABLE_CLIENT_OAUTH":   "false",
 			"123_INVALID":                    "bad",
 			"BAD-NAME":                       "bad",
 		}
