@@ -181,6 +181,9 @@
 - name: 'product: mindsdb'
   color: 5065c7
   description: 'MindsDB'
+- name: 'product: hana'
+  color: 5065c7
+  description: 'SAP HANA'
 - name: 'product: mongodb'
   color: 5065c7
   description: 'MongoDB'
