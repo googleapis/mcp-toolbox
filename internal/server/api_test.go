@@ -371,6 +371,13 @@ func TestToolInvokeCustomAuthHeader(t *testing.T) {
 			wantResult: `["Bearer custom-token"]`,
 		},
 		{
+			name:       "lowercase custom header matches case-insensitively",
+			toolName:   customTool.GetName(),
+			headers:    map[string]string{"x-custom-auth": "Bearer custom-token"},
+			wantStatus: http.StatusOK,
+			wantResult: `["Bearer custom-token"]`,
+		},
+		{
 			name:     "both Authorization and custom header present forwards custom header token",
 			toolName: customTool.GetName(),
 			headers: map[string]string{
