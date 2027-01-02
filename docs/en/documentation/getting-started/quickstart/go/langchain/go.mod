@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/googleapis/mcp-toolbox-sdk-go/core v1.2.1
-	github.com/tmc/langchaingo v0.1.18
+	github.com/tmc/langchaingo v0.1.22
 )
 
 require (
