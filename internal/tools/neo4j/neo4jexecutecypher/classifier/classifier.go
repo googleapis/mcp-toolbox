@@ -89,6 +89,7 @@ type QueryClassifier struct {
 	subqueryPattern        *regexp.Regexp
 	whitespacePattern      *regexp.Regexp
 	tokenSplitPattern      *regexp.Regexp
+	writeKeywordPattern    *regexp.Regexp
 }
 
 // NewQueryClassifier creates and initializes a new QueryClassifier instance.
@@ -101,7 +102,7 @@ func NewQueryClassifier() *QueryClassifier {
 		writeProcedures:      make(map[string]struct{}),
 		readProcedures:       make(map[string]struct{}),
 		commentPattern:       regexp.MustCompile(`(?m)//.*?$|/\*[\s\S]*?\*/`),
-		stringLiteralPattern: regexp.MustCompile(`'[^']*'|"[^"]*"`),
+		stringLiteralPattern: regexp.MustCompile(`'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"`),
 		procedureCallPattern: regexp.MustCompile(`(?i)\bCALL\s+([a-zA-Z0-9_.]+)`),
 		subqueryPattern:      regexp.MustCompile(`(?i)\bCALL\s*\{`),
 		whitespacePattern:    regexp.MustCompile(`\s+`),
@@ -138,6 +139,13 @@ func NewQueryClassifier() *QueryClassifier {
 	c.populateKeywords(readKeywordsList, c.readKeywords, &c.multiWordReadKeywords)
 	c.populateProcedures(writeProceduresList, c.writeProcedures)
 	c.populateProcedures(readProceduresList, c.readProcedures)
+
+	writeOps := make([]string, 0, len(c.writeKeywords))
+	for writeOp := range c.writeKeywords {
+		writeOps = append(writeOps, regexp.QuoteMeta(writeOp))
+	}
+	sort.Strings(writeOps)
+	c.writeKeywordPattern = regexp.MustCompile(`\b(?:` + strings.Join(writeOps, "|") + `)\b`)
 
 	return c
 }
@@ -346,53 +354,49 @@ func (c *QueryClassifier) isReadProcedure(procedure string) bool {
 	return false
 }
 
-// hasWriteInSubquery detects if a write keyword exists within a `CALL { ... }` block.
-// It correctly handles nested braces to find the content of the top-level subquery.
+// hasWriteInSubquery detects if a write keyword exists within any `CALL { ... }` block.
+// It correctly handles nested braces to find the content of each subquery.
 func (c *QueryClassifier) hasWriteInSubquery(unifiedQuery string) bool {
-	loc := c.subqueryPattern.FindStringIndex(unifiedQuery)
-	if loc == nil {
+	locs := c.subqueryPattern.FindAllStringIndex(unifiedQuery, -1)
+	if len(locs) == 0 {
 		return false
 	}
 
-	// The search starts from the beginning of the `CALL {` match.
-	subqueryContent := unifiedQuery[loc[0]:]
-	openBraces := 0
-	startIndex := -1
-	endIndex := -1
+	for _, loc := range locs {
+		// The search starts from the beginning of the `CALL {` match.
+		subqueryContent := unifiedQuery[loc[0]:]
+		openBraces := 0
+		startIndex := -1
+		endIndex := -1
 
-	// Find the boundaries of the first complete `{...}` block.
-	for i, char := range subqueryContent {
-		if char == '{' {
-			if openBraces == 0 {
-				startIndex = i + 1
-			}
-			openBraces++
-		} else if char == '}' {
-			openBraces--
-			if openBraces == 0 {
-				endIndex = i
-				break
+		// Find the boundaries of the complete `{...}` block for this subquery.
+		for i, char := range subqueryContent {
+			if char == '{' {
+				if openBraces == 0 {
+					startIndex = i + 1
+				}
+				openBraces++
+			} else if char == '}' {
+				openBraces--
+				if openBraces == 0 {
+					endIndex = i
+					break
+				}
 			}
 		}
-	}
 
-	var block string
-	if startIndex != -1 {
-		if endIndex != -1 {
-			// A complete `{...}` block was found.
-			block = subqueryContent[startIndex:endIndex]
-		} else {
-			// An opening brace was found but no closing one; this indicates a
-			// likely syntax error, but we check the rest of the string anyway.
-			block = subqueryContent[startIndex:]
-		}
+		if startIndex != -1 {
+			var block string
+			if endIndex != -1 {
+				// A complete `{...}` block was found.
+				block = subqueryContent[startIndex:endIndex]
+			} else {
+				// An opening brace was found but no closing one; this indicates a
+				// likely syntax error, but we check the rest of the string anyway.
+				block = subqueryContent[startIndex:]
+			}
 
-		// Check if any write keyword exists as a whole word within the subquery block.
-		for writeOp := range c.writeKeywords {
-			// Use regex to match the keyword as a whole word to avoid partial matches
-			// (e.g., finding "SET" in "ASSET").
-			re := regexp.MustCompile(`\b` + writeOp + `\b`)
-			if re.MatchString(block) {
+			if c.writeKeywordPattern.MatchString(block) {
 				return true
 			}
 		}
