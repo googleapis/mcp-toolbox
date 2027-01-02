@@ -70,6 +70,7 @@ statement: |
      WHERE
          s.status = 'ACTIVE'
          AND s.sql_id = sql.sql_id (+)
+         AND s.sql_child_number = sql.child_number (+)
          AND s.audsid != userenv('sessionid') -- Exclude current session
      ORDER BY s.last_call_et DESC
      FETCH FIRST 50 ROWS ONLY
