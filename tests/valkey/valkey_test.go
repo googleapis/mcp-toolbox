@@ -16,6 +16,7 @@ package valkey
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"regexp"
@@ -54,14 +55,15 @@ func initValkeyClient(ctx context.Context, addr []string) (valkey.Client, error)
 	})
 
 	if err != nil {
-		log.Fatalf("error creating client: %v", err)
+		return nil, err
 	}
 
 	// Ping the server to check connectivity (using Do)
 	pingCmd := client.B().Ping().Build()
 	_, err = client.Do(ctx, pingCmd).ToString()
 	if err != nil {
-		log.Fatalf("Failed to execute PING command: %v", err)
+		client.Close()
+		return nil, err
 	}
 	log.Println("Successfully connected to Valkey")
 	return client, nil
@@ -78,22 +80,24 @@ func TestValkeyToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create Valkey connection: %s", err)
 	}
+	t.Cleanup(func() { client.Close() })
+
+	prefix := fmt.Sprintf("test-valkey-%d-", time.Now().UnixNano())
 
 	// set up data for param tool
-	teardownDB := setupValkeyDB(t, ctx, client)
-	defer teardownDB(t)
+	setupValkeyDB(t, ctx, client, prefix)
 
 	// Write config into a file and pass it to command
-	toolsFile := tests.GetRedisValkeyToolsConfig(sourceConfig, ValkeyToolType)
+	toolsFile := tests.GetRedisValkeyToolsConfigWithPrefix(sourceConfig, ValkeyToolType, prefix)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile, args...)
 	if err != nil {
 		t.Fatalf("command initialization returned an error: %s", err)
 	}
-	defer cleanup()
+	t.Cleanup(cleanup)
 
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
 	out, err := testutils.WaitForString(waitCtx, regexp.MustCompile(`Server ready to serve`), cmd.Out)
 	if err != nil {
 		t.Logf("toolbox command logs: \n%s", out)
@@ -107,7 +111,9 @@ func TestValkeyToolEndpoints(t *testing.T) {
 	tests.RunToolGetTest(t)
 	tests.RunToolInvokeTest(t, select1Want,
 		tests.WithMyToolId3NameAliceWant(invokeParamWant),
+		tests.WithMyAuthToolWant(`["Alice"]`),
 		tests.WithMyArrayToolWant(invokeParamWant),
+		tests.WithMyArrayToolArgs(map[string]any{"idArray": []any{1, 2, 3}, "nameArray": []any{"Alice", "Sid", "RandomName"}, "cmdArray": []any{"HGETALL", prefix + "row3"}}),
 		tests.WithMyToolById4Want(invokeIdNullWant),
 		tests.WithNullWant(nullWant),
 	)
@@ -117,16 +123,26 @@ func TestValkeyToolEndpoints(t *testing.T) {
 	)
 }
 
-func setupValkeyDB(t *testing.T, ctx context.Context, client valkey.Client) func(*testing.T) {
-	keys := []string{"row1", "row2", "row3", "row4", "null"}
+func setupValkeyDB(t *testing.T, ctx context.Context, client valkey.Client, prefix string) {
+	keys := []string{prefix + "row1", prefix + "row2", prefix + "row3", prefix + "row4", prefix + "null", prefix + "users"}
 	commands := [][]string{
 		{"HSET", keys[0], "name", "Alice", "id", "1"},
 		{"HSET", keys[1], "name", "Jane", "id", "2"},
 		{"HSET", keys[2], "name", "Sid", "id", "3"},
 		{"HSET", keys[3], "name", "", "id", "4"},
 		{"SET", keys[4], "null"},
-		{"HSET", tests.ServiceAccountEmail, "name", "Alice"},
+		{"HSET", keys[5], tests.ServiceAccountEmail, "Alice"},
 	}
+
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_, err := client.Do(cleanupCtx, client.B().Del().Key(keys...).Build()).AsInt64()
+		if err != nil {
+			t.Errorf("Teardown failed: %s", err)
+		}
+	})
+
 	builtCmds := make(valkey.Commands, len(commands))
 
 	for i, cmd := range commands {
@@ -139,13 +155,4 @@ func setupValkeyDB(t *testing.T, ctx context.Context, client valkey.Client) func
 			t.Fatalf("unable to insert test data: %s", err)
 		}
 	}
-
-	return func(t *testing.T) {
-		// tear down test
-		_, err := client.Do(ctx, client.B().Del().Key(keys...).Build()).AsInt64()
-		if err != nil {
-			t.Errorf("Teardown failed: %s", err)
-		}
-	}
-
 }

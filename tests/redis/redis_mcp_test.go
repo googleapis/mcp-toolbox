@@ -16,6 +16,8 @@ package redis
 
 import (
 	"context"
+	"fmt"
+
 	"regexp"
 	"testing"
 	"time"
@@ -37,11 +39,13 @@ func TestRedisMCPListTools(t *testing.T) {
 	}
 	t.Cleanup(func() { client.Close() })
 
+	prefix := fmt.Sprintf("test-redis-%d-", time.Now().UnixNano())
+
 	// set up data for param tool
-	setupRedisDB(t, ctx, client)
+	setupRedisDB(t, ctx, client, prefix)
 
 	// Write config into a file and pass it to command
-	toolsFile := tests.GetRedisValkeyToolsConfig(sourceConfig, RedisToolType)
+	toolsFile := tests.GetRedisValkeyToolsConfigWithPrefix(sourceConfig, RedisToolType, prefix)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
@@ -86,11 +90,13 @@ func TestRedisMCPCallTools(t *testing.T) {
 	}
 	t.Cleanup(func() { client.Close() })
 
+	prefix := fmt.Sprintf("test-redis-%d-", time.Now().UnixNano())
+
 	// set up data for param tool
-	setupRedisDB(t, ctx, client)
+	setupRedisDB(t, ctx, client, prefix)
 
 	// Write config into a file and pass it to command
-	toolsFile := tests.GetRedisValkeyToolsConfig(sourceConfig, RedisToolType)
+	toolsFile := tests.GetRedisValkeyToolsConfigWithPrefix(sourceConfig, RedisToolType, prefix)
 
 	cmd, cleanup, err := tests.StartCmd(ctx, toolsFile)
 	if err != nil {
@@ -110,7 +116,10 @@ func TestRedisMCPCallTools(t *testing.T) {
 
 	tests.RunToolInvokeTest(t, select1Want, tests.WithMCP(),
 		tests.WithMyToolId3NameAliceWant(invokeParamWant),
+		tests.WithMyAuthToolWant(`["Alice"]`),
 		tests.WithMyArrayToolWant(invokeParamWant),
+		tests.WithMyArrayToolArgs(map[string]any{"idArray": []any{1, 2, 3}, "nameArray": []any{"Alice", "Sid", "RandomName"}, "cmdArray": []any{"HGETALL", prefix + "row3"}}),
+
 		tests.WithMyToolById4Want(invokeIdNullWant),
 		tests.WithNullWant(nullWant),
 	)

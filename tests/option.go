@@ -23,6 +23,7 @@ type InvokeTestConfig struct {
 	myToolById4Want          string
 	nullWant                 string
 	myArrayToolWant          string
+	myArrayToolArgs          map[string]any
 	supportSelect1Want       bool
 	supportOptionalNullParam bool
 	supportArrayParam        bool
@@ -61,6 +62,13 @@ func WithMyToolId3NameAliceWant(s string) InvokeTestOption {
 func WithMyArrayToolWant(s string) InvokeTestOption {
 	return func(c *InvokeTestConfig) {
 		c.myArrayToolWant = s
+	}
+}
+
+// WithMyArrayToolArgs sets the arguments for my-array-tool.
+func WithMyArrayToolArgs(args map[string]any) InvokeTestOption {
+	return func(c *InvokeTestConfig) {
+		c.myArrayToolArgs = args
 	}
 }
 
