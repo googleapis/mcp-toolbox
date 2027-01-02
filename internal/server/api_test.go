@@ -16,7 +16,9 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,8 +27,10 @@ import (
 	"testing"
 
 	"github.com/googleapis/mcp-toolbox/internal/group"
+	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
@@ -295,6 +299,145 @@ func TestToolInvokeEndpoint(t *testing.T) {
 
 			if got != want {
 				t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+type customAuthHeaderTool struct {
+	testutils.MockTool
+	headerName    string
+	headerNameErr error
+	reqAuthErr    error
+}
+
+func (t customAuthHeaderTool) RequiresClientAuthorization(s sources.Source) (bool, error) {
+	if t.reqAuthErr != nil {
+		return false, t.reqAuthErr
+	}
+	return t.MockTool.RequiresClientAuthorization(s)
+}
+
+func (t customAuthHeaderTool) GetAuthTokenHeaderName(sources.Source) (string, error) {
+	return t.headerName, t.headerNameErr
+}
+
+func (t customAuthHeaderTool) Invoke(ctx context.Context, s sources.Source, params parameters.ParamValues, token tools.AccessToken) (any, util.ToolboxError) {
+	return []any{string(token)}, nil
+}
+
+func TestToolInvokeCustomAuthHeader(t *testing.T) {
+	base := testutils.NewMockTool("custom_auth_tool", "custom auth header tool", "", nil, false, true)
+	customTool := customAuthHeaderTool{
+		MockTool:   base,
+		headerName: "X-Custom-Auth",
+	}
+	emptyHeaderTool := customAuthHeaderTool{
+		MockTool:   testutils.NewMockTool("empty_header_tool", "empty header tool", "", nil, false, true),
+		headerName: "   ",
+	}
+	headerErrTool := customAuthHeaderTool{
+		MockTool:      testutils.NewMockTool("header_err_tool", "header err tool", "", nil, false, true),
+		headerNameErr: errors.New("boom header"),
+	}
+	reqAuthErrTool := customAuthHeaderTool{
+		MockTool:   testutils.NewMockTool("req_auth_err_tool", "req auth err tool", "", nil, false, true),
+		reqAuthErr: errors.New("boom req auth"),
+	}
+
+	toolsMap := map[string]tools.Tool{
+		customTool.GetName():      customTool,
+		emptyHeaderTool.GetName(): emptyHeaderTool,
+		headerErrTool.GetName():   headerErrTool,
+		reqAuthErrTool.GetName():  reqAuthErrTool,
+	}
+	r, shutdown := setUpServer(t, "api", toolsMap, nil, nil, nil, nil)
+	defer shutdown()
+	ts := runServer(r, false)
+	defer ts.Close()
+
+	testCases := []struct {
+		name       string
+		toolName   string
+		headers    map[string]string
+		wantStatus int
+		wantResult string
+	}{
+		{
+			name:       "custom header present without Authorization",
+			toolName:   customTool.GetName(),
+			headers:    map[string]string{"X-Custom-Auth": "Bearer custom-token"},
+			wantStatus: http.StatusOK,
+			wantResult: `["Bearer custom-token"]`,
+		},
+		{
+			name:       "lowercase custom header matches case-insensitively",
+			toolName:   customTool.GetName(),
+			headers:    map[string]string{"x-custom-auth": "Bearer custom-token"},
+			wantStatus: http.StatusOK,
+			wantResult: `["Bearer custom-token"]`,
+		},
+		{
+			name:     "both Authorization and custom header present forwards custom header token",
+			toolName: customTool.GetName(),
+			headers: map[string]string{
+				"Authorization": "Bearer iam-token",
+				"X-Custom-Auth": "Bearer custom-token",
+			},
+			wantStatus: http.StatusOK,
+			wantResult: `["Bearer custom-token"]`,
+		},
+		{
+			name:       "only Authorization present fails with 401",
+			toolName:   customTool.GetName(),
+			headers:    map[string]string{"Authorization": "Bearer iam-token"},
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "no auth headers fails with 401",
+			toolName:   customTool.GetName(),
+			headers:    nil,
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "empty auth token header name fails with 500",
+			toolName:   emptyHeaderTool.GetName(),
+			headers:    map[string]string{"Authorization": "Bearer iam-token"},
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			name:       "GetAuthTokenHeaderName error fails with 500",
+			toolName:   headerErrTool.GetName(),
+			headers:    map[string]string{"X-Custom-Auth": "Bearer custom-token"},
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			name:       "RequiresClientAuthorization error fails with 500",
+			toolName:   reqAuthErrTool.GetName(),
+			headers:    map[string]string{"X-Custom-Auth": "Bearer custom-token"},
+			wantStatus: http.StatusInternalServerError,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, body, err := runRequest(ts, http.MethodPost, fmt.Sprintf("/tool/%s/invoke", tc.toolName), bytes.NewBufferString(`{}`), tc.headers)
+			if err != nil {
+				t.Fatalf("unexpected error during request: %s", err)
+			}
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("unexpected status code: got %d, want %d (body: %s)", resp.StatusCode, tc.wantStatus, string(body))
+			}
+			if tc.wantStatus == http.StatusOK {
+				var got struct {
+					Result string `json:"result"`
+				}
+				if err := json.Unmarshal(body, &got); err != nil {
+					t.Fatalf("failed to unmarshal response: %v (body: %s)", err, string(body))
+				}
+				if got.Result != tc.wantResult {
+					t.Fatalf("unexpected result: got %q, want %q", got.Result, tc.wantResult)
+				}
 			}
 		})
 	}
